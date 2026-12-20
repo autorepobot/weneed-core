@@ -20,6 +20,8 @@ pub(super) struct H1ServerReadContext<'a> {
     pub(super) policy: H1ServerPolicy,
     pub(super) peer: Option<SocketAddr>,
     pub(super) endpoint: Option<&'a weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+    #[cfg_attr(not(feature = "transport-xhttp"), allow(dead_code))]
+    pub(super) effective_max_plaintext: Option<usize>,
     pub(super) bytes_read: &'a mut u64,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) diagnostic: Option<&'a mut ConnectionDiagnosticGuard>,
@@ -136,7 +138,12 @@ pub(super) async fn read_server_request(
         diagnostic: context.diagnostic.as_deref_mut(),
     };
     #[cfg(feature = "transport-xhttp")]
-    let duplex = handler.dyn_open_duplex_from_endpoint(&head, context.peer, context.endpoint);
+    let duplex = handler.dyn_open_duplex_from_endpoint(
+        &head,
+        context.peer,
+        context.endpoint,
+        context.effective_max_plaintext,
+    );
     #[cfg(feature = "transport-xhttp")]
     let finite = duplex.is_none();
     #[cfg(not(feature = "transport-xhttp"))]
@@ -186,6 +193,7 @@ pub(super) struct H1DuplexIo<'a> {
     pub(super) forced: &'a CancellationToken,
     pub(super) limits: H1CodecLimits,
     pub(super) upload_finished: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) max_chunk_body: usize,
 }
 
 #[cfg(feature = "transport-xhttp")]
@@ -265,18 +273,30 @@ pub(super) async fn write_duplex_body(
     bytes_written: &mut u64,
     context: H1DuplexIo<'_>,
 ) -> Result<(), H1ServerConnectionEnd> {
-    let mut payload = vec![0_u8; 16 * 1024];
+    let chunk_cap = context.max_chunk_body.clamp(1, SERVER_IO_CHUNK_BYTES);
+    let mut payload = vec![0_u8; chunk_cap];
+    let mut wire = Vec::with_capacity(chunk_cap + 10);
     loop {
-        let bytes = application.read(&mut payload).await.map_err(|_| H1ServerConnectionEnd::StreamingAborted)?;
-        let mut wire = format!("{bytes:X}\r\n").into_bytes();
+        let bytes = application
+            .read(&mut payload)
+            .await
+            .map_err(|_| H1ServerConnectionEnd::StreamingAborted)?;
+        wire.clear();
+        let len_prefix = format!("{bytes:X}\r\n");
+        wire.extend_from_slice(len_prefix.as_bytes());
         wire.extend_from_slice(payload.get(..bytes).unwrap_or(&payload));
         wire.extend_from_slice(b"\r\n");
         write_server_response(
-            destination, &wire, context.deadline, H1ServerConnectionEnd::MaxLifetime,
-            context.forced, bytes_written,
+            destination,
+            &wire,
+            context.deadline,
+            H1ServerConnectionEnd::MaxLifetime,
+            context.forced,
+            bytes_written,
             #[cfg(any(test, feature = "test-support"))]
             None,
-        ).await?;
+        )
+        .await?;
         if bytes == 0 {
             return Ok(());
         }
@@ -439,8 +459,9 @@ pub(super) async fn write_server_response(
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Observe original chunk and terminal write/flush boundaries without reordering them"
+    reason = "Observe chunk and terminal write/flush boundaries while emitting each HTTP/1.1 chunk in one write"
 )]
 pub(super) async fn write_server_streaming_body(
     io: &mut dyn H1ServerIo,
@@ -449,10 +470,12 @@ pub(super) async fn write_server_streaming_body(
     forced: &CancellationToken,
     bytes_written: &mut u64,
     mut watch_peer: bool,
+    max_chunk_body: Option<usize>,
     #[cfg(any(test, feature = "test-support"))] mut diagnostic: Option<
         &mut ConnectionDiagnosticGuard,
     >,
 ) -> Result<(), H1ServerConnectionEnd> {
+    let mut encoded_chunk = Vec::new();
     loop {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(diagnostic) = diagnostic.as_deref_mut() {
@@ -526,63 +549,43 @@ pub(super) async fn write_server_streaming_body(
             chunk.complete();
             continue;
         }
-        let prefix = format!("{:X}\r\n", bytes.len());
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(diagnostic) = diagnostic.as_deref_mut() {
-            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkPrefix);
-        }
-        write_server_bytes(
-            io.as_write_mut(),
-            prefix.as_bytes(),
-            lifetime_deadline,
-            H1ServerConnectionEnd::MaxLifetime,
-            forced,
-            bytes_written,
+        let step = max_chunk_body.map_or(bytes.len(), |limit| limit.max(1));
+        for slice in bytes.chunks(step) {
+            let prefix = format!("{:X}\r\n", slice.len());
+            encoded_chunk.clear();
+            encoded_chunk.reserve(prefix.len() + slice.len() + 2);
+            encoded_chunk.extend_from_slice(prefix.as_bytes());
+            encoded_chunk.extend_from_slice(slice);
+            encoded_chunk.extend_from_slice(b"\r\n");
             #[cfg(any(test, feature = "test-support"))]
-            diagnostic.as_deref_mut(),
-        )
-        .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(diagnostic) = diagnostic.as_deref_mut() {
-            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkData);
-        }
-        write_server_bytes(
-            io.as_write_mut(),
-            bytes,
-            lifetime_deadline,
-            H1ServerConnectionEnd::MaxLifetime,
-            forced,
-            bytes_written,
+            if let Some(diagnostic) = diagnostic.as_deref_mut() {
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkPrefix);
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkData);
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkTerminator);
+            }
+            write_server_bytes(
+                io.as_write_mut(),
+                &encoded_chunk,
+                lifetime_deadline,
+                H1ServerConnectionEnd::MaxLifetime,
+                forced,
+                bytes_written,
+                #[cfg(any(test, feature = "test-support"))]
+                diagnostic.as_deref_mut(),
+            )
+            .await?;
             #[cfg(any(test, feature = "test-support"))]
-            diagnostic.as_deref_mut(),
-        )
-        .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(diagnostic) = diagnostic.as_deref_mut() {
-            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkTerminator);
+            if let Some(diagnostic) = diagnostic.as_deref_mut() {
+                diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkFlush);
+            }
+            flush_server_response(
+                io.as_write_mut(),
+                lifetime_deadline,
+                H1ServerConnectionEnd::MaxLifetime,
+                forced,
+            )
+            .await?;
         }
-        write_server_bytes(
-            io.as_write_mut(),
-            b"\r\n",
-            lifetime_deadline,
-            H1ServerConnectionEnd::MaxLifetime,
-            forced,
-            bytes_written,
-            #[cfg(any(test, feature = "test-support"))]
-            diagnostic.as_deref_mut(),
-        )
-        .await?;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(diagnostic) = diagnostic.as_deref_mut() {
-            diagnostic.phase(H1ServerConnectionDiagnosticPhase::ChunkFlush);
-        }
-        flush_server_response(
-            io.as_write_mut(),
-            lifetime_deadline,
-            H1ServerConnectionEnd::MaxLifetime,
-            forced,
-        )
-        .await?;
         chunk.complete();
     }
 }

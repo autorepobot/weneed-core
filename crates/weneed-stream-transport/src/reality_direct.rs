@@ -82,4 +82,9 @@ impl RealityDirectControl {
     pub fn write_requested(&self) -> bool {
         self.0.write.load(Ordering::Acquire)
     }
+
+    #[must_use]
+    pub fn write_committed(&self) -> bool {
+        self.0.write_committed.load(Ordering::Acquire)
+    }
 }

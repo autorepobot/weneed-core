@@ -117,6 +117,8 @@ pub struct Stream {
     shared: Arc<StreamSignals>,
 }
 
+impl weneed_platform_net::RecordPlaintextBudget for Stream {}
+
 #[derive(Default)]
 struct StreamSignals {
     peer_close: CancellationToken,

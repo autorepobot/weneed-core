@@ -202,12 +202,14 @@ pub(crate) async fn serve_inbound_sing_mux_io<IO>(
     cancellation: &CancellationToken,
 ) -> Result<(), AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
 {
+    let outer_max_plaintext = stream.effective_max_plaintext();
     let session_cancel = CancellationToken::new();
-    let mut session = SingMuxServerSession::accept_connection(
+    let mut session = SingMuxServerSession::accept_connection_with_record_budget(
         NonSpinningMuxIo(stream),
         require_padding,
+        outer_max_plaintext,
         session_cancel,
     )
     .await
@@ -412,9 +414,10 @@ async fn relay_sing_mux_tcp_ready(
     let guarded = ready.with_policy_guard(admitted_policy, timeouts);
     let mut report = AsyncRawSocksSessionReport::new_report();
     let admitted_at = Instant::now();
+    let client_preferred_write_chunk = sub.stream.preferred_write_chunk();
     let (mut cr, mut cw) = tokio::io::split(sub.stream);
     let observer = NullMuxObserver;
-    let _ = Box::pin(guarded.serve_ready_split_io(
+    let _ = Box::pin(guarded.serve_ready_split_io_aligned(
         &mut cr,
         &mut cw,
         ctx.local_addr,
@@ -426,6 +429,7 @@ async fn relay_sing_mux_tcp_ready(
         cancellation,
         &observer,
         &mut report,
+        client_preferred_write_chunk,
     ))
     .await;
     let outbound_tag =

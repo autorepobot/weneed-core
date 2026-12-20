@@ -191,6 +191,18 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncR
     }
 }
 
+impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
+    weneed_platform_net::RecordPlaintextBudget for ServerTlsIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&self.stream)
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&self.stream)
+    }
+}
+
 impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
     for ServerTlsIo<IO>
 {
@@ -200,6 +212,18 @@ impl<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncW
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(

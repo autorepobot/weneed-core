@@ -465,6 +465,7 @@ impl XhttpH1PacketApplicationRouter {
         &self,
         session_id: &str,
         headers: HeaderMap,
+        effective_max_plaintext: Option<usize>,
     ) -> H1ServerResponse {
         let binding = match self
             .application
@@ -477,7 +478,10 @@ impl XhttpH1PacketApplicationRouter {
         let control = binding.control.clone();
         let lease = binding.lease.clone();
         let (events, mut body) = H1ServerResponseStream::channel(H1_LEGACY_STREAM_CHANNEL_CAPACITY);
-        let downlink = LegacyDownlinkWriter::for_h1(events.clone(), &control);
+        let preferred_write_chunk =
+            effective_max_plaintext.map(crate::xhttp_h1_server::max_h1_chunk_body_for_record);
+        let downlink =
+            LegacyDownlinkWriter::for_h1_with_chunk_limit(events.clone(), &control, preferred_write_chunk);
         let application = XhttpH2LegacyApplication::new_unified(binding.upload, downlink, control);
         match &self.target {
             H1ApplicationTarget::Queue(queue) => {
@@ -545,6 +549,7 @@ impl XhttpH1PacketApplicationRouter {
         &self,
         request: H1ServerRequest,
         lifetime: Option<H1PacketAdmissionLifetime>,
+        effective_max_plaintext: Option<usize>,
     ) -> H1ServerResponse {
         let Ok(head) = convert_request_head(request.head()) else {
             return empty_response(StatusCode::BAD_REQUEST, false);
@@ -580,7 +585,11 @@ impl XhttpH1PacketApplicationRouter {
         }
         let packet_sequence_present = !metadata.sequence.is_empty();
         if method == Method::GET && !packet_sequence_present && !metadata.session_id.is_empty() {
-            return self.route_legacy_stream_down(&metadata.session_id, response_headers);
+            return self.route_legacy_stream_down(
+                &metadata.session_id,
+                response_headers,
+                effective_max_plaintext,
+            );
         }
         let is_uplink = method != Method::GET || packet_sequence_present;
         if !is_uplink || metadata.session_id.is_empty() || !packet_sequence_present {
@@ -663,7 +672,7 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
 
     fn handle(&self, request: H1ServerRequest) -> Self::Future {
         let router = self.clone();
-        Box::pin(async move { router.route(request, None).await })
+        Box::pin(async move { router.route(request, None, None).await })
     }
 
     #[cfg(feature = "transport-xhttp")]
@@ -682,6 +691,17 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
         endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+    ) -> Option<H1DuplexResponse> {
+        self.open_duplex_from_endpoint_with_record_budget(head, peer, endpoint, None)
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    fn open_duplex_from_endpoint_with_record_budget(
+        &self,
+        head: &H1RequestHead,
+        peer: Option<SocketAddr>,
+        endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        effective_max_plaintext: Option<usize>,
     ) -> Option<H1DuplexResponse> {
         use weneed_stream_transport::http1::H1Version;
         use crate::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
@@ -737,8 +757,12 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
                 Err(error) => reject(legacy_admission_status(&error)),
             });
         }
-        let (application, connection) = tokio::io::duplex(64 * 1024);
-        Some(match (target.duplex)(application, peer) {
+        let preferred_write_chunk =
+            effective_max_plaintext.map(crate::xhttp_h1_server::max_h1_chunk_body_for_record);
+        let duplex_capacity =
+            weneed_platform_net::aligned_read_len(64 * 1024, preferred_write_chunk);
+        let (application, connection) = tokio::io::duplex(duplex_capacity);
+        Some(match (target.duplex)(application, peer, preferred_write_chunk) {
             Ok(()) => H1DuplexResponse::Accepted { headers, connection, upload_owner: None },
             Err(XhttpH2ApplicationDispatchError::Full | XhttpH2ApplicationDispatchError::Closed) =>
                 reject(StatusCode::SERVICE_UNAVAILABLE),
@@ -751,12 +775,23 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
         deadline: std::time::Instant,
         forced: CancellationToken,
     ) -> Self::Future {
+        self.handle_with_lifetime_and_record_budget(request, deadline, forced, None)
+    }
+
+    fn handle_with_lifetime_and_record_budget(
+        &self,
+        request: H1ServerRequest,
+        deadline: std::time::Instant,
+        forced: CancellationToken,
+        effective_max_plaintext: Option<usize>,
+    ) -> Self::Future {
         let router = self.clone();
         Box::pin(async move {
             router
                 .route(
                     request,
                     Some(H1PacketAdmissionLifetime { deadline, forced }),
+                    effective_max_plaintext,
                 )
                 .await
         })

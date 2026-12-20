@@ -355,6 +355,48 @@ impl UserspaceTlsRecordWriter {
         Poll::Ready(Ok(()))
     }
 
+    pub fn poll_write_plaintext_vectored<IO: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut IO,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+        max_plaintext: usize,
+    ) -> Poll<io::Result<usize>> {
+        if self.has_pending() {
+            match self.flush_pending(io, cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let limit = max_plaintext.clamp(1, MAX_TLS_PLAINTEXT_LEN);
+        let mut gathered = Vec::new();
+        for slice in bufs {
+            if slice.is_empty() {
+                continue;
+            }
+            let remaining = limit.saturating_sub(gathered.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = slice.len().min(remaining);
+            if let Some(prefix) = slice.get(..take) {
+                gathered.extend_from_slice(prefix);
+            }
+        }
+        if gathered.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let written = gathered.len();
+        let res = self.encrypt_into_pending(CONTENT_APPLICATION_DATA, &gathered);
+        gathered.zeroize();
+        res?;
+        match self.flush_pending(io, cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(written)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
+    }
+
     pub fn poll_write_plaintext<IO: AsyncWrite + Unpin>(
         &mut self,
         io: &mut IO,
@@ -408,6 +450,7 @@ pub struct UserspaceTlsRecordReader {
     seq: u64,
     wire_buf: Vec<u8>,
     wire_pos: usize,
+    read_scratch: Vec<u8>,
     plain_buf: Vec<u8>,
     plain_pos: usize,
     hs_frag_buf: Vec<u8>,
@@ -419,6 +462,7 @@ impl Drop for UserspaceTlsRecordReader {
     fn drop(&mut self) {
         self.iv.zeroize();
         self.wire_buf.zeroize();
+        self.read_scratch.zeroize();
         self.plain_buf.zeroize();
         self.hs_frag_buf.zeroize();
     }
@@ -445,6 +489,7 @@ impl UserspaceTlsRecordReader {
             seq,
             wire_buf: Vec::new(),
             wire_pos: 0,
+            read_scratch: Vec::new(),
             plain_buf: Vec::new(),
             plain_pos: 0,
             hs_frag_buf: Vec::new(),
@@ -843,6 +888,8 @@ impl UserspaceTlsRecordReader {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        const READ_SCRATCH_LEN: usize =
+            MAX_TLS_PLAINTEXT_LEN + MAX_TLS_CIPHERTEXT_EXPANSION + 5;
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -861,13 +908,14 @@ impl UserspaceTlsRecordReader {
                     return Poll::Ready(Ok(()));
                 }
             }
-            let mut chunk = [0_u8; 8192];
-            let mut read_buf = ReadBuf::new(&mut chunk);
+            if self.read_scratch.len() < READ_SCRATCH_LEN {
+                self.read_scratch.resize(READ_SCRATCH_LEN, 0);
+            }
+            let mut read_buf = ReadBuf::new(&mut self.read_scratch);
             match Pin::new(&mut *io).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => {
-                    let filled = read_buf.filled();
-                    if filled.is_empty() {
-                        chunk.zeroize();
+                    let filled_len = read_buf.filled().len();
+                    if filled_len == 0 {
                         if self.peer_close_notify {
                             return Poll::Ready(Ok(()));
                         }
@@ -880,15 +928,100 @@ impl UserspaceTlsRecordReader {
                             },
                         )));
                     }
-                    self.wire_buf.extend_from_slice(filled);
-                    chunk.zeroize();
+                    if let Some(filled) = self.read_scratch.get(..filled_len) {
+                        self.wire_buf.extend_from_slice(filled);
+                    }
                 }
                 Poll::Ready(Err(err)) => {
-                    chunk.zeroize();
                     return Poll::Ready(Err(err));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vectored_record_tests {
+    use super::*;
+    use std::task::Waker;
+
+    struct CaptureWire {
+        bytes: Vec<u8>,
+        max_write: usize,
+        yield_after_first: bool,
+        writes_completed: usize,
+    }
+
+    impl AsyncWrite for CaptureWire {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.yield_after_first && self.writes_completed == 1 {
+                self.yield_after_first = false;
+                return Poll::Pending;
+            }
+            let take = buf.len().min(self.max_write);
+            if let Some(chunk) = buf.get(..take) {
+                self.bytes.extend_from_slice(chunk);
+            }
+            self.writes_completed += 1;
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn userspace_tls_writer_vectored_emits_single_record_for_header_and_payload() {
+        let key_bytes = [0x11_u8; 16];
+        let unbound = UnboundKey::new(&AES_128_GCM, &key_bytes).expect("aes-128-gcm key");
+        let mut writer = UserspaceTlsRecordWriter {
+            version: TlsProtoVersion::Tls13,
+            aead: TlsAeadKind::Aes128Gcm,
+            key: LessSafeKey::new(unbound),
+            iv: [0x22_u8; 12],
+            seq: 0,
+            pending_wire: Vec::new(),
+            pending_offset: 0,
+        };
+        let mut wire = CaptureWire {
+            bytes: Vec::new(),
+            max_write: 4_096,
+            yield_after_first: true,
+            writes_completed: 0,
+        };
+        let header = [0xaa_u8; 9];
+        let payload = vec![0xbb_u8; 16_375];
+        let empty: [u8; 0] = [];
+        let slices = [
+            io::IoSlice::new(&empty),
+            io::IoSlice::new(&header),
+            io::IoSlice::new(&empty),
+            io::IoSlice::new(&payload),
+        ];
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let first = writer.poll_write_plaintext_vectored(&mut wire, &mut cx, &slices, 16_384);
+        assert!(matches!(first, Poll::Ready(Ok(16_384))));
+        // Partial socket writes leave encrypted bytes buffered; subsequent poll drains them.
+        assert!(writer.has_pending());
+        while writer.has_pending() {
+            let drained = writer.flush_pending(&mut wire, &mut cx);
+            assert!(matches!(drained, Poll::Ready(Ok(()))));
+        }
+        assert_eq!(wire.bytes.len(), 5 + 16_401);
+        assert_eq!(wire.bytes[0], 0x17);
+        assert_eq!(wire.bytes[1..3], [0x03, 0x03]);
+        assert_eq!(u16::from_be_bytes([wire.bytes[3], wire.bytes[4]]), 16_401);
     }
 }

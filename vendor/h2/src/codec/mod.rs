@@ -5,6 +5,7 @@ mod framed_write;
 pub use self::error::{SendError, UserError};
 
 use self::framed_read::FramedRead;
+pub(crate) use self::framed_write::MIN_LOCAL_MAX_FRAME_SIZE;
 use self::framed_write::FramedWrite;
 
 use crate::frame::{self, Data, Frame};
@@ -81,13 +82,30 @@ impl<T, B> Codec<T, B> {
     }
 
     /// Returns the max frame size that can be sent to the peer.
+    #[cfg(any(test, feature = "unstable"))]
     pub fn max_send_frame_size(&self) -> usize {
         self.inner.get_ref().max_frame_size()
+    }
+
+    /// Returns the max DATA payload bytes that can fit into the current record budget.
+    pub(crate) fn max_next_data_frame_size(&self) -> usize {
+        self.inner.get_ref().max_next_data_frame_size()
+    }
+
+    /// Returns whether an already-sized encoded frame fits within the remaining record budget.
+    pub(crate) fn can_buffer_frame_len(&self, encoded_len: usize) -> bool {
+        self.inner.get_ref().can_buffer_frame_len(encoded_len)
     }
 
     /// Set the peer's max frame size.
     pub fn set_max_send_frame_size(&mut self, val: usize) {
         self.framed_write().set_max_frame_size(val)
+    }
+
+    /// Set an optional local upper bound on outgoing frame payloads without changing
+    /// the local `SETTINGS_MAX_FRAME_SIZE` advertised to the peer.
+    pub fn set_local_max_send_frame_size(&mut self, val: Option<crate::frame::FrameSize>) {
+        self.framed_write().set_local_max_frame_size(val)
     }
 
     /// Set the peer's header table size size.

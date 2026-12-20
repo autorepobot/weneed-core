@@ -228,10 +228,15 @@ impl XhttpH2LegacyExecutor {
                 .await
             }
             XhttpH2LegacyKind::StreamDown { session_id } => {
+                let aligned_data_frame = request
+                    .extensions()
+                    .get::<crate::xhttp_h2_connection::XhttpH2AlignedDataFrame>()
+                    .map(|ext| ext.0);
                 self.handle_stream_down(
                     session_id,
                     respond,
                     response_headers,
+                    aligned_data_frame,
                     #[cfg(any(test, feature = "test-support"))]
                     test_trace.clone(),
                 )
@@ -333,8 +338,13 @@ impl XhttpH2LegacyExecutor {
             .extensions()
             .get::<XhttpRequestPeer>()
             .and_then(|peer| peer.0);
-        let (downlink, downlink_receiver) =
+        let (mut downlink, downlink_receiver) =
             legacy_downlink_channel(self.policy.channel_capacity, &control);
+        let aligned_data_frame = request
+            .extensions()
+            .get::<crate::xhttp_h2_connection::XhttpH2AlignedDataFrame>()
+            .map(|ext| ext.0);
+        downlink.set_preferred_write_chunk(aligned_data_frame);
         let application = XhttpH2LegacyApplication::new(upload, downlink, control.clone());
         if let Err(error) = self.applications.try_dispatch(application) {
             return reject_dispatch(respond, &response_headers, error);
@@ -440,6 +450,7 @@ impl XhttpH2LegacyExecutor {
         session_id: Box<str>,
         respond: SendResponse<Bytes>,
         response_headers: HeaderMap,
+        aligned_data_frame: Option<usize>,
         #[cfg(any(test, feature = "test-support"))] test_trace: Option<Arc<RequestTrace>>,
     ) -> Result<(), XhttpH2LegacyError> {
         let binding = match self.registry.claim_legacy_application(&session_id) {
@@ -447,8 +458,9 @@ impl XhttpH2LegacyExecutor {
             Err(error) => return reject_admission(respond, &response_headers, &error),
         };
         let control = binding.control.clone();
-        let (downlink, downlink_receiver) =
+        let (mut downlink, downlink_receiver) =
             legacy_downlink_channel(self.policy.channel_capacity, &control);
+        downlink.set_preferred_write_chunk(aligned_data_frame);
         let lease = binding.lease;
         let _guard = LegacyRequestGuard::new(lease.clone());
         let application =

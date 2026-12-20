@@ -45,6 +45,7 @@ pub(super) trait DynH1ServerHandler: Send + Sync + 'static {
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
         endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        effective_max_plaintext: Option<usize>,
     ) -> Option<H1DuplexResponse>;
 
     fn dyn_handle_with_lifetime(
@@ -52,6 +53,7 @@ pub(super) trait DynH1ServerHandler: Send + Sync + 'static {
         request: H1ServerRequest,
         deadline: Instant,
         forced: CancellationToken,
+        effective_max_plaintext: Option<usize>,
     ) -> std::pin::Pin<Box<dyn Future<Output = H1ServerResponse> + Send + 'static>>;
 
     fn dyn_shutdown(&self);
@@ -64,8 +66,15 @@ impl<H: H1ServerHandler> DynH1ServerHandler for H {
         head: &H1RequestHead,
         peer: Option<SocketAddr>,
         endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        effective_max_plaintext: Option<usize>,
     ) -> Option<H1DuplexResponse> {
-        H1ServerHandler::open_duplex_from_endpoint(self, head, peer, endpoint)
+        H1ServerHandler::open_duplex_from_endpoint_with_record_budget(
+            self,
+            head,
+            peer,
+            endpoint,
+            effective_max_plaintext,
+        )
     }
 
     fn dyn_handle_with_lifetime(
@@ -73,9 +82,14 @@ impl<H: H1ServerHandler> DynH1ServerHandler for H {
         request: H1ServerRequest,
         deadline: Instant,
         forced: CancellationToken,
+        effective_max_plaintext: Option<usize>,
     ) -> std::pin::Pin<Box<dyn Future<Output = H1ServerResponse> + Send + 'static>> {
-        Box::pin(H1ServerHandler::handle_with_lifetime(
-            self, request, deadline, forced,
+        Box::pin(H1ServerHandler::handle_with_lifetime_and_record_budget(
+            self,
+            request,
+            deadline,
+            forced,
+            effective_max_plaintext,
         ))
     }
 
@@ -182,6 +196,7 @@ pub(super) struct H1ServeOptions {
     pub(super) endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub(super) observer: Option<Arc<H1ServerObserver>>,
     pub(super) mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
+    pub(super) effective_max_plaintext: Option<usize>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) diagnostic: Option<Box<ConnectionDiagnosticGuard>>,
 }
@@ -288,6 +303,7 @@ pub(super) async fn run_h1_endpoint(params: H1EndpointRunParams) -> H1ServerEndp
                                 endpoint: None,
                                 observer: Some(connection_observer),
                                 mtls_admission: None,
+                                effective_max_plaintext: None,
                                 #[cfg(any(test, feature = "test-support"))]
                                 diagnostic,
                             },
@@ -423,6 +439,7 @@ pub(super) async fn serve_h1_transport_connection(
                 );
             };
             options.mtls_admission = Some(mtls_admission);
+            options.effective_max_plaintext = secure.effective_max_plaintext();
             serve_h1_connection_observed_dyn(&mut secure, handler, options).await
         }
     }
@@ -547,6 +564,7 @@ where
             peer,
             endpoint,
             mtls_admission: None,
+            effective_max_plaintext: None,
         },
     )
     .await
@@ -557,6 +575,7 @@ pub struct H1EndpointPeerContext {
     pub peer: Option<SocketAddr>,
     pub endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
+    pub effective_max_plaintext: Option<usize>,
 }
 
 pub async fn serve_h1_connection_from_endpoint_with_mtls<I, H>(
@@ -582,6 +601,7 @@ where
             endpoint: peer_context.endpoint,
             observer: None,
             mtls_admission: peer_context.mtls_admission,
+            effective_max_plaintext: peer_context.effective_max_plaintext,
             #[cfg(any(test, feature = "test-support"))]
             diagnostic: None,
         },
@@ -628,6 +648,7 @@ pub(super) async fn serve_h1_connection_observed_dyn(
         endpoint,
         observer,
         mtls_admission,
+        effective_max_plaintext,
         #[cfg(any(test, feature = "test-support"))]
         mut diagnostic,
     } = options;
@@ -656,6 +677,7 @@ pub(super) async fn serve_h1_connection_observed_dyn(
         endpoint,
         observer,
         mtls_admission,
+        effective_max_plaintext,
         #[cfg(any(test, feature = "test-support"))]
         diagnostic,
         lifetime_deadline,
@@ -679,6 +701,7 @@ pub(super) struct H1ConnectionExecution<'a> {
     pub(super) endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     pub(super) observer: Option<Arc<H1ServerObserver>>,
     pub(super) mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
+    pub(super) effective_max_plaintext: Option<usize>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) diagnostic: Option<Box<ConnectionDiagnosticGuard>>,
     pub(super) lifetime_deadline: Instant,
@@ -711,6 +734,7 @@ impl H1ConnectionExecution<'_> {
                     policy: self.policy,
                     peer: self.peer,
                     endpoint: self.endpoint.as_ref(),
+                    effective_max_plaintext: self.effective_max_plaintext,
                     bytes_read: &mut self.bytes_read,
                     #[cfg(any(test, feature = "test-support"))]
                     diagnostic: self.diagnostic.as_deref_mut(),
@@ -777,6 +801,7 @@ impl H1ConnectionExecution<'_> {
             deadline,
             timeout_end,
             &forced,
+            self.effective_max_plaintext,
         );
         #[cfg(feature = "transport-xhttp")]
         let response = match duplex {
@@ -879,6 +904,9 @@ impl H1ConnectionExecution<'_> {
         if let Some(diagnostic) = self.diagnostic.as_deref_mut() {
             diagnostic.begin_stream_body();
         }
+        let max_chunk_body = self
+            .effective_max_plaintext
+            .map(super::max_h1_chunk_body_for_record);
         write_server_streaming_body(
             self.io,
             &mut body,
@@ -886,6 +914,7 @@ impl H1ConnectionExecution<'_> {
             &self.forced,
             &mut self.bytes_written,
             self.policy.watch_streaming_peer,
+            max_chunk_body,
             #[cfg(any(test, feature = "test-support"))]
             self.diagnostic.as_deref_mut(),
         )
@@ -928,6 +957,9 @@ impl H1ConnectionExecution<'_> {
             forced: stop,
             limits: self.policy.codec,
             upload_finished: finished.as_deref(),
+            max_chunk_body: self
+                .effective_max_plaintext
+                .map_or(super::SERVER_IO_CHUNK_BYTES, super::max_h1_chunk_body_for_record),
         };
         let transfer = async {
             let hold = async {
@@ -1037,6 +1069,7 @@ pub(super) async fn run_handler_until(
     deadline: Instant,
     timeout_end: H1ServerConnectionEnd,
     forced: &CancellationToken,
+    effective_max_plaintext: Option<usize>,
 ) -> Result<H1ServerResponse, H1ServerConnectionEnd> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -1044,7 +1077,10 @@ pub(super) async fn run_handler_until(
     }
     tokio::select! {
         () = forced.cancelled() => Err(H1ServerConnectionEnd::Cancelled),
-        response = timeout(remaining, handler.dyn_handle_with_lifetime(request, deadline, forced.clone())) => {
+        response = timeout(
+            remaining,
+            handler.dyn_handle_with_lifetime(request, deadline, forced.clone(), effective_max_plaintext),
+        ) => {
             response.map_err(|_| timeout_end)
         }
     }

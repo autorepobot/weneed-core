@@ -48,8 +48,32 @@ const DEFAULT_MAX_LIFETIME: Duration = Duration::from_mins(5);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_FORCE_ABORT_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_REPORT_THRESHOLD: Duration = Duration::from_secs(5);
-const SERVER_IO_CHUNK_BYTES: usize = 8 * 1_024;
+const SERVER_IO_CHUNK_BYTES: usize = 16 * 1_024;
 const HTTP1_ALPN: &[u8] = b"http/1.1";
+
+/// Returns the maximum HTTP/1.1 chunked body payload size whose encoded chunk
+/// (`<HEX_LEN>\r\n<body>\r\n`) fits within `max_plaintext` bytes.
+#[must_use]
+pub const fn max_h1_chunk_body_for_record(max_plaintext: usize) -> usize {
+    if max_plaintext <= 5 {
+        return 1;
+    }
+    let mut overhead = 5_usize;
+    let mut max_for_overhead = 0xF_usize;
+    while max_plaintext.saturating_sub(overhead) > max_for_overhead {
+        overhead += 1;
+        max_for_overhead = max_for_overhead.saturating_mul(16).saturating_add(0xF);
+        if max_for_overhead == usize::MAX {
+            break;
+        }
+    }
+    let body = max_plaintext.saturating_sub(overhead);
+    if body == 0 {
+        1
+    } else {
+        body
+    }
+}
 
 
 mod types_and_policy;

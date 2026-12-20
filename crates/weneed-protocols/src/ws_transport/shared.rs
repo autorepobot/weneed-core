@@ -65,6 +65,10 @@ pub trait WsMaintenanceIo: sealed::Sealed + AsyncRead + AsyncWrite + Unpin {
     fn poll_ws_maintenance(&mut self, cx: &mut Context<'_>);
     #[doc(hidden)]
     fn ws_deadlines(&self) -> WsDeadlineHandle;
+    #[doc(hidden)]
+    fn ws_preferred_write_chunk(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> sealed::Sealed for WsStream<IO> {}
@@ -75,6 +79,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsMaintenanceIo for WsStream<IO> {
     fn ws_deadlines(&self) -> WsDeadlineHandle {
         self.deadline_handle()
     }
+    fn ws_preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
+    }
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> sealed::Sealed for WsClientIo<IO> {}
@@ -84,6 +91,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsMaintenanceIo for Ws
     }
     fn ws_deadlines(&self) -> WsDeadlineHandle {
         self.deadline_handle()
+    }
+    fn ws_preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
     }
 }
 
@@ -132,6 +142,20 @@ impl<T: WsMaintenanceIo> SharedWsIo<T> {
     #[must_use]
     pub const fn supports_half_close(&self) -> bool {
         false
+    }
+
+    #[must_use]
+    pub fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ws_preferred_write_chunk()
+    }
+}
+
+impl<T: WsMaintenanceIo> weneed_platform_net::RecordPlaintextBudget for SharedWsIo<T> {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
     }
 }
 

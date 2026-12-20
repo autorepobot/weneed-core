@@ -17,7 +17,7 @@ use crate::plain_vless_tcp::VlessTcpService;
 use crate::raw_server_async_bridge::RawServerEstablishHandle;
 use crate::raw_server_async_establish::{AcceptedRequest, read_and_accept_stream};
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver};
-use crate::raw_server_async_relay::relay_directions;
+use crate::raw_server_async_relay::relay_directions_aligned;
 use crate::raw_server_async_session::{
     ApplicationPeer, classify_accept_error, dispatch_respond, record_relay_result,
 };
@@ -42,7 +42,7 @@ pub async fn run<R, D, S, T>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    T: AsyncRead + AsyncWrite + Unpin + Send,
+    T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
     let request =
         match read_and_accept_stream(io, service, Some(deadline), &owner.cancel, true).await {
@@ -85,7 +85,7 @@ async fn relay_tcp<R, D, S, T>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    T: AsyncRead + AsyncWrite + Unpin + Send,
+    T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
     let mode = request.accepted.body_mode();
     #[cfg(feature = "transport-xhttp")]
@@ -132,12 +132,14 @@ async fn relay_tcp<R, D, S, T>(
         record_relay_result(result, &owner.observer);
         return;
     }
+    let client_preferred_write_chunk =
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&io);
     let (mut client_reader, mut client_writer) = tokio::io::split(io);
     let target = ObservedAsyncIo::target(target, &owner.observer);
     let (mut target_reader, mut target_writer) = tokio::io::split(target);
     let result = crate::raw_server_async_relay::relay_with_revocation(
         revoke,
-        Box::pin(relay_directions(
+        Box::pin(relay_directions_aligned(
             &mut client_reader,
             &mut client_writer,
             &mut target_reader,
@@ -147,6 +149,7 @@ async fn relay_tcp<R, D, S, T>(
             None,
             &owner.cancel,
             &owner.observer,
+            client_preferred_write_chunk,
         )),
     )
     .await;

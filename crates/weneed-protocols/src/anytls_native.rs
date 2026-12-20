@@ -534,6 +534,8 @@ fn build_anytls_connection(
         Some(lease.clone()),
         true,
     );
+    let effective_max_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
     let owned = OwnedRawIo::new(io, Arc::clone(facts), counters)
         .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?
         .with_establishment_admission(admission.clone());
@@ -542,7 +544,8 @@ fn build_anytls_connection(
         Some(admission),
         platform.network_authority().clone(),
         lease,
-    );
+    )
+    .with_effective_max_plaintext(effective_max_plaintext);
     Ok(
         if meta.tls_auth_gen.is_some()
             || meta.client_cert_gen.is_some()

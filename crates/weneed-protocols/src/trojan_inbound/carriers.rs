@@ -401,7 +401,13 @@ pub(super) async fn serve_trojan_carrier_stream<IO, D, O>(
     handshake_guard: Option<HandshakeDropGuard<'_, O>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    IO: AsyncRead
+        + AsyncWrite
+        + weneed_platform_net::RecordPlaintextBudget
+        + Unpin
+        + Send
+        + Sync
+        + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
@@ -649,18 +655,33 @@ async fn serve_trojan_carrier_stream_dyn(
                         }
                     };
                     if is_h2 {
+                        let outer_plaintext =
+                            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(
+                                &prefixed,
+                            );
+                        let max_data_frame =
+                            crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
                         let max_streams = u32::try_from(prepared.limits.max_active_connections().min(64))
                             .unwrap_or(64);
                         let h2_conn = match select_establishment(
                             async {
+                                let mut builder = h2::server::Builder::new();
                                 crate::h2_receive_windows::configure_data_plane_server(
-                                    &mut h2::server::Builder::new(),
+                                    &mut builder,
                                 )
                                 .max_concurrent_streams(max_streams)
-                                .max_header_list_size(16 * 1024)
-                                .handshake::<_, Bytes>(prefixed)
-                                .await
-                                .map_err(io::Error::other)
+                                .max_header_list_size(16 * 1024);
+                                if let Some(cap) =
+                                    crate::h2_receive_windows::h2_max_send_frame_for_record_budget(
+                                        outer_plaintext,
+                                    )
+                                {
+                                    builder.max_send_frame_size(cap);
+                                }
+                                builder
+                                    .handshake::<_, Bytes>(prefixed)
+                                    .await
+                                    .map_err(io::Error::other)
                             },
                             Some(deadline),
                             cancellation,
@@ -680,6 +701,7 @@ async fn serve_trojan_carrier_stream_dyn(
                         drop(handshake_guard);
                         return Box::pin(run_trojan_legacy_http_h2(
                             h2_conn,
+                            max_data_frame,
                             http_plan,
                             &conn_sni,
                             &conn_alpn,
@@ -778,18 +800,29 @@ async fn serve_trojan_carrier_stream_dyn(
                 ))
                 .await;
             }
+            let outer_plaintext =
+                weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+            let max_data_frame =
+                crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
             let max_streams = u32::try_from(prepared.limits.max_active_connections().min(64))
                 .unwrap_or(64);
             let h2_conn = match select_establishment(
                 async {
-                    crate::h2_receive_windows::configure_data_plane_server(
-                        &mut h2::server::Builder::new(),
-                    )
-                    .max_concurrent_streams(max_streams)
-                    .max_header_list_size(16 * 1024)
-                    .handshake::<_, Bytes>(io)
-                    .await
-                    .map_err(io::Error::other)
+                    let mut builder = h2::server::Builder::new();
+                    crate::h2_receive_windows::configure_data_plane_server(&mut builder)
+                        .max_concurrent_streams(max_streams)
+                        .max_header_list_size(16 * 1024);
+                    if let Some(cap) =
+                        crate::h2_receive_windows::h2_max_send_frame_for_record_budget(
+                            outer_plaintext,
+                        )
+                    {
+                        builder.max_send_frame_size(cap);
+                    }
+                    builder
+                        .handshake::<_, Bytes>(io)
+                        .await
+                        .map_err(io::Error::other)
                 },
                 Some(deadline),
                 cancellation,
@@ -809,6 +842,7 @@ async fn serve_trojan_carrier_stream_dyn(
             drop(handshake_guard);
             Box::pin(run_trojan_legacy_http_h2(
                 h2_conn,
+                max_data_frame,
                 http_plan,
                 &conn_sni,
                 &conn_alpn,
@@ -836,6 +870,10 @@ async fn serve_trojan_carrier_stream_dyn(
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
+            let outer_plaintext =
+                weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+            let max_h2_send_frame =
+                crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
             let (act_io, activity) = weneed_stream_transport::grpc_activity::H2ActivityIo::new(
                 io,
                 weneed_stream_transport::grpc_activity::H2ReadRole::Server,
@@ -850,6 +888,11 @@ async fn serve_trojan_carrier_stream_dyn(
                 .max_concurrent_streams(max_streams.max(1))
                 .max_header_list_size(16 * 1024)
                 .max_send_buffer_size(64 * 1024);
+            if let Some(cap) =
+                crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+            {
+                builder.max_send_frame_size(cap);
+            }
             let mut h2_conn = match select_establishment(
                 async {
                     builder
@@ -890,6 +933,7 @@ async fn serve_trojan_carrier_stream_dyn(
                 h2_conn,
                 keepalive,
                 grpc_cfg,
+                max_h2_send_frame,
                 &conn_sni,
                 &conn_alpn,
                 endpoint,

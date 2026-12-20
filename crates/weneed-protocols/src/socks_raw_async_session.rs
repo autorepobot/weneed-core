@@ -20,7 +20,7 @@ use crate::http_proxy_inbound::{
     execute_http_exchange_on_upstream,
 };
 use crate::native_socks_relay::{
-    AsyncPolicyMonitor, SocksServeContext, SplitClientIo, serve_stream_ready_with_policy_dyn,
+    AsyncPolicyMonitor, SocksServeContext, SplitClientIo,
 };
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeFrontendReport, NativeSocksRead,
@@ -442,7 +442,6 @@ impl RawUploadReady {
     /// closing the outbound session fails.
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "Dispatches type-erased split streaming relay across every concrete RawUploadReady protocol variant"
     )]
     pub async fn serve_leaf_split_dyn<'a>(
@@ -459,6 +458,52 @@ impl RawUploadReady {
         observer: &'a dyn AsyncSocksSessionObserver,
         report: &'a mut AsyncRawSocksSessionReport,
         policy: Option<&'a Arc<AsyncPolicyMonitor>>,
+    ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
+        self.serve_leaf_split_dyn_aligned(
+            client_reader,
+            client_writer,
+            local_addr,
+            initial_payload,
+            reply_version,
+            skip_connect_reply,
+            deadline,
+            admitted_at,
+            cancellation,
+            observer,
+            report,
+            policy,
+            None,
+        )
+        .await
+    }
+
+    /// Relays an unwrapped outbound stream over type-erased split client halves with an optional
+    /// aligned downlink read chunk size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocksSessionError`] if committing the reply, relaying either direction, or
+    /// closing the outbound session fails.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Dispatches type-erased split streaming relay across every concrete RawUploadReady protocol variant"
+    )]
+    pub async fn serve_leaf_split_dyn_aligned<'a>(
+        self,
+        client_reader: &'a mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        client_writer: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        local_addr: std::net::SocketAddr,
+        initial_payload: Vec<u8>,
+        reply_version: crate::socks_handshake::SocksReplyVersion,
+        skip_connect_reply: bool,
+        deadline: Instant,
+        admitted_at: Instant,
+        cancellation: &'a CancellationToken,
+        observer: &'a dyn AsyncSocksSessionObserver,
+        report: &'a mut AsyncRawSocksSessionReport,
+        policy: Option<&'a Arc<AsyncPolicyMonitor>>,
+        client_preferred_write_chunk: Option<usize>,
     ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
         let client = SplitClientIo {
             reader: client_reader,
@@ -479,13 +524,14 @@ impl RawUploadReady {
                 if ready.writer.facts().report_details {
                     report.record_xhttp_id(ready.writer.session_id());
                 }
-                let serve = serve_stream_ready_with_policy_dyn(
+                let serve = crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 );
                 #[cfg(feature = "transport-ws")]
                 if let Some(maintenance) = ready.maintenance {
@@ -499,13 +545,14 @@ impl RawUploadReady {
                 serve.await
             }
             Self::Shadowsocks(ready) => {
-                let serve = serve_stream_ready_with_policy_dyn(
+                let serve = crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 );
                 #[cfg(feature = "transport-ws")]
                 if let Some(maintenance) = ready.maintenance {
@@ -520,71 +567,77 @@ impl RawUploadReady {
             }
             #[cfg(feature = "transport-anytls")]
             Self::AnyTls(ready) => {
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
             #[cfg(feature = "transport-hysteria2")]
             Self::Hysteria2(ready) => {
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
             #[cfg(feature = "transport-tuic")]
             Self::Tuic(ready) => {
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
             Self::External(ready) => {
                 let (reader, writer) = ready.into_split_boxed();
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     reader,
                     writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
             Self::Reverse(ready) => {
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
             Self::DetourStream(ready) => {
-                serve_stream_ready_with_policy_dyn(
+                crate::native_socks_relay::serve_stream_ready_with_policy_dyn_aligned(
                     client,
                     ready.reader,
                     ready.writer,
                     initial_payload,
                     serve_ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }
@@ -656,10 +709,52 @@ impl RawUploadReady {
         observer: &'a dyn AsyncSocksSessionObserver,
         report: &'a mut AsyncRawSocksSessionReport,
     ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
+        self.serve_ready_split_dyn_aligned(
+            client_reader,
+            client_writer,
+            local_addr,
+            initial_payload,
+            reply_version,
+            skip_connect_reply,
+            deadline,
+            admitted_at,
+            cancellation,
+            observer,
+            report,
+            None,
+        )
+        .await
+    }
+
+    /// Unwraps policy/group wrappers and relays over type-erased split client I/O halves with
+    /// an optional aligned downlink read chunk size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocksSessionError`] if a group cancellation was already triggered or if relaying fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Type-erased split relay entry point keeps explicit client halves, reply metadata, deadline, observer, report, and alignment"
+    )]
+    pub async fn serve_ready_split_dyn_aligned<'a>(
+        self,
+        client_reader: &'a mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        client_writer: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        local_addr: std::net::SocketAddr,
+        initial_payload: Vec<u8>,
+        reply_version: crate::socks_handshake::SocksReplyVersion,
+        skip_connect_reply: bool,
+        deadline: Instant,
+        admitted_at: Instant,
+        cancellation: &'a CancellationToken,
+        observer: &'a dyn AsyncSocksSessionObserver,
+        report: &'a mut AsyncRawSocksSessionReport,
+        client_preferred_write_chunk: Option<usize>,
+    ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
         let (leaf, group_cancels, admitted_policy, stream_timeouts) = self.unwrap_guards()?;
         let policy_monitor = (admitted_policy.is_some() || stream_timeouts.is_some())
             .then(|| Arc::new(AsyncPolicyMonitor::new(admitted_policy, stream_timeouts)));
-        let fut = leaf.serve_leaf_split_dyn(
+        let fut = leaf.serve_leaf_split_dyn_aligned(
             client_reader,
             client_writer,
             local_addr,
@@ -672,6 +767,7 @@ impl RawUploadReady {
             observer,
             report,
             policy_monitor.as_ref(),
+            client_preferred_write_chunk,
         );
         await_with_group_cancels(&group_cancels, Box::pin(fut)).await
     }
@@ -704,7 +800,54 @@ impl RawUploadReady {
         J: tokio::io::AsyncWrite + Unpin + Send,
         O: AsyncSocksSessionObserver + ?Sized,
     {
-        Box::pin(self.serve_ready_split_dyn(
+        self.serve_ready_split_io_aligned(
+            client_reader,
+            client_writer,
+            local_addr,
+            initial_payload,
+            reply_version,
+            skip_connect_reply,
+            deadline,
+            admitted_at,
+            cancellation,
+            observer,
+            report,
+            None,
+        )
+        .await
+    }
+
+    /// Unwraps policy/group wrappers and relays over generic split client I/O halves with an
+    /// optional aligned downlink read chunk size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SocksSessionError`] if a group cancellation was already triggered or if relaying fails.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Generic split relay entry point forwards explicit client halves, reply metadata, deadline, observer, report, and alignment"
+    )]
+    pub async fn serve_ready_split_io_aligned<'a, I, J, O>(
+        self,
+        client_reader: &'a mut I,
+        client_writer: &'a mut J,
+        local_addr: std::net::SocketAddr,
+        initial_payload: Vec<u8>,
+        reply_version: crate::socks_handshake::SocksReplyVersion,
+        skip_connect_reply: bool,
+        deadline: Instant,
+        admitted_at: Instant,
+        cancellation: &'a CancellationToken,
+        observer: &'a O,
+        report: &'a mut AsyncRawSocksSessionReport,
+        client_preferred_write_chunk: Option<usize>,
+    ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError>
+    where
+        I: tokio::io::AsyncRead + Unpin + Send,
+        J: tokio::io::AsyncWrite + Unpin + Send,
+        O: AsyncSocksSessionObserver + ?Sized,
+    {
+        Box::pin(self.serve_ready_split_dyn_aligned(
             client_reader,
             client_writer,
             local_addr,
@@ -716,6 +859,7 @@ impl RawUploadReady {
             cancellation,
             observer.as_dyn_observer(),
             report,
+            client_preferred_write_chunk,
         ))
         .await
     }

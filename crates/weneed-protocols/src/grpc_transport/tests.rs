@@ -1248,3 +1248,108 @@ async fn owned_second_message_survives_rst_observed_by_write_before_terminal_err
         connection.close().await;
     }).await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_send_buffer_drain_prevents_tiny_data_fragments() {
+    bounded(async {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut client_builder = h2::client::Builder::new();
+        client_builder
+            .max_send_buffer_size(32 * 1024)
+            .max_send_frame_size(16_375);
+        let (sender, client_conn) = client_builder
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .expect("client h2 handshake");
+        let client_task = tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+
+        let mut server_conn = h2::server::Builder::new()
+            .handshake::<_, Bytes>(server_io)
+            .await
+            .expect("server h2 handshake");
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (req, respond) = server_conn
+                .accept()
+                .await
+                .expect("accept option")
+                .expect("accept request");
+            let _ = accepted_tx.send((req, respond));
+            while let Some(next) = server_conn.accept().await {
+                let _ = next;
+            }
+        });
+
+        let mut ready = sender.ready().await.expect("sender ready");
+        let request = Request::builder()
+            .method("POST")
+            .uri("http://loopback/test/Tun")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("build request");
+        let (response, send) = ready.send_request(request, false).expect("send request");
+        let mut client = GrpcStream::client(
+            response,
+            send,
+            GrpcMode::Tun,
+            StatusPolicy::Strict,
+            None,
+            Box::new(TestLease),
+        )
+        .with_max_h2_frame_size(Some(16_375));
+        assert_eq!(client.preferred_write_chunk(), Some(16_367));
+
+        let (req, mut respond) = accepted_rx.await.expect("receive accepted request");
+        let mut recv = req.into_body();
+        let mut server_send = respond
+            .send_response(response_headers(), false)
+            .expect("send response headers");
+
+        let chunk_payload = vec![0x5a_u8; 16_367];
+        let total_chunks = 4_usize;
+        let expected_total = chunk_payload.len() * total_chunks;
+        let writer = tokio::spawn(async move {
+            for _ in 0..total_chunks {
+                client
+                    .write_all(&chunk_payload)
+                    .await
+                    .expect("write aligned gRPC chunk");
+            }
+            client.flush().await.expect("flush gRPC stream");
+            client.shutdown().await.expect("shutdown gRPC stream");
+            client
+        });
+
+        let mut frame_sizes = Vec::new();
+        let mut received_bytes = 0_usize;
+        while let Some(frame) = recv.data().await {
+            let data = frame.expect("recv data frame");
+            if !data.is_empty() {
+                frame_sizes.push(data.len());
+                received_bytes += data.len();
+            }
+            recv.flow_control()
+                .release_capacity(data.len())
+                .expect("release capacity");
+        }
+        server_send
+            .send_trailers(trailers("0"))
+            .expect("send trailers");
+        let client = writer.await.expect("writer task");
+        drop((client, recv, server_send));
+        client_task.abort();
+        server_task.abort();
+
+        // Each 16_367 B payload encodes to 16_375 B (5 B gRPC hdr + 1 B tag + 2 B varint).
+        assert_eq!(received_bytes, total_chunks * 16_375);
+        assert_eq!(
+            frame_sizes,
+            vec![16_375; total_chunks],
+            "expected {total_chunks} unsplit 16375-byte H2 DATA frames, got {frame_sizes:?} (expected payload={expected_total})"
+        );
+    })
+    .await;
+}

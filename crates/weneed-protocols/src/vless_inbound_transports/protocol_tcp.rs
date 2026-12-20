@@ -128,7 +128,7 @@ pub fn serve_vless_protocol_io<'a, IO, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
@@ -161,7 +161,7 @@ pub(super) fn serve_with_handoff<'a, IO, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
@@ -199,7 +199,7 @@ pub(super) async fn read_vless_with_optional_fallback<'g, IO, D, O>(
     handshake_guard: HandshakeDropGuard<'g, O>,
 ) -> Result<(UnencryptedReadOutcome<IO>, Option<HandshakeDropGuard<'g, O>>), AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
@@ -759,11 +759,11 @@ where
             return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
         };
         flush_plain_response(&mut stream, &resp_bytes).await?;
-        let (rd, wr) = tokio::io::split(stream);
         let parent_policy = admitted_policy.map(Arc::new);
         mux_ctx.parent_policy = parent_policy.clone();
         let mux_cancel = CancellationToken::new();
         return if is_vision {
+            let (rd, wr) = tokio::io::split(stream);
             let io_stream = VisionMuxCarrierIo::new_vless_xudp(
                 rd,
                 wr,
@@ -779,8 +779,10 @@ where
             )
             .await
         } else {
-            let io_stream =
-                tokio::io::join(AsyncReadExt::chain(io::Cursor::new(req.uplink_prefix), rd), wr);
+            let io_stream = weneed_platform_net::prefixed_io::PrefixedIo {
+                io: stream,
+                prefix: bytes::Bytes::from(req.uplink_prefix),
+            };
             run_vless_mux_with_policy_watch(
                 serve_inbound_forward_mux_cool_io(io_stream, mux_ctx, &mux_cancel),
                 parent_policy,
@@ -814,11 +816,10 @@ where
                     return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
                 };
                 flush_plain_response(&mut stream, &resp_bytes).await?;
-                let (rd, wr) = tokio::io::split(stream);
-                let io_stream = tokio::io::join(
-                    AsyncReadExt::chain(io::Cursor::new(req.uplink_prefix), rd),
-                    wr,
-                );
+                let io_stream = weneed_platform_net::prefixed_io::PrefixedIo {
+                    io: stream,
+                    prefix: bytes::Bytes::from(req.uplink_prefix),
+                };
                 let parent_policy = admitted_policy.map(Arc::new);
                 mux_ctx.parent_policy = parent_policy.clone();
                 let mux_cancel = CancellationToken::new();
@@ -1238,6 +1239,10 @@ where
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Relay completion retains explicit client halves, auth, policy, context, report, and alignment"
+)]
 pub(super) async fn finish_vless_tcp_relay<R, W, D, O>(
     session: RawUploadReady,
     client_io: (R, W),
@@ -1246,6 +1251,7 @@ pub(super) async fn finish_vless_tcp_relay<R, W, D, O>(
     admitted_policy: Option<crate::connection_policy::AdmittedPolicySession>,
     ctx: VlessSessionContext<'_, D, O>,
     report: &mut AsyncRawSocksSessionReport,
+    client_preferred_write_chunk: Option<usize>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     R: AsyncRead + Unpin + Send,
@@ -1277,7 +1283,7 @@ where
         });
     let session = session.with_policy_guard(admitted_policy, stream_timeouts);
     let res = session
-        .serve_ready_split_io(
+        .serve_ready_split_io_aligned(
             &mut client_read,
             &mut client_write,
             local_addr,
@@ -1289,6 +1295,7 @@ where
             cancellation,
             observer,
             report,
+            client_preferred_write_chunk,
         )
         .await
         .map_err(Into::into);
@@ -1418,6 +1425,7 @@ where
                     admitted_policy,
                     ctx,
                     report,
+                    None,
                 )
                 .await
             }
@@ -1463,6 +1471,7 @@ where
                     admitted_policy,
                     ctx,
                     report,
+                    None,
                 )
                 .await
             }
@@ -1510,7 +1519,7 @@ pub(super) async fn dispatch_plain_vless_tcp<IO, D, O>(
     report: &mut AsyncRawSocksSessionReport,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
@@ -1584,6 +1593,8 @@ where
     }
 
     prepared.state.raw.vless_response_flushed();
+    let client_preferred_write_chunk =
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&stream);
     let (mut rd, mut wr) = tokio::io::split(stream);
     if is_vision {
         let _outcome = reality_direct.as_ref().map(|control| crate::reality_server_async_app::DirectOutcome {
@@ -1618,6 +1629,7 @@ where
                     admitted_policy,
                     ctx,
                     report,
+                    None,
                 )
                 .await
             }
@@ -1663,6 +1675,7 @@ where
                     admitted_policy,
                     ctx,
                     report,
+                    client_preferred_write_chunk,
                 )
                 .await
             }

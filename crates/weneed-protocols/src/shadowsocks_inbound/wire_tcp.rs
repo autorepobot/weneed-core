@@ -70,7 +70,7 @@ pub(super) async fn serve_shadowsocks_wire_io<IO, D, O>(
     handshake_guard: Option<HandshakeDropGuard<'_, O>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {

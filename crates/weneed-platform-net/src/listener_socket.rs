@@ -784,6 +784,8 @@ mod stream_io {
             }
         }
     }
+
+    impl crate::RecordPlaintextBudget for InboundStreamIo {}
 }
 
 pub use stream_io::InboundStreamIo;

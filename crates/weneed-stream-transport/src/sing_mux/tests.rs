@@ -246,3 +246,230 @@ async fn sing_mux_brutal_exchange_wire_ok_and_error() {
         srv2.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn sing_mux_record_budget_aligns_tx_and_preserves_full_rx_frames() {
+    use tokio::io::AsyncWrite;
+
+    struct CaptureIo {
+        inner: tokio::io::DuplexStream,
+        written: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl AsyncRead for CaptureIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CaptureIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &res {
+                self.written.lock().expect("lock capture").push(*n);
+            }
+            res
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    for (proto, hdr_len, expected_payload) in [
+        (SingMuxProtocol::Smux, SMUX_HEADER_LEN, 16_384 - SMUX_HEADER_LEN),
+        (SingMuxProtocol::Yamux, YAMUX_HEADER_LEN, 16_384 - YAMUX_HEADER_LEN),
+    ] {
+        let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+        let c_written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c_io = CaptureIo {
+            inner: c_raw,
+            written: Arc::clone(&c_written),
+        };
+        let cancel = CancellationToken::new();
+        // Client enforces 16_384 TLS budget; server has no cap so it can emit a full 32 KiB frame.
+        let (client, server) = tokio::join!(
+            SingMuxClientSession::connect_with_record_budget(
+                c_io,
+                proto,
+                false,
+                Some(16_384),
+                cancel.clone(),
+            ),
+            SingMuxServerSession::accept_connection_with_record_budget(
+                s_raw,
+                false,
+                None,
+                cancel.clone(),
+            ),
+        );
+        let client = client.expect("client connect");
+        let mut server = server.expect("server accept");
+        let big_reply = vec![0x7a_u8; 32 * 1024];
+        let big_reply_srv = big_reply.clone();
+        let srv_task = tokio::spawn(async move {
+            let mut inbound = server
+                .accept_stream()
+                .await
+                .expect("accept result")
+                .expect("inbound stream");
+            let mut req_buf = vec![0_u8; expected_payload];
+            inbound.stream.read_exact(&mut req_buf).await.expect("read aligned request");
+            inbound.stream.write_all(&big_reply_srv).await.expect("write 32k reply");
+            inbound.stream.flush().await.expect("flush reply");
+            inbound.stream.shutdown().await.expect("shutdown reply");
+            drop(inbound);
+            while matches!(server.accept_stream().await, Ok(Some(_))) {}
+        });
+
+        let mut stream = client
+            .open_stream(&StreamRequest {
+                flags: 0,
+                destination: Destination {
+                    address: Address::Domain("align.test".to_owned()),
+                    port: 443,
+                },
+            })
+            .await
+            .expect("open stream");
+        assert_eq!(stream.preferred_write_chunk(), Some(expected_payload));
+        let payload = vec![0x51_u8; expected_payload];
+        stream.write_all(&payload).await.expect("write aligned payload");
+        stream.flush().await.expect("flush aligned payload");
+        let mut rx = vec![0_u8; 32 * 1024];
+        stream.read_exact(&mut rx).await.expect("read full 32k frame");
+        assert_eq!(rx, big_reply);
+        stream.shutdown().await.expect("shutdown client");
+        drop(stream);
+        client.shutdown().await;
+        srv_task.await.expect("server join");
+        let sizes = c_written.lock().expect("lock sizes").clone();
+        assert!(
+            sizes.contains(&(hdr_len + expected_payload)),
+            "expected {proto:?} TX write of {} bytes, got {sizes:?}",
+            hdr_len + expected_payload
+        );
+    }
+}
+
+#[tokio::test]
+async fn yamux_sends_partial_remaining_window_without_deadlock() {
+    let aligned_payload = 16_384 - YAMUX_HEADER_LEN;
+    let total_payload = YAMUX_INITIAL_WINDOW as usize; // 256 KiB = 16 * 16_372 + 192
+    let stream_req = StreamRequest {
+        flags: 0,
+        destination: Destination {
+            address: Address::Domain("yamux-liveness.test".to_owned()),
+            port: 443,
+        },
+    };
+    let stream_req_len = stream_req.encode().expect("encode stream request").len();
+    let expected_total_wire = stream_req_len + total_payload;
+    let (c_io, mut s_io) = tokio::io::duplex(512 * 1024);
+    let cancel = CancellationToken::new();
+
+    // Raw Yamux peer that withholds WINDOW_UPDATE until the entire 256 KiB initial
+    // stream window is filled (including the trailing partial window < aligned_payload),
+    // then replenishes the window and reads the remaining bytes.
+    let raw_peer = tokio::spawn(async move {
+        let mut session_hdr = [0_u8; 3];
+        s_io.read_exact(&mut session_hdr)
+            .await
+            .expect("sing-mux session header");
+        assert_eq!(session_hdr[0], SESSION_VERSION_1);
+        assert_eq!(session_hdr[1], SingMuxProtocol::Yamux as u8);
+
+        let mut data_frame_lens = Vec::new();
+        let mut wire_bytes = 0_usize;
+        let mut window_replenished = false;
+        let mut sid = 0_u32;
+
+        while wire_bytes < expected_total_wire {
+            let mut hdr = [0_u8; YAMUX_HEADER_LEN];
+            s_io.read_exact(&mut hdr).await.expect("yamux header");
+            let frame_type = hdr[1];
+            let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+            let frame_sid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let length = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            if sid == 0 && (flags & YAMUX_FLAG_SYN != 0) {
+                sid = frame_sid;
+                let mut ack = [0_u8; YAMUX_HEADER_LEN];
+                ack[0] = YAMUX_VERSION;
+                ack[1] = YAMUX_TYPE_WINDOW_UPDATE;
+                ack[2..4].copy_from_slice(&YAMUX_FLAG_ACK.to_be_bytes());
+                ack[4..8].copy_from_slice(&sid.to_be_bytes());
+                s_io.write_all(&ack).await.expect("yamux ack");
+                s_io.flush().await.expect("flush ack");
+            }
+            if frame_type == YAMUX_TYPE_DATA && length > 0 {
+                let mut body = vec![0_u8; length];
+                s_io.read_exact(&mut body).await.expect("yamux data body");
+                data_frame_lens.push(length);
+                wire_bytes += length;
+                if !window_replenished && wire_bytes == YAMUX_INITIAL_WINDOW as usize {
+                    let mut upd = [0_u8; YAMUX_HEADER_LEN];
+                    upd[0] = YAMUX_VERSION;
+                    upd[1] = YAMUX_TYPE_WINDOW_UPDATE;
+                    upd[4..8].copy_from_slice(&sid.to_be_bytes());
+                    upd[8..12].copy_from_slice(&YAMUX_INITIAL_WINDOW.to_be_bytes());
+                    s_io.write_all(&upd).await.expect("yamux window update");
+                    s_io.flush().await.expect("flush window update");
+                    window_replenished = true;
+                }
+            }
+        }
+        assert!(window_replenished, "peer must observe exact initial window fill before replenishing");
+        (wire_bytes - stream_req_len, data_frame_lens)
+    });
+
+    let client = SingMuxClientSession::connect_with_record_budget(
+        c_io,
+        SingMuxProtocol::Yamux,
+        false,
+        Some(16_384),
+        cancel.clone(),
+    )
+    .await
+    .expect("yamux client connect");
+
+    let mut stream = client
+        .open_stream(&stream_req)
+        .await
+        .expect("open yamux stream");
+    assert_eq!(stream.preferred_write_chunk(), Some(aligned_payload));
+
+    let payload = vec![0x3c_u8; total_payload];
+    let (received_app_bytes, data_frame_lens) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for chunk in payload.chunks(aligned_payload) {
+                stream
+                    .write_all(chunk)
+                    .await
+                    .expect("write aligned yamux chunk");
+            }
+            stream.flush().await.expect("flush yamux stream");
+            raw_peer.await.expect("raw yamux peer join")
+        })
+        .await
+        .expect("yamux must send partial remaining window without deadlocking");
+
+    assert_eq!(received_app_bytes, total_payload);
+    assert!(
+        data_frame_lens.iter().all(|&len| len <= aligned_payload),
+        "every yamux DATA frame must stay within aligned TLS budget {aligned_payload}: {data_frame_lens:?}"
+    );
+    drop(stream);
+    client.shutdown().await;
+}

@@ -164,3 +164,15 @@ where
         std::pin::Pin::new(&mut self.inner).poll_shutdown(context)
     }
 }
+
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for FirstServerSettingsIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk()
+    }
+}

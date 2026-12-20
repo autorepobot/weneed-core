@@ -24,6 +24,10 @@ pub trait VisionDirectIo {
     /// # Errors
     /// Fails while old framing remains pending, or if bypass is unsupported.
     fn enter_direct_write(&mut self) -> io::Result<()>;
+    /// Optional aligned write chunk size for plain outer framing.
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        None
+    }
 }
 
 // The standalone lifecycle fixture keeps TLS for the entire session.

@@ -309,6 +309,26 @@ impl AsyncWrite for MaybeAntiDpiTcpStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::AntiDpi(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Tfo(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(stream) => stream.is_write_vectored(),
+            Self::AntiDpi(stream) => stream.is_write_vectored(),
+            Self::Tfo(stream) => stream.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
@@ -325,6 +345,8 @@ impl AsyncWrite for MaybeAntiDpiTcpStream {
         }
     }
 }
+
+impl crate::RecordPlaintextBudget for MaybeAntiDpiTcpStream {}
 
 fn query_tcp_unacked_bytes(stream: &TcpStream) -> Option<u32> {
     #[cfg(not(windows))]
@@ -685,6 +707,43 @@ impl AsyncWrite for AntiDpiTcpStream {
         Pin::new(writer).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let next_idx = self.write_index.saturating_add(1);
+        if self.in_flight.is_none()
+            && !self.needs_async_intercept(next_idx)
+            && self.write_half.is_some()
+        {
+            if bufs.iter().all(|slice| slice.is_empty()) {
+                return Poll::Ready(Ok(0));
+            }
+            let Some(writer) = self.write_half.as_mut() else {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            };
+            let poll = Pin::new(writer).poll_write_vectored(cx, bufs);
+            if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
+                self.write_index = next_idx;
+            }
+            return poll;
+        }
+        let Some(first) = bufs.iter().find(|slice| !slice.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        self.poll_write(cx, first)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.in_flight.is_none()
+            && !self.needs_async_intercept(self.write_index.saturating_add(1))
+            && self
+                .write_half
+                .as_ref()
+                .is_some_and(AsyncWrite::is_write_vectored)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some((mut fut, accepted_len)) = self.in_flight.take() {
             match fut.as_mut().poll(cx) {
@@ -729,3 +788,5 @@ impl AsyncWrite for AntiDpiTcpStream {
         Pin::new(writer).poll_shutdown(cx)
     }
 }
+
+impl crate::RecordPlaintextBudget for AntiDpiTcpStream {}

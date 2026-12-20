@@ -12,7 +12,11 @@ use crate::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
 
 #[cfg(feature = "transport-xhttp")]
 pub type DuplexDispatcher = Arc<
-    dyn Fn(tokio::io::DuplexStream, Option<SocketAddr>) -> Result<(), XhttpH2ApplicationDispatchError>
+    dyn Fn(
+            tokio::io::DuplexStream,
+            Option<SocketAddr>,
+            Option<usize>,
+        ) -> Result<(), XhttpH2ApplicationDispatchError>
         + Send
         + Sync,
 >;

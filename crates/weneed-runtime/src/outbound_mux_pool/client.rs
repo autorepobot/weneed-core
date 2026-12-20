@@ -480,6 +480,7 @@ impl NativeSocksRead for MuxTcpStreamReader {
 pub(crate) enum MuxTcpStreamWriter {
     SingMux {
         wr: tokio::io::WriteHalf<SingMuxClientStream<TrackedMuxStream>>,
+        preferred_write_chunk: Option<usize>,
         end_at: Option<Instant>,
         cancel: CancellationToken,
     },
@@ -503,6 +504,16 @@ impl Drop for MuxTcpStreamWriter {
 impl NativeSocksWrite for MuxTcpStreamWriter {
     fn session_id(&self) -> Option<&str> {
         None
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        match self {
+            Self::SingMux {
+                preferred_write_chunk,
+                ..
+            } => *preferred_write_chunk,
+            Self::MuxCool { .. } => None,
+        }
     }
 
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {

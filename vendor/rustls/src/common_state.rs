@@ -859,6 +859,13 @@ impl CommonState {
             .limit_plaintext_fragment(plaintext_limit);
     }
 
+    /// Returns the effective maximum plaintext bytes per outgoing TLS record,
+    /// accounting for `max_fragment_size` and any negotiated RFC 8449 `record_size_limit`.
+    #[must_use]
+    pub const fn effective_max_plaintext(&self) -> usize {
+        self.message_fragmenter.max_fragment_len()
+    }
+
     pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {
         self.alpn_protocol
             .as_ref()

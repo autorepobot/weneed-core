@@ -78,7 +78,7 @@ pub(super) async fn serve_trojan_established_io<IO, D, O>(
     handshake_guard: Option<HandshakeDropGuard<'_, O>>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
@@ -744,6 +744,18 @@ impl<IO> AutoFlushIo<IO> {
     }
 }
 
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for AutoFlushIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk()
+    }
+}
+
 impl<IO: AsyncRead + Unpin> AsyncRead for AutoFlushIo<IO> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -754,36 +766,37 @@ impl<IO: AsyncRead + Unpin> AsyncRead for AutoFlushIo<IO> {
     }
 }
 
-impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
+impl<IO: AsyncWrite + Unpin> AutoFlushIo<IO> {
+    fn poll_pending_flush(
+        &mut self,
         cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        if let Some(written) = self.pending_written.take() {
-            if self.needs_flush {
-                match Pin::new(&mut self.inner).poll_flush(cx) {
-                    std::task::Poll::Pending => {
-                        self.pending_written = Some(written);
-                        return std::task::Poll::Pending;
-                    }
-                    std::task::Poll::Ready(Err(err)) => {
-                        self.needs_flush = false;
-                        return std::task::Poll::Ready(Err(err));
-                    }
-                    std::task::Poll::Ready(Ok(())) => {
-                        self.needs_flush = false;
-                    }
+    ) -> std::task::Poll<io::Result<Option<usize>>> {
+        let Some(written) = self.pending_written.take() else {
+            return std::task::Poll::Ready(Ok(None));
+        };
+        if self.needs_flush {
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                std::task::Poll::Pending => {
+                    self.pending_written = Some(written);
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(Err(err)) => {
+                    self.needs_flush = false;
+                    return std::task::Poll::Ready(Err(err));
+                }
+                std::task::Poll::Ready(Ok(())) => {
+                    self.needs_flush = false;
                 }
             }
-            return std::task::Poll::Ready(Ok(written));
         }
+        std::task::Poll::Ready(Ok(Some(written)))
+    }
 
-        let written = match Pin::new(&mut self.inner).poll_write(cx, buf) {
-            std::task::Poll::Pending => return std::task::Poll::Pending,
-            std::task::Poll::Ready(Err(err)) => return std::task::Poll::Ready(Err(err)),
-            std::task::Poll::Ready(Ok(n)) => n,
-        };
+    fn finish_write_flush(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        written: usize,
+    ) -> std::task::Poll<io::Result<usize>> {
         if written == 0 {
             return std::task::Poll::Ready(Ok(0));
         }
@@ -802,6 +815,36 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
                 std::task::Poll::Ready(Ok(written))
             }
         }
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(written) = std::task::ready!(self.poll_pending_flush(cx))? {
+            return std::task::Poll::Ready(Ok(written));
+        }
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
+        self.finish_write_flush(cx, written)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(written) = std::task::ready!(self.poll_pending_flush(cx))? {
+            return std::task::Poll::Ready(Ok(written));
+        }
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
+        self.finish_write_flush(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(
@@ -966,6 +1009,7 @@ pub(super) async fn serve_trojan_tcp_relay(
     let _stream_permit = streams
         .reserve()
         .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
+    let client_preferred_write_chunk = io.preferred_write_chunk();
     let (mut cr, mut cw) = tokio::io::split(io);
     if precheck_hijack {
         let _admitted = admitted_policy;
@@ -1062,7 +1106,7 @@ pub(super) async fn serve_trojan_tcp_relay(
     observer.observe(AsyncSocksSessionEvent::UploadReady, at);
     report.observe(AsyncSocksSessionEvent::UploadReady, at, admitted_at);
 
-    let res = Box::pin(ready.serve_ready_split_io(
+    let res = Box::pin(ready.serve_ready_split_io_aligned(
         &mut cr,
         &mut cw,
         local_addr,
@@ -1074,6 +1118,7 @@ pub(super) async fn serve_trojan_tcp_relay(
         session_cancel,
         observer,
         report,
+        client_preferred_write_chunk,
     ))
     .await
     .map_err(Into::into);
@@ -1089,5 +1134,93 @@ pub(super) async fn serve_trojan_tcp_relay(
         );
     }
     res
+}
+
+#[cfg(test)]
+mod auto_flush_vectored_tests {
+    use super::AutoFlushIo;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+    struct PendingFlushVectoredSink {
+        vectored_slice_lens: Vec<Vec<usize>>,
+        captured: Vec<u8>,
+        flush_calls: usize,
+        pending_once: bool,
+    }
+
+    impl AsyncWrite for PendingFlushVectoredSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.captured.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_slice_lens
+                .push(bufs.iter().map(|s| s.len()).collect());
+            let mut total = 0_usize;
+            for slice in bufs {
+                self.captured.extend_from_slice(slice);
+                total += slice.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.flush_calls += 1;
+            if self.pending_once {
+                self.pending_once = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auto_flush_io_forwards_vectored_write_and_handles_pending_flush() {
+        let sink = PendingFlushVectoredSink {
+            vectored_slice_lens: Vec::new(),
+            captured: Vec::new(),
+            flush_calls: 0,
+            pending_once: true,
+        };
+        let mut io = AutoFlushIo::new(sink);
+        assert!(io.is_write_vectored());
+
+        let header = vec![0x11_u8; 9];
+        let payload = vec![0x22_u8; 16_375];
+        let slices = [io::IoSlice::new(&header), io::IoSlice::new(&payload)];
+        let written = io.write_vectored(&slices).await.expect("vectored write");
+        assert_eq!(written, 16_384);
+        assert_eq!(io.inner.vectored_slice_lens, vec![vec![9, 16_375]]);
+        assert_eq!(io.inner.captured.len(), 16_384);
+        assert_eq!(&io.inner.captured[..9], header.as_slice());
+        assert_eq!(&io.inner.captured[9..], payload.as_slice());
+        assert_eq!(io.inner.flush_calls, 2);
+        assert!(!io.needs_flush);
+        assert!(io.pending_written.is_none());
+    }
 }
 

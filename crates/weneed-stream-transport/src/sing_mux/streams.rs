@@ -17,6 +17,7 @@ pub struct SingMuxClientStream<S> {
     pub(super) resp_shift: u32,
     pub(super) resp_err: Vec<u8>,
     pub(super) flushing_req_in_read: bool,
+    pub(super) preferred_write_chunk: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +33,17 @@ impl<S> SingMuxClientStream<S> {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub fn new(inner: S, request: &StreamRequest) -> io::Result<Self> {
+        Self::new_with_preferred_write_chunk(inner, request, None)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    pub fn new_with_preferred_write_chunk(
+        inner: S,
+        request: &StreamRequest,
+        preferred_write_chunk: Option<usize>,
+    ) -> io::Result<Self> {
         Ok(Self {
             inner,
             pending_request: request.encode()?,
@@ -41,7 +53,13 @@ impl<S> SingMuxClientStream<S> {
             resp_shift: 0,
             resp_err: Vec::new(),
             flushing_req_in_read: false,
+            preferred_write_chunk,
         })
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 }
 
@@ -259,16 +277,27 @@ pub struct SingMuxServerStream<S> {
     pub(super) status_sent: bool,
     pub(super) status_pos: usize,
     pub(super) pending_status: Vec<u8>,
+    pub(super) preferred_write_chunk: Option<usize>,
 }
 
 impl<S: AsyncWrite + Unpin> SingMuxServerStream<S> {
     pub fn new(inner: S) -> Self {
+        Self::new_with_preferred_write_chunk(inner, None)
+    }
+
+    pub fn new_with_preferred_write_chunk(inner: S, preferred_write_chunk: Option<usize>) -> Self {
         Self {
             inner,
             status_sent: false,
             status_pos: 0,
             pending_status: vec![STREAM_STATUS_SUCCESS],
+            preferred_write_chunk,
         }
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 
     /// # Errors
@@ -297,6 +326,12 @@ impl<S: AsyncWrite + Unpin> SingMuxServerStream<S> {
             self.status_sent = true;
         }
         self.inner.shutdown().await
+    }
+}
+
+impl<S: AsyncWrite + Unpin> weneed_platform_net::RecordPlaintextBudget for SingMuxServerStream<S> {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 }
 

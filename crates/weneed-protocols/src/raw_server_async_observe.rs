@@ -1379,6 +1379,19 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ObservedAsyncIo<IO> {
         self.after_write_poll(result, IoOperation::Write)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.after_write_poll(result, IoOperation::Write)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_flush(cx);
         match result {
@@ -1445,6 +1458,18 @@ impl<IO: Unpin> ObservedAsyncIo<IO> {
             }
         }
         result
+    }
+}
+
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for ObservedAsyncIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk()
     }
 }
 

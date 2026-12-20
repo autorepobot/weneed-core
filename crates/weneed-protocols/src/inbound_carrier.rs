@@ -67,18 +67,22 @@ impl<'a> Admission<'a> {
     }
 
     #[cfg(feature = "transport-ws")]
-    pub(crate) async fn websocket<IO: AsyncRead + AsyncWrite + Unpin>(
+    pub(crate) async fn websocket<
+        IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin,
+    >(
         &self,
         io: IO,
         options: &ws_transport::WsOptions,
     ) -> io::Result<Upgraded<IO>> {
+        let outer_max_plaintext = io.effective_max_plaintext();
         let stream = ws_transport::server_upgrade(
             io,
             options.clone(),
             self.deadline,
             self.cancellation.clone(),
         )
-        .await?;
+        .await?
+        .with_max_plaintext(outer_max_plaintext);
         let endpoint = self.resolve(stream.xff_headers());
         let (shared, maintenance) = ws_transport::shared_with_maintenance(stream);
         Ok(Upgraded {

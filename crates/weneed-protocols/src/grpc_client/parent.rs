@@ -102,6 +102,10 @@ pub(super) fn spawn(
             let count = counters.physical.fetch_add(1, Ordering::AcqRel) + 1;
             counters.physical_peak.fetch_max(count, Ordering::AcqRel);
             let physical = PhysicalConnection(Arc::clone(&counters));
+            let outer_plaintext =
+                weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+            let max_h2_send_frame =
+                crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
             let (io, activity) = H2ActivityIo::new(io, H2ReadRole::Client);
             let mut builder = h2::client::Builder::new();
             builder
@@ -114,6 +118,11 @@ pub(super) fn spawn(
                 .enable_push(false)
                 .max_send_buffer_size(32 * 1024)
                 .max_concurrent_streams(0);
+            if let Some(cap) =
+                crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+            {
+                builder.max_send_frame_size(cap);
+            }
             let (sender, mut connection) = builder.handshake(io).await.map_err(io::Error::other)?;
             let ping = connection
                 .ping_pong()
@@ -134,6 +143,7 @@ pub(super) fn spawn(
                 keepalive,
                 network_lease,
                 tls_guard,
+                max_h2_send_frame,
             ))
         };
         let setup = tokio::select! {biased;
@@ -142,8 +152,17 @@ pub(super) fn spawn(
             ()=tokio::time::sleep_until(deadline.into())=>Err(io::ErrorKind::TimedOut.into()),
             result=setup=>result,
         };
-        let (_slot, _physical, sender, mut connection, facts, mut keepalive, network_lease, tls_guard) =
-            match setup {
+        let (
+            _slot,
+            _physical,
+            sender,
+            mut connection,
+            facts,
+            mut keepalive,
+            network_lease,
+            tls_guard,
+            max_h2_send_frame,
+        ) = match setup {
                 Ok(value) => value,
                 Err(error) => {
                     counters.errors.fetch_add(1, Ordering::AcqRel);
@@ -189,6 +208,7 @@ pub(super) fn spawn(
             counters: Arc::clone(&counters),
             network_lease,
             tls_guard,
+            max_h2_send_frame,
         });
         if let Some(inner) = weak.upgrade() {
             let mut state = inner

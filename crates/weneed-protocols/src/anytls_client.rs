@@ -17,8 +17,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use weneed_anytls_session::{
-    Command, FRAME_HEADER_LEN, FrameHeader, PaddingScheme, ServerSettings, Settings, SystemRandom,
-    TargetAddress, authentication, encode_frame, encode_frames,
+    Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, PaddingScheme, ServerSettings, Settings,
+    SystemRandom, TargetAddress, authentication, encode_frame, encode_frames_with_max_payload,
 };
 use zeroize::Zeroizing;
 
@@ -56,6 +56,7 @@ pub struct AnyTlsConnection {
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     client_cert_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Option<i64>,
+    effective_max_plaintext: Option<usize>,
 }
 
 impl AnyTlsConnection {
@@ -73,6 +74,7 @@ impl AnyTlsConnection {
             tls_auth_gen: None,
             client_cert_gen: None,
             cert_not_after_unix_secs: None,
+            effective_max_plaintext: None,
         }
     }
 
@@ -92,7 +94,14 @@ impl AnyTlsConnection {
             tls_auth_gen: None,
             client_cert_gen: None,
             cert_not_after_unix_secs: None,
+            effective_max_plaintext: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_effective_max_plaintext(mut self, limit: Option<usize>) -> Self {
+        self.effective_max_plaintext = limit;
+        self
     }
 
     #[must_use]
@@ -675,6 +684,9 @@ impl AnyTlsClient {
             tls_auth_gen: connection.tls_auth_gen,
             client_cert_gen: connection.client_cert_gen,
             cert_not_after_unix_secs: connection.cert_not_after_unix_secs,
+            psh_max_payload: connection
+                .effective_max_plaintext
+                .map(|limit| limit.saturating_sub(FRAME_HEADER_LEN).clamp(1, MAX_DATA_LEN)),
             counters: Arc::clone(&self.inner.counters),
             padding: Arc::clone(&self.inner.padding),
             client: Arc::downgrade(&self.inner),
@@ -832,6 +844,7 @@ pub struct AnyTlsSessionInner {
     tls_auth_gen: Option<(Arc<AtomicU64>, u64)>,
     client_cert_gen: Option<(Arc<AtomicU64>, u64)>,
     cert_not_after_unix_secs: Option<i64>,
+    psh_max_payload: Option<usize>,
     counters: Arc<RawCounters>,
     padding: Arc<RwLock<Arc<PaddingScheme>>>,
     client: Weak<AnyTlsClientInner>,
@@ -864,6 +877,11 @@ impl AnyTlsSessionInner {
 
     pub const fn seq(&self) -> u64 {
         self.seq
+    }
+
+    #[must_use]
+    pub const fn psh_max_payload(&self) -> Option<usize> {
+        self.psh_max_payload
     }
 
     pub fn is_closed(&self) -> bool {
@@ -2024,11 +2042,14 @@ impl WriterOwner {
             &encode_frame(Command::Syn, sid, &[])
                 .map_err(|_| VlessRawFailure::new(Phase::RequestHeader, Kind::Internal))?,
         );
-        for frame in encode_frames(Command::Psh, sid, target) {
+        let max_payload = self.session.psh_max_payload.unwrap_or(MAX_DATA_LEN);
+        for frame in encode_frames_with_max_payload(Command::Psh, sid, target, max_payload) {
             encoded.extend_from_slice(&frame);
         }
         if !initial_payload.is_empty() {
-            for frame in encode_frames(Command::Psh, sid, initial_payload) {
+            for frame in
+                encode_frames_with_max_payload(Command::Psh, sid, initial_payload, max_payload)
+            {
                 encoded.extend_from_slice(&frame);
             }
         }
@@ -2046,7 +2067,8 @@ impl WriterOwner {
     }
 
     async fn write_data(&mut self, sid: u32, data: &[u8]) -> Result<(), VlessRawFailure> {
-        let frames = encode_frames(Command::Psh, sid, data);
+        let max_payload = self.session.psh_max_payload.unwrap_or(MAX_DATA_LEN);
+        let frames = encode_frames_with_max_payload(Command::Psh, sid, data, max_payload);
         let capacity = frames.iter().map(Vec::len).sum();
         let mut encoded = Vec::with_capacity(capacity);
         for frame in frames {

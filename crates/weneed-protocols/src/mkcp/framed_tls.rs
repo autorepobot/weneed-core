@@ -60,6 +60,8 @@ pub(crate) struct Inbound {
     retirement: Retirement,
 }
 
+impl weneed_platform_net::RecordPlaintextBudget for Inbound {}
+
 impl Inbound {
     pub(crate) fn new(tls: Accepted) -> (Self, Retirement) {
         let retirement = Retirement::default();

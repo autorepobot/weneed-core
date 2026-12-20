@@ -74,6 +74,12 @@ impl MessageFragmenter {
     pub(crate) fn limit_plaintext_fragment(&mut self, plaintext_limit: usize) {
         self.max_frag = self.max_frag.min(plaintext_limit.max(1));
     }
+
+    /// Returns the maximum plaintext payload bytes emitted per outgoing TLS record.
+    #[must_use]
+    pub const fn max_fragment_len(&self) -> usize {
+        self.max_frag
+    }
 }
 
 /// An iterator over borrowed fragments of a payload
@@ -234,5 +240,23 @@ mod tests {
             b"ccccccccccccccccccccdddddddddddd",
         );
         msg_eq(&fragments[2], 13, &typ, &version, b"dddddddd");
+    }
+
+    #[test]
+    fn max_fragment_len_tracks_default_set_and_plaintext_limit() {
+        let mut frag = MessageFragmenter::default();
+        assert_eq!(frag.max_fragment_len(), 16_384);
+        frag.set_max_fragment_size(Some(37))
+            .expect("valid fragment size");
+        assert_eq!(frag.max_fragment_len(), 32);
+        frag.limit_plaintext_fragment(16_383);
+        assert_eq!(frag.max_fragment_len(), 32);
+        frag.set_max_fragment_size(None)
+            .expect("reset fragment size");
+        assert_eq!(frag.max_fragment_len(), 16_384);
+        frag.limit_plaintext_fragment(16_383);
+        assert_eq!(frag.max_fragment_len(), 16_383);
+        frag.limit_plaintext_fragment(16_384);
+        assert_eq!(frag.max_fragment_len(), 16_383);
     }
 }

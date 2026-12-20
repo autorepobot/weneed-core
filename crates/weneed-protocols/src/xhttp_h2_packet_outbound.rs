@@ -34,6 +34,7 @@ enum State {
 pub(super) struct PacketUpload {
     state: State,
     max_payload: usize,
+    preferred_chunk: Option<usize>,
     pub(super) flights: Arc<PacketFlights>,
 }
 
@@ -56,6 +57,11 @@ impl PacketUpload {
         } else {
             max_payload
         };
+        let preferred_chunk = slot
+            .parent()
+            .max_send_data_frame
+            .map(|limit| max_payload.min(limit))
+            .filter(|&limit| limit < super::UPLOAD_CHUNK);
         let mut sender = PacketSender {
             template,
             session,
@@ -73,12 +79,17 @@ impl PacketUpload {
         Ok(Self {
             state: State::Ready(sender),
             max_payload,
+            preferred_chunk,
             flights: PacketFlights::new(depth),
         })
     }
 
     pub(super) fn observe_read(&self, cx: &Context<'_>) -> io::Result<()> {
         self.flights.observe(Direction::Read, cx)
+    }
+
+    pub(super) const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_chunk
     }
 }
 
@@ -364,16 +375,17 @@ async fn submit_packet(
     start.submitted();
     if let Some(body) = body {
         let path = slot.parent().path.clone();
+        let max_frame = slot.parent().max_send_data_frame;
         tokio::time::timeout_at(write_deadline, async {
             let mut body = Bytes::from_owner(Arc::clone(body));
             while !body.is_empty() {
-                let sent =
-                    poll_fn(|cx| poll_h2_send(&mut stream, cx, &body, path.as_ref())).await?;
+                let sent = poll_fn(|cx| {
+                    poll_h2_send(&mut stream, cx, &body, path.as_ref(), max_frame, true)
+                })
+                .await?;
                 body.advance(sent);
             }
-            stream
-                .send_data(Bytes::new(), true)
-                .map_err(|error| super::super::map_h2_io_error(path.as_ref(), error))
+            Ok::<(), io::Error>(())
         })
         .await
         .map_err(|_| classify(io::ErrorKind::TimedOut.into(), &stream, slot))?

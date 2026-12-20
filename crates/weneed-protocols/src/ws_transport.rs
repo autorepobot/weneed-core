@@ -42,8 +42,32 @@ use frame::{
     CONTROL_CAPACITY, Control, EncodedFrame, MAX_DATA_FRAME, POLL_STEPS, Parser, ReadEvent,
 };
 
-const RECEIVE_CHUNK: usize = 8192;
+const RECEIVE_CHUNK: usize = 16 * 1024;
 const CONTROL_BURST: usize = 4;
+const WS_CLIENT_FRAME_OVERHEAD: usize = 8;
+const WS_SERVER_FRAME_OVERHEAD: usize = 4;
+
+#[must_use]
+pub(crate) const fn max_ws_data_frame_for_record(
+    role: WsRole,
+    outer_max_plaintext: Option<usize>,
+) -> usize {
+    let Some(limit) = outer_max_plaintext else {
+        return MAX_DATA_FRAME;
+    };
+    let overhead = match role {
+        WsRole::Client => WS_CLIENT_FRAME_OVERHEAD,
+        WsRole::Server => WS_SERVER_FRAME_OVERHEAD,
+    };
+    let aligned = limit.saturating_sub(overhead);
+    if aligned == 0 {
+        1
+    } else if aligned < MAX_DATA_FRAME {
+        aligned
+    } else {
+        MAX_DATA_FRAME
+    }
+}
 #[cfg(test)]
 static NEXT_CLOSE_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 /// Receive space available to session maintenance while application I/O stalls.
@@ -416,6 +440,7 @@ pub struct WsStream<IO> {
     #[cfg(test)]
     close_trace_id: u64,
     role: WsRole,
+    max_data_frame: usize,
     options: WsOptions,
     parser: Parser,
     wire: Vec<u8>,
@@ -522,6 +547,7 @@ impl<IO> WsStream<IO> {
             #[cfg(test)]
             close_trace_id: NEXT_CLOSE_TRACE_ID.fetch_add(1, Ordering::Relaxed),
             role,
+            max_data_frame: MAX_DATA_FRAME,
             options,
             parser: Parser::new(role),
             wire: pre_read,
@@ -556,6 +582,26 @@ impl<IO> WsStream<IO> {
             read_cancel: Box::pin(async move { read_authority.cancelled().await }),
             write_cancel: Box::pin(async move { write_authority.cancelled().await }),
         }
+    }
+
+    #[must_use]
+    pub const fn max_data_frame(&self) -> usize {
+        self.max_data_frame
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        if self.max_data_frame < MAX_DATA_FRAME {
+            Some(self.max_data_frame)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_plaintext(mut self, outer_max_plaintext: Option<usize>) -> Self {
+        self.max_data_frame = max_ws_data_frame_for_record(self.role, outer_max_plaintext);
+        self
     }
 
     #[must_use]
@@ -1666,7 +1712,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
             this.poll_background_read(cx);
             return Poll::Pending;
         }
-        let count = input.len().min(MAX_DATA_FRAME);
+        let count = input.len().min(this.max_data_frame);
         let Some(chunk) = input.get(..count) else {
             return Poll::Ready(Ok(0));
         };
@@ -1750,6 +1796,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
             return Poll::Pending;
         }
         this.poll_transport_retirement(cx)
+    }
+}
+
+impl<IO> weneed_platform_net::RecordPlaintextBudget for WsStream<IO> {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
     }
 }
 

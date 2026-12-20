@@ -261,6 +261,10 @@ impl NativeSocksWrite for AnyTlsStreamWriter {
         Some(&self.session_id)
     }
 
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.control.session.psh_max_payload()
+    }
+
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if input.is_empty() {
             return Ok(0);

@@ -154,6 +154,47 @@ where
     TR: AsyncRead + Unpin,
     TW: AsyncWrite + Unpin,
 {
+    relay_ws_directions_aligned(
+        client_reader,
+        client_writer,
+        target_reader,
+        target_writer,
+        uplink_prefix,
+        cancellation,
+        observer,
+        close_budget,
+        None,
+    )
+    .await
+}
+
+/// Relays a WebSocket session with an optional aligned downlink read chunk size.
+///
+/// # Errors
+/// Returns transport I/O errors or close-budget expiration timeouts.
+#[cfg(feature = "transport-ws")]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Borrowed directional owners stay in one session"
+)]
+pub async fn relay_ws_directions_aligned<CR, CW, TR, TW>(
+    client_reader: &mut CR,
+    client_writer: &mut CW,
+    target_reader: &mut TR,
+    target_writer: &mut TW,
+    uplink_prefix: &[u8],
+    cancellation: &CancellationToken,
+    observer: &RawServerAsyncObserver,
+    close_budget: &crate::ws_transport::WsCloseBudget,
+    client_preferred_write_chunk: Option<usize>,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    TR: AsyncRead + Unpin,
+    TW: AsyncWrite + Unpin,
+{
     let deadline = {
         let boundary = WsReadBoundary::new(close_budget);
         let mut client_reader = boundary.client_reader(client_reader);
@@ -170,7 +211,12 @@ where
         // End this scope only after the original downlink copy has drained.
         // Its client-writer borrow must end before the Close future exists.
         let deadline = {
-            let downlink = relay_downlink(&mut target_reader, client_writer, observer);
+            let downlink = relay_downlink_aligned(
+                &mut target_reader,
+                client_writer,
+                observer,
+                client_preferred_write_chunk,
+            );
             tokio::pin!(downlink);
             let completed = tokio::select! {
                 biased;
@@ -283,9 +329,11 @@ pub async fn relay_tls_async(
     observer: &RawServerAsyncObserver,
 ) -> io::Result<AuthenticatedRelayTermination> {
     let target = ObservedAsyncIo::target(target, observer);
+    let client_preferred_write_chunk =
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&client);
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (mut target_reader, mut target_writer) = tokio::io::split(target);
-    Box::pin(relay_directions(
+    Box::pin(relay_directions_aligned(
         &mut client_reader,
         &mut client_writer,
         &mut target_reader,
@@ -295,6 +343,7 @@ pub async fn relay_tls_async(
         Some(close_timeout),
         cancellation,
         observer,
+        client_preferred_write_chunk,
     ))
     .await
 }
@@ -327,6 +376,47 @@ where
     TR: AsyncRead + Unpin,
     TW: AsyncWrite + Unpin,
 {
+    relay_directions_aligned(
+        client_reader,
+        client_writer,
+        target_reader,
+        target_writer,
+        uplink_prefix,
+        tls_boundary,
+        close_timeout,
+        cancellation,
+        observer,
+        None,
+    )
+    .await
+}
+
+/// Drives both directions with an optional aligned downlink read chunk size.
+///
+/// # Errors
+/// Returns the first directional I/O or close-timeout error encountered.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Borrowed directional owners never escape the session"
+)]
+pub async fn relay_directions_aligned<CR, CW, TR, TW>(
+    client_reader: &mut CR,
+    client_writer: &mut CW,
+    target_reader: &mut TR,
+    target_writer: &mut TW,
+    uplink_prefix: &[u8],
+    tls_boundary: Option<&TlsBoundaryObserver>,
+    close_timeout: Option<Duration>,
+    cancellation: &CancellationToken,
+    observer: &RawServerAsyncObserver,
+    client_preferred_write_chunk: Option<usize>,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    TR: AsyncRead + Unpin,
+    TW: AsyncWrite + Unpin,
+{
     let uplink = relay_uplink(
         client_reader,
         target_writer,
@@ -335,7 +425,13 @@ where
         observer,
     );
     let downlink = async {
-        Box::pin(relay_downlink(target_reader, client_writer, observer)).await?;
+        Box::pin(relay_downlink_aligned(
+            target_reader,
+            client_writer,
+            observer,
+            client_preferred_write_chunk,
+        ))
+        .await?;
         close_client_write(client_writer, close_timeout, observer).await
     };
     tokio::pin!(uplink);
@@ -467,7 +563,26 @@ where
     TR: AsyncRead + Unpin,
     CW: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; RELAY_BUFFER_BYTES];
+    relay_downlink_aligned(reader, writer, observer, None).await
+}
+
+/// Target-to-client direction with an optional aligned read chunk size for outer record framing.
+///
+/// # Errors
+/// Returns target read, client write/flush, or write-zero errors.
+pub async fn relay_downlink_aligned<TR, CW>(
+    reader: &mut TR,
+    writer: &mut CW,
+    observer: &RawServerAsyncObserver,
+    client_preferred_write_chunk: Option<usize>,
+) -> io::Result<()>
+where
+    TR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+{
+    let read_cap =
+        weneed_platform_net::aligned_read_len(RELAY_BUFFER_BYTES, client_preferred_write_chunk);
+    let mut buffer = vec![0_u8; read_cap];
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {

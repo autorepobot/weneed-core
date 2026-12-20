@@ -346,7 +346,13 @@ pub fn application_queue(
             })
         })
     };
-    let duplex = Arc::new(move |stream, peer| dispatch(XhttpStreamIo::duplex(stream, peer)));
+    let duplex = Arc::new(move |stream, peer, preferred_write_chunk| {
+        dispatch(XhttpStreamIo::duplex_with_chunk_limit(
+            stream,
+            peer,
+            preferred_write_chunk,
+        ))
+    });
     (ApplicationDispatchers { legacy, duplex }, rx)
 }
 
@@ -915,7 +921,7 @@ impl Server {
         context: &RawSessionContext,
         conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) where
-        IO: AsyncRead + AsyncWrite + Unpin + Send,
+        IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
     {
         self.run_h1_with_mtls(io, context, conn_endpoint, None).await;
     }
@@ -927,7 +933,7 @@ impl Server {
         conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     ) where
-        IO: AsyncRead + AsyncWrite + Unpin + Send,
+        IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
     {
         let Some(router) = self.h1.as_ref() else {
             context
@@ -935,6 +941,7 @@ impl Server {
                 .handshake_failure("XHTTP HTTP/1.1 router unavailable".to_owned());
             return;
         };
+        let effective_max_plaintext = io.effective_max_plaintext();
         Box::pin(
             weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
                 &mut io,
@@ -946,6 +953,7 @@ impl Server {
                     peer: context.peer,
                     endpoint: conn_endpoint,
                     mtls_admission,
+                    effective_max_plaintext,
                 },
             ),
         )
@@ -960,7 +968,12 @@ impl Server {
         context: &RawSessionContext,
         conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead
+            + AsyncWrite
+            + weneed_platform_net::RecordPlaintextBudget
+            + Unpin
+            + Send
+            + 'static,
     {
         self.run_h2_with_mtls(io, context, conn_endpoint, None).await;
     }
@@ -972,12 +985,18 @@ impl Server {
         conn_endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
     ) where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead
+            + AsyncWrite
+            + weneed_platform_net::RecordPlaintextBudget
+            + Unpin
+            + Send
+            + 'static,
     {
+        let effective_max_plaintext = io.effective_max_plaintext();
         let legacy = self.legacy.clone();
         let result = self
             .h2
-            .serve_with_connection_cancellation_endpoint_and_mtls(
+            .serve_with_connection_cancellation_endpoint_mtls_and_budget(
                 io,
                 move |request| {
                     let legacy = legacy.clone();
@@ -989,6 +1008,7 @@ impl Server {
                 ),
                 conn_endpoint,
                 mtls_admission,
+                effective_max_plaintext,
             )
             .await;
         if let Err(error) = result

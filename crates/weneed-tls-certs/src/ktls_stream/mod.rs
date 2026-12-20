@@ -40,12 +40,12 @@ pub use userspace::{
     TlsAeadKind, TlsProtoVersion, UserspaceTlsRecordReader, UserspaceTlsRecordWriter,
 };
 
-use userspace::{aead_kind_for_secret, classify_protocol_cipher};
+use userspace::{MAX_TLS_PLAINTEXT_LEN, aead_kind_for_secret, classify_protocol_cipher};
 #[cfg(target_os = "linux")]
 use userspace::{
     ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_FATAL, ALERT_LEVEL_WARNING, CONTENT_ALERT,
     CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
-    HANDSHAKE_NEW_SESSION_TICKET, MAX_TLS13_NST_BUFFER, MAX_TLS_PLAINTEXT_LEN,
+    HANDSHAKE_NEW_SESSION_TICKET, MAX_TLS13_NST_BUFFER,
     validate_tls13_new_session_ticket_body,
 };
 
@@ -153,6 +153,7 @@ pub struct KtlsSessionMetadata {
     pub peer_certificates: Option<Vec<CertificateDer<'static>>>,
     pub server_name: Option<String>,
     pub reality_verification: Option<RealityCertificateVerification>,
+    pub effective_max_plaintext: usize,
 }
 
 /// Active post-handshake TLS session (kernel kTLS offload and/or userspace AEAD fallback).
@@ -174,6 +175,11 @@ impl ActiveKtlsState {
     #[must_use]
     pub fn metadata(&self) -> &KtlsSessionMetadata {
         &self.meta
+    }
+
+    #[must_use]
+    pub const fn effective_max_plaintext(&self) -> usize {
+        self.meta.effective_max_plaintext
     }
 
     /// Reports the actual TX and RX record backends, in that order.
@@ -306,6 +312,35 @@ impl ActiveKtlsState {
             TxBackend::Userspace(writer) => writer.poll_write_plaintext(io, cx, buf),
             #[cfg(target_os = "linux")]
             TxBackend::Kernel { .. } => Pin::new(io).poll_write(cx, buf),
+        }
+    }
+
+    pub fn poll_write_vectored<IO: AsyncWrite + Unpin>(
+        &mut self,
+        io: &mut IO,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let max_plaintext = self.meta.effective_max_plaintext;
+        match &mut self.tx {
+            TxBackend::Userspace(writer) => {
+                writer.poll_write_plaintext_vectored(io, cx, bufs, max_plaintext)
+            }
+            #[cfg(target_os = "linux")]
+            TxBackend::Kernel { .. } => Pin::new(io).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    #[must_use]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "Kernel backend only consults io on Linux")
+    )]
+    pub fn is_write_vectored<IO: AsyncWrite>(&self, io: &IO) -> bool {
+        match &self.tx {
+            TxBackend::Userspace(_) => true,
+            #[cfg(target_os = "linux")]
+            TxBackend::Kernel { .. } => io.is_write_vectored(),
         }
     }
 
@@ -1019,6 +1054,7 @@ pub fn try_activate_client_ktls_with_probe<IO: 'static>(
         peer_certificates: conn.peer_certificates().map(<[CertificateDer<'static>]>::to_vec),
         server_name: None,
         reality_verification: None,
+        effective_max_plaintext: conn.effective_max_plaintext(),
     };
     let pending_plaintext = drain_rustls_plaintext(conn.reader())?;
     let secrets = conn.dangerous_extract_secrets().map_err(|err| {
@@ -1087,6 +1123,7 @@ pub fn try_activate_server_ktls_with_probe<IO: 'static>(
         peer_certificates: conn.peer_certificates().map(<[CertificateDer<'static>]>::to_vec),
         server_name: conn.server_name().map(str::to_owned),
         reality_verification: None,
+        effective_max_plaintext: conn.effective_max_plaintext(),
     };
     let pending_plaintext = drain_rustls_plaintext(conn.reader())?;
     let secrets = conn.dangerous_extract_secrets().map_err(|err| {
@@ -1163,6 +1200,7 @@ pub fn try_activate_reality_client_ktls_with_probe<IO: 'static>(
             .map(<[CertificateDer<'static>]>::to_vec),
         server_name: None,
         reality_verification: Some(conn.verification_outcome()),
+        effective_max_plaintext: conn.connection().effective_max_plaintext(),
     };
     let pending_plaintext = drain_rustls_plaintext(conn.connection_mut().reader())?;
     let inner = conn.into_inner();
@@ -1214,6 +1252,7 @@ impl<IO> KtlsStream<IO> {
             peer_certificates: None,
             server_name: None,
             reality_verification: None,
+            effective_max_plaintext: MAX_TLS_PLAINTEXT_LEN,
         };
         let active = ActiveKtlsState::from_extracted_userspace(
             proto,
@@ -1263,6 +1302,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for KtlsStream<IO> {
         this.active.poll_write(&mut this.io, cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        this.active.poll_write_vectored(&mut this.io, cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.active.is_write_vectored(&self.io)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         this.active.poll_flush(
@@ -1288,6 +1340,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for KtlsStream<IO> {
             Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_shutdown(cx),
             other => other,
         }
+    }
+}
+
+impl<IO> weneed_platform_net::RecordPlaintextBudget for KtlsStream<IO> {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        Some(self.active.effective_max_plaintext())
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        let limit = self.active.effective_max_plaintext();
+        (limit < 16 * 1024).then_some(limit)
     }
 }
 

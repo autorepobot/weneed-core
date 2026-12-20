@@ -436,7 +436,7 @@ pub async fn handle_inbound_fallback<IO, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     O: AsyncSocksSessionObserver + ?Sized,
 {
     handle_inbound_fallback_dyn(

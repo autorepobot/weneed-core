@@ -197,11 +197,16 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         None
     };
     loop {
+        let read_cap =
+            weneed_platform_net::aligned_read_len(buf_len, writer.preferred_write_chunk());
+        let Some(read_buf) = buffer.get_mut(..read_cap) else {
+            return Ok(UploadReadEnd::FrontendEof);
+        };
         let count = if let Some(wait) = first_payload_wait.take() {
             tokio::select! {
                 biased;
                 () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
-                result = read_socket(client, &mut buffer, &mut counters.pending_reads, observer) => result,
+                result = read_socket(client, read_buf, &mut counters.pending_reads, observer) => result,
                 () = tokio::time::sleep(wait) => {
                     writer.write(&[]).await.map_err(|error| {
                         capture_write_failure(counters, SocksRelayDirection::Uplink, 0, &error);
@@ -221,7 +226,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
             tokio::select! {
                 biased;
                 () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
-                result = read_socket(client, &mut buffer, &mut counters.pending_reads, observer) => result,
+                result = read_socket(client, read_buf, &mut counters.pending_reads, observer) => result,
             }
         }
         .map_err(|error| {
@@ -237,7 +242,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         }
         counters.read_bytes += count as u64;
         counters.buffered_bytes_peak = counters.buffered_bytes_peak.max(count);
-        counters.partial_reads += u64::from(count < buffer.len());
+        counters.partial_reads += u64::from(count < read_cap);
         if let Some(m) = monitor {
             m.record_activity();
             if let Some(rl) = m.rate_limiter() {
@@ -314,7 +319,15 @@ where
     I: AsyncWrite + Unpin + Send,
     O: AsyncSocksSessionObserver + ?Sized,
 {
-    relay_download_with_policy_dyn(reader, client, counters, observer.as_dyn_observer(), None, None)
+    relay_download_with_policy_dyn(
+        reader,
+        client,
+        counters,
+        observer.as_dyn_observer(),
+        None,
+        None,
+        None,
+    )
         .await
         .map(|_| ())
         .map_err(DirectionRelayError::into_session_error)
@@ -343,6 +356,7 @@ where
         observer.as_dyn_observer(),
         monitor,
         None,
+        None,
     )
     .await
     .map(|_| ())
@@ -356,9 +370,11 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     observer: &dyn AsyncSocksSessionObserver,
     monitor: Option<&Arc<AsyncPolicyMonitor>>,
     stop_reads: Option<&CancellationToken>,
+    client_preferred_write_chunk: Option<usize>,
 ) -> Result<Option<Instant>, DirectionRelayError> {
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
-    let mut buffer = vec![0_u8; buf_len];
+    let read_cap = weneed_platform_net::aligned_read_len(buf_len, client_preferred_write_chunk);
+    let mut buffer = vec![0_u8; read_cap];
     loop {
         // A local packet-up close stops the next GET read. Bytes from a read
         // that already completed must finish writing to the frontend.

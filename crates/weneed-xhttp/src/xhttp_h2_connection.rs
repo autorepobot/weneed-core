@@ -675,6 +675,18 @@ where
     }
 }
 
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for FirstSettingsIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk()
+    }
+}
+
 /// Public request/connection composition for one already-authenticated H2 IO.
 ///
 /// Legacy requests stay connection-local and are passed intact to `legacy`.
@@ -827,7 +839,7 @@ impl XhttpH2ConnectionService {
         LF: Future<Output = Result<(), LE>> + Send + 'static,
         LE: fmt::Display + Send + 'static,
     {
-        self.serve_scoped(io, legacy, None, None, None).await
+        self.serve_scoped(io, legacy, None, None, None, None).await
     }
 
     /// # Errors
@@ -911,6 +923,39 @@ impl XhttpH2ConnectionService {
             Some(connection_cancellation),
             endpoint,
             mtls_admission,
+            None,
+        )
+        .await
+    }
+
+    /// Serves one physical H2 connection while optionally capping outgoing H2 frame
+    /// payloads to fit inside an outer TLS record plaintext budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns a handshake, timeout, cancellation, or physical-H2 failure.
+    pub async fn serve_with_connection_cancellation_endpoint_mtls_and_budget<IO, L, LF, LE>(
+        &self,
+        io: IO,
+        legacy: L,
+        connection_cancellation: (CancellationToken, Duration),
+        endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        mtls_admission: Option<ClientCertificateAdmission>,
+        effective_max_plaintext: Option<usize>,
+    ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        L: Fn(XhttpH2LegacyRequest) -> LF + Send + Sync + 'static,
+        LF: Future<Output = Result<(), LE>> + Send + 'static,
+        LE: fmt::Display + Send + 'static,
+    {
+        self.serve_scoped(
+            io,
+            legacy,
+            Some(connection_cancellation),
+            endpoint,
+            mtls_admission,
+            effective_max_plaintext,
         )
         .await
     }
@@ -939,6 +984,10 @@ impl XhttpH2ConnectionService {
         clippy::too_many_lines,
         reason = "Keep H2 connection accept, first-SETTINGS timeout, mTLS invalidation, and normal close drain in one select loop"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Connection loop retains explicit routes, report, cancellation, and aligned H2 frame budget"
+    )]
     async fn serve_connection_loop(
         &self,
         connection: &mut h2::server::Connection<FirstSettingsIo<H2HandshakeIo>, Bytes>,
@@ -947,6 +996,7 @@ impl XhttpH2ConnectionService {
         routes: ConnectionRouteRefs<'_>,
         (mut cancellation, mut first_settings): ConnectionWaiters<'_>,
         mtls_admission: Option<ClientCertificateAdmission>,
+        aligned_data_frame: Option<usize>,
     ) -> Result<(), ConnectionLoopFailure> {
         let (report, awaiting_first_settings) = state;
         let (envelope, legacy) = routes;
@@ -976,7 +1026,7 @@ impl XhttpH2ConnectionService {
                     if connection.peer_close_started_at().is_some() {
                         normal_close.observe(connection.peer_close_started_at(), normal_timer.as_mut(), self.policy.shutdown_timeout());
                         return normal_close::drain(connection, requests, (envelope, legacy), report,
-                            &mut normal_close, normal_timer.as_mut(), self.policy.shutdown_timeout()).await;
+                            &mut normal_close, normal_timer.as_mut(), self.policy.shutdown_timeout(), aligned_data_frame).await;
                     }
                     connection.disable_peer_close_wait_before_start();
                     report.graceful_shutdowns += 1;
@@ -989,6 +1039,7 @@ impl XhttpH2ConnectionService {
                         legacy,
                         report,
                         self.policy.shutdown_timeout(),
+                        aligned_data_frame,
                     ).await;
                     return Ok(());
                 }
@@ -1101,6 +1152,7 @@ impl XhttpH2ConnectionService {
                             Arc::clone(legacy),
                             (request, respond),
                             req_mtls,
+                            aligned_data_frame,
                             #[cfg(any(test, feature = "test-support"))]
                             report.test_reset_trace.clone(),
                         );
@@ -1161,6 +1213,7 @@ impl XhttpH2ConnectionService {
         connection_cancellation: Option<(CancellationToken, Duration)>,
         endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<ClientCertificateAdmission>,
+        effective_max_plaintext: Option<usize>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1179,6 +1232,7 @@ impl XhttpH2ConnectionService {
             connection_cancellation,
             endpoint,
             mtls_admission,
+            effective_max_plaintext,
         )
         .await
     }
@@ -1190,6 +1244,7 @@ impl XhttpH2ConnectionService {
         connection_cancellation: Option<(CancellationToken, Duration)>,
         endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
         mtls_admission: Option<ClientCertificateAdmission>,
+        effective_max_plaintext: Option<usize>,
     ) -> Result<XhttpH2ConnectionReport, XhttpH2ConnectionError> {
         let envelope = self.envelope.with_packet_connection_endpoint(
             connection_cancellation
@@ -1203,6 +1258,7 @@ impl XhttpH2ConnectionService {
             self.max_header_list_size,
             self.cancellation.clone(),
             connection_cancellation.clone(),
+            effective_max_plaintext,
         )
         .await?;
         if self.normal_peer_close { connection.enable_peer_close_wait(); }
@@ -1221,6 +1277,9 @@ impl XhttpH2ConnectionService {
         let mut report = XhttpH2ConnectionReport::default();
         #[cfg(any(test, feature = "test-support"))]
         self.initialize_connection_trace(&mut report);
+        let aligned_data_frame = effective_max_plaintext
+            .and_then(|limit| limit.checked_sub(9))
+            .filter(|&v| v > 0);
         let result = self.serve_connection_loop(
             &mut connection,
             &mut requests,
@@ -1228,6 +1287,7 @@ impl XhttpH2ConnectionService {
             (&envelope, &legacy),
             (&mut cancellation, &mut first_settings),
             mtls_admission,
+            aligned_data_frame,
         ).await;
         report.into_connection_result(result)
     }
@@ -1249,6 +1309,11 @@ type ConnectionRouteRefs<'a> = (
     &'a XhttpH2RequestEnvelope,
     &'a DynLegacyHandler,
 );
+/// Extension inserted into accepted HTTP/2 requests carrying the local
+/// aligned `DATA` payload budget (`effective_max_plaintext - 9`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XhttpH2AlignedDataFrame(pub usize);
+
 enum ConnectionLoopFailure {
     FirstSettingsTimedOut,
     NormalCloseTimedOut { started: Instant, deadline: Instant },
@@ -1301,6 +1366,7 @@ async fn handshake_h2(
     max_header_list_size: u32,
     cancellation: CancellationToken,
     connection_cancellation: Option<(CancellationToken, Duration)>,
+    effective_max_plaintext: Option<usize>,
 ) -> Result<
     (
         h2::server::Connection<FirstSettingsIo<H2HandshakeIo>, Bytes>,
@@ -1315,6 +1381,13 @@ async fn handshake_h2(
     builder.max_frame_size(DEFAULT_H2_MAX_READ_FRAME_SIZE);
     builder.max_header_list_size(max_header_list_size);
     builder.enable_connect_protocol();
+    if let Some(cap) = effective_max_plaintext
+        .and_then(|limit| limit.checked_sub(9))
+        .filter(|&v| v >= 256)
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        builder.max_send_frame_size(cap);
+    }
     let (io, first_settings) = FirstSettingsIo::new(io);
     let handshake = builder.handshake(io);
     let mut cancellation = Box::pin(wait_for_any_cancellation(
@@ -1380,15 +1453,17 @@ fn spawn_request(
     requests: &mut JoinSet<RequestCompletion>,
     envelope: XhttpH2RequestEnvelope,
     legacy: DynLegacyHandler,
-    (request, respond): (
+    (mut request, respond): (
         http::Request<h2::RecvStream>,
         h2::server::SendResponse<Bytes>,
     ),
     mtls_auth: Option<XhttpMtlsRequestAuth>,
+    aligned_data_frame: Option<usize>,
     #[cfg(any(test, feature = "test-support"))] trace: Option<crate::h2_legacy_reset_test_proof::ConnectionTrace>,
 ) {
-    #[cfg(any(test, feature = "test-support"))]
-    let mut request = request;
+    if let Some(cap) = aligned_data_frame {
+        request.extensions_mut().insert(XhttpH2AlignedDataFrame(cap));
+    }
     #[cfg(any(test, feature = "test-support"))]
     let request_trace = trace.map(|trace| {
         let observed = trace.request(
@@ -1447,6 +1522,7 @@ async fn drain_connection(
     legacy: &DynLegacyHandler,
     report: &mut XhttpH2ConnectionReport,
     shutdown_timeout: Duration,
+    aligned_data_frame: Option<usize>,
 ) {
     let deadline = TokioInstant::now() + shutdown_timeout;
     let mut connection_closed = false;
@@ -1483,6 +1559,7 @@ async fn drain_connection(
                         Arc::clone(legacy),
                         (request, respond),
                         None,
+                        aligned_data_frame,
                         #[cfg(any(test, feature = "test-support"))]
                         report.test_reset_trace.clone(),
                     );

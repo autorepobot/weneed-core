@@ -37,13 +37,20 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
     streams: &StreamBudget,
     cancellation: &CancellationToken,
 ) where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
 {
     let (InboundTransport::Http1(http_plan) | InboundTransport::H2(http_plan)) = &prepared.transport else {
         return;
     };
+    let outer_plaintext = io.effective_max_plaintext();
+    let max_data_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
     let mut builder = h2::server::Builder::new();
     crate::h2_receive_windows::configure_data_plane_server(&mut builder);
+    if let Some(cap) =
+        crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+    {
+        builder.max_send_frame_size(cap);
+    }
     let Ok(mut connection) = builder.handshake::<_, Bytes>(io).await else {
         return;
     };
@@ -86,9 +93,10 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
                 let Ok(send_stream) = send.send_response(headers, false) else {
                     continue;
                 };
-                let body_io = crate::legacy_http::h2_stream::BodyIo::server(
+                let body_io = crate::legacy_http::h2_stream::BodyIo::server_with_max_frame(
                     request.into_body(),
                     send_stream,
+                    max_data_frame,
                 );
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);
@@ -152,8 +160,10 @@ pub(super) async fn run_shadowsocks_grpc_h2<IO>(
     streams: &StreamBudget,
     cancellation: &CancellationToken,
 ) where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
 {
+    let outer_plaintext = io.effective_max_plaintext();
+    let max_h2_send_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
     let (act_io, activity) =
         weneed_stream_transport::grpc_activity::H2ActivityIo::new(io, weneed_stream_transport::grpc_activity::H2ReadRole::Server);
     let max_streams = if services.max_streams_per_connection > 0 {
@@ -164,6 +174,11 @@ pub(super) async fn run_shadowsocks_grpc_h2<IO>(
     let mut builder = h2::server::Builder::new();
     builder.max_concurrent_streams(max_streams.max(1));
     crate::h2_receive_windows::configure_data_plane_server(&mut builder);
+    if let Some(cap) =
+        crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+    {
+        builder.max_send_frame_size(cap);
+    }
     let Ok(mut connection) = builder.handshake::<_, Bytes>(act_io).await else {
         return;
     };
@@ -243,7 +258,8 @@ pub(super) async fn run_shadowsocks_grpc_h2<IO>(
                     send_stream,
                     mode,
                     rpc_deadline,
-                );
+                )
+                .with_max_h2_frame_size(max_h2_send_frame);
                 let (rpc_io, rpc_ctrl) = crate::grpc_server_session::GrpcRpcIo::new(grpc_stream);
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);

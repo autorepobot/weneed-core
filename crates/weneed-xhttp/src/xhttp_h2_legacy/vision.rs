@@ -40,4 +40,8 @@ impl VisionDirectIo for super::LegacyDownlinkWriter {
     fn enter_direct_write(&mut self) -> io::Result<()> {
         unsupported_xhttp_direct()
     }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        Self::preferred_write_chunk(self)
+    }
 }

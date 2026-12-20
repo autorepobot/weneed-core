@@ -379,7 +379,7 @@ async fn serve_transport_io<R, D, S, IO>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
     let TransportSession {
         conn_local_addr,
@@ -396,9 +396,18 @@ async fn serve_transport_io<R, D, S, IO>(
         LegacyHttpVersions::H2Only => {
             match select_establishment(accept_h2(io, &server), Some(deadline), &owner.cancel).await
             {
-                Ok(connection) => {
+                Ok((connection, max_data_frame)) => {
                     permits.release_handshake();
-                    run_h2(connection, conn_local_addr, server, service, owner, is_plain).await;
+                    run_h2(
+                        connection,
+                        max_data_frame,
+                        conn_local_addr,
+                        server,
+                        service,
+                        owner,
+                        is_plain,
+                    )
+                    .await;
                 }
                 Err(error) => record_handshake_error(&owner.observer, &error),
             }
@@ -413,10 +422,18 @@ async fn serve_transport_io<R, D, S, IO>(
                     )
                     .await
                     {
-                        Ok(connection) => {
+                        Ok((connection, max_data_frame)) => {
                             permits.release_handshake();
-                            run_h2(connection, conn_local_addr, server, service, owner, is_plain)
-                                .await;
+                            run_h2(
+                                connection,
+                                max_data_frame,
+                                conn_local_addr,
+                                server,
+                                service,
+                                owner,
+                                is_plain,
+                            )
+                            .await;
                         }
                         Err(error) => record_handshake_error(&owner.observer, &error),
                     }
@@ -441,10 +458,18 @@ async fn serve_transport_io<R, D, S, IO>(
                     )
                     .await
                     {
-                        Ok(connection) => {
+                        Ok((connection, max_data_frame)) => {
                             permits.release_handshake();
-                            run_h2(connection, conn_local_addr, server, service, owner, is_plain)
-                                .await;
+                            run_h2(
+                                connection,
+                                max_data_frame,
+                                conn_local_addr,
+                                server,
+                                service,
+                                owner,
+                                is_plain,
+                            )
+                            .await;
                         }
                         Err(error) => record_handshake_error(&owner.observer, &error),
                     }
@@ -479,7 +504,7 @@ async fn serve_h1_io<R, D, S, IO>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
     match select_establishment(
         accept_h1_with_xff(io, &server.plan),
@@ -519,23 +544,37 @@ async fn serve_h1_io<R, D, S, IO>(
     }
 }
 
-async fn accept_h2<IO>(io: IO, server: &Server) -> io::Result<h2::server::Connection<IO, Bytes>>
+async fn accept_h2<IO>(
+    io: IO,
+    server: &Server,
+) -> io::Result<(h2::server::Connection<IO, Bytes>, Option<usize>)>
 where
-    IO: AsyncRead + AsyncWrite + Unpin,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin,
 {
     let streams = u32::try_from(server.limits.max_active_connections())
         .unwrap_or(u32::MAX)
         .min(64);
-    crate::h2_receive_windows::configure_data_plane_server(&mut h2::server::Builder::new())
+    let outer_plaintext = io.effective_max_plaintext();
+    let max_data_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
+    let mut builder = h2::server::Builder::new();
+    crate::h2_receive_windows::configure_data_plane_server(&mut builder)
         .max_concurrent_streams(streams)
-        .max_header_list_size(16 * 1024)
+        .max_header_list_size(16 * 1024);
+    if let Some(cap) =
+        crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+    {
+        builder.max_send_frame_size(cap);
+    }
+    let connection = builder
         .handshake(io)
         .await
-        .map_err(crate::legacy_http::h2_stream::h2_error)
+        .map_err(crate::legacy_http::h2_stream::h2_error)?;
+    Ok((connection, max_data_frame))
 }
 
 async fn run_h2<R, D, S, IO>(
     mut connection: h2::server::Connection<IO, Bytes>,
+    max_data_frame: Option<usize>,
     conn_local_addr: SocketAddr,
     server: Arc<Server>,
     service: Arc<VlessTcpService<R, D, S>>,
@@ -578,9 +617,14 @@ async fn run_h2<R, D, S, IO>(
                         )
                         .verified_client()
                     });
-                    if let Some((io, active, handshake)) =
-                        negotiate_stream(&server, request, send, &owner.observer, is_plain_security)
-                    {
+                    if let Some((io, active, handshake)) = negotiate_stream(
+                        &server,
+                        request,
+                        send,
+                        &owner.observer,
+                        is_plain_security,
+                        max_data_frame,
+                    ) {
                         let service = Arc::clone(&service);
                         let server = Arc::clone(&server);
                         let mut session = session.clone();
@@ -634,7 +678,7 @@ async fn run_legacy_vless_session<R, D, S, IO, F>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
     F: FnOnce() + Send,
 {
     if let Some(encryption) = service.server_encryption() {
@@ -686,6 +730,7 @@ fn negotiate_stream(
     mut response: h2::server::SendResponse<Bytes>,
     observer: &RawServerAsyncObserver,
     is_plain_security: bool,
+    max_data_frame: Option<usize>,
 ) -> Option<(BodyIo, OwnedSemaphorePermit, OwnedSemaphorePermit)> {
     let status = validate_h2_request(&server.plan, &request, is_plain_security);
     if status != StatusCode::OK {
@@ -701,7 +746,11 @@ fn negotiate_stream(
     };
     let headers = build_h2_ok_response(&server.plan);
     match response.send_response(headers, false) {
-        Ok(send) => Some((BodyIo::server(request.into_body(), send), active, handshake)),
+        Ok(send) => Some((
+            BodyIo::server_with_max_frame(request.into_body(), send, max_data_frame),
+            active,
+            handshake,
+        )),
         Err(error) => {
             observer.handshake_failure(error.to_string());
             None

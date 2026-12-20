@@ -115,12 +115,15 @@ impl RawEndpoint {
         let (io, maintenance) =
             if let super::transport::Transport::WebSocket(options) = &self.transport {
                 let ordinary_wss = io.wss_tls_capable();
+                let outer_max_plaintext =
+                    weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
                 let mut lazy = crate::ws_transport::WsClientIo::new(
                     io,
                     options.as_ref().clone(),
                     deadline,
                     cancel.clone(),
                 )
+                .with_max_plaintext(outer_max_plaintext)
                 .with_carrier_observer(RawIo::tls_closure_snapshot);
                 if ordinary_wss {
                     lazy = lazy.with_wss_protocol_close(RawIo::poll_wss_close_notify);

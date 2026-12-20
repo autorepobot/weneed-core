@@ -33,7 +33,7 @@ pub use authentication::{DEFAULT_PADDING0_LEN, authentication, default_authentic
 pub use error::{Error, RandomError, Result};
 pub use frame::{
     Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, encode_frame, encode_frames,
-    encode_initial_packet,
+    encode_frames_with_max_payload, encode_initial_packet,
 };
 pub use padding::{
     DEFAULT_PADDING_SCHEME, MAX_PACKET_SIZE_RANGE, MAX_PADDING_LEN, MAX_RAW_SCHEME_LEN, MAX_STOP,

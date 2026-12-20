@@ -86,25 +86,47 @@ pub struct XhttpStreamIo {
     writing: Option<Operation<DownlinkResult>>,
     legacy: Option<LegacySessionControl>,
     first_upload_peer: Arc<OnceLock<Option<SocketAddr>>>,
+    preferred_write_chunk: Option<usize>,
 }
 
 impl XhttpStreamIo {
     #[must_use]
     pub fn duplex(stream: DuplexStream, peer: Option<SocketAddr>) -> Self {
+        Self::duplex_with_chunk_limit(stream, peer, None)
+    }
+
+    #[must_use]
+    pub fn duplex_with_chunk_limit(
+        stream: DuplexStream,
+        peer: Option<SocketAddr>,
+        preferred_write_chunk: Option<usize>,
+    ) -> Self {
         let (upload, downlink) = tokio::io::split(stream);
-        Self::new(Upload::Duplex(upload, peer), Downlink::Duplex(downlink), None)
+        Self::new(
+            Upload::Duplex(upload, peer),
+            Downlink::Duplex(downlink),
+            None,
+            preferred_write_chunk,
+        )
     }
 
     pub fn legacy(application: XhttpH2LegacyApplication) -> Self {
         let (upload, downlink, control) = application.into_duplex().into_parts();
+        let preferred_write_chunk = downlink.preferred_write_chunk();
         Self::new(
             Upload::Legacy(Box::new(upload)),
             Downlink::Legacy(downlink),
             Some(control),
+            preferred_write_chunk,
         )
     }
 
-    fn new(upload: Upload, downlink: Downlink, legacy: Option<LegacySessionControl>) -> Self {
+    fn new(
+        upload: Upload,
+        downlink: Downlink,
+        legacy: Option<LegacySessionControl>,
+        preferred_write_chunk: Option<usize>,
+    ) -> Self {
         Self {
             upload: Some(upload),
             reading: None,
@@ -114,12 +136,24 @@ impl XhttpStreamIo {
             writing: None,
             legacy,
             first_upload_peer: Arc::default(),
+            preferred_write_chunk,
         }
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 
     #[must_use]
     pub fn application_peer(&self) -> crate::raw_server_async_session::ApplicationPeer {
         crate::raw_server_async_session::ApplicationPeer::FirstUpload(Arc::clone(&self.first_upload_peer))
+    }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for XhttpStreamIo {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 }
 
@@ -201,7 +235,11 @@ impl AsyncWrite for XhttpStreamIo {
         };
         // Accept one bounded chunk. Flush waits for the original HTTP writer
         // or reliable actor, including when application code stops writing.
-        let count = input.len().min(CHUNK_BYTES);
+        let chunk_limit = self
+            .preferred_write_chunk
+            .filter(|&chunk| chunk > 0)
+            .map_or(CHUNK_BYTES, |chunk| chunk.min(CHUNK_BYTES));
+        let count = input.len().min(chunk_limit);
         let Some(prefix) = input.get(..count) else {
             self.downlink = Some(downlink);
             return Poll::Ready(Ok(0));

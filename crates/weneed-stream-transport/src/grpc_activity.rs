@@ -206,6 +206,18 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for H2ActivityIo<T> {
     }
 }
 
+impl<T: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for H2ActivityIo<T>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.io.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.io.preferred_write_chunk()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeepaliveStats {
     pub pings_sent: u64,

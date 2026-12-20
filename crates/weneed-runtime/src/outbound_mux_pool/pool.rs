@@ -450,6 +450,8 @@ impl OutboundMuxPool {
             .await?;
         let tls_guard = tls_facts.tls_session_guard();
         let carrier = RawMuxCarrierIo::new(ready.reader, ready.writer);
+        let outer_max_plaintext =
+            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&carrier);
         let carrier_cancel = CancellationToken::new();
 
         if let Some(proto) = map_sing_mux_proto(self.plan.protocol) {
@@ -457,7 +459,7 @@ impl OutboundMuxPool {
                 biased;
                 () = cancel.cancelled() => return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::Cancelled)),
                 () = tokio::time::sleep_until(deadline.into()) => return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::Deadline)),
-                res = SingMuxClientSession::connect(carrier, proto, self.plan.padding, carrier_cancel.clone()) => {
+                res = SingMuxClientSession::connect_with_record_budget(carrier, proto, self.plan.padding, outer_max_plaintext, carrier_cancel.clone()) => {
                     res.map_err(|_| VlessRawFailure::new(Phase::RequestHeader, Kind::Internal))?
                 }
             };
@@ -510,11 +512,13 @@ impl OutboundMuxPool {
                         res.map_err(|_| VlessRawFailure::new(Phase::RequestHeader, Kind::Internal))?
                     }
                 };
+                let preferred_write_chunk = stream.preferred_write_chunk();
                 let (rd, wr) = tokio::io::split(stream);
                 MuxUploadReady {
                     reader: MuxTcpStreamReader::SingMux(rd),
                     writer: MuxTcpStreamWriter::SingMux {
                         wr,
+                        preferred_write_chunk,
                         end_at: None,
                         cancel: CancellationToken::new(),
                     },

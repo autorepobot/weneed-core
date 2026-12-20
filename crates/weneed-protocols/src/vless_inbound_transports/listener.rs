@@ -546,8 +546,14 @@ pub(crate) async fn serve_vless_direct_listener(
     }
 }
 
-pub(super) trait VlessCarrierIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> VlessCarrierIo for T {}
+pub(super) trait VlessCarrierIo:
+    AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send
+{
+}
+impl<T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send>
+    VlessCarrierIo for T
+{
+}
 pub(super) type BoxVlessCarrierIo = Box<dyn VlessCarrierIo>;
 
 pub(super) type BoxVlessSyncCarrierIo = Box<dyn crate::hooks::BoxedSyncAsyncIo>;
@@ -565,7 +571,13 @@ pub(super) fn dispatch_vless_carrier<'a, IO, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    IO: AsyncRead
+        + AsyncWrite
+        + weneed_platform_net::RecordPlaintextBudget
+        + Unpin
+        + Send
+        + Sync
+        + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {

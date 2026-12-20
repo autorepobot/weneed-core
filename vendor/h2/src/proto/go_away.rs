@@ -127,6 +127,13 @@ impl GoAway {
         B: Buf,
     {
         if let Some(frame) = self.pending.take() {
+            let encoded_len = frame::HEADER_LEN
+                .saturating_add(8)
+                .saturating_add(frame.debug_data().len());
+            if !dst.can_buffer_frame_len(encoded_len) && !dst.flush(cx)?.is_ready() {
+                self.pending = Some(frame);
+                return Poll::Pending;
+            }
             if !dst.poll_ready(cx)?.is_ready() {
                 self.pending = Some(frame);
                 return Poll::Pending;

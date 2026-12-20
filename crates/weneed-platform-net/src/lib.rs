@@ -37,6 +37,7 @@ pub mod prefixed_io;
 pub mod process_info;
 #[cfg(feature = "quic")]
 pub mod quic_memory_budget;
+pub mod record_budget;
 pub mod system_proxy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -79,6 +80,7 @@ pub use process_info::{
     HostNetworkAttributesOverride, clear_host_network_attributes_override,
     current_host_network_attributes_override, set_host_network_attributes_override,
 };
+pub use record_budget::{RecordPlaintextBudget, aligned_read_len};
 pub use system_proxy::set_process_default_registry_key;
 pub use tun_subnets::{ActiveTunSubnet, ActiveTunSubnets};
 

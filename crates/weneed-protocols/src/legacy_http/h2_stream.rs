@@ -32,12 +32,27 @@ pub struct BodyIo {
     send_closed: bool,
     reads_response: bool,
     lease: Option<crate::PathLease>,
+    max_data_frame: Option<usize>,
 }
 
 impl BodyIo {
     #[must_use]
     pub const fn server(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> Self {
-        Self::new(recv, send, false, None)
+        Self::new(recv, send, false, None, None)
+    }
+
+    #[must_use]
+    pub const fn server_with_max_frame(
+        recv: h2::RecvStream,
+        send: h2::SendStream<Bytes>,
+        max_data_frame: Option<usize>,
+    ) -> Self {
+        Self::new(recv, send, false, None, max_data_frame)
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.max_data_frame
     }
 
     const fn new(
@@ -45,6 +60,7 @@ impl BodyIo {
         send: h2::SendStream<Bytes>,
         reads_response: bool,
         lease: Option<crate::PathLease>,
+        max_data_frame: Option<usize>,
     ) -> Self {
         Self {
             recv,
@@ -54,6 +70,7 @@ impl BodyIo {
             send_closed: false,
             reads_response,
             lease,
+            max_data_frame,
         }
     }
 
@@ -74,6 +91,12 @@ impl BodyIo {
                 .send_state()
                 .remote_reset
                 .is_some_and(|reset| reset.reason == h2::Reason::NO_ERROR && reset.after_end_stream)
+    }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for BodyIo {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
     }
 }
 
@@ -133,7 +156,8 @@ impl AsyncWrite for BodyIo {
         if let Some(error) = self.send.send_error() {
             return Poll::Ready(Err(self.map_h2_error(error)));
         }
-        let requested = data.len().min(MAX_DATA);
+        let chunk_limit = self.max_data_frame.map_or(MAX_DATA, |limit| limit.min(MAX_DATA));
+        let requested = data.len().min(chunk_limit);
         self.send.reserve_capacity(requested);
         let mut capacity = self.send.capacity();
         if capacity == 0 {
@@ -213,13 +237,23 @@ impl ClientIo {
         plan: &LegacyHttpPlan,
     ) -> io::Result<Self> {
         let lease = io.network_lease().cloned();
+        let outer_plaintext =
+            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+        let max_data_frame =
+            crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
         let (io, activity) = H2ActivityIo::new(io, H2ReadRole::Client);
-        let (mut sender, mut driver) =
-            crate::h2_receive_windows::configure_data_plane_client(&mut h2::client::Builder::new())
-                .max_header_list_size(16 * 1024)
-                .handshake(io)
-                .await
-                .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
+        let mut h2_builder = h2::client::Builder::new();
+        crate::h2_receive_windows::configure_data_plane_client(&mut h2_builder)
+            .max_header_list_size(16 * 1024);
+        if let Some(cap) =
+            crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+        {
+            h2_builder.max_send_frame_size(cap);
+        }
+        let (mut sender, mut driver) = h2_builder
+            .handshake(io)
+            .await
+            .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
         let keepalive = if plan.idle_timeout_secs() > 0 {
             let ping = driver
                 .ping_pong()
@@ -281,10 +315,21 @@ impl ClientIo {
         Ok(Self {
             driver: Some(driver),
             keepalive,
-            body: BodyIo::new(response.into_body(), send, true, lease.clone()),
+            body: BodyIo::new(
+                response.into_body(),
+                send,
+                true,
+                lease.clone(),
+                max_data_frame,
+            ),
             lease,
             driver_failure: None,
         })
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.body.preferred_write_chunk()
     }
 
     pub fn network_lease(&self) -> Option<&crate::PathLease> {

@@ -38,6 +38,7 @@ use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown
 use super::streams::{ReverseUdpReader, ReverseUdpWriter};
 use super::streams::{
     BoxedReadHalf, BoxedWriteHalf, ReverseStreamReader, ReverseStreamWriter,
+    reverse_pair_payload_cap,
     ReverseUploadReady, WRITER_CMD_CAP, WorkerReadHalf,
     WorkerWriteHalf,
 };
@@ -221,7 +222,13 @@ impl PortalPool {
                 );
                 return Box::pin(async move { write_half.shutdown().await });
             };
-            let substreams = Arc::new(Substreams::new(id, Arc::clone(&self.0.ledger), Arc::clone(&self.0.drain_notify)));
+            let pair_payload_cap = reverse_pair_payload_cap(write_half.carrier_write_budget());
+            let substreams = Arc::new(Substreams::new(
+                id,
+                Arc::clone(&self.0.ledger),
+                Arc::clone(&self.0.drain_notify),
+                pair_payload_cap,
+            ));
             let handle = Arc::new(PortalWorkerHandle {
                 id,
                 user_id,
@@ -609,6 +616,7 @@ async fn run_portal_worker_write_with_interval(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
     let mut control_closed = false;
+    let mut pending_frame: Option<MuxFrame> = None;
     loop {
         let drain_wait = drain_notify.wake.notified();
         tokio::pin!(drain_wait);
@@ -616,7 +624,18 @@ async fn run_portal_worker_write_with_interval(
         let draining_signaled = control_closed || drain_enqueued.load(Ordering::Acquire);
         if draining_signaled {
             let mut write_failed = false;
-            while let Ok(frame) = writer_rx.try_recv() {
+            if let Some(frame) = pending_frame.take() {
+                let is_ctrl_end =
+                    frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End;
+                if write_half.send_mux_frame(frame).await.is_err() {
+                    write_failed = true;
+                } else if is_ctrl_end {
+                    control_closed = true;
+                }
+            }
+            while !write_failed
+                && let Ok(frame) = writer_rx.try_recv()
+            {
                 let is_ctrl_end =
                     frame.session_id == CONTROL_SESSION_ID && frame.status == MuxStatus::End;
                 if write_half.send_mux_frame(frame).await.is_err() {
@@ -636,9 +655,28 @@ async fn run_portal_worker_write_with_interval(
                 .is_draining_idle(worker_id);
             // End is enqueued before the ledger's final release. Check the
             // queue after observing idle to cover a concurrent last writer.
-            if idle && writer_rx.is_empty() {
+            if idle && pending_frame.is_none() && writer_rx.is_empty() {
                 break;
             }
+        }
+        if let Some(frame) = pending_frame.take() {
+            match write_half
+                .send_mux_frames_coalesced(
+                    frame,
+                    &mut writer_rx,
+                    &mut pending_frame,
+                    !draining_signaled && !control_closed,
+                )
+                .await
+            {
+                Ok(saw_ctrl_end) => {
+                    if saw_ctrl_end {
+                        control_closed = true;
+                    }
+                }
+                Err(_) => break,
+            }
+            continue;
         }
         tokio::select! {
             biased;
@@ -646,13 +684,21 @@ async fn run_portal_worker_write_with_interval(
             () = inbound_cancel.cancelled() => break,
             maybe_frame = writer_rx.recv() => {
                 let Some(frame) = maybe_frame else { break };
-                let is_ctrl_end = frame.session_id == CONTROL_SESSION_ID
-                    && frame.status == MuxStatus::End;
-                if write_half.send_mux_frame(frame).await.is_err() {
-                    break;
-                }
-                if is_ctrl_end {
-                    control_closed = true;
+                match write_half
+                    .send_mux_frames_coalesced(
+                        frame,
+                        &mut writer_rx,
+                        &mut pending_frame,
+                        !draining_signaled && !control_closed,
+                    )
+                    .await
+                {
+                    Ok(saw_ctrl_end) => {
+                        if saw_ctrl_end {
+                            control_closed = true;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
             () = &mut drain_wait, if draining_signaled => {
@@ -732,7 +778,13 @@ impl PortalOutboundEndpoint {
         let pool = self.pool_slot.get().ok_or_else(|| {
             VlessRawFailure::new(Phase::Connect, Kind::Internal).with_protocol("vlessReverse")
         })?;
-        let Opened { id: sid, receiver: rx, writer, closer } = pool
+        let Opened {
+            id: sid,
+            receiver: rx,
+            writer,
+            closer,
+            pair_payload_cap,
+        } = pool
             .open_substream(target, source, local, deadline, cancel)
             .await
             .map_err(|err| {
@@ -761,6 +813,7 @@ impl PortalOutboundEndpoint {
                 closer,
                 cancel: sub_cancel,
                 end_at: None,
+                pair_payload_cap,
             },
         }))
     }
@@ -782,7 +835,13 @@ impl PortalOutboundEndpoint {
             return Err(UdpDispatchError::Unsupported);
         }
         let pool = self.pool_slot.get().ok_or(UdpDispatchError::Unsupported)?;
-        let Opened { id: sid, receiver: rx, writer, closer } = pool
+        let Opened {
+            id: sid,
+            receiver: rx,
+            writer,
+            closer,
+            pair_payload_cap: _,
+        } = pool
             .open_substream(target, source, local, deadline, cancel)
             .await
             .map_err(UdpDispatchError::Dispatch)?;
@@ -919,7 +978,7 @@ impl PortalRegistry {
         inbound_cancel: CancellationToken,
     ) -> io::Result<PortalSession>
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     {
         let user_id = accepted.authenticated().account().user_id();
         let pool = self
@@ -967,6 +1026,13 @@ impl PortalRegistry {
                 drop(admitted_policy);
                 return;
             }
+            let carrier_write_budget = matches!(body_mode, VlessBodyMode::Plain)
+                .then(|| {
+                    stream
+                        .preferred_write_chunk()
+                        .or_else(|| stream.effective_max_plaintext())
+                })
+                .flatten();
             let (r, w) = tokio::io::split(stream);
             let br: BoxedReadHalf = Box::pin(r);
             let bw: BoxedWriteHalf = Box::pin(w);
@@ -977,7 +1043,10 @@ impl PortalRegistry {
                         prefix_off: 0,
                         io: br,
                     },
-                    WorkerWriteHalf::Plain { io: bw },
+                    WorkerWriteHalf::Plain {
+                        io: bw,
+                        carrier_write_budget,
+                    },
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
@@ -1066,7 +1135,10 @@ impl PortalRegistry {
                         prefix_off: 0,
                         io: br,
                     },
-                    WorkerWriteHalf::Plain { io: bw },
+                    WorkerWriteHalf::Plain {
+                        io: bw,
+                        carrier_write_budget: None,
+                    },
                 ),
                 VlessBodyMode::Vision { user_id } => {
                     let (uplink, downlink) =
@@ -1133,6 +1205,7 @@ mod tests {
         let (peer_r, _peer_w) = tokio::io::split(peer_io);
         let write_half = WorkerWriteHalf::Plain {
             io: Box::pin(portal_w),
+            carrier_write_budget: None,
         };
         let mut peer_read = WorkerReadHalf::Plain {
             prefix: Vec::new(),
@@ -1262,7 +1335,10 @@ mod tests {
                 prefix_off: 0,
                 io: Box::pin(pr),
             },
-            WorkerWriteHalf::Plain { io: Box::pin(pw) },
+            WorkerWriteHalf::Plain {
+                io: Box::pin(pw),
+                carrier_write_budget: None,
+            },
             None,
             inbound_cancel,
         );
@@ -1334,7 +1410,10 @@ mod tests {
                 prefix_off: 0,
                 io: Box::pin(pr),
             },
-            WorkerWriteHalf::Plain { io: Box::pin(pw) },
+            WorkerWriteHalf::Plain {
+                io: Box::pin(pw),
+                carrier_write_budget: None,
+            },
             None,
             inbound_cancel,
         );
@@ -1398,7 +1477,10 @@ mod tests {
             let worker = pool.prepare_worker(
                 [0x42u8; 16],
                 WorkerReadHalf::Plain { prefix: Vec::new(), prefix_off: 0, io: Box::pin(rd) },
-                WorkerWriteHalf::Plain { io: Box::pin(wr) },
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(wr),
+                    carrier_write_budget: None,
+                },
                 None,
                 CancellationToken::new(),
             );
@@ -1457,7 +1539,10 @@ mod tests {
                     prefix_off: 0,
                     io: Box::pin(pr),
                 },
-                WorkerWriteHalf::Plain { io: Box::pin(pw) },
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(pw),
+                    carrier_write_budget: None,
+                },
                 None,
                 inbound_cancel.clone(),
             );

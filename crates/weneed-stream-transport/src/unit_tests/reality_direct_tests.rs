@@ -45,6 +45,18 @@ impl RustlsTlsConnection for TlsFixture {
         Ok(input.len())
     }
 
+    fn write_plaintext_vectored(&mut self, inputs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let mut combined = Vec::new();
+        for slice in inputs {
+            combined.extend_from_slice(slice);
+        }
+        self.write_plaintext(&combined)
+    }
+
+    fn effective_max_plaintext(&self) -> usize {
+        16 * 1024
+    }
+
     fn flush_plaintext(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -759,6 +771,7 @@ pub fn make_test_reality_ktls_state(
         peer_certificates: None,
         server_name: None,
         reality_verification: verification,
+        effective_max_plaintext: 16_384,
     };
     ActiveKtlsState::from_extracted_userspace(
         TlsProtoVersion::Tls13,
@@ -876,4 +889,34 @@ fn direct_control_if_available_enforces_backend_and_authentication_matrix() {
             .kind(),
         io::ErrorKind::PermissionDenied
     );
+}
+
+#[tokio::test]
+async fn rustls_async_stream_write_vectored_coalesces_header_and_payload() {
+    let mut stream = RustlsAsyncStream::new(IoFixture::new(Vec::new()), TlsFixture::default());
+    assert!(stream.is_write_vectored());
+    let header = [0x11_u8; 9];
+    let payload = vec![0x22_u8; 16_375];
+    let empty: [u8; 0] = [];
+    let slices = [
+        io::IoSlice::new(&empty),
+        io::IoSlice::new(&header),
+        io::IoSlice::new(&empty),
+        io::IoSlice::new(&payload),
+    ];
+    let written = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write_vectored(cx, &slices))
+        .await
+        .expect("vectored write");
+    assert_eq!(written, 16_384);
+    tokio::io::AsyncWriteExt::flush(&mut stream)
+        .await
+        .expect("flush coalesced record");
+    // TlsFixture::write_plaintext wraps each call into one fake record: 5-byte header + payload.
+    assert_eq!(stream.io.output.len(), 5 + 16_384);
+    assert_eq!(&stream.io.output[..3], &[23, 3, 3]);
+    let rec_len = usize::from(u16::from_be_bytes([
+        stream.io.output[3],
+        stream.io.output[4],
+    ]));
+    assert_eq!(rec_len, 16_384);
 }

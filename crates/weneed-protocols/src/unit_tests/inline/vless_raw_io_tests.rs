@@ -889,3 +889,30 @@ async fn owned_raw_io_anti_dpi_reality_enforces_direct_control_contract() {
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(counters.io.values().0, 0);
 }
+
+#[tokio::test]
+async fn raw_io_write_vectored_forwards_all_slices_in_single_write() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let socket = TcpStream::connect(listener.local_addr().expect("listener addr"))
+        .await
+        .expect("connect loopback");
+    let (mut peer, _) = listener.accept().await.expect("accept loopback");
+    let mut raw = RawIo::Plain(socket);
+    assert!(tokio::io::AsyncWrite::is_write_vectored(&raw));
+    let header = [0x11_u8; 9];
+    let payload = vec![0x22_u8; 16_375];
+    let slices = [io::IoSlice::new(&header), io::IoSlice::new(&payload)];
+    let written = std::future::poll_fn(|cx| {
+        Pin::new(&mut raw).poll_write_vectored(cx, &slices)
+    })
+    .await
+    .expect("vectored write");
+    assert_eq!(written, 16_384);
+    raw.flush().await.expect("flush raw io");
+    let mut received = vec![0_u8; 16_384];
+    peer.read_exact(&mut received).await.expect("read coalesced bytes");
+    assert_eq!(&received[..9], &header);
+    assert_eq!(&received[9..], &payload[..]);
+}

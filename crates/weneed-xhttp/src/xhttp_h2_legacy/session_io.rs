@@ -567,6 +567,7 @@ pub(super) struct LegacyDownlinkCommand {
 pub struct LegacyDownlinkWriter {
     pub(super) sink: LegacyDownlinkSink,
     pub(super) control: LegacySessionControl,
+    pub(super) preferred_write_chunk: Option<usize>,
 }
 
 pub(super) enum LegacyDownlinkSink {
@@ -580,17 +581,36 @@ impl LegacyDownlinkWriter {
         events: mpsc::Sender<H1ServerStreamEvent>,
         control: &LegacySessionControl,
     ) -> Self {
+        Self::for_h1_with_chunk_limit(events, control, None)
+    }
+
+    #[must_use]
+    pub fn for_h1_with_chunk_limit(
+        events: mpsc::Sender<H1ServerStreamEvent>,
+        control: &LegacySessionControl,
+        preferred_write_chunk: Option<usize>,
+    ) -> Self {
         Self {
             sink: LegacyDownlinkSink::H1(events),
             control: control.clone(),
+            preferred_write_chunk,
         }
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
+    }
+
+    pub fn set_preferred_write_chunk(&mut self, chunk: Option<usize>) {
+        self.preferred_write_chunk = chunk;
     }
 
     #[cfg(feature = "transport-xhttp")]
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
-    pub async fn write_async(&self, bytes: Bytes) -> io::Result<()> {
+    pub async fn write_async(&self, mut bytes: Bytes) -> io::Result<()> {
         fn response_gone() -> io::Error {
             io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP response stream closed")
         }
@@ -600,33 +620,48 @@ impl LegacyDownlinkWriter {
                 "XHTTP response stream was cancelled",
             ));
         }
-        match &self.sink {
-            LegacyDownlinkSink::H2(sender) => {
-                let (completed, completion) = tokio::sync::oneshot::channel();
-                #[cfg(any(test, feature = "test-support"))]
-                let sender = &sender.sender;
-                sender
-                    .send(LegacyDownlinkCommand { bytes, completed })
-                    .await
-                    .map_err(|_| response_gone())?;
-                completion
-                    .await
-                    .map_err(|_| response_gone())?
-                    .map_err(|failure| {
-                        io::Error::new(failure.error_kind(), "XHTTP H2 downlink write failed")
-                    })
+        let max_chunk = self.preferred_write_chunk.filter(|&chunk| chunk > 0);
+        loop {
+            let chunk = if bytes.is_empty() {
+                Bytes::new()
+            } else {
+                let take = max_chunk.map_or(bytes.len(), |limit| bytes.len().min(limit));
+                bytes.split_to(take)
+            };
+            match &self.sink {
+                LegacyDownlinkSink::H2(sender) => {
+                    let (completed, completion) = tokio::sync::oneshot::channel();
+                    #[cfg(any(test, feature = "test-support"))]
+                    let sender = &sender.sender;
+                    sender
+                        .send(LegacyDownlinkCommand {
+                            bytes: chunk,
+                            completed,
+                        })
+                        .await
+                        .map_err(|_| response_gone())?;
+                    completion
+                        .await
+                        .map_err(|_| response_gone())?
+                        .map_err(|failure| {
+                            io::Error::new(failure.error_kind(), "XHTTP H2 downlink write failed")
+                        })?;
+                }
+                LegacyDownlinkSink::H1(events) => {
+                    let (flushed, receipt) = tokio::sync::oneshot::channel();
+                    events
+                        .send(H1ServerStreamEvent::Data(chunk))
+                        .await
+                        .map_err(|_| response_gone())?;
+                    events
+                        .send(H1ServerStreamEvent::FlushBarrier(flushed))
+                        .await
+                        .map_err(|_| response_gone())?;
+                    receipt.await.map_err(|_| response_gone())?;
+                }
             }
-            LegacyDownlinkSink::H1(events) => {
-                let (flushed, receipt) = tokio::sync::oneshot::channel();
-                events
-                    .send(H1ServerStreamEvent::Data(bytes))
-                    .await
-                    .map_err(|_| response_gone())?;
-                events
-                    .send(H1ServerStreamEvent::FlushBarrier(flushed))
-                    .await
-                    .map_err(|_| response_gone())?;
-                receipt.await.map_err(|_| response_gone())
+            if bytes.is_empty() {
+                return Ok(());
             }
         }
     }
@@ -684,6 +719,11 @@ impl Write for LegacyDownlinkWriter {
         if input.is_empty() {
             return Ok(0);
         }
+        let max_chunk = self
+            .preferred_write_chunk
+            .filter(|&chunk| chunk > 0)
+            .unwrap_or(input.len());
+        let input = input.get(..input.len().min(max_chunk)).unwrap_or(input);
         if self.control.is_cancelled() {
             #[cfg(any(test, feature = "test-support"))]
             if matches!(&self.sink, LegacyDownlinkSink::H2(_)) {
@@ -786,6 +826,7 @@ pub(super) fn legacy_downlink_channel(
         LegacyDownlinkWriter {
             sink: LegacyDownlinkSink::H2(sender),
             control: control.clone(),
+            preferred_write_chunk: None,
         },
         receiver,
     )

@@ -405,7 +405,11 @@ pub(super) async fn open_leg(
             VlessRawFailure::io(VlessRawPhase::Connect, &error)
         })?,
     }
-    Ok(H1ConnectionIo::new(io, method, streaming))
+    let max_chunk_body = weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io)
+        .map_or(CHUNK_BYTES, |limit| {
+            weneed_xhttp::xhttp_h1_server::max_h1_chunk_body_for_record(limit).min(CHUNK_BYTES)
+        });
+    Ok(H1ConnectionIo::new_with_chunk_limit(io, method, streaming, max_chunk_body))
 }
 
 pub(super) fn validate_alpn(io: &RawIo) -> Result<(), VlessRawFailure> {
@@ -481,6 +485,11 @@ impl ClientIo {
     pub fn network_lease(&self) -> Option<&PathLease> {
         self.upload.io.network_lease()
     }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.upload.preferred_write_chunk()
+    }
 }
 
 impl AsyncRead for ClientIo {
@@ -544,6 +553,7 @@ pub(super) struct H1ConnectionIo<I = RawIo> {
     incoming: BytesMut,
     decoded: Bytes,
     outgoing: Bytes,
+    max_chunk_body: usize,
     upload_closed: bool,
     reusable: bool,
     write_wakers: Arc<WriteWakers>,
@@ -584,8 +594,22 @@ impl Wake for WriteWakers {
     }
 }
 
+impl<I> H1ConnectionIo<I> {
+    pub(super) const fn preferred_write_chunk(&self) -> Option<usize> {
+        if self.max_chunk_body < CHUNK_BYTES {
+            Some(self.max_chunk_body)
+        } else {
+            None
+        }
+    }
+}
+
 impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
     fn new(io: I, method: String, streaming: bool) -> Self {
+        Self::new_with_chunk_limit(io, method, streaming, CHUNK_BYTES)
+    }
+
+    fn new_with_chunk_limit(io: I, method: String, streaming: bool, max_chunk_body: usize) -> Self {
         Self {
             io,
             method,
@@ -595,6 +619,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
             incoming: BytesMut::new(),
             decoded: Bytes::new(),
             outgoing: Bytes::new(),
+            max_chunk_body: max_chunk_body.clamp(1, CHUNK_BYTES),
             upload_closed: !streaming,
             reusable: false,
             write_wakers: Arc::new(WriteWakers::default()),
@@ -774,7 +799,7 @@ impl<I: AsyncRead + AsyncWrite + Unpin> AsyncWrite for H1ConnectionIo<I> {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(self.poll_wire_upload(cx, 1))?;
-        let bytes = input.len().min(CHUNK_BYTES);
+        let bytes = input.len().min(self.max_chunk_body);
         if bytes == 0 {
             return Poll::Ready(Ok(0));
         }

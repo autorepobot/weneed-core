@@ -306,6 +306,15 @@ impl AsyncRead for H2ServerIo {
         self.0.poll_read_native_h2(cx, buf)
     }
 }
+impl weneed_platform_net::RecordPlaintextBudget for H2ServerIo {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&self.0)
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&self.0)
+    }
+}
 impl AsyncWrite for H2ServerIo {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -313,6 +322,16 @@ impl AsyncWrite for H2ServerIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_flush(cx)
@@ -352,18 +371,21 @@ impl RealityXhttpH2EndpointHandle {
                     handoff,
                 )
                 .map_err(RealityXhttpH2ConnectionError::AsyncIo)?;
+            let effective_max_plaintext =
+                weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
             self.connection
                 .clone()
                 .with_normal_peer_close()
-                .serve_with_connection_cancellation(
+                .serve_with_connection_cancellation_endpoint_mtls_and_budget(
                     H2ServerIo(io),
                     move |request| {
                         let legacy = legacy.clone();
                         async move { legacy.handle(request).await }
                     },
-                    stop,
-                    poll,
+                    (stop, poll),
                     None,
+                    None,
+                    effective_max_plaintext,
                 )
                 .await
                 .map_err(RealityXhttpH2ConnectionError::H2)

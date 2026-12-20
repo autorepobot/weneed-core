@@ -30,6 +30,7 @@ use crate::grpc_server::GrpcServerOptions;
 )]
 pub(super) async fn run_trojan_legacy_http_h2<IO>(
     mut connection: h2::server::Connection<IO, Bytes>,
+    max_data_frame: Option<usize>,
     http_plan: &weneed_config_adapter::LegacyHttpPlan,
     conn_sni: &str,
     conn_alpn: &str,
@@ -83,9 +84,10 @@ where
                 let Ok(send_stream) = send.send_response(headers, false) else {
                     continue;
                 };
-                let body_io = crate::legacy_http::h2_stream::BodyIo::server(
+                let body_io = crate::legacy_http::h2_stream::BodyIo::server_with_max_frame(
                     request.into_body(),
                     send_stream,
+                    max_data_frame,
                 );
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);
@@ -151,6 +153,7 @@ pub(super) async fn run_trojan_grpc_h2<IO>(
     mut connection: h2::server::Connection<IO, Bytes>,
     mut keepalive: weneed_stream_transport::grpc_activity::H2Keepalive,
     grpc_cfg: &GrpcServerOptions,
+    max_h2_send_frame: Option<usize>,
     conn_sni: &str,
     conn_alpn: &str,
     endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
@@ -232,7 +235,8 @@ where
                     send_stream,
                     mode,
                     rpc_deadline,
-                );
+                )
+                .with_max_h2_frame_size(max_h2_send_frame);
                 let (rpc_io, rpc_ctrl) = crate::grpc_server_session::GrpcRpcIo::new(grpc_stream);
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);

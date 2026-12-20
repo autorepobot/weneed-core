@@ -247,6 +247,9 @@ pub struct Builder {
     /// Initial `Settings` frame to send as part of the handshake.
     settings: Settings,
 
+    /// Optional local upper bound on outgoing frame payloads (does not modify `settings`).
+    local_max_send_frame_size: Option<frame::FrameSize>,
+
     /// Initial target window size for new connections.
     initial_target_connection_window_size: Option<u32>,
 
@@ -394,6 +397,10 @@ where
 
         if let Some(max) = builder.settings.max_header_list_size() {
             codec.set_max_recv_header_list_size(max as usize);
+        }
+
+        if let Some(max) = builder.local_max_send_frame_size {
+            codec.set_local_max_send_frame_size(Some(max));
         }
 
         // Send initial settings frame.
@@ -676,6 +683,7 @@ impl Builder {
             reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
             settings: Settings::default(),
+            local_max_send_frame_size: None,
             initial_target_connection_window_size: None,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
@@ -786,6 +794,17 @@ impl Builder {
     /// above.
     pub fn max_frame_size(&mut self, max: u32) -> &mut Self {
         self.settings.set_max_frame_size(Some(max));
+        self
+    }
+
+    /// Caps locally sent outgoing frame payloads without changing the
+    /// `SETTINGS_MAX_FRAME_SIZE` advertised to the peer or allowing remote
+    /// `SETTINGS` frames to raise the local cap.
+    pub fn max_send_frame_size(&mut self, max: u32) -> &mut Self {
+        self.local_max_send_frame_size = Some(max.clamp(
+            crate::codec::MIN_LOCAL_MAX_FRAME_SIZE,
+            frame::MAX_MAX_FRAME_SIZE,
+        ));
         self
     }
 

@@ -127,11 +127,42 @@ where
 /// Returns [`SocksSessionError`] if replying, relaying either direction, or closing upstream fails.
 pub async fn serve_stream_ready_with_policy_dyn<R, W, P>(
     client: SplitClientIo<'_>,
+    reader: R,
+    writer: W,
+    initial_payload: Vec<u8>,
+    ctx: SocksServeContext<'_>,
+    report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeStreamingWrite,
+    P: StreamingRelayReport<W>,
+{
+    serve_stream_ready_with_policy_dyn_aligned(
+        client,
+        reader,
+        writer,
+        initial_payload,
+        ctx,
+        report,
+        None,
+    )
+    .await
+}
+
+/// Relays a streaming session over type-erased client I/O with an optional aligned downlink read size.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if replying, relaying either direction, or closing upstream fails.
+pub async fn serve_stream_ready_with_policy_dyn_aligned<R, W, P>(
+    client: SplitClientIo<'_>,
     mut reader: R,
     mut writer: W,
     initial_payload: Vec<u8>,
     ctx: SocksServeContext<'_>,
     report: &mut P,
+    client_preferred_write_chunk: Option<usize>,
 ) -> Result<P::End, SocksSessionError>
 where
     R: NativeSocksRead,
@@ -154,7 +185,7 @@ where
     };
     let result = match replied_ok {
         Ok(true) => {
-            relay_streaming_directions_with_policy_dyn(
+            relay_streaming_directions_with_policy_dyn_aligned(
                 client.reader,
                 client.writer,
                 &mut reader,
@@ -162,6 +193,7 @@ where
                 &initial_payload,
                 ctx.relay_context(),
                 report,
+                client_preferred_write_chunk,
             )
             .await
         }
@@ -251,7 +283,7 @@ where
 ///
 /// Returns [`SocksSessionError`] if either relay direction or completion drain fails.
 #[allow(
-    clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "Type-erased client I/O and observer collapse Cartesian monomorphization"
 )]
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
@@ -263,6 +295,46 @@ pub async fn relay_streaming_directions_with_policy_dyn<R, W, P>(
     initial_payload: &[u8],
     ctx: SocksRelayContext<'_>,
     report: &mut P,
+) -> Result<P::End, SocksSessionError>
+where
+    R: NativeSocksRead,
+    W: NativeStreamingWrite,
+    P: StreamingRelayReport<W>,
+{
+    relay_streaming_directions_with_policy_dyn_aligned(
+        client_reader,
+        client_writer,
+        reader,
+        writer,
+        initial_payload,
+        ctx,
+        report,
+        None,
+    )
+    .await
+}
+
+/// Relays bidirectional streaming traffic over type-erased client halves with an optional
+/// aligned downlink read chunk size.
+///
+/// # Errors
+///
+/// Returns [`SocksSessionError`] if either relay direction or completion drain fails.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Type-erased client I/O and observer collapse Cartesian monomorphization"
+)]
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+pub async fn relay_streaming_directions_with_policy_dyn_aligned<R, W, P>(
+    client_reader: &mut (dyn AsyncRead + Unpin + Send),
+    client_writer: &mut (dyn AsyncWrite + Unpin + Send),
+    reader: &mut R,
+    writer: &mut W,
+    initial_payload: &[u8],
+    ctx: SocksRelayContext<'_>,
+    report: &mut P,
+    client_preferred_write_chunk: Option<usize>,
 ) -> Result<P::End, SocksSessionError>
 where
     R: NativeSocksRead,
@@ -356,6 +428,7 @@ where
                 observer,
                 policy,
                 stop_download.as_ref(),
+                client_preferred_write_chunk,
             )
             .await?;
             let transport_budget = if response_terminal && downlink_eof_at.is_some() {

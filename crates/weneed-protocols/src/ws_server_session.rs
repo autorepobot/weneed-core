@@ -306,11 +306,12 @@ pub async fn run_ws_session<R, D, S>(
         observer.sessions_started();
         let revoke = target.permit().revocation_watch();
         let target = ObservedAsyncIo::target(target, &observer);
+        let client_preferred_write_chunk = stream.preferred_write_chunk();
         let (mut client_reader, mut client_writer) = tokio::io::split(stream);
         let (mut target_reader, mut target_writer) = tokio::io::split(target);
         let result = crate::raw_server_async_relay::relay_with_revocation(
             revoke,
-            crate::raw_server_async_relay::relay_ws_directions(
+            crate::raw_server_async_relay::relay_ws_directions_aligned(
                 &mut client_reader,
                 &mut client_writer,
                 &mut target_reader,
@@ -319,6 +320,7 @@ pub async fn run_ws_session<R, D, S>(
                 &cancellation,
                 &observer,
                 &close_budget,
+                client_preferred_write_chunk,
             ),
         )
         .await;

@@ -79,6 +79,15 @@ impl GrpcRpcControl {
     }
 }
 
+impl weneed_platform_net::RecordPlaintextBudget for GrpcRpcIo {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preferred_write_chunk()
+    }
+}
+
 impl AsyncRead for GrpcRpcIo {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -187,11 +196,13 @@ pub async fn run_grpc_rpc_session<R, D, S>(
     observer.sessions_started();
     let revoke = target.permit().revocation_watch();
     let target = ObservedAsyncIo::target(target, &observer);
+    let client_preferred_write_chunk =
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&stream);
     let (mut client_reader, mut client_writer) = tokio::io::split(stream);
     let (mut target_reader, mut target_writer) = tokio::io::split(target);
     let result = crate::raw_server_async_relay::relay_with_revocation(
         revoke,
-        relay_grpc_directions(
+        relay_grpc_directions_aligned(
             &mut client_reader,
             &mut client_writer,
             &mut target_reader,
@@ -201,6 +212,7 @@ pub async fn run_grpc_rpc_session<R, D, S>(
             &observer,
             completion_budget,
             read_stop,
+            client_preferred_write_chunk,
         ),
     )
     .await;
@@ -236,12 +248,59 @@ where
     TR: AsyncRead + Unpin,
     TW: AsyncWrite + Unpin,
 {
+    relay_grpc_directions_aligned(
+        client_reader,
+        client_writer,
+        target_reader,
+        target_writer,
+        uplink_prefix,
+        cancellation,
+        observer,
+        completion_budget,
+        read_stop,
+        None,
+    )
+    .await
+}
+
+/// Relays a gRPC RPC with an optional aligned downlink read chunk size.
+///
+/// # Errors
+/// Returns an error if relaying either direction, draining owned upload bytes,
+/// computing the completion deadline, or publishing response trailers fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Two bounded directional owners remain in the one RPC task"
+)]
+pub async fn relay_grpc_directions_aligned<CR, CW, TR, TW>(
+    client_reader: &mut CR,
+    client_writer: &mut CW,
+    target_reader: &mut TR,
+    target_writer: &mut TW,
+    uplink_prefix: &[u8],
+    cancellation: &CancellationToken,
+    observer: &RawServerAsyncObserver,
+    completion_budget: Duration,
+    read_stop: GrpcDeadlineHandle,
+    client_preferred_write_chunk: Option<usize>,
+) -> io::Result<AuthenticatedRelayTermination>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    TR: AsyncRead + Unpin,
+    TW: AsyncWrite + Unpin,
+{
     let transfer = async {
         let deadline = {
             let upload = crate::raw_server_async_relay::relay_uplink(
                 client_reader, target_writer, uplink_prefix, None, observer,
             );
-            let download = crate::raw_server_async_relay::relay_downlink(target_reader, client_writer, observer);
+            let download = crate::raw_server_async_relay::relay_downlink_aligned(
+                target_reader,
+                client_writer,
+                observer,
+                client_preferred_write_chunk,
+            );
             tokio::pin!(upload, download);
             tokio::select! {
                 biased;

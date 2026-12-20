@@ -98,6 +98,9 @@ impl AuthenticatedTcpRelay {
         }
         let poll = Poll::new()
             .map_err(|error| RuntimeError::io("creating authenticated relay poller", error))?;
+        let target_read_cap = connection
+            .effective_max_plaintext()
+            .clamp(1, RELAY_BUFFER_BYTES);
         Ok(Self {
             connection,
             client,
@@ -109,7 +112,7 @@ impl AuthenticatedTcpRelay {
             client_registration: None,
             target_registration: None,
             client_to_target: RelayBuffer::new(),
-            target_to_client: RelayBuffer::new(),
+            target_to_client: RelayBuffer::new_with_cap(target_read_cap),
             client_socket_read: ReadState::Open,
             client_plaintext_read: ReadState::Open,
             target_read: ReadState::Open,
@@ -445,8 +448,12 @@ struct RelayBuffer {
 
 impl RelayBuffer {
     fn new() -> Self {
+        Self::new_with_cap(RELAY_BUFFER_BYTES)
+    }
+
+    fn new_with_cap(capacity: usize) -> Self {
         Self {
-            bytes: vec![0; RELAY_BUFFER_BYTES],
+            bytes: vec![0; capacity.clamp(1, RELAY_BUFFER_BYTES)],
             start: 0,
             end: 0,
         }

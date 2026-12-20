@@ -152,6 +152,20 @@ pub fn encode_frame(command: Command, stream_id: u32, data: &[u8]) -> Result<Vec
 /// Empty data produces one empty frame so control-frame writes are preserved.
 #[must_use]
 pub fn encode_frames(command: Command, stream_id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+    encode_frames_with_max_payload(command, stream_id, data, MAX_DATA_LEN)
+}
+
+/// Encodes data into consecutive frames whose payload does not exceed `max_payload`
+/// (clamped to `1..=MAX_DATA_LEN`).
+///
+/// Empty data produces one empty frame so control-frame writes are preserved.
+#[must_use]
+pub fn encode_frames_with_max_payload(
+    command: Command,
+    stream_id: u32,
+    data: &[u8],
+    max_payload: usize,
+) -> Vec<Vec<u8>> {
     if data.is_empty() {
         return vec![
             FrameHeader {
@@ -164,7 +178,8 @@ pub fn encode_frames(command: Command, stream_id: u32, data: &[u8]) -> Vec<Vec<u
         ];
     }
 
-    data.chunks(MAX_DATA_LEN)
+    let chunk_limit = max_payload.clamp(1, MAX_DATA_LEN);
+    data.chunks(chunk_limit)
         .map(|chunk| {
             let data_len = u16::try_from(chunk.len()).unwrap_or(u16::MAX);
             let header = FrameHeader {
@@ -299,5 +314,23 @@ mod tests {
                 .command,
             Command::Settings
         );
+    }
+
+    #[test]
+    fn encode_frames_with_max_payload_aligns_without_lowering_protocol_limit() {
+        assert_eq!(MAX_DATA_LEN, u16::MAX as usize);
+        let data = vec![0x33_u8; 16_377 + 16_377 + 5];
+        let frames = encode_frames_with_max_payload(Command::Psh, 11, &data, 16_377);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].len(), FRAME_HEADER_LEN + 16_377);
+        assert_eq!(frames[1].len(), FRAME_HEADER_LEN + 16_377);
+        assert_eq!(frames[2].len(), FRAME_HEADER_LEN + 5);
+        assert_eq!(frames[0].len(), 16_384);
+        let rebuilt = frames
+            .iter()
+            .flat_map(|frame| &frame[FRAME_HEADER_LEN..])
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(rebuilt, data);
     }
 }

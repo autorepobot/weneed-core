@@ -156,6 +156,13 @@ pub(super) async fn execute_h2_exchange(
 ) -> Result<Http1Response, FetchError> {
     let mut h2_builder = h2::client::Builder::new();
     apply_client_receive_windows(&mut h2_builder);
+    if let Some(limit) =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&stream)
+        && let Some(cap) = limit.checked_sub(9).and_then(|v| u32::try_from(v).ok())
+        && cap >= 256
+    {
+        h2_builder.max_send_frame_size(cap);
+    }
     let (sender, conn) = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => return Err(FetchError::Cancelled),

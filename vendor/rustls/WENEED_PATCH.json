@@ -23,6 +23,7 @@
   "weneed_patches_summary": [
     "Chrome133 QUIC AES-hardware-aware TLS 1.3 cipher suite order aligned with GREASE ECH AEAD.",
     "Server KeyExchangePreference (OfferedKeyShare / PreferStrongerTier / ServerOrder) and pure select_tls13_kx_group.",
-    "9-group randomized_provider() and modular Randomized / RandomizedStrongShare client hello profiles."
+    "9-group randomized_provider() and modular Randomized / RandomizedStrongShare client hello profiles.",
+    "Expose read-only CommonState::effective_max_plaintext and MessageFragmenter::max_fragment_len for outer TLS record framing alignment."
   ]
 }

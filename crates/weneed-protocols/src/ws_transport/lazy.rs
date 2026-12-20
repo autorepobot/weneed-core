@@ -33,6 +33,7 @@ enum State<IO> {
 /// is accepted into the one Upgrade future and is never replayed after failure.
 pub struct WsClientIo<IO> {
     state: State<IO>,
+    outer_max_plaintext: Option<usize>,
     absolute_deadline: Instant,
     cancellation: CancellationToken,
     deadlines: WsDeadlineHandle,
@@ -91,6 +92,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
         let scheduler = deadlines.io_waker();
         Self {
             state,
+            outer_max_plaintext: None,
             absolute_deadline,
             cancellation,
             deadlines,
@@ -100,6 +102,27 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
             carrier_observer: None,
             protocol_carrier_close: None,
             closure,
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_plaintext(mut self, outer_max_plaintext: Option<usize>) -> Self {
+        self.outer_max_plaintext = outer_max_plaintext;
+        if let State::Open(stream) = &mut self.state {
+            stream.max_data_frame =
+                super::max_ws_data_frame_for_record(WsRole::Client, outer_max_plaintext);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn preferred_write_chunk(&self) -> Option<usize> {
+        if let State::Open(stream) = &self.state {
+            stream.preferred_write_chunk()
+        } else {
+            let frame =
+                super::max_ws_data_frame_for_record(WsRole::Client, self.outer_max_plaintext);
+            (frame < super::MAX_DATA_FRAME).then_some(frame)
         }
     }
 
@@ -144,6 +167,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
 
     fn opened(&self, mut stream: WsStream<IO>) -> State<IO> {
         stream.carrier_observer = self.carrier_observer;
+        stream.max_data_frame =
+            super::max_ws_data_frame_for_record(WsRole::Client, self.outer_max_plaintext);
         if let Some(close) = self.protocol_carrier_close {
             stream = stream.with_wss_protocol_close(close);
         }

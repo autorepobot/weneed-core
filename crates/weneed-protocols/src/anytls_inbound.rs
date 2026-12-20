@@ -26,7 +26,7 @@ use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::task::JoinSet;
 use weneed_anytls_session::{
     ClientHelloSettings, Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, PaddingScheme,
-    ServerSettings, TargetAddress, encode_frames,
+    ServerSettings, TargetAddress, encode_frames_with_max_payload,
 };
 use weneed_config_adapter::{
     InboundHandlerPlan, NativeAnyTlsInboundPlan, StreamNetwork, StreamSecurityPlan,
@@ -474,7 +474,7 @@ async fn serve_anytls_plaintext_io<IO, D, O>(
     handshake_guard: HandshakeDropGuard<'_, O>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
     O: AsyncSocksSessionObserver + ?Sized,
 {
@@ -763,21 +763,32 @@ struct AnyTlsServerWriter {
     sid: u32,
     tx: mpsc::Sender<ServerWireMsg>,
     fin_sent: Arc<AtomicBool>,
+    psh_max_payload: Option<usize>,
     pending_reserve: Option<ReserveFuture>,
     shutdown_reserve: Option<ReserveFuture>,
     shutdown_done: bool,
 }
 
 impl AnyTlsServerWriter {
-    fn new(sid: u32, tx: mpsc::Sender<ServerWireMsg>, fin_sent: Arc<AtomicBool>) -> Self {
+    fn new(
+        sid: u32,
+        tx: mpsc::Sender<ServerWireMsg>,
+        fin_sent: Arc<AtomicBool>,
+        psh_max_payload: Option<usize>,
+    ) -> Self {
         Self {
             sid,
             tx,
             fin_sent,
+            psh_max_payload,
             pending_reserve: None,
             shutdown_reserve: None,
             shutdown_done: false,
         }
+    }
+
+    const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.psh_max_payload
     }
 
     fn send_fin_if_needed(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -842,7 +853,8 @@ impl AsyncWrite for AnyTlsServerWriter {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
             }
         };
-        let chunk_len = buf.len().min(MAX_DATA_LEN);
+        let max_payload = this.psh_max_payload.unwrap_or(MAX_DATA_LEN);
+        let chunk_len = buf.len().min(max_payload);
         let data = buf.get(..chunk_len).unwrap_or(buf).to_vec();
         permit.send(ServerWireMsg::Data {
             sid: this.sid,
@@ -911,7 +923,9 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     mut wire_wr: W,
     mut rx: mpsc::Receiver<ServerWireMsg>,
     cancel: CancellationToken,
+    psh_max_payload: Option<usize>,
 ) {
+    let max_payload = psh_max_payload.unwrap_or(MAX_DATA_LEN);
     loop {
         let msg = tokio::select! {
             biased;
@@ -934,7 +948,7 @@ async fn run_anytls_writer<W: AsyncWrite + Unpin>(
                 ServerWireMsg::Data { sid, data } => (Command::Psh, sid, data),
                 ServerWireMsg::Control { cmd, sid, data } => (cmd, sid, data),
             };
-            for encoded in encode_frames(cmd, sid, &data) {
+            for encoded in encode_frames_with_max_payload(cmd, sid, &data, max_payload) {
                 if wire_wr.write_all(&encoded).await.is_err() {
                     cancel.cancel();
                     return;
@@ -966,7 +980,7 @@ async fn run_anytls_session<IO, D>(
     streams: &StreamBudget,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized,
 {
     let Ok(admitted_policy) = dispatcher.admit_mux_carrier_policy(
@@ -994,12 +1008,20 @@ where
 
     let session_cancel = CancellationToken::new();
     let policy_watch = admitted_policy.as_ref().map(AdmittedPolicySession::watch);
+    let psh_max_payload = io
+        .effective_max_plaintext()
+        .map(|limit| limit.saturating_sub(FRAME_HEADER_LEN).clamp(1, MAX_DATA_LEN));
     let (wire_rd_raw, wire_wr) = tokio::io::split(io);
     let mut wire_rd = tokio::io::BufReader::with_capacity(16 * 1024, wire_rd_raw);
 
     let (frame_tx, frame_rx) = mpsc::channel::<ServerWireMsg>(SESSION_WRITER_CHANNEL_CAP);
     let writer_cancel = session_cancel.clone();
-    let writer_handle = tokio::spawn(run_anytls_writer(wire_wr, frame_rx, writer_cancel));
+    let writer_handle = tokio::spawn(run_anytls_writer(
+        wire_wr,
+        frame_rx,
+        writer_cancel,
+        psh_max_payload,
+    ));
 
     let active_streams_counter = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
@@ -1032,6 +1054,7 @@ where
         #[cfg(feature = "udp-relay")]
         resource_budgets: Arc::clone(&services.resource_budgets),
         frame_tx: frame_tx.clone(),
+        psh_max_payload,
     });
 
     let mut termination = AsyncRawSocksSessionTermination::DirectionsClosed;
@@ -1270,6 +1293,7 @@ struct AnyTlsSessionContext {
     #[cfg(feature = "udp-relay")]
     resource_budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
     frame_tx: mpsc::Sender<ServerWireMsg>,
+    psh_max_payload: Option<usize>,
 }
 
 impl AnyTlsSessionContext {
@@ -1389,7 +1413,12 @@ async fn handle_anytls_substream(
 ) {
     let fin_sent = Arc::new(AtomicBool::new(false));
     let mut reader = AnyTlsServerReader::new(rx, syn_data);
-    let writer = AnyTlsServerWriter::new(sid, ctx.frame_tx.clone(), Arc::clone(&fin_sent));
+    let writer = AnyTlsServerWriter::new(
+        sid,
+        ctx.frame_tx.clone(),
+        Arc::clone(&fin_sent),
+        ctx.psh_max_payload,
+    );
 
     let setup_deadline = Instant::now() + ctx.establishment_timeout;
     let Ok(target) = select_establishment(
@@ -1613,7 +1642,8 @@ async fn handle_anytls_substream(
     let mut report = AsyncRawSocksSessionReport::new_report();
     let admitted_at = Instant::now();
     let observer = NullMuxObserver;
-    let _ = Box::pin(guarded.serve_ready_split_io(
+    let client_preferred_write_chunk = cw.preferred_write_chunk();
+    let _ = Box::pin(guarded.serve_ready_split_io_aligned(
         &mut cr,
         &mut cw,
         ctx.local_addr,
@@ -1625,6 +1655,7 @@ async fn handle_anytls_substream(
         &cancel,
         &observer,
         &mut report,
+        client_preferred_write_chunk,
     ))
     .await;
     cw.send_fin_if_needed().await;

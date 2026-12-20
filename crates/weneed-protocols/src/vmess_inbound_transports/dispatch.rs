@@ -119,7 +119,7 @@ pub fn dispatch_transport_carrier<'a, IO, D, O>(
     Box<dyn Future<Output = Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>> + Send + 'a>,
 >
 where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
     D: NativeTcpDispatcher<Session = RawUploadReady> + ?Sized + 'a,
     O: AsyncSocksSessionObserver + ?Sized + 'a,
 {
@@ -436,15 +436,25 @@ pub(super) async fn serve_legacy_h2(
     let cancellation = ctx.cancellation;
     let streams = ctx.streams;
 
+    let outer_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&carrier);
+    let max_data_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
     let max_streams = if services.max_streams_per_connection != 0 {
         services.max_streams_per_connection
     } else {
         64
     };
     let handshake = async {
-        crate::h2_receive_windows::configure_data_plane_server(&mut h2::server::Builder::new())
+        let mut builder = h2::server::Builder::new();
+        crate::h2_receive_windows::configure_data_plane_server(&mut builder)
             .max_concurrent_streams(max_streams)
-            .max_header_list_size(16 * 1024)
+            .max_header_list_size(16 * 1024);
+        if let Some(cap) =
+            crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+        {
+            builder.max_send_frame_size(cap);
+        }
+        builder
             .handshake::<_, Bytes>(carrier)
             .await
             .map_err(crate::legacy_http::h2_stream::h2_error)
@@ -502,9 +512,10 @@ pub(super) async fn serve_legacy_h2(
                     let Ok(send_stream) = send.send_response(headers, false) else {
                         continue;
                     };
-                    let body_io = crate::legacy_http::h2_stream::BodyIo::server(
+                    let body_io = crate::legacy_http::h2_stream::BodyIo::server_with_max_frame(
                         request.into_body(),
                         send_stream,
+                        max_data_frame,
                     );
                     let prep = prepared.clone();
                     let svc = services.clone();
@@ -585,6 +596,9 @@ pub(super) async fn serve_grpc_h2(
     let cancellation = ctx.cancellation;
     let streams = ctx.streams;
 
+    let outer_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&carrier);
+    let max_h2_send_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
     let (io, activity) = H2ActivityIo::new(carrier, H2ReadRole::Server);
     let max_streams = if services.max_streams_per_connection > 0 {
         services.max_streams_per_connection
@@ -596,6 +610,11 @@ pub(super) async fn serve_grpc_h2(
         .max_concurrent_streams(max_streams.max(1))
         .max_header_list_size(16 * 1024)
         .max_send_buffer_size(64 * 1024);
+    if let Some(cap) =
+        crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+    {
+        builder.max_send_frame_size(cap);
+    }
     let handshake = async {
         builder
             .handshake::<_, Bytes>(io)
@@ -680,7 +699,8 @@ pub(super) async fn serve_grpc_h2(
                     send,
                     mode,
                     rpc_deadline,
-                );
+                )
+                .with_max_h2_frame_size(max_h2_send_frame);
                 let (rpc_io, control) = crate::grpc_server_session::GrpcRpcIo::new(stream);
                 let prep = prepared.clone();
                 let svc = services.clone();

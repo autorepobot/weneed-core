@@ -2915,3 +2915,13 @@ mod closing_ping_regression;
 
 #[path = "buffered_close_tests.rs"]
 mod buffered_close;
+
+#[test]
+fn ws_frame_budget_aligns_client_masked_and_server_unmasked_frames() {
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Client, Some(16_384)), 16_376);
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Server, Some(16_384)), 16_380);
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Client, Some(16_383)), 16_375);
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Server, Some(16_383)), 16_379);
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Client, None), MAX_DATA_FRAME);
+    assert_eq!(max_ws_data_frame_for_record(WsRole::Server, None), MAX_DATA_FRAME);
+}

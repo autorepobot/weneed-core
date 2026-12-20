@@ -687,6 +687,10 @@ pub trait NativeSocksWrite: Send {
         None
     }
     fn session_id(&self) -> Option<&str>;
+    /// Preferred aligned payload write chunk size for framing carriers, or `None`.
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        None
+    }
     fn write<'a>(
         &'a mut self,
         input: &'a [u8],

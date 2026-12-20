@@ -188,6 +188,8 @@ pub struct ShadowsocksAeadStream<IO> {
     pending_committed: Option<usize>,
 }
 
+impl<IO> weneed_platform_net::RecordPlaintextBudget for ShadowsocksAeadStream<IO> {}
+
 impl<IO> fmt::Debug for ShadowsocksAeadStream<IO> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

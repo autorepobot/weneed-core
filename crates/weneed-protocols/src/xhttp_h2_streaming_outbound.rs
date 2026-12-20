@@ -203,12 +203,14 @@ impl UploadPlan {
         }
         let (response, stream) = slot.submit(request, false, deadline, cancel).await?;
         let path = slot.parent().path.clone();
+        let max_frame = slot.parent().max_send_data_frame;
         let stream = StreamingUpload {
             stream,
             closed: false,
             duplex: true,
             response: PostResponse::Done,
             path: path.clone(),
+            max_frame,
         };
         Ok(StreamingIo {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
@@ -276,6 +278,7 @@ impl UploadPlan {
         }
         .map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &io::Error::other(error)))?;
         let path = upload.parent().path.clone();
+        let max_frame = upload.parent().max_send_data_frame;
         let (download, upload) = match &self.template {
             UploadTemplate::Stream(template) => {
                 let request = materialize(template, &session)?;
@@ -298,6 +301,7 @@ impl UploadPlan {
                     duplex: false,
                     response: PostResponse::Headers(response),
                     path: path.clone(),
+                    max_frame,
                 };
                 (
                     download,
@@ -365,6 +369,14 @@ impl StreamingIo {
     #[must_use]
     pub fn network_lease(&self) -> Option<&PathLease> {
         self.path.as_ref()
+    }
+
+    #[must_use]
+    pub fn preferred_write_chunk(&self) -> Option<usize> {
+        match &self.upload {
+            Upload::Stream { stream, .. } => stream.max_frame,
+            Upload::Packet(packet) => packet.preferred_write_chunk(),
+        }
     }
 }
 
@@ -448,6 +460,7 @@ struct StreamingUpload {
     duplex: bool,
     response: PostResponse,
     path: Option<PathLease>,
+    max_frame: Option<usize>,
 }
 
 // A peer can stop receiving after ending its response. The reset and
@@ -584,7 +597,14 @@ impl AsyncWrite for StreamingUpload {
         if this.closed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        poll_h2_send(&mut this.stream, cx, data, this.path.as_ref())
+        poll_h2_send(
+            &mut this.stream,
+            cx,
+            data,
+            this.path.as_ref(),
+            this.max_frame,
+            false,
+        )
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -626,11 +646,14 @@ fn poll_h2_send(
     cx: &mut Context<'_>,
     data: &[u8],
     path: Option<&PathLease>,
+    max_frame: Option<usize>,
+    end_on_complete: bool,
 ) -> Poll<io::Result<usize>> {
     if let Some(error) = stream.send_error() {
         return Poll::Ready(Err(map_h2_io_error(path, error)));
     }
-    let requested = data.len().min(UPLOAD_CHUNK);
+    let chunk_limit = max_frame.map_or(UPLOAD_CHUNK, |limit| limit.min(UPLOAD_CHUNK));
+    let requested = data.len().min(chunk_limit);
     stream.reserve_capacity(requested);
     let mut capacity = stream.capacity();
     if capacity == 0 {
@@ -648,8 +671,9 @@ fn poll_h2_send(
     let Some(chunk) = data.get(..written) else {
         return Poll::Ready(Ok(0));
     };
+    let end_of_stream = end_on_complete && written == data.len();
     stream
-        .send_data(Bytes::copy_from_slice(chunk), false)
+        .send_data(Bytes::copy_from_slice(chunk), end_of_stream)
         .map_err(|error| map_h2_io_error(path, error))?;
     Poll::Ready(Ok(written))
 }

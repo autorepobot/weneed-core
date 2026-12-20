@@ -24,6 +24,56 @@ use weneed_stream_transport::grpc_wire::{
 
 const WRITE_CHUNK: usize = 16 * 1024;
 const POLL_STEPS: usize = 64;
+
+const fn protobuf_varint_len(mut value: usize) -> usize {
+    let mut len = 1_usize;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Computes the largest gRPC application payload whose encoded envelope
+/// (5-byte gRPC header + protobuf tag/length varint(s)) fits inside `h2_max_frame`.
+#[must_use]
+pub fn max_grpc_payload_for_h2_frame(mode: GrpcMode, h2_max_frame: usize) -> Option<usize> {
+    const GRPC_HEADER_BYTES: usize = 5;
+    if h2_max_frame <= GRPC_HEADER_BYTES + 2 {
+        return None;
+    }
+    let mut best = 0_usize;
+    // Search downwards from `h2_max_frame` over the tiny overhead window (<= 24 bytes).
+    let start = h2_max_frame.saturating_sub(GRPC_HEADER_BYTES);
+    let end = start.saturating_sub(24);
+    let mut candidate = start;
+    while candidate > end {
+        let encoded_len = match mode {
+            GrpcMode::Tun => GRPC_HEADER_BYTES + 1 + protobuf_varint_len(candidate) + candidate,
+            GrpcMode::TunMulti => {
+                if candidate > 1 {
+                    let left = candidate.div_ceil(2);
+                    let right = candidate - left;
+                    GRPC_HEADER_BYTES
+                        + 1
+                        + protobuf_varint_len(left)
+                        + left
+                        + 1
+                        + protobuf_varint_len(right)
+                        + right
+                } else {
+                    GRPC_HEADER_BYTES + 1 + protobuf_varint_len(candidate) + candidate
+                }
+            }
+        };
+        if encoded_len <= h2_max_frame {
+            best = candidate;
+            break;
+        }
+        candidate = candidate.saturating_sub(1);
+    }
+    (best > 0).then_some(best)
+}
 #[cfg(test)]
 mod tests;
 
@@ -372,6 +422,8 @@ pub struct GrpcStream {
     decoder: StreamDecoder,
     limits: WireLimits,
     mode: GrpcMode,
+    write_chunk: usize,
+    aligned_chunk: Option<usize>,
     input: Bytes,
     ready: VecDeque<Bytes>,
     output: Bytes,
@@ -488,6 +540,8 @@ impl GrpcStream {
             decoder,
             limits,
             mode,
+            write_chunk: WRITE_CHUNK,
+            aligned_chunk: None,
             input: Bytes::new(),
             ready: VecDeque::new(),
             output: Bytes::new(),
@@ -516,6 +570,23 @@ impl GrpcStream {
     #[cfg(test)]
     pub(crate) fn rpc_deadline_for_test(&self) -> Option<Instant> {
         self.rpc_deadline
+    }
+
+    #[must_use]
+    pub fn with_max_h2_frame_size(mut self, max_h2_frame: Option<usize>) -> Self {
+        if let Some(payload) =
+            max_h2_frame.and_then(|limit| max_grpc_payload_for_h2_frame(self.mode, limit))
+        {
+            let capped = payload.min(WRITE_CHUNK);
+            self.write_chunk = capped;
+            self.aligned_chunk = Some(capped);
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.aligned_chunk
     }
 
     pub fn deadline_handle(&self) -> GrpcDeadlineHandle {
@@ -792,6 +863,27 @@ impl GrpcStream {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
+            if capacity < self.output.len() {
+                let send_state = self.send.send_state();
+                if send_state.remote_reset.is_none()
+                    && send_state.discarded_data_bytes == 0
+                    && (send_state.queued_data_bytes != 0
+                        || send_state.codec_pending_data_bytes != 0)
+                {
+                    match self.send.poll_send_drain(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(drained) => {
+                            if drained.remote_reset.is_none()
+                                && drained.discarded_data_bytes == 0
+                                && drained.queued_data_bytes == 0
+                                && drained.codec_pending_data_bytes == 0
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             let count = capacity.min(self.output.len());
             let bytes = self.output.slice(..count);
             if let Err(error) = self.send.send_data(bytes, false) {
@@ -1009,6 +1101,12 @@ impl GrpcStream {
     }
 }
 
+impl weneed_platform_net::RecordPlaintextBudget for GrpcStream {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
+    }
+}
+
 impl AsyncRead for GrpcStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1035,7 +1133,7 @@ impl AsyncWrite for GrpcStream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let count = WRITE_CHUNK.min(input.len());
+        let count = this.write_chunk.min(input.len());
         let Some(chunk) = input.get(..count) else {
             return Poll::Ready(Ok(0));
         };

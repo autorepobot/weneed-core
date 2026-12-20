@@ -31,6 +31,7 @@ impl Pair {
             },
             WorkerWriteHalf::Plain {
                 io: Box::pin(writer),
+                carrier_write_budget: None,
             },
             None,
             CancellationToken::new(),
@@ -68,6 +69,7 @@ impl Pair {
             worker,
             peer: WorkerWriteHalf::Plain {
                 io: Box::pin(peer_write),
+                carrier_write_budget: None,
             },
             reader,
         }

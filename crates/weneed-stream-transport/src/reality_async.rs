@@ -1875,6 +1875,38 @@ where
     }
 }
 
+impl<C, IO> RustlsAsyncStream<C, IO>
+where
+    C: RustlsTlsConnection,
+{
+    /// Returns the effective maximum plaintext bytes per outgoing TLS record,
+    /// or `None` while in direct bypass or backend transition.
+    #[must_use]
+    pub fn effective_max_plaintext(&self) -> Option<usize> {
+        if self.state.write_framing == WriteFraming::Direct {
+            return None;
+        }
+        match &self.state.connection {
+            ConnectionBackend::Rustls(conn) => Some(conn.effective_max_plaintext()),
+            ConnectionBackend::Ktls(state) => Some(state.effective_max_plaintext()),
+            ConnectionBackend::Transitioning => None,
+        }
+    }
+}
+
+impl<C, IO> weneed_platform_net::RecordPlaintextBudget for RustlsAsyncStream<C, IO>
+where
+    C: RustlsTlsConnection,
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.effective_max_plaintext().filter(|&p| p < 16 * 1024)
+    }
+}
+
 impl<C, IO> AsyncWrite for RustlsAsyncStream<C, IO>
 where
     C: RustlsTlsConnection + Unpin,
@@ -1928,45 +1960,66 @@ where
             Some(conn) => conn.write_plaintext(buffer),
             None => return Poll::Ready(Err(io::Error::other("TLS backend unavailable"))),
         };
-        let written = match result {
-            Ok(written) => written,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
-            Err(error) => {
-                self.observe_tls_failure(TlsFailureOperation::WritePlaintext, &error);
-                return Poll::Ready(Err(error));
+        self.finish_rustls_write_poll(cx, &mut budget, result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if bufs.iter().all(|slice| slice.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        let mut budget = AdapterPollBudget::new();
+        match self.poll_prepare_direct_write(cx, &mut budget) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
+        }
+        if self.state.write_framing == WriteFraming::Direct {
+            let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+            if let Poll::Ready(Ok(written)) = &result
+                && let Some(control) = &self.state.direct_control
+            {
+                control.raw_write_accepted_add(*written);
             }
-        };
-        if written > 0 {
-            self.state.io_flags.need_flush = true;
+            return result;
         }
 
-        while self.state.connection.as_rustls().is_some_and(RustlsTlsConnection::wants_write) {
-            if budget.exhausted(cx) {
-                return if written == 0 {
-                    Poll::Pending
-                } else {
+        let this = &mut *self;
+        if let ConnectionBackend::Ktls(state) = &mut this.state.connection {
+            let poll = state.poll_write_vectored(&mut this.io, cx, bufs);
+            return match poll {
+                Poll::Ready(Ok(written)) => {
+                    if written > 0 {
+                        this.state.io_flags.need_flush = true;
+                    }
                     Poll::Ready(Ok(written))
-                };
-            }
-            match self.poll_write_tls(cx) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
                 }
-                Poll::Ready(Ok(count)) => {
-                    self.state.io_flags.need_flush = true;
-                    budget.spend(count);
+                Poll::Ready(Err(error)) => {
+                    this.observe_tls_failure(TlsFailureOperation::WritePlaintext, &error);
+                    Poll::Ready(Err(error))
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending if written == 0 => return Poll::Pending,
-                Poll::Pending => return Poll::Ready(Ok(written)),
-            }
+                Poll::Pending => Poll::Pending,
+            };
         }
 
-        if written == 0 {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(written))
+        let result = match self.state.connection.as_rustls_mut() {
+            Some(conn) => conn.write_plaintext_vectored(bufs),
+            None => return Poll::Ready(Err(io::Error::other("TLS backend unavailable"))),
+        };
+        self.finish_rustls_write_poll(cx, &mut budget, result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        if self.state.write_framing == WriteFraming::Direct {
+            return self.io.is_write_vectored();
+        }
+        match &self.state.connection {
+            ConnectionBackend::Rustls(_) => true,
+            ConnectionBackend::Ktls(state) => state.is_write_vectored(&self.io),
+            ConnectionBackend::Transitioning => false,
         }
     }
 
@@ -2039,6 +2092,65 @@ where
     }
 }
 
+impl<C, IO> RustlsAsyncStream<C, IO>
+where
+    C: RustlsTlsConnection + Unpin,
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    fn finish_rustls_write_poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        budget: &mut AdapterPollBudget,
+        result: io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let written = match result {
+            Ok(written) => written,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+            Err(error) => {
+                self.observe_tls_failure(TlsFailureOperation::WritePlaintext, &error);
+                return Poll::Ready(Err(error));
+            }
+        };
+        if written > 0 {
+            self.state.io_flags.need_flush = true;
+        }
+
+        while self
+            .state
+            .connection
+            .as_rustls()
+            .is_some_and(RustlsTlsConnection::wants_write)
+        {
+            if budget.exhausted(cx) {
+                return if written == 0 {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(written))
+                };
+            }
+            match self.poll_write_tls(cx) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(count)) => {
+                    self.state.io_flags.need_flush = true;
+                    budget.spend(count);
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending if written == 0 => return Poll::Pending,
+                Poll::Pending => return Poll::Ready(Ok(written)),
+            }
+        }
+
+        if written == 0 {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(written))
+        }
+    }
+}
+
 pub trait RustlsTlsConnection {
     /// # Errors
     ///
@@ -2048,6 +2160,12 @@ pub trait RustlsTlsConnection {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     fn write_plaintext(&mut self, input: &[u8]) -> io::Result<usize>;
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    fn write_plaintext_vectored(&mut self, inputs: &[io::IoSlice<'_>]) -> io::Result<usize>;
+    /// Returns the effective maximum plaintext bytes per outgoing TLS record.
+    fn effective_max_plaintext(&self) -> usize;
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
@@ -2077,6 +2195,14 @@ impl RustlsTlsConnection for PhysicalRealityClientConnection {
 
     fn write_plaintext(&mut self, input: &[u8]) -> io::Result<usize> {
         self.connection_mut().writer().write(input)
+    }
+
+    fn write_plaintext_vectored(&mut self, inputs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.connection_mut().writer().write_vectored(inputs)
+    }
+
+    fn effective_max_plaintext(&self) -> usize {
+        self.connection().effective_max_plaintext()
     }
 
     fn flush_plaintext(&mut self) -> io::Result<()> {
@@ -2111,6 +2237,15 @@ impl RustlsTlsConnection for ServerConnection {
 
     fn write_plaintext(&mut self, input: &[u8]) -> io::Result<usize> {
         self.writer().write(input)
+    }
+
+    fn write_plaintext_vectored(&mut self, inputs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.writer().write_vectored(inputs)
+    }
+
+    fn effective_max_plaintext(&self) -> usize {
+        let connection: &rustls::ConnectionCommon<rustls::server::ServerConnectionData> = self;
+        connection.effective_max_plaintext()
     }
 
     fn flush_plaintext(&mut self) -> io::Result<()> {
@@ -2152,6 +2287,15 @@ impl RustlsTlsConnection for ClientConnection {
 
     fn write_plaintext(&mut self, input: &[u8]) -> io::Result<usize> {
         self.writer().write(input)
+    }
+
+    fn write_plaintext_vectored(&mut self, inputs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.writer().write_vectored(inputs)
+    }
+
+    fn effective_max_plaintext(&self) -> usize {
+        let connection: &rustls::ConnectionCommon<rustls::client::ClientConnectionData> = self;
+        connection.effective_max_plaintext()
     }
 
     fn flush_plaintext(&mut self) -> io::Result<()> {

@@ -38,6 +38,7 @@ use super::super::wire::{
 use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown};
 use super::streams::{
     SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf,
+    reverse_pair_payload_cap,
 };
 
 mod dial;
@@ -126,9 +127,14 @@ pub(super) struct BridgeTcpWriteHalf {
     pub(super) writer_tx: mpsc::Sender<MuxFrame>,
     pub(super) reserve_fut: Option<ReserveFuture>,
     pub(super) ended: Arc<AtomicBool>,
+    pub(super) pair_payload_cap: Option<usize>,
 }
 
 impl BridgeTcpWriteHalf {
+    pub(super) const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.pair_payload_cap
+    }
+
     pub(super) fn send_end(&self) {
         if !self.ended.swap(true, Ordering::AcqRel) {
             let _ = self.writer_tx.try_send(MuxFrame {
@@ -157,6 +163,45 @@ impl AsyncWrite for BridgeTcpWriteHalf {
         let Some(payload) = buf.get(..take) else {
             return std::task::Poll::Ready(Ok(0));
         };
+        if this.reserve_fut.is_none()
+            && buf.len() > MAX_MUX_TCP_CHUNK
+            && this
+                .pair_payload_cap
+                .is_some_and(|cap| buf.len() <= cap)
+            && let Ok(first_permit) = this.writer_tx.clone().try_reserve_owned()
+        {
+            if let Ok(second_permit) = this.writer_tx.clone().try_reserve_owned() {
+                let first_len = buf.len().div_ceil(2);
+                if let (Some(first), Some(second)) = (buf.get(..first_len), buf.get(first_len..)) {
+                    let _ = first_permit.send(MuxFrame {
+                        session_id: this.session_id,
+                        status: MuxStatus::Keep,
+                        opt: MUX_OPT_DATA,
+                        target: None,
+                        endpoints: None,
+                        payload: Some(first.to_vec()),
+                    });
+                    let _ = second_permit.send(MuxFrame {
+                        session_id: this.session_id,
+                        status: MuxStatus::Keep,
+                        opt: MUX_OPT_DATA,
+                        target: None,
+                        endpoints: None,
+                        payload: Some(second.to_vec()),
+                    });
+                    return std::task::Poll::Ready(Ok(buf.len()));
+                }
+            }
+            let _ = first_permit.send(MuxFrame {
+                session_id: this.session_id,
+                status: MuxStatus::Keep,
+                opt: MUX_OPT_DATA,
+                target: None,
+                endpoints: None,
+                payload: Some(payload.to_vec()),
+            });
+            return std::task::Poll::Ready(Ok(take));
+        }
         if this.reserve_fut.is_none() {
             match this.writer_tx.clone().try_reserve_owned() {
                 Ok(permit) => {
@@ -316,7 +361,14 @@ impl BridgePool {
             buf: Vec::new(),
             off: 0,
         };
-        let write_half = WorkerWriteHalf::ClientRaw { writer };
+        let carrier_write_budget = writer
+            .preferred_write_chunk()
+            .or_else(|| writer.effective_max_plaintext());
+        let pair_payload_cap = reverse_pair_payload_cap(carrier_write_budget);
+        let write_half = WorkerWriteHalf::ClientRaw {
+            writer,
+            carrier_write_budget,
+        };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
         let substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -326,6 +378,7 @@ impl BridgePool {
             read_half,
             Arc::clone(&substreams),
             writer_tx,
+            pair_payload_cap,
             worker_cancel.clone(),
         );
         let write_task = run_bridge_write_loop(write_half, writer_rx, worker_cancel);
@@ -367,6 +420,7 @@ impl BridgePool {
         mut read_half: WorkerReadHalf,
         read_subs: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>,
         read_tx: mpsc::Sender<MuxFrame>,
+        pair_payload_cap: Option<usize>,
         read_cancel: CancellationToken,
     ) {
         let last_ctrl = Mutex::new(Instant::now());
@@ -448,6 +502,7 @@ impl BridgePool {
                 frame,
                 &read_subs,
                 &read_tx,
+                pair_payload_cap,
                 &read_cancel,
                 &drain_flag,
             );
@@ -470,12 +525,17 @@ impl BridgePool {
         drop(read_tx);
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Business frame dispatch forwards the worker's reverse pair payload budget to new TCP substreams"
+    )]
     async fn dispatch_bridge_business_frame(
         &self,
         worker_id: u64,
         frame: MuxFrame,
         read_subs: &ReadSubMap,
         read_tx: &mpsc::Sender<MuxFrame>,
+        pair_payload_cap: Option<usize>,
         read_cancel: &CancellationToken,
         drain_flag: &Arc<AtomicBool>,
     ) {
@@ -486,6 +546,7 @@ impl BridgePool {
                     frame,
                     read_subs,
                     read_tx,
+                    pair_payload_cap,
                     read_cancel,
                     drain_flag,
                 );
@@ -604,12 +665,17 @@ impl BridgePool {
                 .is_draining_idle(worker_id)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "New substream setup carries the worker's reverse pair payload budget alongside existing handles"
+    )]
     fn handle_bridge_new_substream(
         &self,
         worker_id: u64,
         frame: MuxFrame,
         read_subs: &ReadSubMap,
         read_tx: &mpsc::Sender<MuxFrame>,
+        pair_payload_cap: Option<usize>,
         read_cancel: &CancellationToken,
         read_drain_flag: &Arc<AtomicBool>,
     ) {
@@ -674,7 +740,14 @@ impl BridgePool {
         };
         self.0.io_runtime.spawn_tracked(async move {
             Box::pin(Self::serve_bridge_substream(
-                targets, sid, target, endpoints, sub_rx, sp_tx, sp_cancel,
+                targets,
+                sid,
+                target,
+                endpoints,
+                sub_rx,
+                sp_tx,
+                pair_payload_cap,
+                sp_cancel,
             ))
             .await;
             sp_subs
@@ -693,6 +766,10 @@ impl BridgePool {
         });
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Bridge substream entry forwards the worker's reverse pair payload budget to TCP substreams"
+    )]
     pub(super) async fn serve_bridge_substream(
         targets: Arc<BridgeDispatchTargets>,
         session_id: u16,
@@ -700,6 +777,7 @@ impl BridgePool {
         endpoints: Option<MuxSourcePair>,
         sub_rx: mpsc::Receiver<Vec<u8>>,
         writer_tx: mpsc::Sender<MuxFrame>,
+        pair_payload_cap: Option<usize>,
         worker_cancel: CancellationToken,
     ) {
         let (source_addr, local_addr_opt) = endpoints
@@ -722,6 +800,7 @@ impl BridgePool {
                     (source_addr, local_addr_opt, effective_local),
                     &targets,
                     (sub_rx, &writer_tx, &ended),
+                    pair_payload_cap,
                     (deadline, &worker_cancel),
                 ))
                 .await;
@@ -796,13 +875,28 @@ async fn run_bridge_write_loop(
     mut writer_rx: mpsc::Receiver<MuxFrame>,
     write_cancel: CancellationToken,
 ) {
+    let mut pending_frame: Option<MuxFrame> = None;
     loop {
+        if let Some(frame) = pending_frame.take() {
+            if write_half
+                .send_mux_frames_coalesced(frame, &mut writer_rx, &mut pending_frame, true)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         tokio::select! {
             biased;
             () = write_cancel.cancelled() => break,
             frame = writer_rx.recv() => {
                 let Some(frame) = frame else { break };
-                if write_half.send_mux_frame(frame).await.is_err() {
+                if write_half
+                    .send_mux_frames_coalesced(frame, &mut writer_rx, &mut pending_frame, true)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -876,6 +970,10 @@ async fn serve_bridge_tcp_dns_hijack(
     .await;
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Bridge TCP substream carries the worker's reverse pair payload budget into BridgeTcpWriteHalf"
+)]
 async fn serve_bridge_tcp_substream(
     session_id: u16,
     target_port: u16,
@@ -891,6 +989,7 @@ async fn serve_bridge_tcp_substream(
         &mpsc::Sender<MuxFrame>,
         &Arc<AtomicBool>,
     ),
+    pair_payload_cap: Option<usize>,
     (deadline, worker_cancel): (Instant, &CancellationToken),
 ) {
     let pending = build_bridge_tcp_connect(
@@ -912,6 +1011,7 @@ async fn serve_bridge_tcp_substream(
         writer_tx: writer_tx.clone(),
         reserve_fut: None,
         ended: Arc::clone(ended),
+        pair_payload_cap,
     };
     let reg_guard = targets.registry.register();
     let mut sniff_source = crate::native_socks_transport::BufferedStreamSniffSource::new(
@@ -994,7 +1094,8 @@ async fn relay_bridge_tcp_session(
     let session = session.with_policy_guard(admitted, timeouts);
     let mut report = AsyncRawSocksSessionReport::new_report();
     let observer = NullSubstreamObserver;
-    let _ = Box::pin(session.serve_ready_split_io(
+    let client_preferred_write_chunk = mux_writer.preferred_write_chunk();
+    let _ = Box::pin(session.serve_ready_split_io_aligned(
         mux_reader,
         mux_writer,
         effective_local,
@@ -1006,6 +1107,7 @@ async fn relay_bridge_tcp_session(
         worker_cancel,
         &observer,
         &mut report,
+        client_preferred_write_chunk,
     ))
     .await;
     let counters = report.counters_mut();
@@ -1271,7 +1373,10 @@ mod tests {
             prefix_off: 0,
             io: Box::pin(br),
         };
-        let write_half = WorkerWriteHalf::Plain { io: Box::pin(bw) };
+        let write_half = WorkerWriteHalf::Plain {
+            io: Box::pin(bw),
+            carrier_write_budget: None,
+        };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
         let substreams = Arc::new(Mutex::new(HashMap::new()));
         let cancel = CancellationToken::new();
@@ -1279,7 +1384,7 @@ mod tests {
         let p = pool.clone();
         let c = cancel.clone();
         let worker_task = tokio::spawn(async move {
-            let r = p.run_bridge_read_loop(worker_id, read_half, substreams, writer_tx, c.clone());
+            let r = p.run_bridge_read_loop(worker_id, read_half, substreams, writer_tx, None, c.clone());
             let w = run_bridge_write_loop(write_half, writer_rx, c);
             tokio::join!(r, w);
         });
@@ -1337,7 +1442,10 @@ mod tests {
             prefix_off: 0,
             io: Box::pin(br),
         };
-        let write_half = WorkerWriteHalf::Plain { io: Box::pin(bw) };
+        let write_half = WorkerWriteHalf::Plain {
+            io: Box::pin(bw),
+            carrier_write_budget: None,
+        };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
         let substreams = Arc::new(Mutex::new(HashMap::new()));
         let cancel = CancellationToken::new();
@@ -1345,7 +1453,7 @@ mod tests {
         let p = pool.clone();
         let c = cancel.clone();
         let worker_task = tokio::spawn(async move {
-            let r = p.run_bridge_read_loop(worker_id, read_half, substreams, writer_tx, c.clone());
+            let r = p.run_bridge_read_loop(worker_id, read_half, substreams, writer_tx, None, c.clone());
             let w = run_bridge_write_loop(write_half, writer_rx, c);
             tokio::join!(r, w);
         });
@@ -1408,10 +1516,14 @@ mod tests {
                 },
                 substreams2,
                 out_tx,
+                None,
                 c2.clone(),
             );
             let w = run_bridge_write_loop(
-                WorkerWriteHalf::Plain { io: Box::pin(bw2) },
+                WorkerWriteHalf::Plain {
+                    io: Box::pin(bw2),
+                    carrier_write_budget: None,
+                },
                 out_rx,
                 c2,
             );

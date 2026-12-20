@@ -759,6 +759,113 @@ impl AsyncWrite for RawIo {
             Self::ShutdownGate { socket, .. } => Pin::new(socket).poll_write(cx, bytes),
         }
     }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Network(network) => {
+                std::task::ready!(network.poll_admission(cx, NetworkTransportOperation::Write))?;
+                let result = Pin::new(&mut *network.inner).poll_write_vectored(cx, bufs);
+                network.observe_result(NetworkTransportOperation::Write, &result);
+                result
+            }
+            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::AntiDpiPlain(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::AntiDpiTls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::AntiDpiReality(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::TfoPlain(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::TfoTls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::TfoReality(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::UnixTls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::UnixReality(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Reality(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Prefixed(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Shadowsocks(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-mkcp")]
+            Self::Mkcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls { stream, .. } => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-quic")]
+            Self::Quic(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::XhttpH3(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH2(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH1(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH1Packet(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-grpc")]
+            Self::Grpc(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-ws")]
+            Self::Ws(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::Http1(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::LegacyH2(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            Self::Wireguard(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::TestStream(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::ShutdownGate { socket, .. } => Pin::new(socket).poll_write_vectored(cx, bufs),
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Network(network) => network.inner.is_write_vectored(),
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::AntiDpiPlain(s) => s.is_write_vectored(),
+            Self::AntiDpiTls(s) => s.is_write_vectored(),
+            Self::AntiDpiReality(s) => s.is_write_vectored(),
+            Self::TfoPlain(s) => s.is_write_vectored(),
+            Self::TfoTls(s) => s.is_write_vectored(),
+            Self::TfoReality(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::UnixTls(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::UnixReality(s) => s.is_write_vectored(),
+            Self::Reality(s) => s.is_write_vectored(),
+            Self::Tls(s) => s.is_write_vectored(),
+            Self::Prefixed(s) => s.is_write_vectored(),
+            Self::Shadowsocks(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-mkcp")]
+            Self::Mkcp(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls { stream, .. } => stream.is_write_vectored(),
+            #[cfg(feature = "transport-quic")]
+            Self::Quic(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::XhttpH3(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH2(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH1(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH1Packet(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-grpc")]
+            Self::Grpc(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-ws")]
+            Self::Ws(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::Http1(s) => s.is_write_vectored(),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::LegacyH2(s) => s.is_write_vectored(),
+            Self::Wireguard(s) => s.is_write_vectored(),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::TestStream(stream) => stream.is_write_vectored(),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::ShutdownGate { socket, .. } => socket.is_write_vectored(),
+        }
+    }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Network(network) => {
@@ -1094,6 +1201,96 @@ impl OwnedRawIo {
         }
     }
 }
+
+impl weneed_platform_net::RecordPlaintextBudget for RawIo {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        match self {
+            Self::Network(network) => network.inner.effective_max_plaintext(),
+            Self::AntiDpiTls(s) => s.effective_max_plaintext(),
+            Self::AntiDpiReality(s) => s.effective_max_plaintext(),
+            Self::TfoTls(s) => s.effective_max_plaintext(),
+            Self::TfoReality(s) => s.effective_max_plaintext(),
+            #[cfg(unix)]
+            Self::UnixTls(s) => s.effective_max_plaintext(),
+            #[cfg(unix)]
+            Self::UnixReality(s) => s.effective_max_plaintext(),
+            Self::Reality(s) => s.effective_max_plaintext(),
+            Self::Tls(s) => s.effective_max_plaintext(),
+            Self::Prefixed(s) => s.effective_max_plaintext(),
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls { stream, .. } => stream.effective_max_plaintext(),
+            _ => None,
+        }
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        match self {
+            Self::Network(network) => network.inner.preferred_write_chunk(),
+            Self::Prefixed(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH2(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-xhttp")]
+            Self::XhttpH1(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-grpc")]
+            Self::Grpc(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-ws")]
+            Self::Ws(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::LegacyH2(s) => s.preferred_write_chunk(),
+            Self::AntiDpiTls(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            Self::AntiDpiReality(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            Self::TfoTls(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            Self::TfoReality(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            #[cfg(unix)]
+            Self::UnixTls(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            #[cfg(unix)]
+            Self::UnixReality(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            Self::Reality(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            Self::Tls(s) => s.effective_max_plaintext().filter(|&p| p < 16 * 1024),
+            #[cfg(feature = "transport-mkcp")]
+            Self::MkcpTls { stream, .. } => {
+                stream.effective_max_plaintext().filter(|&p| p < 16 * 1024)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for OwnedRawIo {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(RealityDirectControl::write_committed)
+            || self
+                .encryption_direct
+                .as_ref()
+                .is_some_and(|control| control.snapshot().write_committed)
+        {
+            return None;
+        }
+        self.inner
+            .as_ref()
+            .and_then(RawIo::effective_max_plaintext)
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(RealityDirectControl::write_committed)
+            || self
+                .encryption_direct
+                .as_ref()
+                .is_some_and(|control| control.snapshot().write_committed)
+        {
+            return None;
+        }
+        self.inner
+            .as_ref()
+            .and_then(RawIo::preferred_write_chunk)
+    }
+}
 impl Drop for OwnedRawIo {
     fn drop(&mut self) {
         if let Some(control) = &self.direct {
@@ -1170,6 +1367,23 @@ impl AsyncWrite for OwnedRawIo {
             Some(admission) => admission.poll(|| Pin::new(inner).poll_write(cx, bytes)),
             None => Pin::new(inner).poll_write(cx, bytes),
         }
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
+        };
+        match &this.establishment {
+            Some(admission) => admission.poll(|| Pin::new(inner).poll_write_vectored(cx, bufs)),
+            None => Pin::new(inner).poll_write_vectored(cx, bufs),
+        }
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.as_ref().is_some_and(AsyncWrite::is_write_vectored)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -1458,6 +1672,8 @@ pub struct RawWriter {
     encryption_direct: Option<EncryptionDirectControl>,
     whole_connection_close: bool,
     grpc: bool,
+    outer_max_plaintext: Option<usize>,
+    carrier_preferred_write_chunk: Option<usize>,
     #[cfg(feature = "transport-ws")]
     ws_retirement:
         Option<crate::ws_transport::WsMaintenance<crate::ws_transport::WsClientIo<RawIo>>>,
@@ -1787,6 +2003,10 @@ pub fn split_body(
     }
     #[cfg(feature = "transport-mkcp")]
     let mkcp_peer_close = io.inner.as_ref().and_then(RawIo::mkcp_peer_close);
+    let outer_max_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+    let carrier_preferred_write_chunk =
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&io);
     let (reader, writer) = tokio::io::split(io);
     facts.update(|s| s.carrier_write_observed = true);
     (
@@ -1823,6 +2043,8 @@ pub fn split_body(
             #[cfg(feature = "transport-xhttp")]
             xhttp,
             grpc,
+            outer_max_plaintext,
+            carrier_preferred_write_chunk,
             #[cfg(feature = "transport-ws")]
             ws_retirement,
             #[cfg(feature = "transport-mkcp")]
@@ -2432,6 +2654,43 @@ impl RawWriter {
         result
     }
 }
+impl RawWriter {
+    #[must_use]
+    pub fn effective_max_plaintext(&self) -> Option<usize> {
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(RealityDirectControl::write_committed)
+            || self
+                .encryption_direct
+                .as_ref()
+                .is_some_and(|control| control.snapshot().write_committed)
+        {
+            return None;
+        }
+        self.outer_max_plaintext
+    }
+
+    #[must_use]
+    pub fn preferred_write_chunk(&self) -> Option<usize> {
+        if !matches!(self.body, RawBodyWriter::Plain) || self.pending_trojan_header.is_some() {
+            return None;
+        }
+        if self
+            .direct
+            .as_ref()
+            .is_some_and(RealityDirectControl::write_committed)
+            || self
+                .encryption_direct
+                .as_ref()
+                .is_some_and(|control| control.snapshot().write_committed)
+        {
+            return None;
+        }
+        self.carrier_preferred_write_chunk
+    }
+}
+
 impl NativeSocksWrite for RawWriter {
     #[cfg(feature = "transport-mkcp")]
     fn peer_upload_stop(&self) -> Option<weneed_reality_server_flight::CancellationToken> {
@@ -2444,6 +2703,10 @@ impl NativeSocksWrite for RawWriter {
             return session.id.as_deref();
         }
         None
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk()
     }
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if self.pending_trojan_header.is_some() {

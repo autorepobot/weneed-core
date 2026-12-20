@@ -736,6 +736,24 @@ impl AsyncWrite for ConnectedStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct { stream, .. } => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::DetourDuplex { stream, .. } => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Direct { stream, .. } => stream.is_write_vectored(),
+            Self::DetourDuplex { stream, .. } => stream.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
@@ -750,6 +768,8 @@ impl AsyncWrite for ConnectedStream {
         }
     }
 }
+
+impl weneed_platform_net::RecordPlaintextBudget for ConnectedStream {}
 
 pub(super) enum HttpCarrier {
     Plain(ConnectedStream),
@@ -784,6 +804,24 @@ impl AsyncWrite for HttpCarrier {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            Self::Tls { stream, .. } => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(s) => s.is_write_vectored(),
+            Self::Tls { stream, .. } => stream.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush(cx),
@@ -795,6 +833,15 @@ impl AsyncWrite for HttpCarrier {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls { stream, .. } => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for HttpCarrier {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls { stream, .. } => stream.effective_max_plaintext(),
         }
     }
 }

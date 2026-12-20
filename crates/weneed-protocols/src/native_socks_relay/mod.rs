@@ -41,12 +41,15 @@ pub use udp_associate::{HttpSingUotContext, serve_http_sing_uot_io};
 pub use bind_handshake::{SocksReplyContext, commit_reply, drive_handshake};
 pub use streaming::{
     SocksRelayContext, SocksServeContext, SplitClientIo, close_ready,
-    serve_stream_ready_with_policy_dyn,
+    serve_stream_ready_with_policy_dyn, serve_stream_ready_with_policy_dyn_aligned,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use streaming::serve_stream_ready;
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
-pub use streaming::relay_streaming_directions_with_policy_dyn;
+pub use streaming::{
+    relay_streaming_directions_with_policy_dyn,
+    relay_streaming_directions_with_policy_dyn_aligned,
+};
 pub use directions::{relay_download, relay_download_with_policy, observe_cancellation, observe_cancellation_at};
 
 #[cfg(test)]

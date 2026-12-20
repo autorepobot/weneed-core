@@ -1470,3 +1470,35 @@ fn reorder_default_cipher_suites_for_no_aes_hw(
     cipher_suites.extend(tls12_chacha);
     cipher_suites.extend(tls12_other);
 }
+
+#[cfg(test)]
+mod record_size_limit_tests {
+    use super::validate_record_size_limit;
+    use crate::common_state::{CommonState, Side};
+
+    #[test]
+    fn effective_max_plaintext_reflects_rfc8449_tls13_and_tls12_limits() {
+        let mut common = CommonState::new(Side::Client);
+        assert_eq!(common.effective_max_plaintext(), 16_384);
+
+        let tls13_4000 = validate_record_size_limit(&mut common, 0x4000, true)
+            .expect("valid TLS 1.3 0x4000 limit");
+        assert_eq!(tls13_4000, 16_383);
+        common.apply_peer_record_size_limit(tls13_4000);
+        assert_eq!(common.effective_max_plaintext(), 16_383);
+
+        let mut common_tls13_4001 = CommonState::new(Side::Client);
+        let tls13_4001 = validate_record_size_limit(&mut common_tls13_4001, 0x4001, true)
+            .expect("valid TLS 1.3 0x4001 limit");
+        assert_eq!(tls13_4001, 16_384);
+        common_tls13_4001.apply_peer_record_size_limit(tls13_4001);
+        assert_eq!(common_tls13_4001.effective_max_plaintext(), 16_384);
+
+        let mut common_tls12_4000 = CommonState::new(Side::Client);
+        let tls12_4000 = validate_record_size_limit(&mut common_tls12_4000, 0x4000, false)
+            .expect("valid TLS 1.2 0x4000 limit");
+        assert_eq!(tls12_4000, 16_384);
+        common_tls12_4000.apply_peer_record_size_limit(tls12_4000);
+        assert_eq!(common_tls12_4000.effective_max_plaintext(), 16_384);
+    }
+}

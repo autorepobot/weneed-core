@@ -81,6 +81,7 @@ pub(super) struct Substreams {
     worker: u64,
     ledger: Arc<Mutex<WorkerPoolLedger>>,
     drain: Arc<DrainSignal>,
+    pair_payload_cap: Option<usize>,
     entries: Mutex<HashMap<u16, Entry>>,
     opening: tokio::sync::Mutex<()>,
 }
@@ -95,6 +96,7 @@ pub(super) struct Opened {
     pub receiver: mpsc::Receiver<Vec<u8>>,
     pub writer: mpsc::Sender<MuxFrame>,
     pub closer: SubstreamCloser,
+    pub pair_payload_cap: Option<usize>,
 }
 
 impl Substreams {
@@ -102,11 +104,13 @@ impl Substreams {
         worker: u64,
         ledger: Arc<Mutex<WorkerPoolLedger>>,
         drain: Arc<DrainSignal>,
+        pair_payload_cap: Option<usize>,
     ) -> Self {
         Self {
             worker,
             ledger,
             drain,
+            pair_payload_cap,
             entries: Mutex::default(),
             opening: tokio::sync::Mutex::new(()),
         }
@@ -145,6 +149,7 @@ impl Substreams {
                 table: Arc::clone(self),
                 id,
             },
+            pair_payload_cap: self.pair_payload_cap,
         }
     }
 

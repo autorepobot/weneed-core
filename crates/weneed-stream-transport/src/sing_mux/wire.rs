@@ -446,6 +446,81 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
         Poll::Ready(Ok(consumed))
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if this.writes_remaining == 0 && this.write_pos >= this.write_frame.len() {
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+        if this.write_pos >= this.write_frame.len() {
+            let max_take = usize::from(u16::MAX);
+            let mut take = 0_usize;
+            for slice in bufs {
+                let rem = max_take.saturating_sub(take);
+                if rem == 0 {
+                    break;
+                }
+                take = take.saturating_add(slice.len().min(rem));
+            }
+            if take == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            let pad_len = random_padding_len()?;
+            let data_len_u16 = u16::try_from(take)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame overflow"))?;
+            let pad_len_u16 = u16::try_from(pad_len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "padding overflow"))?;
+            this.write_frame.clear();
+            this.write_frame.reserve(4 + take + pad_len);
+            this.write_frame
+                .extend_from_slice(&data_len_u16.to_be_bytes());
+            this.write_frame
+                .extend_from_slice(&pad_len_u16.to_be_bytes());
+            let mut copied = 0_usize;
+            for slice in bufs {
+                let rem = take.saturating_sub(copied);
+                if rem == 0 {
+                    break;
+                }
+                let n = slice.len().min(rem);
+                if let Some(chunk) = slice.get(..n) {
+                    this.write_frame.extend_from_slice(chunk);
+                    copied = copied.saturating_add(n);
+                }
+            }
+            this.write_frame.resize(4 + take + pad_len, 0);
+            this.write_pos = 0;
+            this.write_app_len = take;
+        }
+        while let Some(remaining) = this.write_frame.get(this.write_pos..)
+            && !remaining.is_empty()
+        {
+            match Pin::new(&mut this.inner).poll_write(cx, remaining) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                }
+                Poll::Ready(Ok(n)) => this.write_pos += n,
+            }
+        }
+        let consumed = this.write_app_len;
+        this.write_frame.clear();
+        this.write_pos = 0;
+        this.write_app_len = 0;
+        this.writes_remaining = this.writes_remaining.saturating_sub(1);
+        Poll::Ready(Ok(consumed))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.writes_remaining > 0
+            || self.write_pos < self.write_frame.len()
+            || self.inner.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         while let Some(remaining) = this.write_frame.get(this.write_pos..)
@@ -478,6 +553,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for SingMuxPaddingStream<S>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk()
     }
 }
 

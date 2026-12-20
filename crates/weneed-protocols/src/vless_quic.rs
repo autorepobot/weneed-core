@@ -151,6 +151,9 @@ pub struct Stream {
 }
 
 #[cfg(feature = "transport-quic")]
+impl weneed_platform_net::RecordPlaintextBudget for Stream {}
+
+#[cfg(feature = "transport-quic")]
 impl Stream {
     fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {

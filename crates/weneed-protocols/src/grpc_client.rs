@@ -223,6 +223,7 @@ struct Parent {
     counters: Arc<CounterValues>,
     network_lease: Option<crate::PathLease>,
     tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
+    max_h2_send_frame: Option<usize>,
 }
 struct Lease {
     parent: Arc<Parent>,
@@ -1066,6 +1067,7 @@ impl GrpcClientPool {
                 rpc_deadline,
                 Box::new(lease),
             )
+            .with_max_h2_frame_size(parent.max_h2_send_frame)
             .with_parent_facts(parent.generation, Arc::clone(&parent.facts))
             .with_establishment_deadline(deadline))
         };

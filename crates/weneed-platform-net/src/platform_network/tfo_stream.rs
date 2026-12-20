@@ -639,6 +639,29 @@ impl AsyncWrite for DeferredTfoTcpStream {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if let DeferredTfoState::Connected { stream, .. } = &mut self.state {
+            return Pin::new(stream).poll_write_vectored(cx, bufs);
+        }
+        let Some(first) = bufs.iter().find(|slice| !slice.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        self.poll_write(cx, first)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.state {
+            DeferredTfoState::Connected { stream, .. } => stream.is_write_vectored(),
+            DeferredTfoState::Pending(_)
+            | DeferredTfoState::Connecting(_)
+            | DeferredTfoState::Failed { .. } => false,
+        }
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             match &mut self.state {
@@ -804,6 +827,24 @@ impl AsyncWrite for PlatformTcpStream {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Connected(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            Self::DeferredTfo(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Connected(stream) => stream.is_write_vectored(),
+            Self::DeferredTfo(stream) => stream.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Connected(stream) => Pin::new(stream).poll_flush(cx),
@@ -818,6 +859,9 @@ impl AsyncWrite for PlatformTcpStream {
         }
     }
 }
+
+impl crate::RecordPlaintextBudget for DeferredTfoTcpStream {}
+impl crate::RecordPlaintextBudget for PlatformTcpStream {}
 
 async fn wait_for_lease_cancel(lease: Option<&crate::PathLease>) {
     if let Some(lease) = lease {

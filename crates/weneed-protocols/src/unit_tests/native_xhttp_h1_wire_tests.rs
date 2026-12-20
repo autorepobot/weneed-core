@@ -261,3 +261,18 @@ async fn abandoned_h1_body_read_resumes_the_partial_chunk_on_the_same_stream() {
     assert_eq!(&rest, b"defg");
     assert!(wire.reusable);
 }
+
+#[tokio::test]
+async fn aligned_h1_client_chunks_match_tls_record_budget() {
+    let (socket, mut peer) = tokio::io::duplex(64 * 1024);
+    let mut wire = H1ConnectionIo::new_with_chunk_limit(socket, "POST".into(), true, 16_376);
+    assert_eq!(wire.preferred_write_chunk(), Some(16_376));
+    let payload = vec![0x42_u8; 16_384];
+    let n = wire.write(&payload).await.expect("write aligned chunk");
+    assert_eq!(n, 16_376);
+    wire.flush().await.expect("flush aligned chunk");
+    let mut first_record = vec![0_u8; 16_384];
+    peer.read_exact(&mut first_record).await.expect("read exact 16384 wire bytes");
+    assert!(first_record.starts_with(b"3FF8\r\n"));
+    assert!(first_record.ends_with(b"\r\n"));
+}

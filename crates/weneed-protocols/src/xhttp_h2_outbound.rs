@@ -665,17 +665,27 @@ impl ParentPool {
         io.enable_xhttp_h2_peer_eof();
         let path = io.network_lease().cloned();
         let tls_guard = io.effective_tls_session_guard();
+        let outer_plaintext =
+            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+        let max_send_data_frame =
+            crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
         let (io, activity) = weneed_stream_transport::grpc_activity::H2ActivityIo::new(
             io,
             weneed_stream_transport::grpc_activity::H2ReadRole::Client,
         );
         let (io, settings) = FirstServerSettingsIo::new(io);
-        let (sender, mut driver) =
-            crate::h2_receive_windows::configure_data_plane_client(&mut h2::client::Builder::new())
-                .max_header_list_size(self.max_header_list_size)
-                .handshake(io)
-                .await
-                .map_err(h2_failure)?;
+        let mut h2_builder = h2::client::Builder::new();
+        crate::h2_receive_windows::configure_data_plane_client(&mut h2_builder)
+            .max_header_list_size(self.max_header_list_size);
+        if let Some(cap) =
+            crate::h2_receive_windows::h2_max_send_frame_for_record_budget(outer_plaintext)
+        {
+            h2_builder.max_send_frame_size(cap);
+        }
+        let (sender, mut driver) = h2_builder
+            .handshake(io)
+            .await
+            .map_err(h2_failure)?;
         tokio::select! {
             settings = settings => settings.map_err(|_| failure(Kind::ProtocolVersion))?,
             _ = &mut driver => return Err(failure(Kind::Io(io::ErrorKind::UnexpectedEof))),
@@ -712,6 +722,7 @@ impl ParentPool {
             sender: SyncMutex::new(Some(sender)),
             path,
             tls_guard,
+            max_send_data_frame,
             server: dial.server,
             scope: dial.scope,
             max_streams: self.max_streams,
@@ -824,6 +835,7 @@ struct Parent {
     sender: SyncMutex<Option<SendRequest<Bytes>>>,
     path: Option<PathLease>,
     tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
+    max_send_data_frame: Option<usize>,
     server: SocketAddr,
     scope: Option<ResolverScope>,
     max_streams: usize,

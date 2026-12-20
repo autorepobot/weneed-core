@@ -195,6 +195,25 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for BoundedIo<IO> {
         Pin::new(&mut this.io).poll_write(cx, input)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if !this.schedule.admit(Direction::Write, cx) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.write_closed {
@@ -219,6 +238,18 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for BoundedIo<IO> {
             this.write_closed = true;
         }
         result
+    }
+}
+
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for BoundedIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.io.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.io.preferred_write_chunk()
     }
 }
 
@@ -330,6 +361,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
 
     pub fn negotiated_protocol_version(&self) -> Option<rustls::ProtocolVersion> {
         self.inner.negotiated_protocol_version()
+    }
+
+    #[must_use]
+    pub fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
     }
 
     pub const fn inner_ref(&self) -> &RustlsAsyncStream<ClientConnection, BoundedIo<IO>> {
@@ -545,6 +581,38 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RawTlsAsyncStream<IO> {
         result
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if bufs.iter().all(|slice| slice.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        if let Some(error) = this.prior_error() {
+            return Poll::Ready(Err(error));
+        }
+        if this.closing {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        this.schedule.begin(Direction::Write, cx.waker());
+        let waker = Waker::from(Arc::clone(&this.schedule));
+        let result =
+            Pin::new(&mut this.inner).poll_write_vectored(&mut Context::from_waker(&waker), bufs);
+        if matches!(&result, Poll::Ready(Err(_))) {
+            this.failed = true;
+        }
+        if result.is_ready() {
+            this.schedule.complete(Direction::Write);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if let Some(error) = this.prior_error() {
@@ -586,6 +654,16 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RawTlsAsyncStream<IO> {
             this.schedule.complete(Direction::Write);
         }
         result
+    }
+}
+
+impl<IO> weneed_platform_net::RecordPlaintextBudget for RawTlsAsyncStream<IO> {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.inner.effective_max_plaintext().filter(|&p| p < 16 * 1024)
     }
 }
 

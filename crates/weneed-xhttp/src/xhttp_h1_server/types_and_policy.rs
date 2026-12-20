@@ -574,6 +574,18 @@ pub trait H1ServerHandler: Send + Sync + 'static {
         self.open_duplex_from(head, peer)
     }
 
+    #[cfg(feature = "transport-xhttp")]
+    #[doc(hidden)]
+    fn open_duplex_from_endpoint_with_record_budget(
+        &self,
+        head: &H1RequestHead,
+        peer: Option<SocketAddr>,
+        endpoint: Option<&weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
+        _effective_max_plaintext: Option<usize>,
+    ) -> Option<H1DuplexResponse> {
+        self.open_duplex_from_endpoint(head, peer, endpoint)
+    }
+
     /// Supplies the same deadline and forced-cancellation authority used by
     /// the connection owner. H1 admission may recheck them before committing;
     /// handlers without such a commit barrier retain their existing behavior.
@@ -584,6 +596,18 @@ pub trait H1ServerHandler: Send + Sync + 'static {
         _forced: CancellationToken,
     ) -> Self::Future {
         self.handle(request)
+    }
+
+    /// Like [`Self::handle_with_lifetime`], also exposing the outer TLS record
+    /// plaintext budget for aligning streaming chunked responses.
+    fn handle_with_lifetime_and_record_budget(
+        &self,
+        request: H1ServerRequest,
+        deadline: Instant,
+        forced: CancellationToken,
+        _effective_max_plaintext: Option<usize>,
+    ) -> Self::Future {
+        self.handle_with_lifetime(request, deadline, forced)
     }
 
     /// Closes handler-owned application admission after every connection task

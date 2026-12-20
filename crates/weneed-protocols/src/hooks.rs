@@ -67,12 +67,29 @@ const MAX_MUX_TCP_CHUNK: usize = 32 * 1024;
 // =========================================================================
 
 /// Object-safe bidirectional async I/O stream for crossing crate hook seams.
-pub trait BoxedAsyncIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> BoxedAsyncIo for T {}
+pub trait BoxedAsyncIo:
+    AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static
+{
+}
+impl<
+    T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
+> BoxedAsyncIo for T
+{
+}
 
 /// `Sync` variant of [`BoxedAsyncIo`] for outer carrier streams passed into `&self` H1/H2 servers.
 pub trait BoxedSyncAsyncIo: BoxedAsyncIo + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> BoxedSyncAsyncIo for T {}
+impl<
+    T: AsyncRead
+        + AsyncWrite
+        + weneed_platform_net::RecordPlaintextBudget
+        + Unpin
+        + Send
+        + Sync
+        + 'static,
+> BoxedSyncAsyncIo for T
+{
+}
 
 /// Object-safe async reader for `RawUploadReady::External` outbounds.
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -84,6 +101,9 @@ pub trait DynNativeRead: Send + 'static {
 #[cfg(feature = "experimental-vless-raw-async")]
 pub trait DynNativeWrite: Send + 'static {
     fn session_id(&self) -> Option<&str>;
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        None
+    }
     fn write_boxed<'a>(&'a mut self, input: &'a [u8]) -> NativeFuture<'a, io::Result<usize>>;
     fn close_session_boxed(&mut self) -> NativeFuture<'_, io::Result<()>>;
     fn abort_session(&self);
@@ -107,6 +127,10 @@ pub struct BoxedNativeWrite(pub Box<dyn DynNativeWrite>);
 impl NativeSocksWrite for BoxedNativeWrite {
     fn session_id(&self) -> Option<&str> {
         self.0.session_id()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.0.preferred_write_chunk()
     }
 
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
@@ -233,6 +257,20 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for NonSpinningMuxIo<IO> {
             .map_err(remap_mux_interrupted)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0)
+            .poll_write_vectored(cx, bufs)
+            .map_err(remap_mux_interrupted)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0)
             .poll_flush(cx)
@@ -243,6 +281,18 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for NonSpinningMuxIo<IO> {
         Pin::new(&mut self.0)
             .poll_shutdown(cx)
             .map_err(remap_mux_interrupted)
+    }
+}
+
+impl<IO: weneed_platform_net::RecordPlaintextBudget> weneed_platform_net::RecordPlaintextBudget
+    for NonSpinningMuxIo<IO>
+{
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.0.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.0.preferred_write_chunk()
     }
 }
 
@@ -289,6 +339,9 @@ pub struct VisionMuxCarrierIo {
     write_fut: Option<VisionWriteFut>,
     shutdown_fut: Option<VisionShutdownFut>,
 }
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl weneed_platform_net::RecordPlaintextBudget for VisionMuxCarrierIo {}
 
 #[cfg(feature = "experimental-vless-raw-async")]
 impl VisionMuxCarrierIo {

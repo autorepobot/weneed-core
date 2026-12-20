@@ -89,6 +89,7 @@ async fn check_reset(end: End) {
             duplex: false,
             response: PostResponse::Headers(headers),
             path: None,
+            max_frame: None,
         };
         if matches!(end, End::Discarded) {
             upload
@@ -145,4 +146,140 @@ async fn split_upload_only_accepts_a_remote_no_error_after_a_complete_success() 
     ] {
         check_reset(end).await;
     }
+}
+
+#[tokio::test]
+async fn packet_post_sets_end_stream_on_last_data_frame_without_empty_tail() {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct CaptureClientIo {
+        inner: tokio::io::DuplexStream,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for CaptureClientIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CaptureClientIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &res
+                && let Some(chunk) = buf.get(..*n)
+            {
+                self.written.lock().expect("lock wire bytes").extend_from_slice(chunk);
+            }
+            res
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (client_raw, server) = tokio::io::duplex(64 * 1024);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let client = CaptureClientIo {
+        inner: client_raw,
+        written: Arc::clone(&captured),
+    };
+    let peer = async {
+        let mut conn = h2::server::handshake(server)
+            .await
+            .expect("server handshake");
+        let (req, mut respond) = conn.accept().await.expect("accept POST").expect("POST");
+        let mut body = req.into_body();
+        let serve = async move {
+            let mut total = 0_usize;
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.expect("data chunk");
+                total += chunk.len();
+                body.flow_control()
+                    .release_capacity(chunk.len())
+                    .expect("release capacity");
+            }
+            assert_eq!(total, 1_024);
+            let resp = http::Response::builder()
+                .status(StatusCode::OK)
+                .body(())
+                .expect("response");
+            respond.send_response(resp, true).expect("send 200");
+        };
+        tokio::join!(serve, async {
+            assert!(conn.accept().await.is_none());
+        });
+    };
+    let app = async {
+        let (sender, driver) = h2::client::handshake(client)
+            .await
+            .expect("client handshake");
+        let driver = tokio::spawn(driver);
+        let mut sender = sender.ready().await.expect("ready");
+        let req = http::Request::post("https://loopback.test/packet")
+            .body(())
+            .expect("request");
+        let (resp_fut, mut stream) = sender.send_request(req, false).expect("send headers");
+        let sent = poll_fn(|cx| {
+            super::poll_h2_send(&mut stream, cx, &vec![0x5a_u8; 1_024], None, Some(16_375), true)
+        })
+        .await
+        .expect("send finite packet");
+        assert_eq!(sent, 1_024);
+        let resp = resp_fut.await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop((resp, stream, sender));
+        driver
+            .await
+            .expect("driver join")
+            .expect("driver result");
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(peer, app);
+    })
+    .await
+    .expect("bounded packet exchange");
+
+    let wire = captured.lock().expect("lock wire bytes").clone();
+    assert!(wire.starts_with(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"));
+    let mut offset = 24_usize;
+    let mut data_frames = Vec::new();
+    while offset + 9 <= wire.len() {
+        let len = usize::try_from(u32::from_be_bytes([
+            0,
+            wire[offset],
+            wire[offset + 1],
+            wire[offset + 2],
+        ]))
+        .expect("frame length");
+        let ftype = wire[offset + 3];
+        let flags = wire[offset + 4];
+        if ftype == 0x00 {
+            data_frames.push((len, flags));
+        }
+        offset += 9 + len;
+    }
+    assert_eq!(offset, wire.len(), "wire stream must end on a frame boundary");
+    assert_eq!(
+        data_frames,
+        vec![(1_024, 0x01)],
+        "expected a single DATA frame with END_STREAM and zero empty tail"
+    );
 }

@@ -812,11 +812,16 @@ fn copy_legacy_downlink_plain<W>(
     control: &LegacySessionControl,
 ) -> Result<(), XhttpVlessDirectionError>
 where
-    W: Write,
+    W: Write + VisionDirectIo,
 {
     let mut buffer = [0_u8; RELAY_BUFFER_BYTES];
+    let read_cap =
+        weneed_platform_net::aligned_read_len(RELAY_BUFFER_BYTES, downlink.preferred_write_chunk());
     loop {
-        let read = read_legacy_target(target, &mut buffer, control)?;
+        let Some(buf_slice) = buffer.get_mut(..read_cap) else {
+            return Ok(());
+        };
+        let read = read_legacy_target(target, buf_slice, control)?;
         if read == 0 {
             return Ok(());
         }

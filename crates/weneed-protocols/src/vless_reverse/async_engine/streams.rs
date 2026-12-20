@@ -14,10 +14,24 @@ use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
 use weneed_stream_transport::vision_transforms::{VisionDownlink, VisionUplink};
 
 use super::super::wire::{
-    MAX_MUX_META_LEN, MAX_MUX_TCP_CHUNK, MAX_MUX_UDP_PAYLOAD, MUX_OPT_DATA, MuxFrame, MuxStatus,
-    MuxTarget, ReverseWireError, decode_mux_metadata, encode_mux_frame,
+    CONTROL_SESSION_ID, MAX_MUX_META_LEN, MAX_MUX_TCP_CHUNK, MAX_MUX_UDP_PAYLOAD, MUX_OPT_DATA,
+    MuxFrame, MuxStatus, MuxTarget, ReverseWireError, decode_mux_metadata, encode_mux_frame,
 };
 use super::substreams::SubstreamCloser;
+
+const MUX_DATA_FRAME_OVERHEAD: usize = 8;
+
+pub(super) const fn reverse_pair_payload_cap(carrier_write_budget: Option<usize>) -> Option<usize> {
+    let Some(budget) = carrier_write_budget else {
+        return None;
+    };
+    let payload_cap = budget.saturating_sub(MUX_DATA_FRAME_OVERHEAD * 2);
+    if payload_cap > MAX_MUX_TCP_CHUNK && payload_cap <= MAX_MUX_TCP_CHUNK * 2 {
+        Some(payload_cap)
+    } else {
+        None
+    }
+}
 
 fn copy_prefix(src: &[u8], dst: &mut [u8]) -> usize {
     let n = src.len().min(dst.len());
@@ -62,6 +76,7 @@ pub(super) enum WorkerReadHalf {
 pub(super) enum WorkerWriteHalf {
     Plain {
         io: BoxedWriteHalf,
+        carrier_write_budget: Option<usize>,
     },
     Vision {
         io: BoxedWriteHalf,
@@ -69,6 +84,7 @@ pub(super) enum WorkerWriteHalf {
     },
     ClientRaw {
         writer: RawWriter,
+        carrier_write_budget: Option<usize>,
     },
 }
 
@@ -189,9 +205,23 @@ impl WorkerReadHalf {
 }
 
 impl WorkerWriteHalf {
+    pub(super) const fn carrier_write_budget(&self) -> Option<usize> {
+        match self {
+            Self::Plain {
+                carrier_write_budget,
+                ..
+            }
+            | Self::ClientRaw {
+                carrier_write_budget,
+                ..
+            } => *carrier_write_budget,
+            Self::Vision { .. } => None,
+        }
+    }
+
     pub(super) async fn write_all_raw(&mut self, mut data: &[u8]) -> io::Result<()> {
         match self {
-            Self::Plain { io } => {
+            Self::Plain { io, .. } => {
                 io.write_all(data).await?;
                 io.flush().await
             }
@@ -228,7 +258,7 @@ impl WorkerWriteHalf {
                 }
                 io.flush().await
             }
-            Self::ClientRaw { writer } => {
+            Self::ClientRaw { writer, .. } => {
                 while !data.is_empty() {
                     let n = writer.write(data).await?;
                     if n == 0 {
@@ -252,13 +282,43 @@ impl WorkerWriteHalf {
         self.write_all_raw(&encoded).await
     }
 
+    pub(super) async fn send_mux_frames_coalesced(
+        &mut self,
+        first: MuxFrame,
+        writer_rx: &mut mpsc::Receiver<MuxFrame>,
+        pending: &mut Option<MuxFrame>,
+        allow_coalesce: bool,
+    ) -> io::Result<bool> {
+        let mut saw_ctrl_end =
+            first.session_id == CONTROL_SESSION_ID && first.status == MuxStatus::End;
+        let mut encoded = encode_mux_frame(&first).map_err(io::Error::other)?;
+        if allow_coalesce
+            && !saw_ctrl_end
+            && let Some(budget) = self.carrier_write_budget()
+            && encoded.len() < budget
+            && let Ok(second) = writer_rx.try_recv()
+        {
+            let second_end =
+                second.session_id == CONTROL_SESSION_ID && second.status == MuxStatus::End;
+            let second_encoded = encode_mux_frame(&second).map_err(io::Error::other)?;
+            if encoded.len() + second_encoded.len() <= budget {
+                encoded.extend_from_slice(&second_encoded);
+                saw_ctrl_end |= second_end;
+            } else {
+                *pending = Some(second);
+            }
+        }
+        self.write_all_raw(&encoded).await?;
+        Ok(saw_ctrl_end)
+    }
+
     pub(super) async fn shutdown(&mut self) {
         match self {
-            Self::Plain { io } | Self::Vision { io, .. } => {
+            Self::Plain { io, .. } | Self::Vision { io, .. } => {
                 let _ = io.flush().await;
                 let _ = io.shutdown().await;
             }
-            Self::ClientRaw { writer } => {
+            Self::ClientRaw { writer, .. } => {
                 let _ = writer.finish_upload().await;
                 let _ = writer.close_session().await;
             }
@@ -320,6 +380,7 @@ pub struct ReverseStreamWriter {
     pub(super) closer: SubstreamCloser,
     pub(super) cancel: CancellationToken,
     pub(super) end_at: Option<Instant>,
+    pub(super) pair_payload_cap: Option<usize>,
 }
 
 impl NativeSocksWrite for ReverseStreamWriter {
@@ -327,11 +388,73 @@ impl NativeSocksWrite for ReverseStreamWriter {
         None
     }
 
-    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.pair_payload_cap
+    }
+
+    async fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
         if self.cancel.is_cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        for chunk in input.chunks(MAX_MUX_TCP_CHUNK) {
+        let total = input.len();
+        while !input.is_empty() {
+            if input.len() > MAX_MUX_TCP_CHUNK
+                && self
+                    .pair_payload_cap
+                    .is_some_and(|cap| input.len() <= cap)
+                && let Ok(first_permit) = self.writer_tx.try_reserve()
+            {
+                if let Ok(second_permit) = self.writer_tx.try_reserve() {
+                    let first_len = input.len().div_ceil(2);
+                    let (first, second) = input.split_at_checked(first_len).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "reverse mux chunk split exceeded input slice",
+                        )
+                    })?;
+                    first_permit.send(MuxFrame {
+                        session_id: self.session_id,
+                        status: MuxStatus::Keep,
+                        opt: MUX_OPT_DATA,
+                        target: None,
+                        endpoints: None,
+                        payload: Some(first.to_vec()),
+                    });
+                    second_permit.send(MuxFrame {
+                        session_id: self.session_id,
+                        status: MuxStatus::Keep,
+                        opt: MUX_OPT_DATA,
+                        target: None,
+                        endpoints: None,
+                        payload: Some(second.to_vec()),
+                    });
+                    break;
+                }
+                let take = input.len().min(MAX_MUX_TCP_CHUNK);
+                let (chunk, rest) = input.split_at_checked(take).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reverse mux chunk split exceeded input slice",
+                    )
+                })?;
+                first_permit.send(MuxFrame {
+                    session_id: self.session_id,
+                    status: MuxStatus::Keep,
+                    opt: MUX_OPT_DATA,
+                    target: None,
+                    endpoints: None,
+                    payload: Some(chunk.to_vec()),
+                });
+                input = rest;
+                continue;
+            }
+            let take = input.len().min(MAX_MUX_TCP_CHUNK);
+            let (chunk, rest) = input.split_at_checked(take).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "reverse mux chunk split exceeded input slice",
+                )
+            })?;
             let frame = MuxFrame {
                 session_id: self.session_id,
                 status: MuxStatus::Keep,
@@ -344,8 +467,9 @@ impl NativeSocksWrite for ReverseStreamWriter {
                 .send(frame)
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            input = rest;
         }
-        Ok(input.len())
+        Ok(total)
     }
 
     fn close_session(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
@@ -434,5 +558,75 @@ impl ReverseUdpWriter {
     /// Publish the terminal frame through the stream's reserved slot.
     pub fn close(&mut self) {
         self.closer.emit_end();
+    }
+}
+
+#[cfg(test)]
+mod frame_alignment_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    struct RecordingWrite(Arc<Mutex<Vec<usize>>>);
+
+    impl AsyncWrite for RecordingWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().expect("lock writes").push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_pair_payload_cap_and_nonblocking_two_frame_coalescing() {
+        assert_eq!(MAX_MUX_TCP_CHUNK, 8_192);
+        assert_eq!(reverse_pair_payload_cap(Some(16_384)), Some(16_368));
+        assert_eq!(reverse_pair_payload_cap(Some(16_375)), Some(16_359));
+        assert_eq!(reverse_pair_payload_cap(Some(16_367)), Some(16_351));
+        assert_eq!(reverse_pair_payload_cap(None), None);
+
+        let recorded_sizes = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = WorkerWriteHalf::Plain {
+            io: Box::pin(RecordingWrite(Arc::clone(&recorded_sizes))),
+            carrier_write_budget: Some(16_384),
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let first = MuxFrame {
+            session_id: 1,
+            status: MuxStatus::Keep,
+            opt: MUX_OPT_DATA,
+            target: None,
+            endpoints: None,
+            payload: Some(vec![0x11_u8; 8_184]),
+        };
+        let second = MuxFrame {
+            session_id: 1,
+            status: MuxStatus::Keep,
+            opt: MUX_OPT_DATA,
+            target: None,
+            endpoints: None,
+            payload: Some(vec![0x22_u8; 8_184]),
+        };
+        tx.try_send(second).expect("queue second ready frame");
+        let mut pending = None;
+        let saw_end = writer
+            .send_mux_frames_coalesced(first, &mut rx, &mut pending, true)
+            .await
+            .expect("coalesced write");
+        assert!(!saw_end);
+        assert!(pending.is_none());
+        let recorded = recorded_sizes.lock().expect("lock writes").clone();
+        assert_eq!(recorded, vec![16_384]);
     }
 }

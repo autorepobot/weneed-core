@@ -90,3 +90,13 @@ impl<S: AsyncWrite + Unpin, P: Unpin> AsyncWrite for OutboundSocket<S, P> {
         Pin::new(&mut self.get_mut().socket).poll_shutdown(cx)
     }
 }
+
+impl<S: crate::RecordPlaintextBudget, P> crate::RecordPlaintextBudget for OutboundSocket<S, P> {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.socket.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.socket.preferred_write_chunk()
+    }
+}

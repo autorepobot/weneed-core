@@ -98,6 +98,10 @@ pub(super) async fn timeout(
     requests: &mut JoinSet<RequestCompletion>, report: &mut XhttpH2ConnectionReport, budget: &Budget,
 ) -> ConnectionLoopFailure { expired(requests, report, budget).await }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Normal drain forwards shutdown timers, report, and aligned H2 frame budget"
+)]
 pub(super) async fn drain(
     connection: &mut h2::server::Connection<FirstSettingsIo<H2HandshakeIo>, Bytes>,
     requests: &mut JoinSet<RequestCompletion>,
@@ -106,6 +110,7 @@ pub(super) async fn drain(
     budget: &mut Budget,
     mut timer: Pin<&mut Sleep>,
     shutdown_timeout: Duration,
+    aligned_data_frame: Option<usize>,
 ) -> Result<(), ConnectionLoopFailure> {
     let (envelope, legacy) = routes;
     loop {
@@ -121,7 +126,7 @@ pub(super) async fn drain(
                 }
                 Ok(Some((request, respond))) => {
                     report.accepted_requests += 1;
-                    spawn_request(requests, envelope.clone(), Arc::clone(legacy), (request, respond), None,
+                    spawn_request(requests, envelope.clone(), Arc::clone(legacy), (request, respond), None, aligned_data_frame,
                         #[cfg(any(test, feature = "test-support"))] report.test_reset_trace.clone());
                 }
             },

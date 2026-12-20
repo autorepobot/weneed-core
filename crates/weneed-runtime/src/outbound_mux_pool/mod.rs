@@ -181,6 +181,60 @@ impl AsyncWrite for RawMuxCarrierIo {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if let Some(fut) = &mut this.write_fut {
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready((writer, res)) => {
+                    this.writer = Some(writer);
+                    this.write_fut = None;
+                    return Poll::Ready(res);
+                }
+            }
+        }
+        let max_take: usize = 32 * 1024;
+        let mut payload = Vec::new();
+        for slice in bufs {
+            let rem = max_take.saturating_sub(payload.len());
+            if rem == 0 {
+                break;
+            }
+            let take = slice.len().min(rem);
+            if let Some(chunk) = slice.get(..take) {
+                payload.extend_from_slice(chunk);
+            }
+        }
+        if payload.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let Some(mut writer) = this.writer.take() else {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        };
+        let mut fut: CarrierWriteFuture = Box::pin(async move {
+            let res = writer.write(&payload).await;
+            (writer, res)
+        });
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                this.write_fut = Some(fut);
+                Poll::Pending
+            }
+            Poll::Ready((writer, res)) => {
+                this.writer = Some(writer);
+                Poll::Ready(res)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
@@ -217,6 +271,20 @@ impl AsyncWrite for RawMuxCarrierIo {
                 Poll::Ready(res)
             }
         }
+    }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for RawMuxCarrierIo {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.writer
+            .as_ref()
+            .and_then(RawWriter::effective_max_plaintext)
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.writer
+            .as_ref()
+            .and_then(RawWriter::preferred_write_chunk)
     }
 }
 

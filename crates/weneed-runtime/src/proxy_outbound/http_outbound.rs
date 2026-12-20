@@ -370,6 +370,13 @@ impl HttpOutboundEndpoint {
         let mut builder = h2::client::Builder::new();
         apply_client_receive_windows(&mut builder)
             .max_header_list_size(H2_PROXY_MAX_HEADER_LIST_BYTES);
+        if let Some(limit) =
+            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&owned)
+            && let Some(cap) = limit.checked_sub(9).and_then(|v| u32::try_from(v).ok())
+            && cap >= 256
+        {
+            builder.max_send_frame_size(cap);
+        }
         let handshake = builder.handshake(owned);
         let (mut sender, conn) = tokio::select! {
             biased;

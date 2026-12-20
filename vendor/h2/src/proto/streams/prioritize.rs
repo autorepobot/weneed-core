@@ -559,13 +559,15 @@ impl Prioritize {
         // Reclaim any frame that has previously been written
         self.reclaim_frame(buffer, store, dst);
 
-        // The max frame length
-        let max_frame_len = dst.max_send_frame_size();
-
         tracing::trace!("buffer_pending");
 
         loop {
             if !dst.has_send_capacity() {
+                return Ok(BufferStatus::CodecFull);
+            }
+
+            let max_frame_len = dst.max_next_data_frame_size();
+            if max_frame_len == 0 {
                 return Ok(BufferStatus::CodecFull);
             }
 

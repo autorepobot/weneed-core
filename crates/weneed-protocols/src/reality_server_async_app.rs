@@ -238,13 +238,16 @@ where
         match body_mode {
             VlessBodyMode::Plain => {
                 let target = ObservedAsyncIo::target(target, &observer);
+                let client_preferred_write_chunk =
+                    weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&stream);
                 let (mut client_reader, mut client_writer) = tokio::io::split(stream);
                 let (mut target_reader, mut target_writer) = tokio::io::split(target);
-                Box::pin(relay_directions(
+                Box::pin(crate::raw_server_async_relay::relay_directions_aligned(
                     &mut client_reader, &mut client_writer,
                     &mut target_reader, &mut target_writer,
                     &parsed.uplink_prefix, Some(&boundary), None,
                     &cancellation, &observer,
+                    client_preferred_write_chunk,
                 )).await
             }
             VlessBodyMode::Vision { user_id } => Box::pin(vision::relay_reality_vision(

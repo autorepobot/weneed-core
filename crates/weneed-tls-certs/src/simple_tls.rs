@@ -125,6 +125,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> SimpleClientTlsStream<IO> {
         }
     }
 
+    /// Returns the effective maximum plaintext bytes per outgoing TLS record.
+    #[must_use]
+    pub fn effective_max_plaintext(&self) -> usize {
+        self.conn.effective_max_plaintext()
+    }
+
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             while let Some(remaining) = self
@@ -230,6 +236,33 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SimpleClientTlsStream<IO
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if bufs.iter().all(|slice| slice.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        if this.write_pos < this.write_buf.len() {
+            match this.poll_drain_write(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = this.conn.writer().write_vectored(bufs)?;
+        match this.poll_drain_write(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         this.conn.writer().flush()?;
@@ -246,6 +279,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SimpleClientTlsStream<IO
             Poll::Ready(Ok(())) => Pin::new(&mut this.io).poll_shutdown(cx),
             other => other,
         }
+    }
+}
+
+impl<IO> weneed_platform_net::RecordPlaintextBudget for SimpleClientTlsStream<IO> {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        Some(self.conn.effective_max_plaintext())
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        let limit = self.conn.effective_max_plaintext();
+        (limit < 16 * 1024).then_some(limit)
     }
 }
 

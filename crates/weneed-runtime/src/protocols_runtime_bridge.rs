@@ -90,6 +90,10 @@ where
         self.0.session_id()
     }
 
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        self.0.preferred_write_chunk()
+    }
+
     fn write_boxed<'a>(&'a mut self, input: &'a [u8]) -> NativeFuture<'a, io::Result<usize>> {
         Box::pin(self.0.write(input))
     }

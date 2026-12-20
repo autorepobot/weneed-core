@@ -29,15 +29,21 @@ async fn serve_h1(
     cancellation: &CancellationToken,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let verified_peer = endpoint.verified_client();
+    let effective_max_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
     Box::pin(
-        weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint(
+        weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
             &mut io,
             router,
             cancellation.clone(),
             cancellation.clone(),
             live.h1_policy,
-            verified_peer,
-            Some(endpoint),
+            weneed_xhttp::xhttp_h1_server::H1EndpointPeerContext {
+                peer: verified_peer,
+                endpoint: Some(endpoint),
+                mtls_admission: None,
+                effective_max_plaintext,
+            },
         ),
     )
     .await;
@@ -68,18 +74,24 @@ async fn serve_h2(
     endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     cancellation: &CancellationToken,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let effective_max_plaintext =
+        weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
     let legacy = live.legacy.clone();
     let res = live
         .h2
-        .serve_with_connection_cancellation_and_endpoint(
+        .serve_with_connection_cancellation_endpoint_mtls_and_budget(
             io,
             move |request| {
                 let legacy = legacy.clone();
                 async move { legacy.handle(request).await }
             },
-            cancellation.clone(),
-            live.h2.policy().cancellation_poll_interval(),
+            (
+                cancellation.clone(),
+                live.h2.policy().cancellation_poll_interval(),
+            ),
             Some(endpoint),
+            None,
+            effective_max_plaintext,
         )
         .await;
     if cancellation.is_cancelled() {

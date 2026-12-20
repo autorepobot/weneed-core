@@ -1,7 +1,36 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::{Mutex, Bytes, mpsc, SmuxOutboundFrame, AtomicU32, Arc, BTreeMap, YamuxOutboundFrame, io, Notify, AtomicBool, AtomicUsize, CancellationToken, JoinHandle, AsyncRead, AsyncWrite, SingMuxProtocol, SessionRequest, SESSION_VERSION_1, AsyncWriteExt, MuxSubStream, SingMuxPaddingStream, H2_STREAM_WINDOW, H2_CONN_WINDOW, H2_MAX_FRAME_SIZE, H2_PING_INTERVAL, Ordering, WRITER_QUEUE_CAPACITY, StreamRequest, SingMuxClientStream, TrackedMuxStream, map_h2_error, H2ClientStreamIo, STREAM_CHANNEL_CAPACITY, SMUX_DEFAULT_WINDOW, SMUX_VERSION_1, SMUX_CMD_SYN, SmuxStreamState, YAMUX_INITIAL_WINDOW, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_SYN, YamuxStreamState, BrutalTcpHandle, Destination, Address, BRUTAL_EXCHANGE_DOMAIN, AsyncReadExt, BRUTAL_MIN_SPEED_BPS, read_uvarint_async, MAX_STREAM_ERROR_LEN, SingMuxServerStream, ACCEPT_QUEUE_CAPACITY, H2ServerStreamIo, SMUX_HEADER_LEN, SMUX_MAX_OPEN_BUFFER, SMUX_VERSION_2, SMUX_MAX_FRAME_SIZE, SMUX_CMD_NOP, SMUX_CMD_PSH, SMUX_CMD_FIN, SMUX_CMD_UPD, YAMUX_HEADER_LEN, YAMUX_VERSION, YAMUX_TYPE_DATA, YAMUX_TYPE_PING, YAMUX_FLAG_ACK, YAMUX_FLAG_FIN, YAMUX_FLAG_RST};
+use super::{Mutex, Bytes, mpsc, SmuxOutboundFrame, AtomicU32, Arc, BTreeMap, YamuxOutboundFrame, io, Notify, AtomicBool, AtomicUsize, CancellationToken, JoinHandle, AsyncRead, AsyncWrite, SingMuxProtocol, SessionRequest, SESSION_VERSION_1, AsyncWriteExt, MuxSubStream, SingMuxPaddingStream, H2_STREAM_WINDOW, H2_CONN_WINDOW, H2_MAX_FRAME_SIZE, H2_PING_INTERVAL, Ordering, WRITER_QUEUE_CAPACITY, StreamRequest, SingMuxClientStream, TrackedMuxStream, map_h2_error, H2ClientStreamIo, STREAM_CHANNEL_CAPACITY, SMUX_DEFAULT_WINDOW, SMUX_VERSION_1, SMUX_CMD_SYN, SmuxStreamState, YAMUX_INITIAL_WINDOW, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_SYN, YamuxStreamState, BrutalTcpHandle, Destination, Address, BRUTAL_EXCHANGE_DOMAIN, AsyncReadExt, BRUTAL_MIN_SPEED_BPS, read_uvarint_async, MAX_STREAM_ERROR_LEN, SingMuxServerStream, ACCEPT_QUEUE_CAPACITY, H2ServerStreamIo, SMUX_HEADER_LEN, SMUX_MAX_OPEN_BUFFER, SMUX_VERSION_2, SMUX_MAX_FRAME_SIZE, SMUX_CMD_NOP, SMUX_CMD_PSH, SMUX_CMD_FIN, SMUX_CMD_UPD, YAMUX_HEADER_LEN, YAMUX_MAX_FRAME_SIZE, YAMUX_VERSION, YAMUX_TYPE_DATA, YAMUX_TYPE_PING, YAMUX_FLAG_ACK, YAMUX_FLAG_FIN, YAMUX_FLAG_RST};
+
+const H2_FRAME_HEADER_LEN: usize = 9;
+const MIN_ALIGNED_H2_SEND_FRAME_BYTES: usize = 256;
+
+const fn sing_mux_aligned_payload(
+    protocol: SingMuxProtocol,
+    outer_max_plaintext: Option<usize>,
+) -> Option<usize> {
+    let Some(limit) = outer_max_plaintext else {
+        return None;
+    };
+    let (overhead, max_default) = match protocol {
+        SingMuxProtocol::H2Mux => (H2_FRAME_HEADER_LEN, H2_MAX_FRAME_SIZE as usize),
+        SingMuxProtocol::Smux => (SMUX_HEADER_LEN, SMUX_MAX_FRAME_SIZE),
+        SingMuxProtocol::Yamux => (YAMUX_HEADER_LEN, YAMUX_MAX_FRAME_SIZE),
+    };
+    let payload = limit.saturating_sub(overhead);
+    if matches!(protocol, SingMuxProtocol::H2Mux) && payload < MIN_ALIGNED_H2_SEND_FRAME_BYTES {
+        return None;
+    }
+    let clamped = if payload == 0 {
+        1
+    } else if payload < max_default {
+        payload
+    } else {
+        max_default
+    };
+    Some(clamped)
+}
 
 pub(super) enum ClientSessionBackend {
     H2(Mutex<h2::client::SendRequest<Bytes>>),
@@ -9,11 +38,13 @@ pub(super) enum ClientSessionBackend {
         writer_tx: mpsc::Sender<SmuxOutboundFrame>,
         next_sid: AtomicU32,
         streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
+        max_send_payload: usize,
     },
     Yamux {
         writer_tx: mpsc::Sender<YamuxOutboundFrame>,
         next_sid: AtomicU32,
         streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>>,
+        max_send_payload: usize,
     },
 }
 
@@ -33,6 +64,7 @@ pub(super) struct YamuxPeerEntry {
 
 pub struct SingMuxClientSession {
     pub(super) backend: ClientSessionBackend,
+    pub(super) preferred_write_chunk: Option<usize>,
     pub(super) active_streams: Arc<AtomicUsize>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
@@ -44,9 +76,29 @@ impl SingMuxClientSession {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn connect<IO>(
+        io: IO,
+        protocol: SingMuxProtocol,
+        padding: bool,
+        cancel: CancellationToken,
+    ) -> io::Result<Self>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_with_record_budget(io, protocol, padding, None, cancel).await
+    }
+
+    /// Connects a `sing-mux` client session with an optional outer TLS record
+    /// plaintext budget so outgoing frames align to record boundaries while
+    /// keeping receive limits unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    pub async fn connect_with_record_budget<IO>(
         mut io: IO,
         protocol: SingMuxProtocol,
         padding: bool,
+        outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
     ) -> io::Result<Self>
     where
@@ -65,20 +117,22 @@ impl SingMuxClientSession {
         } else {
             Box::new(io)
         };
-        Self::start_with_stream(io, protocol, cancel).await
+        Self::start_with_stream_and_record_budget(io, protocol, outer_max_plaintext, cancel).await
     }
 
     #[allow(
         clippy::too_many_lines,
         reason = "Keep protocol dispatch and driver startup for h2mux, smux, and yamux in one constructor"
     )]
-    pub(super) async fn start_with_stream(
+    pub(super) async fn start_with_stream_and_record_budget(
         io: Box<dyn MuxSubStream>,
         protocol: SingMuxProtocol,
+        outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
     ) -> io::Result<Self> {
         let active_streams = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+        let preferred_write_chunk = sing_mux_aligned_payload(protocol, outer_max_plaintext);
         match protocol {
             SingMuxProtocol::H2Mux => {
                 let mut builder = h2::client::Builder::new();
@@ -86,6 +140,10 @@ impl SingMuxClientSession {
                     .initial_window_size(H2_STREAM_WINDOW)
                     .initial_connection_window_size(H2_CONN_WINDOW)
                     .max_frame_size(H2_MAX_FRAME_SIZE);
+                if let Some(frame_cap) = preferred_write_chunk {
+                    let cap_u32 = u32::try_from(frame_cap).unwrap_or(H2_MAX_FRAME_SIZE);
+                    builder.max_send_frame_size(cap_u32);
+                }
                 let (sender, mut conn) = builder
                     .handshake(io)
                     .await
@@ -127,6 +185,7 @@ impl SingMuxClientSession {
                 }
                 Ok(Self {
                     backend: ClientSessionBackend::H2(Mutex::new(sender)),
+                    preferred_write_chunk,
                     active_streams,
                     closed,
                     cancel,
@@ -134,6 +193,7 @@ impl SingMuxClientSession {
                 })
             }
             SingMuxProtocol::Smux => {
+                let max_send_payload = preferred_write_chunk.unwrap_or(SMUX_MAX_FRAME_SIZE);
                 let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
                 let streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>> =
                     Arc::new(Mutex::new(BTreeMap::new()));
@@ -143,6 +203,8 @@ impl SingMuxClientSession {
                     writer_tx.clone(),
                     Arc::clone(&streams),
                     None,
+                    max_send_payload,
+                    preferred_write_chunk,
                     Arc::clone(&closed),
                     cancel.clone(),
                 );
@@ -151,7 +213,9 @@ impl SingMuxClientSession {
                         writer_tx,
                         next_sid: AtomicU32::new(1),
                         streams,
+                        max_send_payload,
                     },
+                    preferred_write_chunk,
                     active_streams,
                     closed,
                     cancel,
@@ -159,6 +223,7 @@ impl SingMuxClientSession {
                 })
             }
             SingMuxProtocol::Yamux => {
+                let max_send_payload = preferred_write_chunk.unwrap_or(YAMUX_MAX_FRAME_SIZE);
                 let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
                 let streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>> =
                     Arc::new(Mutex::new(BTreeMap::new()));
@@ -168,6 +233,8 @@ impl SingMuxClientSession {
                     writer_tx.clone(),
                     Arc::clone(&streams),
                     None,
+                    max_send_payload,
+                    preferred_write_chunk,
                     Arc::clone(&closed),
                     cancel.clone(),
                 );
@@ -176,7 +243,9 @@ impl SingMuxClientSession {
                         writer_tx,
                         next_sid: AtomicU32::new(1),
                         streams,
+                        max_send_payload,
                     },
+                    preferred_write_chunk,
                     active_streams,
                     closed,
                     cancel,
@@ -184,6 +253,11 @@ impl SingMuxClientSession {
                 })
             }
         }
+    }
+
+    #[must_use]
+    pub const fn preferred_write_chunk(&self) -> Option<usize> {
+        self.preferred_write_chunk
     }
 
     pub fn is_closed(&self) -> bool {
@@ -234,6 +308,7 @@ impl SingMuxClientSession {
                 writer_tx,
                 next_sid,
                 streams,
+                max_send_payload,
             } => {
                 let sid = next_sid.fetch_add(2, Ordering::Relaxed);
                 let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -274,6 +349,7 @@ impl SingMuxClientSession {
                             peer_window_notify,
                             peer_fin,
                             writer_tx: writer_tx.clone(),
+                            max_send_payload: *max_send_payload,
                             send_fin_sent: false,
                             pending_send: None,
                         },
@@ -285,6 +361,7 @@ impl SingMuxClientSession {
                 writer_tx,
                 next_sid,
                 streams,
+                max_send_payload,
             } => {
                 let sid = next_sid.fetch_add(2, Ordering::Relaxed);
                 let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -325,6 +402,7 @@ impl SingMuxClientSession {
                             send_window_notify,
                             peer_closed,
                             writer_tx: writer_tx.clone(),
+                            max_send_payload: *max_send_payload,
                             send_fin_sent: false,
                             pending_wait: None,
                         },
@@ -334,7 +412,12 @@ impl SingMuxClientSession {
             }
         };
         match res {
-            Ok(tracked) => SingMuxClientStream::new(tracked, request).inspect_err(|_| {
+            Ok(tracked) => SingMuxClientStream::new_with_preferred_write_chunk(
+                tracked,
+                request,
+                self.preferred_write_chunk,
+            )
+            .inspect_err(|_| {
                 // `tracked` drops here and decrements `active_streams` if `StreamRequest::encode` fails.
             }),
             Err(err) => {
@@ -456,8 +539,27 @@ impl SingMuxServerSession {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn accept_connection<IO>(
+        io: IO,
+        require_padding: bool,
+        cancel: CancellationToken,
+    ) -> io::Result<Self>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::accept_connection_with_record_budget(io, require_padding, None, cancel).await
+    }
+
+    /// Accepts a `sing-mux` server session with an optional outer TLS record
+    /// plaintext budget so outgoing frames align to record boundaries while
+    /// keeping receive limits unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    pub async fn accept_connection_with_record_budget<IO>(
         mut io: IO,
         require_padding: bool,
+        outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
     ) -> io::Result<Self>
     where
@@ -475,16 +577,19 @@ impl SingMuxServerSession {
         } else {
             Box::new(io)
         };
-        Self::start_with_stream(io, req.protocol, cancel).await
+        Self::start_with_stream_and_record_budget(io, req.protocol, outer_max_plaintext, cancel)
+            .await
     }
 
-    pub(super) async fn start_with_stream(
+    pub(super) async fn start_with_stream_and_record_budget(
         io: Box<dyn MuxSubStream>,
         protocol: SingMuxProtocol,
+        outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
     ) -> io::Result<Self> {
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
+        let preferred_write_chunk = sing_mux_aligned_payload(protocol, outer_max_plaintext);
         let mut tasks = Vec::new();
         match protocol {
             SingMuxProtocol::H2Mux => {
@@ -493,6 +598,10 @@ impl SingMuxServerSession {
                     .initial_window_size(H2_STREAM_WINDOW)
                     .initial_connection_window_size(H2_CONN_WINDOW)
                     .max_frame_size(H2_MAX_FRAME_SIZE);
+                if let Some(frame_cap) = preferred_write_chunk {
+                    let cap_u32 = u32::try_from(frame_cap).unwrap_or(H2_MAX_FRAME_SIZE);
+                    builder.max_send_frame_size(cap_u32);
+                }
                 let mut conn = builder
                     .handshake(io)
                     .await
@@ -526,7 +635,10 @@ impl SingMuxServerSession {
                                         let _ = accept_tx
                                             .send(Ok(InboundMuxStream {
                                                 request: req,
-                                                stream: SingMuxServerStream::new(stream),
+                                                stream: SingMuxServerStream::new_with_preferred_write_chunk(
+                                                    stream,
+                                                    preferred_write_chunk,
+                                                ),
                                             }))
                                             .await;
                                     }
@@ -539,6 +651,7 @@ impl SingMuxServerSession {
                 }));
             }
             SingMuxProtocol::Smux => {
+                let max_send_payload = preferred_write_chunk.unwrap_or(SMUX_MAX_FRAME_SIZE);
                 let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
                 let streams = Arc::new(Mutex::new(BTreeMap::new()));
                 tasks.push(spawn_smux_driver(
@@ -547,11 +660,14 @@ impl SingMuxServerSession {
                     writer_tx,
                     streams,
                     Some(accept_tx),
+                    max_send_payload,
+                    preferred_write_chunk,
                     Arc::clone(&closed),
                     cancel.clone(),
                 ));
             }
             SingMuxProtocol::Yamux => {
+                let max_send_payload = preferred_write_chunk.unwrap_or(YAMUX_MAX_FRAME_SIZE);
                 let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
                 let streams = Arc::new(Mutex::new(BTreeMap::new()));
                 tasks.push(spawn_yamux_driver(
@@ -560,6 +676,8 @@ impl SingMuxServerSession {
                     writer_tx,
                     streams,
                     Some(accept_tx),
+                    max_send_payload,
+                    preferred_write_chunk,
                     Arc::clone(&closed),
                     cancel.clone(),
                 ));
@@ -626,6 +744,8 @@ impl TrojanGoSmuxServerSession {
             writer_tx,
             streams,
             SmuxInboundMode::RawV1(accept_tx),
+            SMUX_MAX_FRAME_SIZE,
+            None,
             Arc::clone(&closed),
             cancel.clone(),
         );
@@ -664,12 +784,18 @@ pub(super) enum SmuxInboundMode {
     RawV1(mpsc::Sender<Box<dyn MuxSubStream>>),
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Smux driver carries outbound frame budget alongside its existing channels and lifecycle handles"
+)]
 pub(super) fn spawn_smux_driver(
     io: Box<dyn MuxSubStream>,
     writer_rx: mpsc::Receiver<SmuxOutboundFrame>,
     writer_tx: mpsc::Sender<SmuxOutboundFrame>,
     streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
     inbound_accept: Option<mpsc::Sender<io::Result<InboundMuxStream>>>,
+    max_send_payload: usize,
+    preferred_write_chunk: Option<usize>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -677,10 +803,21 @@ pub(super) fn spawn_smux_driver(
         Some(tx) => SmuxInboundMode::SingMux(tx),
         None => SmuxInboundMode::None,
     };
-    spawn_smux_driver_inner(io, writer_rx, writer_tx, streams, mode, closed, cancel)
+    spawn_smux_driver_inner(
+        io,
+        writer_rx,
+        writer_tx,
+        streams,
+        mode,
+        max_send_payload,
+        preferred_write_chunk,
+        closed,
+        cancel,
+    )
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "Keep smux frame decode, window update, stream dispatch, and teardown in one driver loop"
 )]
@@ -690,6 +827,8 @@ pub(super) fn spawn_smux_driver_inner(
     writer_tx: mpsc::Sender<SmuxOutboundFrame>,
     streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
     mode: SmuxInboundMode,
+    max_send_payload: usize,
+    preferred_write_chunk: Option<usize>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -781,6 +920,7 @@ pub(super) fn spawn_smux_driver_inner(
                             peer_window_notify,
                             peer_fin,
                             writer_tx: writer_tx.clone(),
+                            max_send_payload,
                             send_fin_sent: false,
                             pending_send: None,
                         });
@@ -792,7 +932,10 @@ pub(super) fn spawn_smux_driver_inner(
                                         let _ = tx
                                             .send(Ok(InboundMuxStream {
                                                 request: req,
-                                                stream: SingMuxServerStream::new(sub),
+                                                stream: SingMuxServerStream::new_with_preferred_write_chunk(
+                                                    sub,
+                                                    preferred_write_chunk,
+                                                ),
                                             }))
                                             .await;
                                     }
@@ -853,6 +996,7 @@ pub(super) fn spawn_smux_driver_inner(
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "Keep yamux frame decode, SYN/ACK/FIN/window dispatch, and teardown in one driver loop"
 )]
@@ -862,6 +1006,8 @@ pub(super) fn spawn_yamux_driver(
     writer_tx: mpsc::Sender<YamuxOutboundFrame>,
     streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>>,
     inbound_accept: Option<mpsc::Sender<io::Result<InboundMuxStream>>>,
+    max_send_payload: usize,
+    preferred_write_chunk: Option<usize>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
@@ -988,6 +1134,7 @@ pub(super) fn spawn_yamux_driver(
                             send_window_notify,
                             peer_closed,
                             writer_tx: writer_tx.clone(),
+                            max_send_payload,
                             send_fin_sent: false,
                             pending_wait: None,
                         });
@@ -997,7 +1144,10 @@ pub(super) fn spawn_yamux_driver(
                                 let _ = tx
                                     .send(Ok(InboundMuxStream {
                                         request: req,
-                                        stream: SingMuxServerStream::new(sub),
+                                        stream: SingMuxServerStream::new_with_preferred_write_chunk(
+                                            sub,
+                                            preferred_write_chunk,
+                                        ),
                                     }))
                                     .await;
                             }
@@ -1055,7 +1205,9 @@ mod bounded_shutdown_tests {
                 writer_tx,
                 next_sid: AtomicU32::new(1),
                 streams: Arc::new(Mutex::new(BTreeMap::new())),
+                max_send_payload: SMUX_MAX_FRAME_SIZE,
             },
+            preferred_write_chunk: None,
             active_streams: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
             cancel,

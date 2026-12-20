@@ -36,6 +36,7 @@ pub(super) struct SmuxStreamState {
     pub(super) peer_window_notify: Arc<Notify>,
     pub(super) peer_fin: Arc<AtomicBool>,
     pub(super) writer_tx: mpsc::Sender<SmuxOutboundFrame>,
+    pub(super) max_send_payload: usize,
     pub(super) send_fin_sent: bool,
     pub(super) pending_send: Option<PendingSendFuture>,
 }
@@ -126,6 +127,7 @@ impl AsyncWrite for SmuxStreamState {
                 }
             }
         }
+        let send_limit = this.max_send_payload.clamp(1, SMUX_MAX_FRAME_SIZE);
         let max_take = if this.version == SMUX_VERSION_2 {
             let win = this.peer_window.load(Ordering::Acquire);
             if win == 0 {
@@ -145,10 +147,10 @@ impl AsyncWrite for SmuxStreamState {
             if win == 0 {
                 return Poll::Pending;
             }
-            let cap = usize::try_from(win).unwrap_or(SMUX_MAX_FRAME_SIZE);
-            buf.len().min(SMUX_MAX_FRAME_SIZE).min(cap)
+            let cap = usize::try_from(win).unwrap_or(send_limit);
+            buf.len().min(send_limit).min(cap)
         } else {
-            buf.len().min(SMUX_MAX_FRAME_SIZE)
+            buf.len().min(send_limit)
         };
         if max_take == 0 {
             return Poll::Pending;
@@ -256,6 +258,7 @@ pub(super) struct YamuxStreamState {
     pub(super) send_window_notify: Arc<Notify>,
     pub(super) peer_closed: Arc<AtomicBool>,
     pub(super) writer_tx: mpsc::Sender<YamuxOutboundFrame>,
+    pub(super) max_send_payload: usize,
     pub(super) send_fin_sent: bool,
     pub(super) pending_wait: Option<PendingSendFuture>,
 }
@@ -342,6 +345,7 @@ impl AsyncWrite for YamuxStreamState {
                 }
             }
         }
+        let send_limit = this.max_send_payload.clamp(1, YAMUX_MAX_FRAME_SIZE);
         let win = this.send_window.load(Ordering::Acquire);
         if win == 0 {
             let notify = Arc::clone(&this.send_window_notify);
@@ -360,8 +364,8 @@ impl AsyncWrite for YamuxStreamState {
         if win == 0 {
             return Poll::Pending;
         }
-        let cap = usize::try_from(win).unwrap_or(YAMUX_MAX_FRAME_SIZE);
-        let take = buf.len().min(YAMUX_MAX_FRAME_SIZE).min(cap);
+        let cap = usize::try_from(win).unwrap_or(send_limit);
+        let take = buf.len().min(send_limit).min(cap);
         match this.writer_tx.try_reserve() {
             Ok(permit) => {
                 let sub = u32::try_from(take).unwrap_or(u32::MAX);

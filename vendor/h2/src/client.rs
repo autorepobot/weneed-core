@@ -137,7 +137,7 @@
 
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
-use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
+use crate::frame::{self, Headers, Pseudo, Reason, Settings, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
@@ -333,6 +333,9 @@ pub struct Builder {
 
     /// Initial `Settings` frame to send as part of the handshake.
     settings: Settings,
+
+    /// Optional local upper bound on outgoing frame payloads (does not modify `settings`).
+    local_max_send_frame_size: Option<frame::FrameSize>,
 
     /// The stream ID of the first (lowest) stream. Subsequent streams will use
     /// monotonically increasing stream IDs.
@@ -673,6 +676,7 @@ impl Builder {
             initial_target_connection_window_size: None,
             initial_max_send_streams: usize::MAX,
             settings: Default::default(),
+            local_max_send_frame_size: None,
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
@@ -785,6 +789,17 @@ impl Builder {
     /// above.
     pub fn max_frame_size(&mut self, max: u32) -> &mut Self {
         self.settings.set_max_frame_size(Some(max));
+        self
+    }
+
+    /// Caps locally sent outgoing frame payloads without changing the
+    /// `SETTINGS_MAX_FRAME_SIZE` advertised to the peer or allowing remote
+    /// `SETTINGS` frames to raise the local cap.
+    pub fn max_send_frame_size(&mut self, max: u32) -> &mut Self {
+        self.local_max_send_frame_size = Some(max.clamp(
+            crate::codec::MIN_LOCAL_MAX_FRAME_SIZE,
+            frame::MAX_MAX_FRAME_SIZE,
+        ));
         self
     }
 
@@ -1360,6 +1375,10 @@ where
 
         if let Some(max) = builder.settings.max_header_list_size() {
             codec.set_max_recv_header_list_size(max as usize);
+        }
+
+        if let Some(max) = builder.local_max_send_frame_size {
+            codec.set_local_max_send_frame_size(Some(max));
         }
 
         // Send initial settings frame

@@ -91,6 +91,25 @@ impl GrpcClientIo {
             State::Opening(_) | State::Failed(_) => None,
         }
     }
+}
+
+impl weneed_platform_net::RecordPlaintextBudget for GrpcClientIo {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        match &self.state {
+            State::Ready(stream) => stream.effective_max_plaintext(),
+            State::Opening(_) | State::Failed(_) => None,
+        }
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        match &self.state {
+            State::Ready(stream) => stream.preferred_write_chunk(),
+            State::Opening(_) | State::Failed(_) => None,
+        }
+    }
+}
+
+impl GrpcClientIo {
 
     #[cfg(test)]
     pub fn new(
