@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+specfile_path: weneed-core.spec
+upstream_package_name: weneed-core
+downstream_package_name: weneed-core
+update_release: false
+
+jobs:
+  - job: copr_build
+    trigger: release
+    owner: repobot
+    project: weneed-core
+    targets:
+      - epel-10-x86_64
+      - epel-10-aarch64
+      - epel-10-ppc64le
+      - epel-10-s390x
+      - rhel-10-x86_64
+      - rhel-10-aarch64
+      - rhel-10-ppc64le
+      - rhel-10-s390x
+      - fedora-45-x86_64
+      - fedora-45-aarch64
+      - fedora-45-ppc64le
+      - fedora-45-riscv64
+      - fedora-45-s390x
