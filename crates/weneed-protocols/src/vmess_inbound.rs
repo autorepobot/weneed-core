@@ -1006,7 +1006,7 @@ async fn dispatch_vmess_tcp(
     let mut cr = VmessServerReadHalf::new(rd, decoder);
     let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone())
         .with_carrier_chunk(carrier_chunk);
-    let response_chunk = cw.preferred_write_chunk();
+    let response_budget = cw.downlink_budget();
     let stream_cancel = CancellationToken::new();
 
     if precheck_hijack {
@@ -1145,7 +1145,7 @@ async fn dispatch_vmess_tcp(
             &stream_cancel,
             observer,
             report,
-            Some(response_chunk),
+            response_budget,
         )),
         cancellation,
         &auth_user.account_cancel,

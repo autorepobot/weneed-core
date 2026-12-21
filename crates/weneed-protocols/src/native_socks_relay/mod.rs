@@ -39,6 +39,7 @@ pub use policy_session::{
 };
 pub use udp_associate::{HttpSingUotContext, serve_http_sing_uot_io};
 pub use bind_handshake::{SocksReplyContext, commit_reply, drive_handshake};
+pub use crate::relay_read::DownlinkBudget;
 pub use streaming::{
     SocksRelayContext, SocksServeContext, SplitClientIo, close_ready,
     serve_stream_ready_with_policy_dyn, serve_stream_ready_with_policy_dyn_aligned,

@@ -15,6 +15,44 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
+/// Aligned reads for the downlink. A response header can consume space in
+/// the first write only. Later reads use the ordinary payload budget.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DownlinkBudget {
+    preferred: Option<NonZeroUsize>,
+    opening: Option<NonZeroUsize>,
+}
+
+impl From<Option<usize>> for DownlinkBudget {
+    fn from(chunk: Option<usize>) -> Self {
+        Self {
+            preferred: chunk.and_then(NonZeroUsize::new),
+            opening: None,
+        }
+    }
+}
+
+impl DownlinkBudget {
+    /// Bound the first read if the opening write carries additional framing.
+    #[must_use]
+    pub fn prefixed(opening: usize, steady: usize) -> Self {
+        Self {
+            preferred: NonZeroUsize::new(steady),
+            opening: NonZeroUsize::new(opening).filter(|n| n.get() < steady),
+        }
+    }
+
+    pub(crate) fn preferred(self) -> Option<usize> {
+        self.preferred.map(NonZeroUsize::get)
+    }
+
+    pub(crate) fn next_limit(&mut self, capacity: usize) -> usize {
+        self.opening
+            .take()
+            .map_or(capacity, |size| size.get().min(capacity))
+    }
+}
+
 /// At the relay, even a full-sized TLS record provides a useful goal.
 /// Prefer the carrier's payload size if it has already deducted framing.
 pub(crate) fn payload_goal<T: weneed_platform_net::RecordPlaintextBudget + ?Sized>(

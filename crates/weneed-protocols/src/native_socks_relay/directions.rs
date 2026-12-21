@@ -11,6 +11,7 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_reality_server_flight::CancellationToken;
 
+use super::DownlinkBudget;
 use super::bind_handshake::DynReportObserver;
 use super::policy_session::{ASYNC_SOCKS_RELAY_BUFFER_BYTES, AsyncPolicyMonitor};
 use crate::native_socks_transport::{
@@ -337,7 +338,7 @@ where
         observer.as_dyn_observer(),
         None,
         None,
-        None,
+        DownlinkBudget::default(),
     )
         .await
         .map(|_| ())
@@ -367,7 +368,7 @@ where
         observer.as_dyn_observer(),
         monitor,
         None,
-        None,
+        DownlinkBudget::default(),
     )
     .await
     .map(|_| ())
@@ -381,24 +382,28 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     observer: &dyn AsyncSocksSessionObserver,
     monitor: Option<&Arc<AsyncPolicyMonitor>>,
     stop_reads: Option<&CancellationToken>,
-    client_preferred_write_chunk: Option<usize>,
+    mut client_budget: DownlinkBudget,
 ) -> Result<Option<Instant>, DirectionRelayError> {
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
-    let read_cap = weneed_platform_net::aligned_read_len(buf_len, client_preferred_write_chunk);
+    let read_cap = weneed_platform_net::aligned_read_len(buf_len, client_budget.preferred());
     let mut buffer = vec![0_u8; read_cap];
+    // An account can become limited while the read is pending. Keep the
+    // existing flush barrier before every potentially blocking token wait.
     let rate_limited = monitor.is_some_and(|m| m.rate_limiter().is_some());
     let mut dirty = false;
     loop {
         // A local packet-up close stops the next GET read. Bytes from a read
         // that already completed must finish writing to the frontend.
+        let limit = client_budget.next_limit(read_cap);
+        let (dst, _) = buffer.split_at_mut(limit);
         let next = async {
             match stop_reads {
                 Some(stop) => tokio::select! {
                     biased;
                     () = stop.cancelled() => None,
-                    read = reader.read(&mut buffer) => Some(read),
+                    read = reader.read(dst) => Some(read),
                 },
-                None => Some(reader.read(&mut buffer).await),
+                None => Some(reader.read(dst).await),
             }
         };
         let Some(read) =
@@ -416,13 +421,20 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
                 ),
             )
         })?;
+        if count > limit {
+            return Err(DirectionRelayError::Session(relay_error(
+                SocksRelayDirection::Downlink,
+                SocksRelayOperation::Read,
+                &io::Error::new(io::ErrorKind::InvalidData, "read exceeded the offered buffer"),
+            )));
+        }
         counters.reads += 1;
         if count == 0 {
             return Ok(Some(Instant::now()));
         }
         counters.read_bytes += count as u64;
         counters.buffered_bytes_peak = counters.buffered_bytes_peak.max(count);
-        counters.partial_reads += u64::from(count < buffer.len());
+        counters.partial_reads += u64::from(count < limit);
         if let Some(m) = monitor {
             m.record_activity();
             if let Some(rl) = m.rate_limiter() {

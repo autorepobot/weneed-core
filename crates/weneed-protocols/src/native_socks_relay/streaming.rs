@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_socks_wire::SocksReplyCode;
 
+use super::DownlinkBudget;
 use super::bind_handshake::{SocksReplyContext, commit_reply_io_dyn};
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use super::directions::{UploadReadEnd, classify_upstream_error, relay_error};
@@ -145,7 +146,7 @@ where
         initial_payload,
         ctx,
         report,
-        None,
+        DownlinkBudget::default(),
     )
     .await
 }
@@ -162,7 +163,7 @@ pub async fn serve_stream_ready_with_policy_dyn_aligned<R, W, P>(
     initial_payload: Vec<u8>,
     ctx: SocksServeContext<'_>,
     report: &mut P,
-    client_preferred_write_chunk: Option<usize>,
+    client_budget: DownlinkBudget,
 ) -> Result<P::End, SocksSessionError>
 where
     R: NativeSocksRead,
@@ -193,7 +194,7 @@ where
                 &initial_payload,
                 ctx.relay_context(),
                 report,
-                client_preferred_write_chunk,
+                client_budget,
             )
             .await
         }
@@ -309,7 +310,7 @@ where
         initial_payload,
         ctx,
         report,
-        None,
+        DownlinkBudget::default(),
     )
     .await
 }
@@ -334,7 +335,7 @@ pub async fn relay_streaming_directions_with_policy_dyn_aligned<R, W, P>(
     initial_payload: &[u8],
     ctx: SocksRelayContext<'_>,
     report: &mut P,
-    client_preferred_write_chunk: Option<usize>,
+    client_budget: DownlinkBudget,
 ) -> Result<P::End, SocksSessionError>
 where
     R: NativeSocksRead,
@@ -428,7 +429,7 @@ where
                 observer,
                 policy,
                 stop_download.as_ref(),
-                client_preferred_write_chunk,
+                client_budget,
             )
             .await?;
             let transport_budget = if response_terminal && downlink_eof_at.is_some() {

@@ -165,6 +165,50 @@ async fn server_groups_ready_reads_and_flushes_each_committed_batch() {
     assert_eq!(writer.flushed, [16_375, 16_800]);
 }
 
+struct FullReads {
+    lengths: Vec<usize>,
+}
+
+impl NativeSocksRead for FullReads {
+    fn read<'a>(
+        &'a mut self,
+        dst: &'a mut [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
+        self.lengths.push(dst.len());
+        if self.lengths.len() == 3 {
+            return std::future::ready(Ok(0));
+        }
+        dst.fill(0x6a);
+        std::future::ready(Ok(dst.len()))
+    }
+}
+
+#[tokio::test]
+async fn opening_budget_is_debited_once_for_any_upstream_reader() {
+    let mut source = FullReads {
+        lengths: Vec::new(),
+    };
+    let mut writer = Sink::default();
+    let mut counters = AsyncSocksDirectionCounters::default();
+    let eof = relay_download_with_policy_dyn(
+        &mut source,
+        &mut writer,
+        &mut counters,
+        &(),
+        None,
+        None,
+        DownlinkBudget::prefixed(16_310, 16_348),
+    )
+    .await
+    .expect("download");
+    assert!(eof.is_some());
+    assert_eq!(source.lengths, [16_310, 16_348, 16_348]);
+    assert_eq!(writer.batches, [16_310, 16_348]);
+    assert_eq!(counters.partial_reads, 0);
+    assert_eq!(counters.committed_bytes, 32_658);
+    assert_eq!(writer.flushed, [32_658]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn blocked_output_keeps_exactly_one_batch_and_rechecks_ready_input() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

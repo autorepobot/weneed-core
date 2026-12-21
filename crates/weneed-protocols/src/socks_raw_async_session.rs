@@ -20,7 +20,7 @@ use crate::http_proxy_inbound::{
     execute_http_exchange_on_upstream,
 };
 use crate::native_socks_relay::{
-    AsyncPolicyMonitor, SocksServeContext, SplitClientIo,
+    AsyncPolicyMonitor, DownlinkBudget, SocksServeContext, SplitClientIo,
 };
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeFrontendReport, NativeSocksRead,
@@ -472,7 +472,7 @@ impl RawUploadReady {
             observer,
             report,
             policy,
-            None,
+            DownlinkBudget::default(),
         )
         .await
     }
@@ -503,7 +503,7 @@ impl RawUploadReady {
         observer: &'a dyn AsyncSocksSessionObserver,
         report: &'a mut AsyncRawSocksSessionReport,
         policy: Option<&'a Arc<AsyncPolicyMonitor>>,
-        client_preferred_write_chunk: Option<usize>,
+        client_budget: DownlinkBudget,
     ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
         let client = SplitClientIo {
             reader: client_reader,
@@ -525,7 +525,7 @@ impl RawUploadReady {
                 // Its reader must observe that stop before each new read.
                 if !ready.writer.upload_drain_ends_session() {
                     ready.reader.align_relay_reads(
-                        client_preferred_write_chunk,
+                        client_budget.preferred(),
                         policy.and_then(|monitor| monitor.rate_limiter()),
                     );
                 }
@@ -539,7 +539,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 );
                 #[cfg(feature = "transport-ws")]
                 if let Some(maintenance) = ready.maintenance {
@@ -560,7 +560,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 );
                 #[cfg(feature = "transport-ws")]
                 if let Some(maintenance) = ready.maintenance {
@@ -582,7 +582,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -595,7 +595,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -608,7 +608,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -621,7 +621,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -633,7 +633,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -645,7 +645,7 @@ impl RawUploadReady {
                     initial_payload,
                     serve_ctx,
                     report,
-                    client_preferred_write_chunk,
+                    client_budget,
                 )
                 .await
             }
@@ -729,7 +729,7 @@ impl RawUploadReady {
             cancellation,
             observer,
             report,
-            None,
+            DownlinkBudget::default(),
         )
         .await
     }
@@ -757,7 +757,7 @@ impl RawUploadReady {
         cancellation: &'a CancellationToken,
         observer: &'a dyn AsyncSocksSessionObserver,
         report: &'a mut AsyncRawSocksSessionReport,
-        client_preferred_write_chunk: Option<usize>,
+        client_budget: DownlinkBudget,
     ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError> {
         let (leaf, group_cancels, admitted_policy, stream_timeouts) = self.unwrap_guards()?;
         let policy_monitor = (admitted_policy.is_some() || stream_timeouts.is_some())
@@ -775,7 +775,7 @@ impl RawUploadReady {
             observer,
             report,
             policy_monitor.as_ref(),
-            client_preferred_write_chunk,
+            client_budget,
         );
         await_with_group_cancels(&group_cancels, Box::pin(fut)).await
     }
@@ -848,7 +848,7 @@ impl RawUploadReady {
         cancellation: &'a CancellationToken,
         observer: &'a O,
         report: &'a mut AsyncRawSocksSessionReport,
-        client_preferred_write_chunk: Option<usize>,
+        client_budget: impl Into<DownlinkBudget>,
     ) -> Result<AsyncRawSocksSessionTermination, SocksSessionError>
     where
         I: tokio::io::AsyncRead + Unpin + Send,
@@ -867,7 +867,7 @@ impl RawUploadReady {
             cancellation,
             observer.as_dyn_observer(),
             report,
-            client_preferred_write_chunk,
+            client_budget.into(),
         ))
         .await
     }

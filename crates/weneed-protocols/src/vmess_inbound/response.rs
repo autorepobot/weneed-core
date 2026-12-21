@@ -86,8 +86,11 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
         self
     }
 
-    pub(super) fn preferred_write_chunk(&self) -> usize {
-        self.encoder.stream_batch_limit(self.carrier_chunk, 0)
+    pub(super) fn downlink_budget(&self) -> crate::native_socks_relay::DownlinkBudget {
+        crate::native_socks_relay::DownlinkBudget::prefixed(
+            self.encoder.stream_batch_limit(self.carrier_chunk, self.pending.len()),
+            self.encoder.stream_batch_limit(self.carrier_chunk, 0),
+        )
     }
 
     /// Framed TCP responses can carry EOF while requests are still arriving.
@@ -314,9 +317,14 @@ mod tests {
         let (header, _, encoder) = ServerSession::into_parts(&setup).expect("valid response");
         let mut writer = VmessServerWriteHalf::new(Vec::new(), encoder, header, ResponseEnd::Stream);
         let input = [0x63; 16 * 1024];
+        let budget = writer.downlink_budget();
+        assert_eq!(budget.preferred(), Some(16_348));
         let accepted = writer.write(&input).await.expect("initial response");
-        assert!(accepted > 0 && accepted < input.len());
-        assert!(writer.inner.len() <= 16 * 1024);
+        assert_eq!(accepted, 16_310);
+        assert_eq!(writer.inner.len(), 16 * 1024);
+        let next = writer.write(&input).await.expect("steady response");
+        assert_eq!(next, 16_348);
+        assert_eq!(writer.inner.len(), 2 * 16 * 1024);
     }
 
     #[tokio::test]

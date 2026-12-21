@@ -158,7 +158,7 @@ async fn flush_before_waiting_and_at_eof_without_restarting_the_read() {
                 &Observer,
                 None,
                 None,
-                None,
+                DownlinkBudget::default(),
             ),
         )
         .await
