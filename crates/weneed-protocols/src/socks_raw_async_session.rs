@@ -520,7 +520,15 @@ impl RawUploadReady {
             policy,
         };
         match self {
-            Self::Vless(ready) => {
+            Self::Vless(mut ready) => {
+                // Packet-up can retire its GET as soon as the upload drains.
+                // Its reader must observe that stop before each new read.
+                if !ready.writer.upload_drain_ends_session() {
+                    ready.reader.align_relay_reads(
+                        client_preferred_write_chunk,
+                        policy.and_then(|monitor| monitor.rate_limiter()),
+                    );
+                }
                 if ready.writer.facts().report_details {
                     report.record_xhttp_id(ready.writer.session_id());
                 }

@@ -643,7 +643,7 @@ pub(crate) fn split_encrypted_carrier<IO>(
 where
     IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget,
 {
-    let budget = io.preferred_write_chunk().or_else(|| io.effective_max_plaintext());
+    let budget = crate::relay_read::payload_goal(&io);
     let mut halves = split_encrypted_session(io, established, buffers)?;
     halves.writer.carrier_chunk = budget;
     Ok(halves)

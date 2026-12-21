@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_reality_server_flight::CancellationToken;
 
 use super::bind_handshake::DynReportObserver;
@@ -23,6 +23,8 @@ use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 
 #[cfg(test)]
 mod flush_tests;
+#[cfg(test)]
+mod ready_tests;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum UploadStopPolicy {
@@ -134,11 +136,10 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
     let peer_stop = writer.peer_upload_stop();
     #[cfg(not(feature = "transport-mkcp"))]
     let peer_stop: Option<CancellationToken> = None;
+    let peer_stopped = || peer_stop.as_ref().is_some_and(CancellationToken::is_cancelled);
+    let stop_additional = || peer_stopped() || stop_reads.is_cancelled();
     let stop_admission = || {
-        peer_stop
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-            || (stop_reads.is_cancelled() && policy == UploadStopPolicy::StopAdmissions)
+        peer_stopped() || (stop_reads.is_cancelled() && policy == UploadStopPolicy::StopAdmissions)
     };
     let wait_for_upload_stop = || async {
         if let Some(peer_stop) = &peer_stop {
@@ -194,14 +195,17 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
     }
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
     let mut buffer = vec![0_u8; buf_len];
+    let mut reads = crate::relay_read::RelayRead::default();
+    reads.set_pacing(SocksRelayDirection::Uplink, monitor.and_then(|m| m.rate_limiter()));
     let mut first_payload_wait = if initial_payload.is_empty() {
         writer.first_payload_wait()
     } else {
         None
     };
     loop {
-        let read_cap =
-            weneed_platform_net::aligned_read_len(buf_len, writer.preferred_write_chunk());
+        let preferred = writer.preferred_write_chunk();
+        reads.align(preferred);
+        let read_cap = weneed_platform_net::aligned_read_len(buf_len, preferred);
         let Some(read_buf) = buffer.get_mut(..read_cap) else {
             return Ok(UploadReadEnd::FrontendEof);
         };
@@ -209,7 +213,9 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
             tokio::select! {
                 biased;
                 () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
-                result = read_socket(client, read_buf, &mut counters.pending_reads, observer) => result,
+                result = read_socket(
+                    client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
+                ) => result,
                 () = tokio::time::sleep(wait) => {
                     writer.write(&[]).await.map_err(|error| {
                         capture_write_failure(counters, SocksRelayDirection::Uplink, 0, &error);
@@ -229,7 +235,9 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
             tokio::select! {
                 biased;
                 () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
-                result = read_socket(client, read_buf, &mut counters.pending_reads, observer) => result,
+                result = read_socket(
+                    client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
+                ) => result,
             }
         }
         .map_err(|error| {
@@ -593,11 +601,13 @@ impl Drop for SocketPending<'_> {
     }
 }
 
-pub(super) async fn read_socket(
+async fn read_socket(
     client: &mut (dyn AsyncRead + Unpin + Send),
     output: &mut [u8],
+    reads: &mut crate::relay_read::RelayRead,
     pending: &mut usize,
     observer: &dyn AsyncSocksSessionObserver,
+    stop_additional: &(impl Fn() -> bool + Sync),
 ) -> io::Result<usize> {
     loop {
         let result = {
@@ -606,17 +616,13 @@ pub(super) async fn read_socket(
                 write: false,
                 active: false,
             };
-            let mut buffer = ReadBuf::new(output);
-            poll_fn(
-                |context| match Pin::new(&mut *client).poll_read(context, &mut buffer) {
-                    Poll::Pending => {
-                        guard.started(pending);
-                        Poll::Pending
-                    }
-                    Poll::Ready(Ok(())) => Poll::Ready(Ok(buffer.filled().len())),
-                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                },
-            )
+            poll_fn(|cx| {
+                let result = reads.poll_read(client, output, cx, stop_additional);
+                if result.is_pending() {
+                    guard.started(pending);
+                }
+                result
+            })
             .await
         };
         match result {

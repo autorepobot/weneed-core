@@ -1594,8 +1594,7 @@ where
     }
 
     prepared.state.raw.vless_response_flushed();
-    let client_preferred_write_chunk =
-        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&stream);
+    let client_preferred_write_chunk = crate::relay_read::payload_goal(&stream);
     let (mut rd, mut wr) = tokio::io::split(stream);
     if is_vision {
         let _outcome = reality_direct.as_ref().map(|control| crate::reality_server_async_app::DirectOutcome {

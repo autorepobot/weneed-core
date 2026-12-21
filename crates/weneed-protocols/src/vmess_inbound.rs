@@ -1001,7 +1001,7 @@ async fn dispatch_vmess_tcp(
         .core_session_id()
         .or_else(|| fallback_reg_guard.as_ref().map(crate::vless_raw_state::SessionRegistration::id));
 
-    let carrier_chunk = io.preferred_write_chunk().or_else(|| io.effective_max_plaintext());
+    let carrier_chunk = crate::relay_read::payload_goal(&io);
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
     let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone())

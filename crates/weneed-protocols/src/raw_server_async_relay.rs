@@ -329,8 +329,7 @@ pub async fn relay_tls_async(
     observer: &RawServerAsyncObserver,
 ) -> io::Result<AuthenticatedRelayTermination> {
     let target = ObservedAsyncIo::target(target, observer);
-    let client_preferred_write_chunk =
-        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&client);
+    let client_preferred_write_chunk = crate::relay_read::payload_goal(&client);
     let (mut client_reader, mut client_writer) = tokio::io::split(client);
     let (mut target_reader, mut target_writer) = tokio::io::split(target);
     Box::pin(relay_directions_aligned(
@@ -583,8 +582,10 @@ where
     let read_cap =
         weneed_platform_net::aligned_read_len(RELAY_BUFFER_BYTES, client_preferred_write_chunk);
     let mut buffer = vec![0_u8; read_cap];
+    let mut reads = crate::relay_read::RelayRead::default();
+    reads.align(client_preferred_write_chunk);
     loop {
-        let read = reader.read(&mut buffer).await?;
+        let read = reads.read(reader, &mut buffer).await?;
         if read == 0 {
             return Ok(());
         }

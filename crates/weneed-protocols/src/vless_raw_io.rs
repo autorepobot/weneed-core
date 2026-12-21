@@ -1665,6 +1665,7 @@ pub struct RawReader {
     network_lease_id: Option<u64>,
     io: ReadHalf<OwnedRawIo>,
     response: RawResponseOwner,
+    relay_reads: crate::relay_read::RelayRead,
     facts: Arc<RawSessionFacts>,
     counters: Arc<RawCounters>,
     body: RawBodyReader,
@@ -2032,6 +2033,7 @@ pub fn split_body(
             network_lease_id,
             io: reader,
             response,
+            relay_reads: crate::relay_read::RelayRead::default(),
             facts: Arc::clone(&facts),
             counters: Arc::clone(&counters),
             body: body_read,
@@ -2071,6 +2073,21 @@ pub fn split_body(
 }
 
 impl RawReader {
+    /// Only plain, header-free target bytes can be polled ahead. All body
+    /// decoders and direct-mode transitions retain their own read boundary.
+    pub(crate) fn align_relay_reads(
+        &mut self,
+        chunk: Option<usize>,
+        limiter: Option<&Arc<crate::connection_policy::PolicyRateLimiter>>,
+    ) {
+        if matches!(self.response, RawResponseOwner::Direct)
+            && matches!(self.body, RawBodyReader::Plain)
+        {
+            self.relay_reads.align(chunk);
+            self.relay_reads.set_pacing(crate::SocksRelayDirection::Downlink, limiter);
+        }
+    }
+
     #[must_use]
     pub const fn network_lease_id(&self) -> Option<u64> {
         self.network_lease_id
@@ -2340,7 +2357,7 @@ impl NativeSocksRead for RawReader {
         let n = if matches!(self.body, RawBodyReader::Vmess(_)) {
             self.read_vmess_body(output).await
         } else if matches!(self.body, RawBodyReader::Plain) {
-            observed(self.io.read(output), &self.counters.reads).await
+            observed(self.relay_reads.read(&mut self.io, output), &self.counters.reads).await
         } else {
             self.read_body(output, false).await
         }
@@ -2708,7 +2725,7 @@ impl RawWriter {
         let preferred = self.carrier_preferred_write_chunk.current();
         let carrier = preferred.or(self.outer_max_plaintext);
         match &self.body {
-            RawBodyWriter::Plain => preferred,
+            RawBodyWriter::Plain => carrier,
             RawBodyWriter::Vmess(codec) => Some(codec.preferred_write_chunk(carrier)),
             RawBodyWriter::Encrypted(codec) => Some(codec.write_limit(carrier)),
             RawBodyWriter::Vision(_) | RawBodyWriter::VisionEncrypted(_) => None,

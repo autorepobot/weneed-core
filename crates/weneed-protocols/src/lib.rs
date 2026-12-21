@@ -214,6 +214,8 @@ pub mod raw_server_async_session;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod raw_tls_async;
 #[cfg(feature = "experimental-vless-raw-async")]
+mod relay_read;
+#[cfg(feature = "experimental-vless-raw-async")]
 pub mod reality_server_async_app;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod reality_server_async_buffer;

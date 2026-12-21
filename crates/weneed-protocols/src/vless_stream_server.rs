@@ -132,8 +132,7 @@ async fn relay_tcp<R, D, S, T>(
         record_relay_result(result, &owner.observer);
         return;
     }
-    let client_preferred_write_chunk =
-        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&io);
+    let client_preferred_write_chunk = crate::relay_read::payload_goal(&io);
     let (mut client_reader, mut client_writer) = tokio::io::split(io);
     let target = ObservedAsyncIo::target(target, &owner.observer);
     let (mut target_reader, mut target_writer) = tokio::io::split(target);

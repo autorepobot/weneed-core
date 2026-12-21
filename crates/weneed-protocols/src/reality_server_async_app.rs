@@ -238,8 +238,7 @@ where
         match body_mode {
             VlessBodyMode::Plain => {
                 let target = ObservedAsyncIo::target(target, &observer);
-                let client_preferred_write_chunk =
-                    weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&stream);
+                let client_preferred_write_chunk = crate::relay_read::payload_goal(&stream);
                 let (mut client_reader, mut client_writer) = tokio::io::split(stream);
                 let (mut target_reader, mut target_writer) = tokio::io::split(target);
                 Box::pin(crate::raw_server_async_relay::relay_directions_aligned(
