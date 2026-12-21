@@ -77,3 +77,13 @@ Official support for new platforms in this repository requires the following:\
 5. At least two long-term maintainers per operating system.
    每个操作系统至少应有两名长期维护人员。
 ```
+
+---
+
+<h1 align="left">
+  <a href="https://fedoraproject.org/">
+    <img align="right" width="134" height="38" alt="fedora" src="https://github.com/user-attachments/assets/a63250a0-0b44-4b70-9c4d-a1bb183722ce" />
+  </a>
+  <b>Weneed</b>
+  <sub><sup>prefers</sup></sub>
+</h1>
