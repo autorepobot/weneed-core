@@ -897,7 +897,96 @@ async fn stale_session_admits_no_new_stream_but_keeps_existing_stream_alive() {
     client.shutdown().await;
 }
 
-#[tokio::test]
+fn fill_inbox(session: &AnyTlsSessionInner) {
+    let inbox = session.inbound(1).expect("active inbox");
+    for _ in 0..INBOUND_CAPACITY {
+        inbox.try_send(vec![1]).expect("fill the bounded inbox");
+    }
+    assert_eq!(inbox.capacity(), 0);
+}
+
+async fn deliver_overflow(session: &Arc<AnyTlsSessionInner>) -> Result<(), VlessRawFailure> {
+    let header = FrameHeader {
+        command: Command::Psh,
+        stream_id: 1,
+        data_len: 1,
+    };
+    dispatch_frame(session, header, vec![2]).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_inbox_pressure_delivers_the_decoded_frame_in_order() {
+    let (fixture, _) = test_client();
+    let Fixture { client, mut peers, .. } = fixture;
+    let mut stream = open(&client).await;
+    let mut peer = peers.recv().await.expect("physical connection");
+    drain_authentication_and_first_open(&mut peer).await;
+    let session = any_session(&client);
+    fill_inbox(&session);
+    let mut delivery = std::pin::pin!(deliver_overflow(&session));
+    std::future::poll_fn(|cx| {
+        assert!(delivery.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(session.slot_count(), 1);
+
+    let mut byte = [0];
+    assert_eq!(stream.reader.read(&mut byte).await.expect("release one slot"), 1);
+    assert_eq!(byte, [1]);
+    tokio::time::timeout(Duration::from_secs(30), delivery)
+        .await
+        .expect("delivery wakes after capacity is returned")
+        .expect("deliver the deferred frame");
+    assert_eq!(session.slot_count(), 1);
+    for _ in 1..INBOUND_CAPACITY {
+        assert_eq!(stream.reader.read(&mut byte).await.expect("queued data"), 1);
+        assert_eq!(byte, [1]);
+    }
+    assert_eq!(stream.reader.read(&mut byte).await.expect("deferred data"), 1);
+    assert_eq!(byte, [2]);
+    let fin = encode_frame(Command::Fin, 1, &[]).expect("peer FIN");
+    peer.write_all(&fin).await.expect("end stream");
+    assert_eq!(stream.reader.read(&mut byte).await.expect("clean EOF"), 0);
+    drop(stream);
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_a_full_inbox_wakes_delivery_without_waiting_for_the_stall_timer() {
+    for stop_session in [false, true] {
+        let (fixture, _) = test_client();
+        let Fixture { client, mut peers, .. } = fixture;
+        let stream = open(&client).await;
+        let mut peer = peers.recv().await.expect("physical connection");
+        drain_authentication_and_first_open(&mut peer).await;
+        let session = any_session(&client);
+        fill_inbox(&session);
+        let mut delivery = std::pin::pin!(deliver_overflow(&session));
+        std::future::poll_fn(|cx| {
+            assert!(delivery.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Keep the receiver alive and full: only explicit retirement can
+        // wake the parked delivery here. Neither branch should add a FIN.
+        if stop_session {
+            session.poison(Phase::Shutdown, Kind::Cancelled);
+        } else {
+            session.remove_stream(1, true, None);
+        }
+        std::future::poll_fn(|cx| {
+            assert!(matches!(delivery.as_mut().poll(cx), Poll::Ready(Ok(()))));
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(session.controls.capacity(), CONTROL_CAPACITY);
+        drop(stream);
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn slow_inbound_flow_keeps_other_session_and_heartbeat_live() {
     let (fixture, _) = test_client();
     let Fixture {
@@ -914,7 +1003,11 @@ async fn slow_inbound_flow_keeps_other_session_and_heartbeat_live() {
         incoming.extend_from_slice(&encode_frame(Command::Psh, 1, b"x").unwrap());
     }
     incoming.extend_from_slice(&encode_frame(Command::HeartRequest, 99, &[]).unwrap());
+    let control = session.stream_control(1).expect("live first stream");
     peer.write_all(&incoming).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), control.terminated())
+        .await
+        .expect("permanently full inbox must be retired");
     read_until(&mut peer, Command::Fin, 1).await;
     read_until(&mut peer, Command::HeartResponse, 99).await;
     other
@@ -1300,7 +1393,7 @@ fn command_count(frames: &[(FrameHeader, Vec<u8>)], command: Command, sid: u32) 
         .count()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_data_queue_slow_flow_keeps_control_and_other_session_live() {
     let BackpressureFixture {
         client,
@@ -1322,7 +1415,11 @@ async fn full_data_queue_slow_flow_keeps_control_and_other_session_live() {
         incoming.extend_from_slice(&encode_frame(Command::Psh, 1, b"s").unwrap());
     }
     incoming.extend_from_slice(&encode_frame(Command::HeartRequest, 91, &[]).unwrap());
+    let control = session.stream_control(1).expect("live first stream");
     peer.write_all(&incoming).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), control.terminated())
+        .await
+        .expect("stalled writer must not prevent slow stream retirement");
     wait_for_controls(&session, 2).await;
     release.notify_one();
     assert!(waiting.await.is_err());

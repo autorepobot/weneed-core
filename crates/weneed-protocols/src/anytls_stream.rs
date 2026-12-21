@@ -33,6 +33,7 @@ pub struct AnyTlsStreamControl {
     pub facts: Arc<RawSessionFacts>,
     counters: Arc<RawCounters>,
     closed: AtomicBool,
+    terminated: tokio::sync::Notify,
     active_released: AtomicBool,
     retirement: AtomicU8,
     fin_sent: AtomicBool,
@@ -52,6 +53,7 @@ impl AnyTlsStreamControl {
             facts,
             counters,
             closed: AtomicBool::new(false),
+            terminated: tokio::sync::Notify::new(),
             active_released: AtomicBool::new(false),
             retirement: AtomicU8::new(0),
             fin_sent: AtomicBool::new(false),
@@ -61,6 +63,14 @@ impl AnyTlsStreamControl {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn terminated(&self) {
+        // Capture the notification generation before reading the flag.
+        let finished = self.terminated.notified();
+        if !self.is_closed() {
+            finished.await;
+        }
     }
 
     pub fn remote_closed(&self) -> bool {
@@ -115,6 +125,7 @@ impl AnyTlsStreamControl {
                 self.closed.store(true, Ordering::Release);
             }
         }
+        self.terminated.notify_waiters();
         if !self.active_released.swap(true, Ordering::AcqRel) {
             self.session.stream_closed();
         }

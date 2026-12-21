@@ -30,6 +30,7 @@ use crate::vless_raw_state::{
     VlessRawPhase as Phase,
 };
 
+mod ingress;
 mod lifetime;
 use lifetime::{PhysicalOwner, SessionNetwork};
 
@@ -1788,7 +1789,7 @@ async fn run_reader(session: Arc<AnyTlsSessionInner>, mut reader: ReadHalf<BoxAn
             // Unknown commands have already had their complete payload consumed.
             continue;
         };
-        if let Err(failure) = dispatch_frame(&session, header, received.payload) {
+        if let Err(failure) = dispatch_frame(&session, header, received.payload).await {
             session.fail(failure);
             return;
         }
@@ -1819,7 +1820,7 @@ async fn read_frame(
     Ok(ReceivedFrame { header, payload })
 }
 
-fn dispatch_frame(
+async fn dispatch_frame(
     session: &Arc<AnyTlsSessionInner>,
     header: FrameHeader,
     payload: Vec<u8>,
@@ -1828,13 +1829,7 @@ fn dispatch_frame(
     match header.command {
         Command::Waste | Command::HeartResponse | Command::Settings | Command::Syn => {}
         Command::Psh => {
-            if !payload.is_empty()
-                && let Some(inbound) = session.inbound(sid)
-                && inbound.try_send(payload).is_err()
-            {
-                // A full or abandoned bounded inbox retires only this SID.
-                session.slow_stream(sid)?;
-            }
+            ingress::deliver(session, sid, payload).await?;
         }
         Command::Fin => session.remove_stream(sid, true, None),
         Command::Alert => {
