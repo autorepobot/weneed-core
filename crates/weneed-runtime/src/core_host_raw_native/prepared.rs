@@ -817,6 +817,8 @@ impl PreparedNativeRawCore {
         let session_stop = CancellationToken::new();
         let owned_session_stop = session_stop.clone();
         let has_shutdown_drain = self.policy.shutdown_drain().is_some_and(|d| !d.is_zero());
+        #[cfg(feature = "transport-anytls")]
+        let idle_pools = self.idle_pools(startup.as_ref());
         let accept_stop = crate::core_host::AcceptStopSignal::new();
         let owned_accept_stop = accept_stop.clone();
         let owned_observer = Arc::clone(&observer);
@@ -861,6 +863,8 @@ impl PreparedNativeRawCore {
                 stop,
                 session_stop,
                 has_shutdown_drain,
+                #[cfg(feature = "transport-anytls")]
+                idle_pools,
                 accept_stop,
                 observer,
                 report_source,

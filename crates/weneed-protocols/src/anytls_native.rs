@@ -33,6 +33,11 @@ pub struct AnyTlsRegistry {
 }
 
 impl AnyTlsRegistry {
+    #[must_use]
+    pub fn idle_drain(&self) -> crate::anytls_client::IdleDrain {
+        crate::anytls_client::IdleDrain::new(self.clients.iter().map(|(_, client)| client))
+    }
+
     pub fn register(&mut self, outbound_index: usize, client: AnyTlsClient) {
         self.clients.push((outbound_index, client));
     }

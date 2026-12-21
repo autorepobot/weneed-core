@@ -19,6 +19,11 @@ pub(crate) struct RelayOwners {
 }
 
 impl RelayOwners {
+    #[cfg(feature = "transport-anytls")]
+    pub(crate) fn idle_pools(&self) -> crate::anytls_client::IdleDrain {
+        self.anytls.idle_drain()
+    }
+
     #[cfg(feature = "transport-hysteria2")]
     pub(crate) fn attach_dispatcher(
         &mut self,

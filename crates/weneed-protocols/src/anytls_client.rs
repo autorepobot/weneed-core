@@ -7,8 +7,8 @@ use std::io;
 #[cfg(test)]
 use std::pin::Pin;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,8 +30,10 @@ use crate::vless_raw_state::{
     VlessRawPhase as Phase,
 };
 
+mod idle_drain;
 mod ingress;
 mod lifetime;
+pub use idle_drain::IdleDrain;
 use lifetime::{PhysicalOwner, SessionNetwork};
 
 const COMMAND_CAPACITY: usize = 64;
@@ -160,6 +162,8 @@ struct AnyTlsClientInner {
     physical_io_joined: AtomicU64,
     task_panics: AtomicU64,
     task_cancellations: AtomicU64,
+    idle_shutdown_failures: AtomicU64,
+    draining: AtomicBool,
     closing: CancellationToken,
     idle_check_interval: Duration,
     idle_timeout: Duration,
@@ -195,6 +199,7 @@ pub struct AnyTlsPoolSnapshot {
     pub physical_io_joined: u64,
     pub task_panics: u64,
     pub task_cancellations: u64,
+    pub idle_shutdown_failures: u64,
     pub idle_worker_running: bool,
     pub sessions: Vec<AnyTlsSessionSnapshot>,
 }
@@ -208,6 +213,7 @@ impl AnyTlsPoolSnapshot {
             && self.physical_started == self.physical_io_joined
             && self.task_panics == 0
             && self.task_cancellations == 0
+            && self.idle_shutdown_failures == 0
     }
 }
 
@@ -238,6 +244,7 @@ impl AnyTlsClientInner {
             physical_io_joined: self.physical_io_joined.load(Ordering::Acquire),
             task_panics: self.task_panics.load(Ordering::Acquire),
             task_cancellations: self.task_cancellations.load(Ordering::Acquire),
+            idle_shutdown_failures: self.idle_shutdown_failures.load(Ordering::Acquire),
             idle_worker_running,
             sessions: sessions
                 .values()
@@ -436,6 +443,8 @@ impl AnyTlsClient {
                 physical_io_joined: AtomicU64::new(0),
                 task_panics: AtomicU64::new(0),
                 task_cancellations: AtomicU64::new(0),
+                idle_shutdown_failures: AtomicU64::new(0),
+                draining: AtomicBool::new(false),
                 closing: CancellationToken::new(),
                 idle_check_interval: options.idle_check_interval,
                 idle_timeout: options.idle_timeout,
@@ -671,9 +680,9 @@ impl AnyTlsClient {
                 active: 0,
                 borrowed: None,
                 idle_since: Some(Instant::now()),
+                idle_close: IdleClose::AwaitingReturn,
                 closing: false,
                 accepting_new: self.inner.pool_enabled,
-                cleanup_claimed: false,
             }),
             next_stream: AtomicU32::new(0),
             closed: CancellationToken::new(),
@@ -781,13 +790,32 @@ struct StreamSlot {
     synack: Option<oneshot::Sender<Result<(), VlessRawFailure>>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IdleClose {
+    AwaitingReturn,
+    Eligible,
+    Claimed,
+}
+
 struct SessionState {
     active: usize,
     borrowed: Option<u32>,
     idle_since: Option<Instant>,
+    idle_close: IdleClose,
     closing: bool,
     accepting_new: bool,
-    cleanup_claimed: bool,
+}
+
+impl SessionState {
+    fn claim_idle_close(&mut self) -> bool {
+        if self.closing || self.borrowed.is_some() || self.active != 0 {
+            return false;
+        }
+        self.idle_close = IdleClose::Claimed;
+        self.closing = true;
+        self.accepting_new = false;
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -945,21 +973,13 @@ impl AnyTlsSessionInner {
     fn is_unpooled_idle(&self) -> bool {
         let state = self.state();
         !state.closing
-            && !state.cleanup_claimed
             && !state.accepting_new
             && state.borrowed.is_none()
             && state.active == 0
     }
 
     fn claim_idle_close(&self) -> bool {
-        let mut state = self.state();
-        if state.closing || state.cleanup_claimed || state.borrowed.is_some() || state.active != 0 {
-            return false;
-        }
-        state.cleanup_claimed = true;
-        state.closing = true;
-        state.accepting_new = false;
-        true
+        self.state().claim_idle_close()
     }
 
     fn admits_new(&self, expected: Option<crate::ResolverScope>) -> bool {
@@ -993,7 +1013,6 @@ impl AnyTlsSessionInner {
     ) -> SessionIdleAction {
         let mut state = self.state();
         if state.closing
-            || state.cleanup_claimed
             || !state.accepting_new
             || state.borrowed.is_some()
             || state.active != 0
@@ -1013,13 +1032,11 @@ impl AnyTlsSessionInner {
                 timeout.is_zero() || now.saturating_duration_since(since) >= timeout
             })
         };
-        if !close {
-            return SessionIdleAction::Retain;
+        if close && state.claim_idle_close() {
+            SessionIdleAction::Close
+        } else {
+            SessionIdleAction::Retain
         }
-        state.cleanup_claimed = true;
-        state.closing = true;
-        state.accepting_new = false;
-        SessionIdleAction::Close
     }
 
     pub fn stream_closed(&self) {
@@ -1053,21 +1070,19 @@ impl AnyTlsSessionInner {
             if state.active != 0
                 || state.borrowed.is_some()
                 || state.closing
-                || state.cleanup_claimed
             {
                 return;
             }
             state.idle_since = Some(Instant::now());
+            state.idle_close = IdleClose::Eligible;
             let close = !state.accepting_new
                 || client
                     .as_ref()
-                    .is_none_or(|pool| self.is_stale_or_expired(pool.now_unix_secs()));
-            if close {
-                state.cleanup_claimed = true;
-                state.closing = true;
-                state.accepting_new = false;
-            }
-            close
+                    .is_none_or(|pool| {
+                        pool.draining.load(Ordering::Acquire)
+                            || self.is_stale_or_expired(pool.now_unix_secs())
+                    });
+            close && state.claim_idle_close()
         };
         // The borrow is returned only after the wire operation and its caller
         // have retired. No queued control or maintenance tick is needed here.
@@ -1175,7 +1190,7 @@ impl AnyTlsSessionInner {
     ) -> Result<(), SessionOpenError> {
         let reserved = self.with_scope(expected_scope, || {
             let mut state = self.state();
-            if state.cleanup_claimed {
+            if state.idle_close == IdleClose::Claimed {
                 return Err(SessionOpenError::ScopeMismatch);
             }
             if state.closing {
@@ -1195,6 +1210,7 @@ impl AnyTlsSessionInner {
             };
             state.active = active;
             state.borrowed = Some(sid);
+            state.idle_close = IdleClose::AwaitingReturn;
             state.idle_since = None;
             slot.control.mark_borrowed();
             let previous = self
@@ -1216,7 +1232,7 @@ impl AnyTlsSessionInner {
     ) -> Result<(), SessionOpenError> {
         let enqueued = self.with_scope(expected_scope, || {
             let state = self.state();
-            if state.cleanup_claimed {
+            if state.idle_close == IdleClose::Claimed {
                 return Err(SessionOpenError::ScopeMismatch);
             }
             if state.closing {
@@ -1298,7 +1314,7 @@ impl AnyTlsSessionInner {
         self.scope_result(self.with_scope(expected_scope, || ()))?;
         {
             let state = self.state();
-            if state.cleanup_claimed {
+            if state.idle_close == IdleClose::Claimed {
                 return Err(SessionOpenError::ScopeMismatch);
             }
             if state.closing || self.is_closed() {
@@ -1909,7 +1925,10 @@ async fn run_writer(
     loop {
         let event = tokio::select! {
             biased;
-            () = session.closed.cancelled() => return,
+            () = session.closed.cancelled() => {
+                owner.retire_idle().await;
+                return;
+            }
             control = controls.recv() => WriterEvent::Control(control),
             command = commands.recv() => WriterEvent::Command(command),
         };
@@ -2133,6 +2152,9 @@ impl WriterOwner {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod idle_drain_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/inline/anytls_client_tests.rs"]

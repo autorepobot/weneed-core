@@ -58,6 +58,11 @@ impl TransportShutdown {
 }
 
 impl TransportOwner {
+    #[cfg(feature = "transport-anytls")]
+    pub(crate) fn idle_pools(&self) -> crate::anytls_client::IdleDrain {
+        self.relays.idle_pools()
+    }
+
     pub(crate) fn bind_endpoints(&self, runtime: &tokio::runtime::Handle) -> std::io::Result<()> {
         self.detour.backend.bind_runtime(runtime)?;
         for endpoint in self.endpoints() {

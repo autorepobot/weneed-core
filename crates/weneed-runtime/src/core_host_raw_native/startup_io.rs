@@ -22,6 +22,14 @@ pub(crate) struct StartupIo {
 }
 
 impl PreparedNativeRawCore {
+    #[cfg(feature = "transport-anytls")]
+    pub(super) fn idle_pools(&self, startup: Option<&StartupIo>) -> crate::anytls_client::IdleDrain {
+        startup
+            .and_then(|io| io.pending.as_ref().map(|(_, owner)| owner))
+            .or_else(|| self.bundle.transports())
+            .map_or_default(TransportOwner::idle_pools)
+    }
+
     pub(super) fn observer(&self) -> Arc<CoreNativeRawSocksObserver> {
         Arc::new(CoreNativeRawSocksObserver::new(
             self.policy,

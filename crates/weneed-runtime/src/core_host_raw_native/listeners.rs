@@ -50,6 +50,8 @@ pub(crate) struct NativeRawCoreService {
     pub(super) stop: CancellationToken,
     pub(super) session_stop: CancellationToken,
     pub(super) has_shutdown_drain: bool,
+    #[cfg(feature = "transport-anytls")]
+    pub(crate) idle_pools: crate::anytls_client::IdleDrain,
     pub(super) accept_stop: crate::core_host::AcceptStopSignal,
     pub(super) observer: Arc<CoreNativeRawSocksObserver>,
     pub(super) report_source: Arc<DispatcherCounters>,
