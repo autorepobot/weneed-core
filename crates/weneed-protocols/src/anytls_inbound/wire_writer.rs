@@ -13,7 +13,7 @@ use weneed_anytls_session::{Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN
 use weneed_reality_server_flight::CancellationToken;
 
 const BATCH_MESSAGES: usize = 16;
-const WRITE_DRAIN: Duration = Duration::from_millis(250);
+pub(super) const WRITE_DRAIN: Duration = Duration::from_millis(250);
 
 pub(super) async fn send_control(
     tx: &mpsc::Sender<ServerWireMsg>,
@@ -26,30 +26,27 @@ pub(super) async fn send_control(
         .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
 }
 
-/// Retain ownership even when the parent future is dropped. A failed
-/// writer must release a reader waiting for a frame or a full inbox.
-pub(super) async fn supervise<T>(
-    cancel: &CancellationToken,
-    input: impl Future<Output = T>,
-    writer: impl Future<Output = io::Result<()>> + Send + 'static,
-) -> io::Result<T> {
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(writer);
-    let (result, joined) = tokio::select! {
-        biased;
-        result = input => {
-            cancel.cancel();
-            (Some(result), tasks.join_next().await)
+#[derive(Debug)]
+pub(super) enum WriteFailure {
+    Transport(io::Error),
+    DrainExpired,
+    PeerClosed(io::Error),
+}
+
+impl WriteFailure {
+    pub(super) fn into_io(self) -> io::Error {
+        match self {
+            Self::Transport(error) | Self::PeerClosed(error) => error,
+            Self::DrainExpired => io::ErrorKind::TimedOut.into(),
         }
-        joined = tasks.join_next() => {
-            cancel.cancel();
-            (None, joined)
+    }
+
+    fn during_drain(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Self::PeerClosed(error),
+            _ => Self::Transport(error),
         }
-    };
-    joined
-        .ok_or_else(|| io::Error::other("missing AnyTLS writer"))?
-        .map_err(io::Error::other)??;
-    result.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "AnyTLS writer exited early"))
+    }
 }
 
 pub(super) async fn run_anytls_writer<W: AsyncWrite + Unpin>(
@@ -57,7 +54,7 @@ pub(super) async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     mut rx: mpsc::Receiver<ServerWireMsg>,
     cancel: CancellationToken,
     psh_max_payload: Option<usize>,
-) -> io::Result<()> {
+) -> Result<(), WriteFailure> {
     let mut messages = Vec::new();
     loop {
         let count = tokio::select! {
@@ -70,18 +67,21 @@ pub(super) async fn run_anytls_writer<W: AsyncWrite + Unpin>(
         }
         let output = write_batch(&mut wire, &mut messages, psh_max_payload);
         tokio::pin!(output);
+        // Once the stop is observed, only the admitted batch may finish.
+        // A writer error observed before the stop remains a real fault.
         let result = tokio::select! {
             biased;
-            result = &mut output => result,
             () = cancel.cancelled() => {
                 return tokio::time::timeout(WRITE_DRAIN, output)
                     .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+                    .map_err(|_| WriteFailure::DrainExpired)?
+                    .map_err(WriteFailure::during_drain);
             }
+            result = &mut output => result,
         };
-        if result.is_err() {
+        if let Err(error) = result {
             cancel.cancel();
-            return result;
+            return Err(WriteFailure::Transport(error));
         }
     }
 }

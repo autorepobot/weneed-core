@@ -156,6 +156,12 @@ pub struct CoreSessionTotals {
     pub encryption_direct_writes: usize,
     pub encryption_direct_read_bytes: u64,
     pub encryption_direct_write_accepted_bytes: u64,
+    #[cfg(feature = "transport-anytls")]
+    pub anytls_cancelled_drain_expired: usize,
+    #[cfg(feature = "transport-anytls")]
+    pub anytls_cancelled_peer_closed: usize,
+    #[cfg(feature = "transport-anytls")]
+    pub anytls_alert_undelivered: usize,
     #[cfg(feature = "transport-ws")]
     pub ws: WsRetirementTotals,
     #[cfg(feature = "transport-ws")]
@@ -225,6 +231,17 @@ impl SessionSample {
 }
 
 impl CoreSessionTotals {
+    #[cfg(feature = "transport-anytls")]
+    pub(super) fn record_anytls_retirement(&mut self, event: crate::anytls_inbound::WireRetirement) {
+        use crate::anytls_inbound::WireRetirement;
+        let counter = match event {
+            WireRetirement::CancelledDrainExpired => &mut self.anytls_cancelled_drain_expired,
+            WireRetirement::CancelledPeerClosed => &mut self.anytls_cancelled_peer_closed,
+            WireRetirement::AlertUndelivered => &mut self.anytls_alert_undelivered,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
     pub(super) fn record(&mut self, sample: SessionSample) {
         fn add(value: &mut usize) {
             *value = value.saturating_add(1);
@@ -283,6 +300,26 @@ impl CoreSessionTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "transport-anytls")]
+    #[test]
+    fn anytls_retirement_observations_do_not_create_session_failures() {
+        use crate::anytls_inbound::WireRetirement;
+        let mut totals = CoreSessionTotals::default();
+        for event in [
+            WireRetirement::CancelledDrainExpired,
+            WireRetirement::CancelledPeerClosed,
+            WireRetirement::CancelledPeerClosed,
+            WireRetirement::AlertUndelivered,
+        ] {
+            totals.record_anytls_retirement(event);
+        }
+        assert_eq!(totals.anytls_cancelled_drain_expired, 1);
+        assert_eq!(totals.anytls_cancelled_peer_closed, 2);
+        assert_eq!(totals.anytls_alert_undelivered, 1);
+        assert_eq!(totals.first_failures.groups().len(), 0);
+        assert_eq!(totals.first_failures.ungrouped(), 0);
+    }
+
     #[test]
     fn excessive_group_cardinality_preserves_totals_and_known_keys() {
         let mut counts = SessionCounts::default();

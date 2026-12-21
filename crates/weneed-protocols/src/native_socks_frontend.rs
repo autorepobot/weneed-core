@@ -51,6 +51,8 @@ pub trait NativeFrontendAccounting: Send + Sync + 'static {
     fn observe_session(&self, event: AsyncSocksSessionEvent, at: Instant);
     #[cfg(feature = "transport-ws")]
     fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
+    #[cfg(feature = "transport-anytls")]
+    fn observe_anytls_retirement(&self, _event: crate::anytls_inbound::WireRetirement) {}
     fn frontend_joined(&self, result: Result<(), tokio::task::JoinError>);
     fn frontend_population(&self, len: usize);
     fn accept_failed(&self);
@@ -160,6 +162,10 @@ impl<O: NativeFrontendAccounting> AsyncSocksSessionObserver for SessionLease<O> 
     #[cfg(feature = "transport-ws")]
     fn observe_inbound_ws(&self, snapshot: &crate::ws_transport::WsClosureSnapshot) {
         self.observer.observe_inbound_ws(snapshot);
+    }
+    #[cfg(feature = "transport-anytls")]
+    fn observe_anytls_retirement(&self, event: crate::anytls_inbound::WireRetirement) {
+        self.observer.observe_anytls_retirement(event);
     }
 
     fn observe(&self, event: AsyncSocksSessionEvent, at: Instant) {

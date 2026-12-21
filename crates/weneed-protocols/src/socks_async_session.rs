@@ -67,6 +67,8 @@ pub trait AsyncSocksSessionObserver: AsDynSocksSessionObserver + Send + Sync {
     }
     #[cfg(feature = "transport-ws")]
     fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
+    #[cfg(feature = "transport-anytls")]
+    fn observe_anytls_retirement(&self, _event: crate::anytls_inbound::WireRetirement) {}
     fn observe(&self, event: AsyncSocksSessionEvent, at: Instant);
 }
 

@@ -1,8 +1,44 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+use super::termination_tests::RetirementRecorder;
 use super::*;
 use weneed_anytls_session::encode_frame;
+
+#[tokio::test(start_paused = true)]
+async fn terminal_cancel_preserves_the_confirmed_cause_after_a_partial_write() {
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(ServerWireMsg::Data {
+        sid: 1,
+        data: vec![3; 32],
+    })
+    .expect("admitted data");
+    let (writer, mut peer) = tokio::io::duplex(1);
+    let stop = CancellationToken::new();
+    let input = async {
+        assert_eq!(
+            peer.read_u8().await.expect("partial output"),
+            Command::Psh.as_u8()
+        );
+        Ok(AsyncRawSocksSessionTermination::Cancelled)
+    };
+    let observation = RetirementRecorder::default();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        termination::supervise(&stop, input, writer, rx, Some(16_377), &observation),
+    )
+    .await
+    .expect("writer must retire");
+    assert!(tx.is_closed());
+    assert_eq!(
+        observation.events(),
+        [WireRetirement::CancelledDrainExpired]
+    );
+    assert!(
+        matches!(outcome, Ok(Ok(AsyncRawSocksSessionTermination::Cancelled))),
+        "{outcome:?}"
+    );
+}
 
 #[tokio::test]
 async fn retiring_a_different_stream_keeps_the_partial_header_and_payload() {
@@ -82,7 +118,8 @@ async fn cancelled_wire_writer_releases_a_stalled_partial_frame() {
         .expect("cancel must not detach a blocked writer")
         .expect("join writer")
         .expect_err("a partial frame cannot complete without a reader");
-    assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+    assert!(matches!(failure, wire_writer::WriteFailure::DrainExpired));
+    assert_eq!(failure.into_io().kind(), io::ErrorKind::TimedOut);
     assert!(tx.is_closed());
 }
 
@@ -127,10 +164,9 @@ async fn writer_failure_interrupts_a_pending_input_wait() {
     let (writer, reader) = tokio::io::duplex(1);
     drop(reader);
     let stop = CancellationToken::new();
-    let writer = run_anytls_writer(writer, rx, stop.clone(), Some(16_377));
     let error = tokio::time::timeout(
         Duration::from_secs(20),
-        wire_writer::supervise(&stop, std::future::pending::<()>(), writer),
+        termination::supervise(&stop, std::future::pending(), writer, rx, Some(16_377), &()),
     )
     .await
     .expect("writer exit releases input")
@@ -150,9 +186,9 @@ async fn dropping_a_supervisor_retires_its_blocked_writer() {
     .expect("queue data");
     let (writer, mut peer) = tokio::io::duplex(1);
     let stop = CancellationToken::new();
-    let writer = run_anytls_writer(writer, rx, stop.clone(), Some(16_377));
     {
-        let supervisor = wire_writer::supervise(&stop, std::future::pending::<()>(), writer);
+        let supervisor =
+            termination::supervise(&stop, std::future::pending(), writer, rx, Some(16_377), &());
         tokio::pin!(supervisor);
         tokio::select! {
             result = &mut supervisor => panic!("supervisor exited early: {result:?}"),

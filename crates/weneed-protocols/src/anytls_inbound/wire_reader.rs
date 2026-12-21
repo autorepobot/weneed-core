@@ -40,7 +40,7 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
         reader.read_exact(suffix).await?;
     }
     let header = FrameHeader::decode(hdr_buf)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let mut data = vec![0u8; usize::from(header.data_len)];
     if !data.is_empty() {
         reader.read_exact(&mut data).await?;

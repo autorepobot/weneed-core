@@ -444,6 +444,10 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
     fn observe_inbound_ws(&self, snapshot: &crate::WsClosureSnapshot) {
         self.state().totals.inbound_ws.observe(snapshot);
     }
+    #[cfg(feature = "transport-anytls")]
+    fn observe_anytls_retirement(&self, event: crate::anytls_inbound::WireRetirement) {
+        self.state().totals.record_anytls_retirement(event);
+    }
     fn observe_session(&self, event: AsyncSocksSessionEvent, _at: Instant) {
         self.update(|s| match event {
             AsyncSocksSessionEvent::DownlinkEofObserved => s.downlink_eofs += 1,

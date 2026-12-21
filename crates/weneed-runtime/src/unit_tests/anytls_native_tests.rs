@@ -44,6 +44,9 @@ use crate::{
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
+#[path = "anytls_terminal_tests.rs"]
+mod terminal;
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {

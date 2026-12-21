@@ -70,9 +70,16 @@ use crate::socks_session::SocksSessionError;
 use crate::stats_hooks::NewConnectionMetadata;
 use crate::{PlatformNetworkPurpose, TcpDispatchError};
 
+mod termination;
+#[cfg(test)]
+mod termination_tests;
 mod wire_reader;
 mod wire_writer;
-use wire_writer::{run_anytls_writer, send_control};
+use termination::InputFailure;
+pub use termination::WireRetirement;
+#[cfg(test)]
+use wire_writer::run_anytls_writer;
+use wire_writer::send_control;
 
 #[cfg(feature = "udp-relay")]
 const MAX_ANYTLS_UDP_FRAME: usize = u16::MAX as usize;
@@ -673,6 +680,7 @@ where
         dispatcher,
         cancellation,
         streams,
+        observer.as_dyn_observer(),
     )
     .await
 }
@@ -949,6 +957,7 @@ async fn run_anytls_session<IO, D>(
     dispatcher: &D,
     cancellation: &CancellationToken,
     streams: &StreamBudget,
+    observer: &dyn AsyncSocksSessionObserver,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError>
 where
     IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
@@ -986,8 +995,6 @@ where
     let mut wire_rd = tokio::io::BufReader::with_capacity(16 * 1024, wire_rd_raw);
 
     let (frame_tx, frame_rx) = mpsc::channel::<ServerWireMsg>(SESSION_WRITER_CHANNEL_CAP);
-    let writer_cancel = session_cancel.clone();
-    let writer = run_anytls_writer(wire_wr, frame_rx, writer_cancel, psh_max_payload);
 
     let active_streams_counter = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
@@ -1033,14 +1040,7 @@ where
             let (header, data) = match read {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
-                Err(error) => {
-                    frame_tx.try_send(ServerWireMsg::Control {
-                        cmd: Command::Alert,
-                        sid: 0,
-                        data: b"invalid frame".to_vec(),
-                    }).map_err(|_| io::Error::new(error.kind(), "cannot queue invalid frame alert"))?;
-                    return Err(error);
-                }
+                Err(error) => return Err(InputFailure::frame(error)),
             };
             match header.command {
                 Command::Waste
@@ -1053,10 +1053,8 @@ where
                 }
                 Command::Alert => break,
                 Command::Settings => {
-                    let Ok(settings) = ClientHelloSettings::decode_permissive(&data) else {
-                        send_control(&frame_tx, Command::Alert, 0, b"invalid settings frame".to_vec()).await?;
-                        break;
-                    };
+                    let settings = ClientHelloSettings::decode_permissive(&data)
+                        .map_err(InputFailure::settings)?;
                     received_settings = true;
                     peer_version = settings.version;
                     if peer_version >= 2 {
@@ -1090,8 +1088,7 @@ where
                 }
                 Command::Syn => {
                     if !received_settings {
-                        send_control(&frame_tx, Command::Alert, 0, b"client did not send its settings".to_vec()).await?;
-                        break;
+                        return Err(InputFailure::missing_settings());
                     }
                     let sid = header.stream_id;
                     if stream_senders.contains_key(&sid) || rejected.contains(sid) {
@@ -1146,7 +1143,7 @@ where
                 }
             }
         }
-        Ok::<(), io::Error>(())
+        Ok::<(), InputFailure>(())
     };
 
     // Cancellation covers all dispatch waits, including sends into full
@@ -1166,7 +1163,10 @@ where
             result = incoming => result.map(|()| AsyncRawSocksSessionTermination::DirectionsClosed),
         }
     };
-    let result = wire_writer::supervise(&session_cancel, session, writer).await;
+    let result = termination::supervise(
+        &session_cancel, session, wire_wr, frame_rx, psh_max_payload, observer,
+    )
+    .await;
     stream_senders.clear();
     substream_tasks.shutdown().await;
     match result {
@@ -2125,7 +2125,7 @@ mod anytls_inbound_edge_tests {
         drop(tx);
 
         let error = writer_task.await.expect("writer task join").expect_err("reject invalid control");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.into_io().kind(), io::ErrorKind::InvalidData);
         assert!(
             cancel.is_cancelled(),
             "oversized control message must cancel session instead of splitting"
