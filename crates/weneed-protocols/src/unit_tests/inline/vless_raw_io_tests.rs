@@ -8,6 +8,9 @@ use crate::vless_raw_codec::{
 };
 use tokio::net::TcpListener;
 
+#[path = "vision_uplink_budget_tests.rs"]
+mod vision_uplink;
+
 #[tokio::test]
 async fn admission_lease_identity_survives_directional_split() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

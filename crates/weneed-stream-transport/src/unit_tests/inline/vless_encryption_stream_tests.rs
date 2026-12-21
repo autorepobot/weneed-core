@@ -12,6 +12,9 @@ use weneed_vless_encryption::{
 
 const ENCRYPTED_LENGTH_LEN: usize = 18;
 
+#[path = "vless_direct_write_budget_tests.rs"]
+mod direct_budget;
+
 struct TestRandom(u64);
 
 impl TestRandom {

@@ -16,6 +16,10 @@ const TLS_LEGACY_RECORD_MINOR: u8 = 3;
 const TLS_RECORD_HEADER_LEN: usize = 5;
 const TLS_MAX_RECORD_PAYLOAD: usize = 18_432;
 
+/// Maximum wire length of a single TLS record recognized by the Vision writer.
+/// A bounded transparent adapter can retain this much for partial writes.
+pub const MAX_TLS_RECORD_WIRE_BYTES: usize = TLS_RECORD_HEADER_LEN + TLS_MAX_RECORD_PAYLOAD;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawBypassCapability {
     Unavailable,

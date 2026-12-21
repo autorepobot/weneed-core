@@ -47,6 +47,6 @@ pub use tls::{
     TlsClassification, TlsClassifierLimits, TlsClassifierLimitsError, vision_tls_classifiers,
 };
 pub use writer::{
-    RawBypassCapability, VisionWriteProgress, VisionWriteStart, VisionWriter, VisionWriterError,
-    VisionWriterLimits, VisionWriterLimitsError,
+    MAX_TLS_RECORD_WIRE_BYTES, RawBypassCapability, VisionWriteProgress, VisionWriteStart,
+    VisionWriter, VisionWriterError, VisionWriterLimits, VisionWriterLimitsError,
 };

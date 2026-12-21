@@ -843,4 +843,4 @@ pub enum EncryptedResponseError {
 
 #[cfg(test)]
 #[path = "unit_tests/inline/vless_encryption_server_async_async_direct_tests.rs"]
-mod async_direct_tests;
+pub(crate) mod async_direct_tests;

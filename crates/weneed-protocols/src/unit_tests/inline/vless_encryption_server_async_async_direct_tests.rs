@@ -40,7 +40,7 @@ impl CryptoRandom for TestRandom {
 /// One deterministic 1-RTT client/server crypto pair plus the server
 /// flight remainder the client must read first (same construction as
 /// the sync codec tests).
-fn one_rtt_pair(xor_mode: XorMode) -> (EstablishedCrypto, EstablishedCrypto, Vec<u8>) {
+pub(crate) fn one_rtt_pair(xor_mode: XorMode) -> (EstablishedCrypto, EstablishedCrypto, Vec<u8>) {
     one_rtt_pair_with_cipher(xor_mode, RecordCipher::ChaCha20Poly1305)
 }
 
@@ -426,6 +426,9 @@ async fn ownership_regression_direct_write_counts_even_when_drain_fails() {
     assert!(writer.shutdown().await.is_err());
     assert_eq!(writer.io.bytes.len(), 2);
 }
+
+#[path = "vless_encrypted_downlink_budget_tests.rs"]
+mod downlink_budget;
 
 #[test]
 fn write_direct_commits_only_after_drain_and_flush_each_xor_mode() {

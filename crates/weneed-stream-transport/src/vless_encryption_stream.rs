@@ -105,7 +105,11 @@ impl<S> EncryptedVlessStream<S> {
             return pending.plaintext.len();
         }
         if self.write_direct {
-            return MAX_RECORD_PLAINTEXT_LEN;
+            // Only the inner record layer has ended. A retained carrier
+            // still owns its entire payload budget. Without it, allow one
+            // complete TLS wire record while keeping retry storage bounded.
+            let maximum = weneed_vision_core::MAX_TLS_RECORD_WIRE_BYTES;
+            return carrier.map_or(maximum, |limit| limit.clamp(1, maximum));
         }
         carrier
             .and_then(|limit| limit.checked_sub(self.outbound_prefix.len()))
@@ -796,7 +800,8 @@ impl<S: Read> Read for EncryptedVlessStream<S> {
 }
 
 impl<S: Write> EncryptedVlessStream<S> {
-    /// Send at most one record under the current carrier's payload hint.
+    /// Send one bounded prefix under the current carrier's payload hint.
+    /// Direct writes have no inner record header or authentication tag.
     ///
     /// # Errors
     /// Propagates the same transport, retry and codec errors as a normal write.

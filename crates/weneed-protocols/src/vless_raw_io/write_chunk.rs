@@ -6,6 +6,24 @@
 use super::OwnedRawIo;
 use weneed_platform_net::RecordPlaintextBudget;
 
+/// A committed outer bypass removes every hint. Inner Direct retains a
+/// framed carrier but never introduces an alignment goal on a bare stream.
+pub(super) fn retained_hint(
+    bypass: Option<&super::RealityDirectControl>,
+    direct: Option<&super::EncryptionDirectControl>,
+    limit: Option<usize>,
+) -> Option<usize> {
+    if bypass.is_some_and(super::RealityDirectControl::write_committed) {
+        return None;
+    }
+    if direct.is_some_and(|control| control.snapshot().write_committed) {
+        return limit
+            .filter(|&size| size < weneed_vless_encryption::MAX_RECORD_PLAINTEXT_LEN)
+            .map(|size| size.max(1));
+    }
+    limit
+}
+
 pub(super) enum WriteChunk {
     Fixed(Option<usize>),
     #[cfg(feature = "transport-grpc")]

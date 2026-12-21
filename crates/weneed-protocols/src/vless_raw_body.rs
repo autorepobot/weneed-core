@@ -34,9 +34,9 @@ use crate::vless_raw_state::{
 pub const BODY_FILL_BYTES: usize = 16 * 1024;
 // The original high-water limit was 256 KiB. The implementation drains the
 // facade fully on every write call instead, so the live bound is tighter: one
-// codec call expansion (Vision <= 64 KiB + padding, Encryption <= 8192 + 21 +
-// outbound_prefix). The facade therefore needs
-// no separate watermark state.
+// codec call expansion (Vision <= 64 KiB + padding, Encryption <= 16 KiB +
+// header, tag and bootstrap, Direct <= one Vision TLS wire record).
+// The facade therefore needs no separate watermark state.
 
 /// Body wiring selected by the validated outbound configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

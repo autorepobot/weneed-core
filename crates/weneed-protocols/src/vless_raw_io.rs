@@ -1276,37 +1276,19 @@ impl weneed_platform_net::RecordPlaintextBudget for RawIo {
 
 impl weneed_platform_net::RecordPlaintextBudget for OwnedRawIo {
     fn effective_max_plaintext(&self) -> Option<usize> {
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(RealityDirectControl::write_committed)
-            || self
-                .encryption_direct
-                .as_ref()
-                .is_some_and(|control| control.snapshot().write_committed)
-        {
-            return None;
-        }
-        self.inner
-            .as_ref()
-            .and_then(RawIo::effective_max_plaintext)
+        write_chunk::retained_hint(
+            self.direct.as_ref(),
+            self.encryption_direct.as_ref(),
+            self.inner.as_ref().and_then(RawIo::effective_max_plaintext),
+        )
     }
 
     fn preferred_write_chunk(&self) -> Option<usize> {
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(RealityDirectControl::write_committed)
-            || self
-                .encryption_direct
-                .as_ref()
-                .is_some_and(|control| control.snapshot().write_committed)
-        {
-            return None;
-        }
-        self.inner
-            .as_ref()
-            .and_then(RawIo::preferred_write_chunk)
+        write_chunk::retained_hint(
+            self.direct.as_ref(),
+            self.encryption_direct.as_ref(),
+            self.inner.as_ref().and_then(RawIo::preferred_write_chunk),
+        )
     }
 }
 impl Drop for OwnedRawIo {
@@ -1602,7 +1584,22 @@ impl RawBodyWriter {
             Self::Plain => None,
             Self::Vision(codec) => Some(std::io::Write::write(codec, input)),
             Self::Encrypted(codec) => Some(codec.write_for_carrier(input, carrier)),
-            Self::VisionEncrypted(codec) => Some(std::io::Write::write(codec, input)),
+            Self::VisionEncrypted(codec) => {
+                // Honor the old-layer flush barrier before consulting the
+                // Direct budget. Vision still owns framing and error state.
+                if !input.is_empty() && codec.has_pending_direct_write()
+                    && let Err(error) = codec.try_inner_mut()
+                {
+                    return Some(Err(error));
+                }
+                let prefix = if codec.inner().is_direct_write() {
+                    let limit = codec.inner().write_limit(carrier);
+                    input.get(..limit).unwrap_or(input)
+                } else {
+                    input
+                };
+                Some(std::io::Write::write(codec, prefix))
+            }
             Self::Vmess(codec) => Some(codec.encode_for_carrier(input, carrier)),
         }
     }
@@ -2692,18 +2689,11 @@ impl RawWriter {
 impl RawWriter {
     #[must_use]
     pub fn effective_max_plaintext(&self) -> Option<usize> {
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(RealityDirectControl::write_committed)
-            || self
-                .encryption_direct
-                .as_ref()
-                .is_some_and(|control| control.snapshot().write_committed)
-        {
-            return None;
-        }
-        self.outer_max_plaintext
+        write_chunk::retained_hint(
+            self.direct.as_ref(),
+            self.encryption_direct.as_ref(),
+            self.outer_max_plaintext,
+        )
     }
 
     #[must_use]
@@ -2711,23 +2701,17 @@ impl RawWriter {
         if self.pending_trojan_header.is_some() {
             return None;
         }
-        if self
-            .direct
-            .as_ref()
-            .is_some_and(RealityDirectControl::write_committed)
-            || self
-                .encryption_direct
-                .as_ref()
-                .is_some_and(|control| control.snapshot().write_committed)
-        {
-            return None;
-        }
         let preferred = self.carrier_preferred_write_chunk.current();
-        let carrier = preferred.or(self.outer_max_plaintext);
+        let carrier = write_chunk::retained_hint(
+            self.direct.as_ref(),
+            self.encryption_direct.as_ref(),
+            preferred.or(self.outer_max_plaintext),
+        );
         match &self.body {
             RawBodyWriter::Plain => carrier,
             RawBodyWriter::Vmess(codec) => Some(codec.preferred_write_chunk(carrier)),
             RawBodyWriter::Encrypted(codec) => Some(codec.write_limit(carrier)),
+            RawBodyWriter::VisionEncrypted(codec) if codec.inner().is_direct_write() => carrier,
             RawBodyWriter::Vision(_) | RawBodyWriter::VisionEncrypted(_) => None,
         }
     }
