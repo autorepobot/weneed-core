@@ -33,14 +33,14 @@ use crate::raw_server_async_establish::{RawAcceptError, read_and_accept};
 use crate::raw_server_async_observe::{
     ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver,
 };
-use crate::raw_server_async_relay::{relay_directions, relay_plain_async, relay_tls_async};
+use crate::raw_server_async_relay::{relay_directions_aligned, relay_plain_async, relay_tls_async};
 use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::tls_vless_server::TlsVlessServerPolicy;
 use weneed_stream_transport::vless_encryption_handshake::ServerEncryptionRuntime;
 use crate::vless_encryption_server_async::{
     DecryptedAccept, EncryptedResponseError, EncryptedServerHalves, ServerEncryptionHandshakeError,
     encryption_server_handshake, read_encrypted_request, send_encrypted_response,
-    split_encrypted_session,
+    split_encrypted_carrier,
 };
 
 #[cfg(all(test, feature = "transport-ws"))]
@@ -522,7 +522,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin,
 {
     #[cfg(feature = "transport-ws")]
     let whole_close = close_budget.is_some();
@@ -601,6 +601,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
     let revoke = target.permit().revocation_watch();
     let result = match body_mode {
         VlessBodyMode::Plain => {
+            let preferred = Some(writer.preferred_write_chunk());
             let target = ObservedAsyncIo::target(target, observer);
             let (mut target_reader, mut target_writer) = tokio::io::split(target);
             #[cfg(feature = "transport-grpc")]
@@ -612,7 +613,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
                 return record_relay_result(
                     crate::raw_server_async_relay::relay_with_revocation(
                         revoke,
-                        crate::grpc_server_session::relay_grpc_encrypted_directions(
+                        crate::grpc_server_session::relay_grpc_directions_aligned(
                             &mut reader,
                             &mut writer,
                             &mut target_reader,
@@ -622,6 +623,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
                             observer,
                             completion_budget,
                             grpc_read_stop,
+                            preferred,
                         ),
                     )
                     .await,
@@ -633,7 +635,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
                 return record_relay_result(
                     crate::raw_server_async_relay::relay_with_revocation(
                         revoke,
-                        crate::raw_server_async_relay::relay_ws_directions(
+                        crate::raw_server_async_relay::relay_ws_directions_aligned(
                             &mut reader,
                             &mut writer,
                             &mut target_reader,
@@ -642,6 +644,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
                             cancellation,
                             observer,
                             close_budget,
+                            preferred,
                         ),
                     )
                     .await,
@@ -650,7 +653,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             }
             crate::raw_server_async_relay::relay_with_revocation(
                 revoke,
-                Box::pin(relay_directions(
+                Box::pin(relay_directions_aligned(
                     &mut reader,
                     &mut writer,
                     &mut target_reader,
@@ -660,6 +663,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
                     None,
                     cancellation,
                     observer,
+                    preferred,
                 )),
             )
             .await
@@ -736,7 +740,7 @@ where
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
-    IO: AsyncRead + AsyncWrite + Unpin,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin,
 {
     let mut client = client;
     let established = match encryption_server_handshake(
@@ -758,7 +762,7 @@ where
         }
     };
     let EncryptedServerHalves { mut reader, writer } =
-        match split_encrypted_session(client, established, observer.encryption_buffers()) {
+        match split_encrypted_carrier(client, established, observer.encryption_buffers()) {
             Ok(halves) => halves,
             Err(error) => {
                 classify_accept_error(

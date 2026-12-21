@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 use aws_lc_rs::constant_time;
 use weneed_vless_encryption::{
-    CryptoError, DirectHeaderMasker, EstablishedCrypto, HeaderMasker, InboundBootstrap,
+    AEAD_TAG_LEN, CryptoError, DirectHeaderMasker, EstablishedCrypto, HeaderMasker, InboundBootstrap,
     MAX_RECORD_PLAINTEXT_LEN, RECORD_HEADER_LEN, RecordOpener, RecordSealer, decode_record_header,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -96,6 +96,24 @@ pub struct EncryptedVlessStream<S> {
 }
 
 impl<S> EncryptedVlessStream<S> {
+    /// Preferred plaintext prefix for the next carrier write. A committed
+    /// retry owns its original prefix even if the caller's hint changes.
+    /// If a carrier cannot contain a single record it must fragment it.
+    #[must_use]
+    pub fn write_limit(&self, carrier: Option<usize>) -> usize {
+        if let Some(pending) = &self.pending_write {
+            return pending.plaintext.len();
+        }
+        if self.write_direct {
+            return MAX_RECORD_PLAINTEXT_LEN;
+        }
+        carrier
+            .and_then(|limit| limit.checked_sub(self.outbound_prefix.len()))
+            .and_then(|limit| limit.checked_sub(RECORD_HEADER_LEN + AEAD_TAG_LEN))
+            .filter(|&limit| limit != 0)
+            .map_or(MAX_RECORD_PLAINTEXT_LEN, |limit| limit.min(MAX_RECORD_PLAINTEXT_LEN))
+    }
+
     /// Observe actual inner-record transitions and successful Direct IO only.
     /// The caller installs this before driving the client body. No request is
     /// issued and the existing XOR/outer transport objects remain in place.
@@ -777,8 +795,12 @@ impl<S: Read> Read for EncryptedVlessStream<S> {
     }
 }
 
-impl<S: Write> Write for EncryptedVlessStream<S> {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+impl<S: Write> EncryptedVlessStream<S> {
+    /// Send at most one record under the current carrier's payload hint.
+    ///
+    /// # Errors
+    /// Propagates the same transport, retry and codec errors as a normal write.
+    pub fn write_for_carrier(&mut self, input: &[u8], carrier: Option<usize>) -> io::Result<usize> {
         if let Some(kind) = self.write_failed {
             return Err(io::Error::new(kind, "VLESS encrypted write side failed"));
         }
@@ -803,7 +825,7 @@ impl<S: Write> Write for EncryptedVlessStream<S> {
             return Ok(accepted);
         }
 
-        let accepted = input.len().min(MAX_RECORD_PLAINTEXT_LEN);
+        let accepted = input.len().min(self.write_limit(carrier));
         let plaintext = Zeroizing::new(input.get(..accepted).unwrap_or(input).to_vec());
         if self.write_direct {
             let mut wire = Zeroizing::new(plaintext.to_vec());
@@ -866,6 +888,12 @@ impl<S: Write> Write for EncryptedVlessStream<S> {
         });
         self.drain_pending()?;
         Ok(accepted)
+    }
+}
+
+impl<S: Write> Write for EncryptedVlessStream<S> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.write_for_carrier(input, None)
     }
 
     fn flush(&mut self) -> io::Result<()> {

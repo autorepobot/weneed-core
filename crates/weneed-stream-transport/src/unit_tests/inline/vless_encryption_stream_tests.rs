@@ -507,6 +507,48 @@ fn direct_is_directional_retains_outer_layer_and_survives_split() {
 }
 
 #[test]
+fn bare_bulk_write_accepts_a_complete_relay_buffer() {
+    let (client, server, _) = one_rtt_pair(XorMode::Native);
+    let mut sender = EncryptedVlessStream::new(Vec::new(), client).expect("client codec");
+    let message = vec![0x73; 16 * 1024];
+    assert_eq!(sender.write(&message).expect("write full payload"), message.len());
+    let wire = sender.get_ref();
+    assert_eq!(wire.len(), message.len() + RECORD_HEADER_LEN + weneed_vless_encryption::AEAD_TAG_LEN);
+    let mut receiver = EncryptedVlessStream::new(wire.as_slice(), server).expect("server codec");
+    let mut output = Vec::new();
+    receiver.read_to_end(&mut output).expect("read complete record");
+    assert_eq!(output, message);
+}
+
+#[test]
+fn encrypted_carrier_reserves_header_and_tag_and_keeps_an_inflight_prefix() {
+    let (client, server, _) = one_rtt_pair(XorMode::Native);
+    let mut sender = EncryptedVlessStream::new(ScriptedWriter::partial(113, Some(2)), client)
+        .expect("client codec");
+    let input = vec![0x32; 16 * 1024];
+    let carrier = Some(16_375);
+    assert_eq!(sender.write_limit(carrier), 16_354);
+    assert_eq!(sender.write_limit(Some(4096)), 4075);
+    assert_eq!(sender.write_limit(Some(21)), MAX_RECORD_PLAINTEXT_LEN);
+    assert_eq!(
+        sender.write_for_carrier(&input, carrier).expect_err("short write").kind(),
+        io::ErrorKind::WouldBlock
+    );
+    // Retrying with a smaller preferred size must complete the original frame.
+    assert_eq!(sender.write_limit(Some(8192)), 16_354);
+    let n = sender.write_for_carrier(&input, Some(8192)).expect("resume frame");
+    assert_eq!(n, 16_354);
+    assert_eq!(sender.get_ref().bytes.len(), 16_375);
+    assert_eq!(sender.write_limit(Some(8192)), 8171);
+    sender.write_all(&input[n..]).expect("remaining payload");
+    let mut receiver = EncryptedVlessStream::new(sender.get_ref().bytes.as_slice(), server)
+        .expect("server codec");
+    let mut output = Vec::new();
+    receiver.read_to_end(&mut output).expect("read records");
+    assert_eq!(output, input);
+}
+
+#[test]
 fn partial_io_and_would_block_preserve_one_record_and_nonce_state() {
     let (client, server, _) = one_rtt_pair(XorMode::Native);
     let mut sender =

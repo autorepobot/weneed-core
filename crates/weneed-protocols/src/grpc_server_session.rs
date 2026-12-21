@@ -24,7 +24,6 @@ use crate::raw_server_async_session::{
     RawSessionContext, classify_accept_error, dispatch_respond_tail, record_relay_result,
     run_plain_encrypted_session,
 };
-use crate::vless_encryption_server_async::EncryptedServerReader;
 
 /// The business stream has one reader/writer owner. Its independent controller
 /// only observes RST and signals stream-local cancellation while routing/dial
@@ -335,46 +334,4 @@ where
         result = transfer => result,
         () = cancellation.cancelled() => Ok(AuthenticatedRelayTermination::Cancelled),
     }
-}
-
-/// The same RPC completion coordinator with an explicit Encryption reader
-/// type at the shared encrypted-session call site. Admission stops in the
-/// underlying `GrpcStream`, so existing codec/facade bytes drain normally.
-///
-/// # Errors
-/// Returns an error if relaying either direction, draining owned upload bytes,
-/// computing the completion deadline, or publishing response trailers fails.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Typed entry to the same bounded RPC direction coordinator"
-)]
-pub async fn relay_grpc_encrypted_directions<R, CW, TR, TW>(
-    client_reader: &mut EncryptedServerReader<R>,
-    client_writer: &mut CW,
-    target_reader: &mut TR,
-    target_writer: &mut TW,
-    uplink_prefix: &[u8],
-    cancellation: &CancellationToken,
-    observer: &RawServerAsyncObserver,
-    completion_budget: Duration,
-    read_stop: GrpcDeadlineHandle,
-) -> io::Result<AuthenticatedRelayTermination>
-where
-    R: AsyncRead + Unpin,
-    CW: AsyncWrite + Unpin,
-    TR: AsyncRead + Unpin,
-    TW: AsyncWrite + Unpin,
-{
-    relay_grpc_directions(
-        client_reader,
-        client_writer,
-        target_reader,
-        target_writer,
-        uplink_prefix,
-        cancellation,
-        observer,
-        completion_budget,
-        read_stop,
-    )
-    .await
 }

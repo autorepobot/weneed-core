@@ -24,7 +24,7 @@ use crate::raw_server_async_establish::{RawAcceptError, read_and_accept};
 use crate::raw_server_async_observe::{
     ObservedAsyncIo, RawServerAsyncObserver, TlsBoundaryObserver,
 };
-use crate::raw_server_async_relay::relay_directions;
+use crate::raw_server_async_relay::relay_directions_aligned;
 use crate::raw_server_async_session::{
     RawAsyncServerEof, is_raw_async_cancellation, prepare_target, select_establishment,
 };
@@ -36,7 +36,7 @@ use crate::vless_encryption_server_async_vision::relay_encrypted_vision;
 use crate::vless_encryption_server_async::{
     EncryptedResponseError, EncryptedServerHalves, ServerEncryptionHandshakeError,
     encryption_server_handshake, read_encrypted_request, send_encrypted_response,
-    split_encrypted_session,
+    split_encrypted_carrier,
 };
 #[path = "reality_server_async_vision.rs"]
 mod vision;
@@ -303,7 +303,7 @@ where
     let EncryptedServerHalves {
         mut reader,
         mut writer,
-    } = split_encrypted_session(stream, established, observer.encryption_buffers()).map_err(
+    } = split_encrypted_carrier(stream, established, observer.encryption_buffers()).map_err(
         |error| {
         RealityApplicationError::Accept(RawAcceptError::from(
             ServerEncryptionHandshakeError::Handshake(error.into()),
@@ -374,7 +374,8 @@ where
             VlessBodyMode::Plain => {
                 let target = ObservedAsyncIo::target(target, observer);
                 let (mut target_reader, mut target_writer) = tokio::io::split(target);
-                Box::pin(relay_directions(
+                let preferred = Some(writer.preferred_write_chunk());
+                Box::pin(relay_directions_aligned(
                     &mut reader,
                     &mut writer,
                     &mut target_reader,
@@ -384,6 +385,7 @@ where
                     None,
                     cancellation,
                     observer,
+                    preferred,
                 ))
                 .await
             }

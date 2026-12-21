@@ -43,7 +43,7 @@ use weneed_stream_transport::vless::VlessTransport;
 use crate::vless_encryption_server_async::{
     EncryptedServerReader, EncryptedServerWriter, ServerEncryptionHandshakeError,
     encryption_server_handshake, read_encrypted_request_with_options, send_encrypted_response,
-    split_encrypted_session,
+    split_encrypted_carrier,
 };
 use crate::vmess_inbound::{handshake_read_err, observe_cancel};
 use crate::{
@@ -413,7 +413,7 @@ where
             }
         };
         prepared.state.raw.record_encryption_handshake(mode);
-        let mut halves = split_encrypted_session(io, established, enc_buffers)
+        let mut halves = split_encrypted_carrier(io, established, enc_buffers)
             .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::Internal))?;
         let decrypted = match read_encrypted_request_with_options(
             &mut halves.reader,
@@ -1463,6 +1463,7 @@ where
                 session,
                 _stream_permit,
             } => {
+                let preferred = writer.preferred_write_chunk();
                 finish_vless_tcp_relay(
                     *session,
                     (reader, writer),
@@ -1471,7 +1472,7 @@ where
                     admitted_policy,
                     ctx,
                     report,
-                    None,
+                    Some(preferred),
                 )
                 .await
             }

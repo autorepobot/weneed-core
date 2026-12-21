@@ -13,10 +13,13 @@ use crate::{
 pub const RECORD_HEADER_LEN: usize = 5;
 /// Authentication tag length for both supported record ciphers.
 pub const AEAD_TAG_LEN: usize = 16;
-/// Largest plaintext emitted by the VLESS encryption writer in one record.
-pub const MAX_RECORD_PLAINTEXT_LEN: usize = 8_192;
+/// Maximum locally emitted payload, independent of the peer's larger
+/// ciphertext acceptance limit. A carrier can request smaller records.
+pub const MAX_RECORD_PLAINTEXT_LEN: usize = 16 * 1024;
 /// Largest ciphertext length accepted by the VLESS encryption reader.
 pub const MAX_RECORD_CIPHERTEXT_LEN: usize = 16_640;
+
+const _: () = assert!(MAX_RECORD_PLAINTEXT_LEN + AEAD_TAG_LEN <= MAX_RECORD_CIPHERTEXT_LEN);
 
 const MIN_RECORD_CIPHERTEXT_LEN: usize = AEAD_TAG_LEN + 1;
 const MAX_NONCE: [u8; 12] = [u8::MAX; 12];
@@ -245,6 +248,19 @@ mod tests {
     use super::*;
 
     const UNITED_KEY: [u8; 96] = [0x5a; 96];
+
+    #[test]
+    fn local_send_limit_does_not_expand_the_peer_record_limit() {
+        let mut sender = RecordSealer::new(RecordCipher::Aes256Gcm, b"local", &UNITED_KEY);
+        assert_eq!(
+            sender.seal_next(&vec![3; MAX_RECORD_PLAINTEXT_LEN + 1]),
+            Err(CryptoError::InvalidInput)
+        );
+        let frame = sender.seal_next(&vec![3; MAX_RECORD_PLAINTEXT_LEN]).expect("maximum frame");
+        assert_eq!(frame.len(), 16_384 + AEAD_TAG_LEN + RECORD_HEADER_LEN);
+        assert_eq!(MAX_RECORD_CIPHERTEXT_LEN, 16_640);
+        assert!(encode_record_header(MAX_RECORD_CIPHERTEXT_LEN + 1).is_err());
+    }
 
     #[test]
     fn record_round_trip_and_mutations_fail_closed_for_both_ciphers() {

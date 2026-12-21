@@ -18,7 +18,7 @@
 //! to the single session task.
 
 use std::io;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -461,12 +461,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for EncryptedServerReader<R> {
 pub struct EncryptedServerWriter<W> {
     io: W,
     codec: EncryptedVlessStream<BodyFacadeWrite>,
+    carrier_chunk: Option<usize>,
     drain: weneed_platform_net::buffered_write::DrainState,
     registration: WriterRegistration,
     direct: Option<EncryptionDirectControl>,
 }
 
 impl<W> EncryptedServerWriter<W> {
+    pub(crate) fn preferred_write_chunk(&self) -> usize {
+        self.codec.write_limit(self.carrier_chunk)
+    }
+
     /// Publishes the actual facade queue and codec state capacities after
     /// every codec-driving step (session-lifetime owners).
     fn refresh_registration(&mut self) {
@@ -576,7 +581,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for EncryptedServerWriter<W> {
         if !this.codec.get_mut().front().is_empty() {
             std::task::ready!(this.drain_facade(cx))?;
         }
-        let accepted = this.codec.write(input);
+        let accepted = this.codec.write_for_carrier(input, this.carrier_chunk);
         this.refresh_registration();
         let accepted = accepted?;
         if accepted == 0 {
@@ -629,6 +634,21 @@ pub struct EncryptedServerHalves<IO: AsyncRead + AsyncWrite> {
     pub writer: EncryptedServerWriter<tokio::io::WriteHalf<IO>>,
 }
 
+/// Capture the carrier hint before the split erases its budget interface.
+pub(crate) fn split_encrypted_carrier<IO>(
+    io: IO,
+    established: EstablishedCrypto,
+    buffers: &Arc<EncryptionServerBufferState>,
+) -> Result<EncryptedServerHalves<IO>, EncryptedVlessStreamBuildError>
+where
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget,
+{
+    let budget = io.preferred_write_chunk().or_else(|| io.effective_max_plaintext());
+    let mut halves = split_encrypted_session(io, established, buffers)?;
+    halves.writer.carrier_chunk = budget;
+    Ok(halves)
+}
+
 /// Splits the transport and the record codec into independent halves. The
 /// codec performs no IO between the handshake and this split (the duplex
 /// facade exists only for this construction, per the client asset).
@@ -668,6 +688,7 @@ where
         writer: EncryptedServerWriter {
             io: io_write,
             codec: enc_write,
+            carrier_chunk: None,
             drain: weneed_platform_net::buffered_write::DrainState::default(),
             registration: WriterRegistration::new(buffers, writer_codec_capacity),
             direct: None,

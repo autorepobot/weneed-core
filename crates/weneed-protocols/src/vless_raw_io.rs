@@ -1601,7 +1601,7 @@ impl RawBodyWriter {
         match self {
             Self::Plain => None,
             Self::Vision(codec) => Some(std::io::Write::write(codec, input)),
-            Self::Encrypted(codec) => Some(std::io::Write::write(codec, input)),
+            Self::Encrypted(codec) => Some(codec.write_for_carrier(input, carrier)),
             Self::VisionEncrypted(codec) => Some(std::io::Write::write(codec, input)),
             Self::Vmess(codec) => Some(codec.encode_for_carrier(input, carrier)),
         }
@@ -2691,11 +2691,7 @@ impl RawWriter {
 
     #[must_use]
     pub fn preferred_write_chunk(&self) -> Option<usize> {
-        if let RawBodyWriter::Vmess(codec) = &self.body {
-            let carrier = self.carrier_preferred_write_chunk.current().or(self.outer_max_plaintext);
-            return Some(codec.preferred_write_chunk(carrier));
-        }
-        if !matches!(self.body, RawBodyWriter::Plain) || self.pending_trojan_header.is_some() {
+        if self.pending_trojan_header.is_some() {
             return None;
         }
         if self
@@ -2709,7 +2705,14 @@ impl RawWriter {
         {
             return None;
         }
-        self.carrier_preferred_write_chunk.current()
+        let preferred = self.carrier_preferred_write_chunk.current();
+        let carrier = preferred.or(self.outer_max_plaintext);
+        match &self.body {
+            RawBodyWriter::Plain => preferred,
+            RawBodyWriter::Vmess(codec) => Some(codec.preferred_write_chunk(carrier)),
+            RawBodyWriter::Encrypted(codec) => Some(codec.write_limit(carrier)),
+            RawBodyWriter::Vision(_) | RawBodyWriter::VisionEncrypted(_) => None,
+        }
     }
 }
 

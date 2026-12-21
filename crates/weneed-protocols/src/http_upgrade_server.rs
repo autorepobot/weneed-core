@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rustls::{ServerConfig, ServerConnection};
 use tokio::io::{AsyncRead, AsyncWrite};
 use weneed_config_adapter::HttpUpgradePlan;
+use weneed_platform_net::RecordPlaintextBudget;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{AddressSelector, Dialer, Resolver};
 use weneed_vless_wire::Command;
@@ -60,8 +61,8 @@ impl HttpUpgradeSecurity {
     }
 }
 
-trait Carrier: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Carrier for T {}
+trait Carrier: AsyncRead + AsyncWrite + RecordPlaintextBudget + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + RecordPlaintextBudget + Send + Unpin> Carrier for T {}
 
 #[allow(
     clippy::too_many_arguments,

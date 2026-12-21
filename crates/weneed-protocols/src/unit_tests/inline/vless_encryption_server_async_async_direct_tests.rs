@@ -11,7 +11,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 use weneed_vless_encryption::{
     CLIENT_ONE_RTT_SERVER_PREFIX_LEN, ClientHandshakeConfig, ClientHandshakeStart,
@@ -238,6 +238,7 @@ fn test_writer<W: AsyncWrite + Unpin>(
     EncryptedServerWriter {
         io,
         codec,
+        carrier_chunk: None,
         drain: weneed_platform_net::buffered_write::DrainState::default(),
         registration,
         direct: None,
