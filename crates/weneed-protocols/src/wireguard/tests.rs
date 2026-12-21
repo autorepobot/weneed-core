@@ -49,20 +49,32 @@ fn make_peer_spec(
     }
 }
 
+type InMemoryPair = (
+    WgDevice,
+    WgStackAcceptedReceivers,
+    WgDevice,
+    WgStackAcceptedReceivers,
+    [u8; 32],
+    [u8; 32],
+);
+
 #[allow(clippy::unused_async, reason = "test helper keeps uniform async call signature")]
 async fn spawn_in_memory_pair(
     psk: [u8; 32],
     one_way_delay: Duration,
     a_accept_inbound: bool,
     b_accept_inbound: bool,
-) -> (
-    WgDevice,
-    WgStackAcceptedReceivers,
-    WgDevice,
-    WgStackAcceptedReceivers,
-    [u8; 32],
-    [u8; 32],
-) {
+) -> InMemoryPair {
+    in_memory_pair(psk, one_way_delay, a_accept_inbound, b_accept_inbound, None)
+}
+
+fn in_memory_pair(
+    psk: [u8; 32],
+    one_way_delay: Duration,
+    a_accept_inbound: bool,
+    b_accept_inbound: bool,
+    tcp_probe: Option<super::tcp_probe::Probe>,
+) -> InMemoryPair {
     let sk_a = WgSecretKey::generate().expect("sk_a");
     let pk_a = sk_a.public_key().expect("pk_a");
     let sk_b = WgSecretKey::generate().expect("sk_b");
@@ -78,6 +90,7 @@ async fn spawn_in_memory_pair(
         stack: WgStackConfig {
             addresses: vec![v4_cidr("10.0.0.1", 24), v6_cidr("fd00::1", 64)],
             accept_inbound: a_accept_inbound,
+            tcp_probe,
             ..WgStackConfig::default()
         },
         amnezia: AmneziaWireConfig::default(),
@@ -418,58 +431,104 @@ async fn peer_disable_immediately_terminates_active_flows() {
     dev_b.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn high_rtt_100ms_single_stream_window_exceeds_32kib_bottleneck() {
-    let (dev_a, _acc_a, dev_b, mut acc_b, _pk_a, _pk_b) =
-        spawn_in_memory_pair([0u8; 32], Duration::from_millis(50), false, true).await;
+    // Both FIFO delay workers and the TCP engine use Tokio time. Paused
+    // time advances only when runnable tasks have yielded, so host CPU
+    // speed cannot silently become part of the configured link delay.
+    let (flight, elapsed) = delayed_tcp_transfer().await;
+    assert!(flight.peak > 32 * 1024, "32 KiB flight ceiling: {flight:?}");
+    let mbps = f64::from(flight.sent) * 8.0 / elapsed.as_secs_f64() / 1_000_000.0;
+    eprintln!("100 ms link on simulated clock: {mbps:.2} Mbps in {elapsed:?}, {flight:?}");
+    assert!(
+        mbps > 6.0,
+        "virtual 100 ms link: {mbps:.2} Mbps in {elapsed:?}, {flight:?}"
+    );
+}
 
-    let total_bytes = 2 * 1024 * 1024usize;
-    let server = tokio::spawn(async move {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn high_rtt_real_clock_checks_delivery_and_negotiated_window() {
+    let (flight, elapsed) = delayed_tcp_transfer().await;
+    let mbps = f64::from(flight.sent) * 8.0 / elapsed.as_secs_f64() / 1_000_000.0;
+    eprintln!("100 ms link on host clock: {mbps:.2} Mbps in {elapsed:?}, {flight:?}");
+}
+
+async fn delayed_tcp_transfer() -> (super::tcp_probe::Flight, Duration) {
+    const BOUND: Duration = Duration::from_secs(90);
+    let probe = super::tcp_probe::Probe::default();
+    let (dev_a, _acc_a, dev_b, mut acc_b, _pk_a, _pk_b) = in_memory_pair(
+        [0u8; 32],
+        Duration::from_millis(50),
+        false,
+        true,
+        Some(probe.clone()),
+    );
+
+    let payload: Vec<_> = (0_u8..=250).cycle().take(2 * 1024 * 1024).collect();
+    let server = async {
         let mut flow = acc_b.tcp.recv().await.expect("accept");
         let mut received = 0usize;
-        let mut buf = vec![0u8; 65536];
+        let mut buf = vec![0u8; 65_536];
         loop {
             let n = flow.stream.read(&mut buf).await.expect("read");
             if n == 0 {
                 break;
             }
+            assert!(
+                payload[received..].starts_with(&buf[..n]),
+                "corrupt data after {received} bytes"
+            );
             received += n;
         }
-        assert_eq!(received, total_bytes);
+        assert_eq!(received, payload.len());
         flow.stream.write_all(b"DONE").await.expect("ack");
-        let _ = flow.stream.shutdown().await;
-    });
+        flow.stream.shutdown().await.expect("server shutdown");
+    };
 
-    dev_a
-        .handle
-        .stack
-        .ping(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 1, 1, b"warm".to_vec(), Duration::from_secs(5))
-        .await
-        .expect("warm ping");
+    let client = async {
+        let warm = tokio::time::Instant::now();
+        dev_a
+            .handle
+            .stack
+            .ping(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                1,
+                1,
+                b"warm".to_vec(),
+                BOUND,
+            )
+            .await
+            .expect("warm ping");
+        let warm_rtt = warm.elapsed();
+        eprintln!("WireGuard warm ping including handshake: {warm_rtt:?}");
 
-    let mut client = dev_a
-        .handle
-        .stack
-        .dial_tcp("10.0.0.2:8888".parse().unwrap(), Duration::from_secs(5))
-        .await
-        .expect("dial");
-    let started = Instant::now();
-    let chunk = vec![0x33u8; total_bytes];
-    client.write_all(&chunk).await.expect("write");
-    client.shutdown().await.expect("shutdown");
-    let mut ack = Vec::new();
-    client.read_to_end(&mut ack).await.expect("read ack");
-    assert_eq!(ack, b"DONE");
-    let elapsed = started.elapsed();
-    let mbps = (f64::from(u32::try_from(total_bytes).unwrap_or(0)) * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
-    assert!(
-        mbps > 6.0,
-        "100ms RTT single stream with 512 KiB window was too slow: {mbps:.2} Mbps in {elapsed:?}"
-    );
-    server.await.expect("server");
-
+        let mut client = dev_a
+            .handle
+            .stack
+            .dial_tcp("10.0.0.2:8888".parse().expect("tunnel target"), BOUND)
+            .await
+            .expect("dial");
+        let started = tokio::time::Instant::now();
+        client.write_all(&payload).await.expect("write");
+        client.shutdown().await.expect("shutdown");
+        let mut ack = Vec::new();
+        client.read_to_end(&mut ack).await.expect("read ack");
+        assert_eq!(ack, b"DONE");
+        started.elapsed()
+    };
+    let result = tokio::time::timeout(BOUND, async { tokio::join!(client, server) }).await;
     dev_a.stop().await;
     dev_b.stop().await;
+    let flight = probe.snapshot();
+    let Ok((elapsed, ())) = result else {
+        panic!("delayed transfer timed out: {flight:?}");
+    };
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "missing link delay: {elapsed:?}, {flight:?}"
+    );
+    flight.assert_complete(payload.len());
+    (flight, elapsed)
 }
 
 async fn run_amnezia_profile_roundtrip(

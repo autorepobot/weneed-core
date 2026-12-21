@@ -94,6 +94,8 @@ pub struct WgStackConfig {
     /// When `true`, route ALL inbound ICMP Echo Requests (including those targeting local `addresses`)
     /// through `accepted.icmp` so `route.rules` decides allow/drop/hijack/local-reply explicitly.
     pub route_local_icmp: bool,
+    #[cfg(test)]
+    pub(crate) tcp_probe: Option<super::tcp_probe::Probe>,
 }
 
 impl Default for WgStackConfig {
@@ -118,6 +120,8 @@ impl Default for WgStackConfig {
             handshake_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(300),
             route_local_icmp: false,
+            #[cfg(test)]
+            tcp_probe: None,
         }
     }
 }

@@ -29,6 +29,8 @@ pub(crate) mod weneed_stack;
 mod failover_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod tcp_probe;
 
 pub use allowed_ips::{AllowedIpsTable, WgCidr};
 pub use crypto::WgSecretKey;

@@ -999,6 +999,8 @@ struct RelayProtocols {
 }
 
 struct WgNetstackDevice {
+    #[cfg(test)]
+    tcp_probe: Option<super::tcp_probe::Probe>,
     mtu: usize,
     mtu_u16: u16,
     accept_inbound: bool,
@@ -1182,6 +1184,10 @@ impl PacketDevice for WgNetstackDevice {
             match self.ingress_rx.try_recv() {
                 Ok((peer_id, packet)) => match self.inspect_and_admit(peer_id, packet) {
                     IngressDisposition::Forward(pkt) => {
+                        #[cfg(test)]
+                        if let Some(probe) = &self.tcp_probe {
+                            probe.receive(&pkt);
+                        }
                         if out.push(Packet::new(Bytes::from(pkt))) {
                             received += 1;
                         }
@@ -1224,6 +1230,10 @@ impl PacketDevice for WgNetstackDevice {
                     } else {
                         None
                     };
+                    #[cfg(test)]
+                    if let Some(probe) = &self.tcp_probe {
+                        probe.send(&packet.bytes);
+                    }
                     permit.send(packet.bytes.to_vec());
                     let _ = batch.pop();
                     sent += 1;
@@ -1266,6 +1276,10 @@ impl PacketDevice for WgNetstackDevice {
                     } else {
                         None
                     };
+                    #[cfg(test)]
+                    if let Some(probe) = &self.tcp_probe {
+                        probe.send(&buf);
+                    }
                     permit.send(buf);
                     let _ = batch.pop();
                     sent += 1;
@@ -1332,6 +1346,8 @@ pub(super) fn spawn_weneed_stack(
     let shared = Arc::new(WeneedWgShared::new(cfg.max_flows));
 
     let device = WgNetstackDevice {
+        #[cfg(test)]
+        tcp_probe: cfg.tcp_probe.clone(),
         mtu: cfg.mtu,
         mtu_u16,
         accept_inbound: cfg.accept_inbound,
@@ -2476,6 +2492,7 @@ mod unit_tests {
         let (egress_tx, mut egress_rx) = mpsc::channel(1);
         let shared = Arc::new(WeneedWgShared::new(64));
         let mut device = WgNetstackDevice {
+            tcp_probe: None,
             mtu: 1420,
             mtu_u16: 1420,
             accept_inbound: false,
