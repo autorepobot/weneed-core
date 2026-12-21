@@ -545,6 +545,13 @@ async fn wait_server_rpc_reclaim(
         let state = control
             .native_vless_server_snapshot()
             .ok_or_else(|| io::Error::other("formal server snapshot unavailable"))?;
+        // The final RPC can retire while the H2 driver is processing a
+        // frame. Count a parked carrier read only after it is polled again.
+        // raw_io measures pending operations, not physical connections.
+        let idle_read = state.raw_io == 1
+            && state.raw_reads_pending == 1
+            && state.raw_writes_pending == 0
+            && state.raw_shutdowns_pending == 0;
         if state.handshake_failures == 1
             && state.active == active
             && state.handshakes == 0
@@ -552,13 +559,16 @@ async fn wait_server_rpc_reclaim(
             && state.sessions_completed == completed
             && state.reserved_active == 0
             && state.reserved_handshakes == 0
+            && (active != 0 || idle_read)
         {
             return Ok(state);
         }
-        require(
-            Instant::now() < until,
-            format!("RPC owners failed to converge: {state:?}"),
-        )?;
+        if Instant::now() >= until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("RPC owners or idle parent read failed to converge: {state:?}"),
+            ));
+        }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
@@ -743,8 +753,8 @@ async fn scenario(parent: &Parent, input: Inputs<'_>) -> io::Result<ScopeReceipt
     drop(existing);
     let idle_parent = wait_server_rpc_reclaim(input.control, 0, 2).await?;
     require(
-        idle_parent.raw_io == 1,
-        "expected one separately retained idle H2 carrier",
+        idle_parent.raw_io == 1 && idle_parent.raw_reads_pending == 1,
+        "expected a pending read on the retained idle H2 carrier",
     )?;
     require(
         stream_ids[0] != stream_ids[1]
@@ -860,7 +870,13 @@ fn grpc_core_bad_encrypted_record_is_scoped_to_one_rpc_on_shared_parent() {
             ),
         )
         .await
-        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))
+        .map_err(|error| {
+            let state = control.native_vless_server_snapshot();
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("shared H2 scenario timed out: {error}, server={state:?}"),
+            )
+        })
         .and_then(std::convert::identity);
         let driver = parent.close().await;
         Ok::<_, io::Error>((result, driver))

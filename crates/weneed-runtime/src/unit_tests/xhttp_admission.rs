@@ -38,14 +38,20 @@ fn start(protocol: &str, settings: &Value) -> (CoreInstance, SocketAddr) {
     (prepared.start().expect("start XHTTP inbound"), address)
 }
 
-fn open(address: SocketAddr, prefix: char) -> (BufReader<TcpStream>, String) {
+fn open(address: SocketAddr, prefix: Option<u8>) -> (BufReader<TcpStream>, String) {
     let mut socket = TcpStream::connect_timeout(&address, BOUND).expect("connect");
     socket.set_read_timeout(Some(BOUND)).expect("read timeout");
     socket
         .set_write_timeout(Some(BOUND))
         .expect("write timeout");
     let pad = "X".repeat(120);
-    write!(socket, "POST /auth/?x_padding={pad} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{prefix}\r\n").expect("begin one incomplete handshake");
+    let mut request = format!(
+        "POST /auth/?x_padding={pad} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    ).into_bytes();
+    if let Some(first) = prefix {
+        request.extend_from_slice(&[b'1', b'\r', b'\n', first, b'\r', b'\n']);
+    }
+    socket.write_all(&request).expect("write XHTTP admission request");
     let mut reader = BufReader::new(socket);
     let mut status = String::new();
     reader.read_line(&mut status).expect("XHTTP response");
@@ -54,8 +60,8 @@ fn open(address: SocketAddr, prefix: char) -> (BufReader<TcpStream>, String) {
 
 fn pending(protocol: &str, settings: &Value) {
     let (core, address) = start(protocol, settings);
-    let prefix = if protocol == "vless" { '\0' } else { 'a' };
-    let (first, status) = open(address, prefix);
+    let prefix = if protocol == "vless" { 0 } else { b'a' };
+    let (first, status) = open(address, Some(prefix));
     assert!(status.starts_with("HTTP/1.1 200 "), "{protocol} {status:?}");
     let until = Instant::now() + BOUND;
     loop {
@@ -70,7 +76,9 @@ fn pending(protocol: &str, settings: &Value) {
         assert!(Instant::now() < until, "{protocol} {snapshot:?}");
         std::thread::yield_now();
     }
-    let (second, status) = open(address, prefix);
+    // Admission is decided at the end of the headers. The rejected connection
+    // can close immediately after sending 503, before any body write.
+    let (second, status) = open(address, None);
     drop((first, second));
     let report = core.shutdown().expect("shutdown");
     assert!(report.is_clean(), "{report:?}");
