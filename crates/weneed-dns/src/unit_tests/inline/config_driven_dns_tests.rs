@@ -1196,9 +1196,6 @@ impl UdpFixture {
 impl Drop for UdpFixture {
     fn drop(&mut self) {
         drop(self.worker.take());
-        if !thread::panicking() {
-            drop(StdUdpSocket::bind(self.address).expect("DNS fixture socket retained"));
-        }
     }
 }
 
