@@ -31,6 +31,27 @@ impl std::fmt::Display for NetworkPathLeaseInvalidated {
 
 impl std::error::Error for NetworkPathLeaseInvalidated {}
 
+/// Inspect typed IO wrappers without discarding the immediate payload of
+/// an `io::Error`. Bound the walk even for a cyclic custom error source.
+pub(crate) fn io_error_chain(
+    error: &io::Error,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    let root: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(root), |&source| {
+        source
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<io::Error>>()
+                    .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
+            })
+            .or_else(|| source.source())
+    })
+    .take(16)
+}
+
 /// Body wiring selected by the validated outbound configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VlessRawBodyMode {
@@ -151,63 +172,47 @@ impl VlessRawFailure {
         failure
     }
 
+    #[must_use]
     pub fn io(phase: VlessRawPhase, error: &io::Error) -> Self {
-        {
-            let mut source: &(dyn std::error::Error + 'static) = error;
-            for _ in 0..16 {
-                if let Some(failure) = source.downcast_ref::<Self>() {
-                    return *failure;
-                }
-                if source.is::<NetworkPathLeaseInvalidated>() {
-                    return Self::new(phase, VlessRawFailureKind::Cancelled);
-                }
-                if source.is::<crate::raw_server_async_session::RawAsyncServerCancelled>() {
-                    return Self::new(phase, VlessRawFailureKind::Cancelled);
-                }
-                #[cfg(feature = "transport-ws")]
-                if source.is::<crate::ws_transport::WsCancelled>() {
-                    return Self::new(phase, VlessRawFailureKind::Cancelled);
-                }
-                if let Some(error) = source.downcast_ref::<PlatformNetworkError>() {
-                    return Self::new(phase, VlessRawFailureKind::Platform(*error));
-                }
-                if let Some(error) = source.downcast_ref::<crate::NetworkAdmissionError>() {
-                    return Self::new(
-                        phase,
-                        VlessRawFailureKind::Platform(PlatformNetworkError::NetworkAdmission(
-                            *error,
-                        )),
-                    );
-                }
-                #[cfg(feature = "transport-grpc")]
-                if let Some(grpc) = source.downcast_ref::<crate::grpc_transport::GrpcIoError>() {
-                    return Self::from_grpc_source(phase, grpc);
-                }
-                #[cfg(feature = "transport-grpc")]
-                if let Some(grpc) = source.downcast_ref::<Arc<crate::grpc_transport::GrpcIoError>>()
-                {
-                    return Self::from_grpc_source(phase, grpc);
-                }
-                #[cfg(feature = "transport-xhttp-h3")]
-                if let Some(status) =
-                    source.downcast_ref::<crate::xhttp_h3_outbound::ResponseStatus>()
-                {
-                    return Self::new(phase, VlessRawFailureKind::XhttpH3Status(status.0.as_u16()));
-                }
-                let next = source
-                    .downcast_ref::<io::Error>()
-                    .and_then(io::Error::get_ref)
-                    .map(|inner| inner as &(dyn std::error::Error + 'static))
-                    .or_else(|| {
-                        source
-                            .downcast_ref::<Arc<io::Error>>()
-                            .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
-                    })
-                    .or_else(|| source.source());
-                let Some(next) = next else {
-                    break;
-                };
-                source = next;
+        for source in io_error_chain(error) {
+            if let Some(failure) = source.downcast_ref::<Self>() {
+                return *failure;
+            }
+            if source.is::<NetworkPathLeaseInvalidated>() {
+                return Self::new(phase, VlessRawFailureKind::Cancelled);
+            }
+            if source.is::<crate::raw_server_async_session::RawAsyncServerCancelled>() {
+                return Self::new(phase, VlessRawFailureKind::Cancelled);
+            }
+            #[cfg(feature = "transport-ws")]
+            if source.is::<crate::ws_transport::WsCancelled>() {
+                return Self::new(phase, VlessRawFailureKind::Cancelled);
+            }
+            if let Some(error) = source.downcast_ref::<PlatformNetworkError>() {
+                return Self::new(phase, VlessRawFailureKind::Platform(*error));
+            }
+            if let Some(error) = source.downcast_ref::<crate::NetworkAdmissionError>() {
+                return Self::new(
+                    phase,
+                    VlessRawFailureKind::Platform(PlatformNetworkError::NetworkAdmission(
+                        *error,
+                    )),
+                );
+            }
+            #[cfg(feature = "transport-grpc")]
+            if let Some(grpc) = source.downcast_ref::<crate::grpc_transport::GrpcIoError>() {
+                return Self::from_grpc_source(phase, grpc);
+            }
+            #[cfg(feature = "transport-grpc")]
+            if let Some(grpc) = source.downcast_ref::<Arc<crate::grpc_transport::GrpcIoError>>()
+            {
+                return Self::from_grpc_source(phase, grpc);
+            }
+            #[cfg(feature = "transport-xhttp-h3")]
+            if let Some(status) =
+                source.downcast_ref::<crate::xhttp_h3_outbound::ResponseStatus>()
+            {
+                return Self::new(phase, VlessRawFailureKind::XhttpH3Status(status.0.as_u16()));
             }
         }
         Self {

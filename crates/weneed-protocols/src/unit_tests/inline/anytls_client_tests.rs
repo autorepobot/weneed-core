@@ -9,6 +9,9 @@ use weneed_anytls_session::{DEFAULT_PADDING_SCHEME, default_authentication};
 
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 
+#[path = "anytls_first_borrow_tests.rs"]
+mod first_borrow;
+
 struct RecordingIo {
     inner: DuplexStream,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,

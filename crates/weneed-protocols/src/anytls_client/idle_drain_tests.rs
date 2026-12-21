@@ -6,11 +6,15 @@ use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
 use std::task::{Context, Poll};
 use tokio::io::{DuplexStream, ReadBuf};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Close {
     Complete,
     Block,
     Revoke,
+    NestedRevoke,
+    Admission(crate::NetworkAdmissionError),
+    Platform(crate::NetworkAdmissionError),
+    Unrelated,
 }
 
 struct Wire {
@@ -50,6 +54,19 @@ impl AsyncWrite for Wire {
             Close::Revoke => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 crate::vless_raw_state::NetworkPathLeaseInvalidated,
+            ))),
+            Close::NestedRevoke => Poll::Ready(Err(io::Error::other(Arc::new(io::Error::other(
+                crate::vless_raw_state::NetworkPathLeaseInvalidated,
+            ))))),
+            Close::Admission(reason) => {
+                Poll::Ready(Err(io::Error::other(io::Error::other(reason))))
+            }
+            Close::Platform(reason) => Poll::Ready(Err(io::Error::other(
+                crate::PlatformNetworkError::NetworkAdmission(reason),
+            ))),
+            Close::Unrelated => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "network path lease invalidated",
             ))),
         }
     }
@@ -194,6 +211,35 @@ async fn blocked_idle_shutdown_is_observable_and_revocation_is_not_retried() {
             assert_eq!(pool.calls.load(Ordering::Acquire), 1);
         }
         assert_eq!(pool.client.inner.counters.shutdowns.values().0, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_borrow_idle_shutdown_matches_only_typed_path_revocations() {
+    use crate::NetworkAdmissionError as Error;
+    for (close, clean) in [
+        (Close::Unrelated, false),
+        (Close::Admission(Error::FixedInterfaceUnavailable), false),
+        (
+            Close::Admission(Error::FixedSourceAddressUnavailable),
+            false,
+        ),
+        (Close::Admission(Error::InvalidSource), false),
+        (Close::Admission(Error::NoDefaultPath), false),
+        (Close::Admission(Error::StaleResolverScope), false),
+        (Close::NestedRevoke, true),
+        (Close::Admission(Error::Stopped), true),
+        (Close::Admission(Error::StaleCandidate), true),
+        (Close::Platform(Error::StaleCandidate), true),
+        (Close::Platform(Error::InvalidSource), false),
+    ] {
+        let mut pool = TestPool::new(close).await;
+        pool.finish_stream().await;
+        pool.drain.begin();
+        let stopped = pool.retired().await;
+        assert_eq!(stopped.clean(), clean, "wrong classification for {close:?}");
+        assert_eq!(stopped.idle_shutdown_failures, u64::from(!clean));
+        assert_eq!(pool.calls.load(Ordering::Acquire), 1);
     }
 }
 

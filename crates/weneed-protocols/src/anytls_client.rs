@@ -30,9 +30,11 @@ use crate::vless_raw_state::{
     VlessRawPhase as Phase,
 };
 
+mod first_borrow;
 mod idle_drain;
 mod ingress;
 mod lifetime;
+use first_borrow::{Candidate, Origin};
 pub use idle_drain::IdleDrain;
 use lifetime::{PhysicalOwner, SessionNetwork};
 
@@ -341,7 +343,7 @@ impl AnyTlsClientInner {
                 }
                 continue;
             }
-            if session.is_unpooled_idle() {
+            if session.is_rejected_idle() {
                 if session.claim_idle_close() {
                     close.push(session);
                 }
@@ -532,16 +534,15 @@ impl AnyTlsClient {
             }
             self.start_idle_cleanup();
             loop {
-                let (session, allow_unpooled_initial) =
-                    match self.inner.latest_session(expected_scope) {
-                        Some(session) => (session, false),
-                        None => (
-                            self.create_session(deadline, cancel, &facts, expected_scope)
-                                .await?,
-                            !self.inner.pool_enabled,
-                        ),
-                    };
-                match session
+                let candidate = match self.inner.latest_session(expected_scope) {
+                    Some(session) => Candidate::reuse(session),
+                    None => {
+                        self.create_session(deadline, cancel, &facts, expected_scope)
+                            .await?
+                    }
+                };
+                match candidate
+                    .session()
                     .open_with_payload(
                         target.clone(),
                         initial_payload.to_vec(),
@@ -549,7 +550,7 @@ impl AnyTlsClient {
                         cancel,
                         Arc::clone(&facts),
                         expected_scope,
-                        allow_unpooled_initial,
+                        candidate.origin(),
                     )
                     .await
                 {
@@ -580,7 +581,7 @@ impl AnyTlsClient {
         cancel: &CancellationToken,
         facts: &Arc<RawSessionFacts>,
         expected_scope: Option<crate::ResolverScope>,
-    ) -> Result<Arc<AnyTlsSessionInner>, VlessRawFailure> {
+    ) -> Result<Candidate, VlessRawFailure> {
         // The connector may acquire a lease synchronously, before its first poll.
         // Serialize admission with the shutdown snapshot, never across await.
         let ticket = {
@@ -679,10 +680,12 @@ impl AnyTlsClient {
             state: Mutex::new(SessionState {
                 active: 0,
                 borrowed: None,
-                idle_since: Some(Instant::now()),
-                idle_close: IdleClose::AwaitingReturn,
+                idle_since: None,
+                idle_close: IdleClose::FirstBorrow,
                 closing: false,
-                accepting_new: self.inner.pool_enabled,
+                // A one-shot connection also needs its initial admission.
+                // Pool policy is applied at the first full release.
+                accepting_new: true,
             }),
             next_stream: AtomicU32::new(0),
             closed: CancellationToken::new(),
@@ -711,7 +714,7 @@ impl AnyTlsClient {
         ));
         *session.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
         sessions.insert(seq, Arc::clone(&session));
-        Ok(session)
+        Ok(Candidate::created(session))
     }
 
     pub async fn shutdown(&self) {
@@ -792,6 +795,7 @@ struct StreamSlot {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum IdleClose {
+    FirstBorrow,
     AwaitingReturn,
     Eligible,
     Claimed,
@@ -804,18 +808,6 @@ struct SessionState {
     idle_close: IdleClose,
     closing: bool,
     accepting_new: bool,
-}
-
-impl SessionState {
-    fn claim_idle_close(&mut self) -> bool {
-        if self.closing || self.borrowed.is_some() || self.active != 0 {
-            return false;
-        }
-        self.idle_close = IdleClose::Claimed;
-        self.closing = true;
-        self.accepting_new = false;
-        true
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -891,7 +883,7 @@ impl AnyTlsSessionInner {
             scope: self.network.scope(),
             stream_id: state.borrowed,
             active_streams: state.active,
-            accepting_new: state.accepting_new,
+            accepting_new: state.accepting_new && state.idle(),
             closing: state.closing,
         }
     }
@@ -970,12 +962,9 @@ impl AnyTlsSessionInner {
         false
     }
 
-    fn is_unpooled_idle(&self) -> bool {
+    fn is_rejected_idle(&self) -> bool {
         let state = self.state();
-        !state.closing
-            && !state.accepting_new
-            && state.borrowed.is_none()
-            && state.active == 0
+        state.idle() && !state.accepting_new
     }
 
     fn claim_idle_close(&self) -> bool {
@@ -998,7 +987,7 @@ impl AnyTlsSessionInner {
             return false;
         }
         let state = self.state();
-        !state.closing && state.accepting_new && state.borrowed.is_none() && state.active == 0
+        state.idle() && state.accepting_new
     }
 
     fn reject_new(&self) {
@@ -1012,11 +1001,7 @@ impl AnyTlsSessionInner {
         retention: IdleRetention,
     ) -> SessionIdleAction {
         let mut state = self.state();
-        if state.closing
-            || !state.accepting_new
-            || state.borrowed.is_some()
-            || state.active != 0
-        {
+        if !state.idle() || !state.accepting_new {
             return SessionIdleAction::Skip;
         }
         // `max_idle` takes precedence over the `min_idle` reserve.
@@ -1079,7 +1064,8 @@ impl AnyTlsSessionInner {
                 || client
                     .as_ref()
                     .is_none_or(|pool| {
-                        pool.draining.load(Ordering::Acquire)
+                        !pool.pool_enabled
+                            || pool.draining.load(Ordering::Acquire)
                             || self.is_stale_or_expired(pool.now_unix_secs())
                     });
             close && state.claim_idle_close()
@@ -1186,7 +1172,7 @@ impl AnyTlsSessionInner {
         sid: u32,
         slot: StreamSlot,
         expected_scope: Option<crate::ResolverScope>,
-        allow_unpooled_initial: bool,
+        origin: Origin,
     ) -> Result<(), SessionOpenError> {
         let reserved = self.with_scope(expected_scope, || {
             let mut state = self.state();
@@ -1196,12 +1182,7 @@ impl AnyTlsSessionInner {
             if state.closing {
                 return Err(SessionOpenError::Failure(self.failure(Phase::Connect)));
             }
-            if !state.accepting_new && !allow_unpooled_initial {
-                return Err(SessionOpenError::ScopeMismatch);
-            }
-            if state.borrowed.is_some() || state.active != 0 {
-                return Err(SessionOpenError::Unavailable);
-            }
+            state.check_borrow(origin)?;
             let Some(active) = state.active.checked_add(1) else {
                 return Err(SessionOpenError::Failure(VlessRawFailure::new(
                     Phase::Connect,
@@ -1228,7 +1209,6 @@ impl AnyTlsSessionInner {
         &self,
         command: SessionCommand,
         expected_scope: Option<crate::ResolverScope>,
-        allow_unpooled_initial: bool,
     ) -> Result<(), SessionOpenError> {
         let enqueued = self.with_scope(expected_scope, || {
             let state = self.state();
@@ -1240,7 +1220,7 @@ impl AnyTlsSessionInner {
                     self.failure(Phase::RequestHeader),
                 ));
             }
-            if !state.accepting_new && !allow_unpooled_initial {
+            if !state.accepting_new {
                 return Err(SessionOpenError::ScopeMismatch);
             }
             self.commands.try_send(command).map_err(|error| {
@@ -1277,7 +1257,7 @@ impl AnyTlsSessionInner {
             cancel,
             facts,
             expected_scope,
-            false,
+            Origin::Idle,
         )
         .await
     }
@@ -1310,6 +1290,7 @@ impl AnyTlsSessionInner {
         deadline: Instant,
         cancel: &CancellationToken,
         expected_scope: Option<crate::ResolverScope>,
+        origin: Origin,
     ) -> Result<(), SessionOpenError> {
         self.scope_result(self.with_scope(expected_scope, || ()))?;
         {
@@ -1320,9 +1301,7 @@ impl AnyTlsSessionInner {
             if state.closing || self.is_closed() {
                 return Err(SessionOpenError::Failure(self.failure(Phase::Connect)));
             }
-            if state.borrowed.is_some() || state.active != 0 {
-                return Err(SessionOpenError::Unavailable);
-            }
+            state.check_borrow(origin)?;
         }
         if cancel.is_cancelled() {
             return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled).into());
@@ -1335,7 +1314,7 @@ impl AnyTlsSessionInner {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Internal session-open transaction mirrors open_with_initial_payload parameters plus unpooled allowance"
+        reason = "The session-open transaction includes its first-borrow origin"
     )]
     #[allow(
         clippy::too_many_lines,
@@ -1349,9 +1328,9 @@ impl AnyTlsSessionInner {
         cancel: &CancellationToken,
         facts: Arc<RawSessionFacts>,
         expected_scope: Option<crate::ResolverScope>,
-        allow_unpooled_initial: bool,
+        origin: Origin,
     ) -> Result<AnyTlsUploadReady, SessionOpenError> {
-        self.check_open_ready(deadline, cancel, expected_scope)?;
+        self.check_open_ready(deadline, cancel, expected_scope, origin)?;
         let target = target
             .encode()
             .map_err(|_| VlessRawFailure::new(Phase::RequestHeader, Kind::Internal))?;
@@ -1381,7 +1360,7 @@ impl AnyTlsSessionInner {
                 synack: Some(synack_sender),
             },
             expected_scope,
-            allow_unpooled_initial,
+            origin,
         )?;
         let mut reservation = OpenReservation {
             control: Arc::clone(&control),
@@ -1394,7 +1373,7 @@ impl AnyTlsSessionInner {
             initial_payload,
             response: opened_sender,
         };
-        if let Err(error) = self.enqueue_open(command, expected_scope, allow_unpooled_initial) {
+        if let Err(error) = self.enqueue_open(command, expected_scope) {
             // Nothing was submitted to the writer; this reservation has no
             // outstanding wire operation that could affect a later borrower.
             control.wire_retired();

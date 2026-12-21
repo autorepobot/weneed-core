@@ -37,12 +37,7 @@ impl IdleDrain {
                 .cloned()
                 .collect::<Vec<_>>();
             for session in sessions {
-                // A newly published connection still belongs to its first dial.
-                let claimed = {
-                    let mut state = session.state();
-                    state.idle_close == IdleClose::Eligible && state.claim_idle_close()
-                };
-                if claimed {
+                if session.claim_idle_close() {
                     session.poison(Phase::Shutdown, Kind::Cancelled);
                 }
             }
@@ -86,13 +81,7 @@ impl WriterOwner {
             Ok(Ok(())) => return,
             // Revocation supersedes an idle drain. The transport enforced
             // that boundary without submitting another byte.
-            Ok(Err(error))
-                if error.get_ref().is_some_and(|cause| {
-                    cause.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>()
-                }) =>
-            {
-                return;
-            }
+            Ok(Err(error)) if path_retired(&error) => return,
             Ok(Err(_)) | Err(_) => {}
         }
         if let Some(client) = self.session.client.upgrade() {
@@ -101,4 +90,17 @@ impl WriterOwner {
                 .fetch_add(1, Ordering::Release);
         }
     }
+}
+
+// Established path admission only reports Stopped or StaleCandidate.
+// Resolver changes alone do not revoke a live path binding.
+fn path_retired(error: &std::io::Error) -> bool {
+    use crate::NetworkAdmissionError::{StaleCandidate, Stopped};
+    crate::vless_raw_state::io_error_chain(error).any(|source| {
+        source.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>()
+            || matches!(
+                source.downcast_ref::<crate::NetworkAdmissionError>(),
+                Some(Stopped | StaleCandidate)
+            )
+    })
 }

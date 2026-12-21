@@ -56,8 +56,7 @@ impl DirectionRelayError {
 /// Walks the error source chain for a typed transport cancellation marker.
 /// Plain text lookalikes or real I/O errors followed by cancellation return false.
 pub(super) fn is_typed_transport_cancellation(error: &io::Error) -> bool {
-    let mut source: &(dyn std::error::Error + 'static) = error;
-    for _ in 0..16 {
+    for source in crate::vless_raw_state::io_error_chain(error) {
         if source.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>() {
             return true;
         }
@@ -65,20 +64,6 @@ pub(super) fn is_typed_transport_cancellation(error: &io::Error) -> bool {
         if source.is::<crate::ws_transport::WsCancelled>() {
             return true;
         }
-        let Some(next) = source
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-            .map(|inner| inner as &(dyn std::error::Error + 'static))
-            .or_else(|| {
-                source
-                    .downcast_ref::<Arc<io::Error>>()
-                    .map(|inner| inner.as_ref() as &(dyn std::error::Error + 'static))
-            })
-            .or_else(|| source.source())
-        else {
-            return false;
-        };
-        source = next;
     }
     false
 }
