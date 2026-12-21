@@ -60,7 +60,7 @@ fn reserved_test_ports() -> &'static Mutex<HashSet<u16>> {
     RESERVED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -> u16 {
+fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -> (u16, T) {
     const NON_EPHEMERAL_BASE: u16 = if cfg!(target_os = "freebsd") {
         4_000
     } else {
@@ -82,7 +82,7 @@ fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -
         }
         let step_u16 = u16::try_from(step).unwrap_or(0);
         let candidate = NON_EPHEMERAL_BASE + ((pid_offset + step_u16) % NON_EPHEMERAL_SPAN);
-        let Ok((port, _probe)) = try_bind(candidate) else {
+        let Ok((port, probe)) = try_bind(candidate) else {
             continue;
         };
         if reserved
@@ -90,7 +90,7 @@ fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(port)
         {
-            return port;
+            return (port, probe);
         }
     }
 
@@ -104,7 +104,7 @@ fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(port)
         {
-            return port;
+            return (port, probe);
         }
         held_collisions.push(probe);
     }
@@ -117,14 +117,38 @@ fn reserve_tcp_port() -> u16 {
         let bound = listener.local_addr()?.port();
         Ok((bound, listener))
     })
+    .0
 }
 
 fn reserve_udp_port() -> u16 {
+    claim_udp_socket().0
+}
+
+// Keep negative-control sockets bound from the initial allocation. Reusing
+// ephemeral endpoints from other tests can admit late unrelated packets.
+fn claim_udp_socket() -> (u16, UdpSocket) {
     claim_unique_port(|port| {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
         let bound = socket.local_addr()?.port();
         Ok((bound, socket))
     })
+}
+
+fn assert_original_udp_quiet(socket: &UdpSocket, expected: &[u8], vector: &str, egress: &str) {
+    let local = socket.local_addr().expect("negative control address");
+    let mut received = [0_u8; 2048];
+    match socket.recv_from(&mut received) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) => {}
+        Err(error) => panic!("UDP control {local} on {vector}/{egress} failed: {error}"),
+        Ok((n, source)) => panic!(
+            "unexpected datagram on {local} from {source}, {vector}/{egress}, bytes={n}, matches_override_payload={}",
+            &received[..n] == expected
+        ),
+    }
 }
 
 fn sha256_hex(der: &[u8]) -> String {
@@ -1167,21 +1191,16 @@ fn run_three_hop_cross_carrier_leg(vector_carrier: &str, egress_carrier: &str) {
     };
     let socks_port = reserve_tcp_port();
 
-    let orig_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind original UDP socket");
+    let (_, orig_udp) = claim_udp_socket();
     orig_udp
         .set_read_timeout(Some(Duration::from_millis(250)))
         .expect("set original UDP timeout");
     let orig_udp_addr = orig_udp.local_addr().expect("original UDP local_addr");
 
-    let overridden_udp =
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind overridden UDP socket");
+    let (overridden_udp_port, overridden_udp) = claim_udp_socket();
     overridden_udp
         .set_read_timeout(Some(IO_BOUND))
         .expect("set overridden UDP timeout");
-    let overridden_udp_port = overridden_udp
-        .local_addr()
-        .expect("overridden UDP local_addr")
-        .port();
 
     // Portal routes UDP with `overridePort` ONLY when inbound is `from-vec-override`;
     // `from-vec-main` routes both TCP and multi-target fragmented UDP without port override.
@@ -1296,10 +1315,6 @@ fn run_three_hop_cross_carrier_leg(vector_carrier: &str, egress_carrier: &str) {
         .recv_from(&mut rx_buf)
         .expect("overridden UDP socket must receive datagram");
     assert_eq!(&rx_buf[..n], tx_payload);
-    assert!(
-        orig_udp.recv_from(&mut rx_buf).is_err(),
-        "original UDP port must not receive overridden datagram"
-    );
 
     let reply_payload = b"three-hop-override-port-reply";
     overridden_udp
@@ -1320,6 +1335,7 @@ fn run_three_hop_cross_carrier_leg(vector_carrier: &str, egress_carrier: &str) {
     shutdown_cleanly(vector);
     shutdown_cleanly(egress);
     shutdown_cleanly(portal);
+    assert_original_udp_quiet(&orig_udp, tx_payload, vector_carrier, egress_carrier);
 }
 
 #[test]
@@ -1344,17 +1360,16 @@ fn verify_pure_network_udp_override_port(vector_carrier: &str, egress_carrier: &
     };
     let socks_port = reserve_tcp_port();
 
-    let orig_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind orig UDP");
+    let (_, orig_udp) = claim_udp_socket();
     orig_udp
         .set_read_timeout(Some(Duration::from_millis(250)))
         .expect("orig UDP timeout");
     let orig_addr = orig_udp.local_addr().expect("orig UDP addr");
 
-    let over_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind over UDP");
+    let (over_port, over_udp) = claim_udp_socket();
     over_udp
         .set_read_timeout(Some(IO_BOUND))
         .expect("over UDP timeout");
-    let over_port = over_udp.local_addr().expect("over UDP addr").port();
 
     let portal_doc = json!({
         "general": {"schema": {"major": 1, "minor": 0}, "lifecycle": {"shutdownDrainSecs": 0}},
@@ -1426,7 +1441,6 @@ fn verify_pure_network_udp_override_port(vector_carrier: &str, egress_carrier: &
     let mut buf = [0_u8; 256];
     let (n, peer) = over_udp.recv_from(&mut buf).expect("over_udp must receive");
     assert_eq!(&buf[..n], b"pure-network-udp-override");
-    assert!(orig_udp.recv_from(&mut buf).is_err());
 
     over_udp
         .send_to(b"pure-network-udp-reply", peer)
@@ -1441,6 +1455,7 @@ fn verify_pure_network_udp_override_port(vector_carrier: &str, egress_carrier: &
     shutdown_cleanly(vector);
     shutdown_cleanly(egress);
     shutdown_cleanly(portal);
+    assert_original_udp_quiet(&orig_udp, b"pure-network-udp-override", vector_carrier, egress_carrier);
 }
 
 #[test]
