@@ -1,0 +1,112 @@
+name: Bug 报告 / Bug Report
+description: 提交经过调试和验证的缺陷报告 / Report a debugged and verified bug.
+title: "[Bug]: "
+labels: ["Bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 提交前须知<br><sub>Before submitting</sub>
+
+        - 缺陷报告必须经过充分调试与验证。<br>Bug reports must be thoroughly debugged and verified.
+        - 如需协助完成调试与验证，请在提交前寻求相关技术支持。<br>Please seek technical assistance before submitting if help with debugging or verification is required.
+        - 随意提交或提交未经验证报告的用户将被封禁。<br>Users submitting arbitrary or unverified reports will be blocked.
+
+        ---
+
+  - type: input
+    id: environment
+    attributes:
+      label: 操作系统及版本
+      description: Operating system, version and CPU architecture
+      placeholder: FreeBSD 15.2 / arm64
+    validations:
+      required: true
+
+  - type: input
+    id: weneed-version
+    attributes:
+      label: Weneed 版本
+      description: Weneed version or commit hash
+    validations:
+      required: true
+
+  - type: input
+    id: expected-behavior
+    attributes:
+      label: 预期情况
+      description: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: 实际情况
+      description: Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: debug-logs
+    attributes:
+      label: 调试日志
+      description: Debug logs
+      placeholder: 请移除敏感信息 / Remove sensitive information
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: upstream
+    attributes:
+      label: 是否涉及其他上游项目
+      description: Does this issue involve other upstream projects?
+      options:
+        - 否 / No
+        - 是 / Yes
+        - 未确认 / Unknown
+    validations:
+      required: true
+
+  - type: input
+    id: upstream-issue
+    attributes:
+      label: 上游 Issue
+      description: 涉及上游的问题建议遵循上游优先原则 / Upstream-first is recommended for upstream issues.
+      placeholder: Issue URL or N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现命令
+      description: 请提供最小可复现的 Shell 或 PowerShell 命令 / Provide minimal reproduction commands in Shell or PowerShell.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: additional-information
+    attributes:
+      label: 额外信息
+      description: Additional information
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: 提交确认
+      description: Submission checklist
+      options:
+        - label: 已完成调试与验证 / Debugged and verified
+          required: true
+        - label: 已更新至 Weneed 最新版本 / Updated to the latest Weneed version
+          required: true
+        - label: 已查询历史 Issue 并确认不存在重复问题 / Searched existing issues and confirmed no duplicates
+          required: true
+        - label: 系统环境在 Weneed 官方支持范围内 / System environment is officially supported by Weneed
+          required: true
