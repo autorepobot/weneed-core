@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::task::JoinSet;
 use weneed_anytls_session::{
-    ClientHelloSettings, Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, PaddingScheme,
+    ClientHelloSettings, Command, FRAME_HEADER_LEN, MAX_DATA_LEN, PaddingScheme,
     ServerSettings, TargetAddress,
 };
 use weneed_config_adapter::{
@@ -70,8 +70,9 @@ use crate::socks_session::SocksSessionError;
 use crate::stats_hooks::NewConnectionMetadata;
 use crate::{PlatformNetworkPurpose, TcpDispatchError};
 
+mod wire_reader;
 mod wire_writer;
-use wire_writer::run_anytls_writer;
+use wire_writer::{run_anytls_writer, send_control};
 
 #[cfg(feature = "udp-relay")]
 const MAX_ANYTLS_UDP_FRAME: usize = u16::MAX as usize;
@@ -986,12 +987,7 @@ where
 
     let (frame_tx, frame_rx) = mpsc::channel::<ServerWireMsg>(SESSION_WRITER_CHANNEL_CAP);
     let writer_cancel = session_cancel.clone();
-    let writer_handle = tokio::spawn(run_anytls_writer(
-        wire_wr,
-        frame_rx,
-        writer_cancel,
-        psh_max_payload,
-    ));
+    let writer = run_anytls_writer(wire_wr, frame_rx, writer_cancel, psh_max_payload);
 
     let active_streams_counter = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
@@ -1027,219 +1023,165 @@ where
         psh_max_payload,
     });
 
-    let mut termination = AsyncRawSocksSessionTermination::DirectionsClosed;
-    let mut hdr_buf = [0u8; FRAME_HEADER_LEN];
+    let incoming = async {
+        loop {
+            let read = wire_reader::receive(&mut wire_rd, &mut done_rx, |sid| {
+                stream_senders.remove(&sid);
+                while let Some(_joined) = substream_tasks.try_join_next() {}
+            })
+            .await;
+            let (header, data) = match read {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(error) => {
+                    frame_tx.try_send(ServerWireMsg::Control {
+                        cmd: Command::Alert,
+                        sid: 0,
+                        data: b"invalid frame".to_vec(),
+                    }).map_err(|_| io::Error::new(error.kind(), "cannot queue invalid frame alert"))?;
+                    return Err(error);
+                }
+            };
+            match header.command {
+                Command::Waste
+                | Command::ServerSettings
+                | Command::UpdatePaddingScheme
+                | Command::SynAck
+                | Command::HeartResponse => {}
+                Command::HeartRequest => {
+                    send_control(&frame_tx, Command::HeartResponse, header.stream_id, Vec::new()).await?;
+                }
+                Command::Alert => break,
+                Command::Settings => {
+                    let Ok(settings) = ClientHelloSettings::decode_permissive(&data) else {
+                        send_control(&frame_tx, Command::Alert, 0, b"invalid settings frame".to_vec()).await?;
+                        break;
+                    };
+                    received_settings = true;
+                    peer_version = settings.version;
+                    if peer_version >= 2 {
+                        send_control(&frame_tx, Command::ServerSettings, 0, ServerSettings { version: 2 }.encode()).await?;
+                    }
+                    if prepared.plan.push_padding_scheme()
+                        && settings.padding_md5.as_deref().is_none_or(|m| {
+                            !m.eq_ignore_ascii_case(prepared.server_padding.md5_hex())
+                        })
+                    {
+                        send_control(
+                            &frame_tx,
+                            Command::UpdatePaddingScheme,
+                            0,
+                            prepared.server_padding.raw_scheme().to_vec(),
+                        ).await?;
+                    }
+                }
+                Command::Fin => {
+                    stream_senders.remove(&header.stream_id);
+                    rejected.remove(header.stream_id);
+                }
+                Command::Psh => {
+                    let sid = header.stream_id;
+                    if !rejected.contains(sid)
+                        && let Some(tx) = stream_senders.get(&sid).cloned()
+                        && tx.send(data).await.is_err()
+                    {
+                        stream_senders.remove(&sid);
+                    }
+                }
+                Command::Syn => {
+                    if !received_settings {
+                        send_control(&frame_tx, Command::Alert, 0, b"client did not send its settings".to_vec()).await?;
+                        break;
+                    }
+                    let sid = header.stream_id;
+                    if stream_senders.contains_key(&sid) || rejected.contains(sid) {
+                        continue;
+                    }
+                    let per_conn_limit = services.max_streams_per_connection as usize;
+                    let current_active = active_streams_counter.load(Ordering::Acquire);
+                    let global_permit = if per_conn_limit > 0 && current_active >= per_conn_limit {
+                        None
+                    } else {
+                        streams.reserve().ok()
+                    };
+                    let Some(global_permit) = global_permit else {
+                        rejected.insert(sid);
+                        if peer_version >= 2 {
+                            send_control(
+                                &frame_tx,
+                                Command::SynAck,
+                                sid,
+                                b"stream limit exceeded".to_vec(),
+                            ).await?;
+                        }
+                        send_control(&frame_tx, Command::Fin, sid, Vec::new()).await?;
+                        continue;
+                    };
 
-    loop {
+                    let (stx, srx) = mpsc::channel::<Vec<u8>>(STREAM_RX_CHANNEL_CAP);
+                    stream_senders.insert(sid, stx);
+                    active_streams_counter.fetch_add(1, Ordering::AcqRel);
+                    let guard = ActiveConnStreamGuard {
+                        sid,
+                        active_counter: Arc::clone(&active_streams_counter),
+                        done_tx: done_tx.clone(),
+                        _global_permit: global_permit,
+                    };
+                    let sub_ctx = Arc::clone(&ctx);
+                    let tcp_dispatcher = Arc::clone(&services.tcp_dispatcher);
+                    let sub_cancel = session_cancel.clone();
+                    substream_tasks.spawn(async move {
+                        let _guard = guard;
+                        Box::pin(handle_anytls_substream(
+                            sid,
+                            peer_version,
+                            data,
+                            srx,
+                            sub_ctx,
+                            tcp_dispatcher,
+                            sub_cancel,
+                        ))
+                        .await;
+                    });
+                }
+            }
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    // Cancellation covers all dispatch waits, including sends into full
+    // control or per-stream queues. Stream retirements never cancel input.
+    let session = async {
         tokio::select! {
             biased;
-            () = cancellation.cancelled() => {
-                termination = AsyncRawSocksSessionTermination::Cancelled;
-                break;
-            }
-            () = auth_user.account_cancel.cancelled() => {
-                termination = AsyncRawSocksSessionTermination::Cancelled;
-                break;
-            }
-            () = stats_kick.cancelled() => {
-                termination = AsyncRawSocksSessionTermination::Cancelled;
-                break;
-            }
+            () = cancellation.cancelled() => Ok(AsyncRawSocksSessionTermination::Cancelled),
+            () = auth_user.account_cancel.cancelled() => Ok(AsyncRawSocksSessionTermination::Cancelled),
+            () = stats_kick.cancelled() => Ok(AsyncRawSocksSessionTermination::Cancelled),
             () = async {
                 match &policy_watch {
                     Some(watch) => watch.wait_cancelled_or_expired().await,
                     None => std::future::pending().await,
                 }
-            } => {
-                termination = AsyncRawSocksSessionTermination::Cancelled;
-                break;
-            }
-            done_sid = done_rx.recv() => {
-                if let Some(sid) = done_sid {
-                    stream_senders.remove(&sid);
-                }
-                while let Some(_joined) = substream_tasks.try_join_next() {}
-            }
-            read_res = read_next_frame(&mut wire_rd, &mut hdr_buf) => {
-                let (header, data) = match read_res {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) => break,
-                    Err(_) => {
-                        let _ = frame_tx.try_send(ServerWireMsg::Control {
-                            cmd: Command::Alert,
-                            sid: 0,
-                            data: b"invalid frame".to_vec(),
-                        });
-                        break;
-                    }
-                };
-                match header.command {
-                    Command::Waste
-                    | Command::ServerSettings
-                    | Command::UpdatePaddingScheme
-                    | Command::SynAck
-                    | Command::HeartResponse => {}
-                    Command::HeartRequest => {
-                        if frame_tx.send(ServerWireMsg::Control {
-                            cmd: Command::HeartResponse,
-                            sid: header.stream_id,
-                            data: Vec::new(),
-                        }).await.is_err() {
-                            break;
-                        }
-                    }
-                    Command::Alert => break,
-                    Command::Settings => {
-                        let Ok(settings) = ClientHelloSettings::decode_permissive(&data) else {
-                            let _ = frame_tx.send(ServerWireMsg::Control {
-                                cmd: Command::Alert,
-                                sid: 0,
-                                data: b"invalid settings frame".to_vec(),
-                            }).await;
-                            break;
-                        };
-                        received_settings = true;
-                        peer_version = settings.version;
-                        if peer_version >= 2
-                            && frame_tx.send(ServerWireMsg::Control {
-                                cmd: Command::ServerSettings,
-                                sid: 0,
-                                data: ServerSettings { version: 2 }.encode(),
-                            }).await.is_err()
-                        {
-                            break;
-                        }
-                        if prepared.plan.push_padding_scheme() {
-                            let matches_server = settings.padding_md5.as_deref().is_some_and(|m| {
-                                m.eq_ignore_ascii_case(prepared.server_padding.md5_hex())
-                            });
-                            if !matches_server
-                                && frame_tx.send(ServerWireMsg::Control {
-                                    cmd: Command::UpdatePaddingScheme,
-                                    sid: 0,
-                                    data: prepared.server_padding.raw_scheme().to_vec(),
-                                }).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    Command::Fin => {
-                        stream_senders.remove(&header.stream_id);
-                        rejected.remove(header.stream_id);
-                    }
-                    Command::Psh => {
-                        let sid = header.stream_id;
-                        if rejected.contains(sid) {
-                            continue;
-                        }
-                        if let Some(tx) = stream_senders.get(&sid).cloned() {
-                            let send_res = tokio::select! {
-                                biased;
-                                () = cancellation.cancelled() => Err(()),
-                                () = auth_user.account_cancel.cancelled() => Err(()),
-                                () = stats_kick.cancelled() => Err(()),
-                                res = tx.send(data) => res.map_err(|_| ()),
-                            };
-                            if send_res.is_err() && !cancellation.is_cancelled() {
-                                stream_senders.remove(&sid);
-                            }
-                        }
-                    }
-                    Command::Syn => {
-                        if !received_settings {
-                            let _ = frame_tx.send(ServerWireMsg::Control {
-                                cmd: Command::Alert,
-                                sid: 0,
-                                data: b"client did not send its settings".to_vec(),
-                            }).await;
-                            break;
-                        }
-                        let sid = header.stream_id;
-                        if stream_senders.contains_key(&sid) || rejected.contains(sid) {
-                            continue;
-                        }
-                        let per_conn_limit = services.max_streams_per_connection as usize;
-                        let current_active = active_streams_counter.load(Ordering::Acquire);
-                        let global_permit = if per_conn_limit > 0 && current_active >= per_conn_limit {
-                            None
-                        } else {
-                            streams.reserve().ok()
-                        };
-                        let Some(global_permit) = global_permit else {
-                            rejected.insert(sid);
-                            if peer_version >= 2 {
-                                let _ = frame_tx.send(ServerWireMsg::Control {
-                                    cmd: Command::SynAck,
-                                    sid,
-                                    data: b"stream limit exceeded".to_vec(),
-                                }).await;
-                            }
-                            let _ = frame_tx.send(ServerWireMsg::Control {
-                                cmd: Command::Fin,
-                                sid,
-                                data: Vec::new(),
-                            }).await;
-                            continue;
-                        };
-
-                        let (stx, srx) = mpsc::channel::<Vec<u8>>(STREAM_RX_CHANNEL_CAP);
-                        stream_senders.insert(sid, stx);
-                        active_streams_counter.fetch_add(1, Ordering::AcqRel);
-                        let guard = ActiveConnStreamGuard {
-                            sid,
-                            active_counter: Arc::clone(&active_streams_counter),
-                            done_tx: done_tx.clone(),
-                            _global_permit: global_permit,
-                        };
-                        let sub_ctx = Arc::clone(&ctx);
-                        let tcp_dispatcher = Arc::clone(&services.tcp_dispatcher);
-                        let sub_cancel = session_cancel.clone();
-                        substream_tasks.spawn(async move {
-                            let _guard = guard;
-                            Box::pin(handle_anytls_substream(
-                                sid,
-                                peer_version,
-                                data,
-                                srx,
-                                sub_ctx,
-                                tcp_dispatcher,
-                                sub_cancel,
-                            ))
-                            .await;
-                        });
-                    }
-                }
-            }
+            } => Ok(AsyncRawSocksSessionTermination::Cancelled),
+            result = incoming => result.map(|()| AsyncRawSocksSessionTermination::DirectionsClosed),
         }
-    }
-
-    session_cancel.cancel();
+    };
+    let result = wire_writer::supervise(&session_cancel, session, writer).await;
     stream_senders.clear();
-    substream_tasks.abort_all();
-    while substream_tasks.join_next().await.is_some() {}
-    drop(frame_tx);
-    let _ = tokio::time::timeout(Duration::from_millis(250), writer_handle).await;
-    let _ = dispatcher;
-    Ok(termination)
-}
-
-async fn read_next_frame<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    hdr_buf: &mut [u8; FRAME_HEADER_LEN],
-) -> io::Result<Option<(FrameHeader, Vec<u8>)>> {
-    match reader.read_exact(hdr_buf).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
+    substream_tasks.shutdown().await;
+    match result {
+        Ok(Ok(end)) => Ok(end),
+        Ok(Err(error)) => Err(SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Uplink,
+            operation: crate::SocksRelayOperation::Read,
+            kind: error.kind(),
+        }.into()),
+        Err(error) => Err(SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Downlink,
+            operation: crate::SocksRelayOperation::Write,
+            kind: error.kind(),
+        }.into()),
     }
-    let header = FrameHeader::decode(hdr_buf)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    let mut data = vec![0u8; usize::from(header.data_len)];
-    if !data.is_empty() {
-        reader.read_exact(&mut data).await?;
-    }
-    Ok(Some((header, data)))
 }
 
 struct AnyTlsSessionContext {
@@ -1966,10 +1908,13 @@ async fn serve_anytls_uot_stream(
 
 #[cfg(test)]
 mod wire_writer_tests;
+#[cfg(test)]
+mod wire_lifetime_tests;
 
 #[cfg(test)]
 mod anytls_inbound_edge_tests {
     use super::*;
+    use weneed_anytls_session::FrameHeader;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[tokio::test]
@@ -2155,7 +2100,7 @@ mod anytls_inbound_edge_tests {
         assert_eq!(psh_lens, vec![16_377, 20_000 - 16_377]);
         assert_eq!(rebuilt, data_payload);
         assert!(!cancel.is_cancelled());
-        writer_task.await.expect("writer task join");
+        writer_task.await.expect("writer task join").expect("complete wire write");
     }
 
     #[tokio::test]
@@ -2179,7 +2124,8 @@ mod anytls_inbound_edge_tests {
         .expect("enqueue oversized control message");
         drop(tx);
 
-        writer_task.await.expect("writer task join");
+        let error = writer_task.await.expect("writer task join").expect_err("reject invalid control");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(
             cancel.is_cancelled(),
             "oversized control message must cancel session instead of splitting"

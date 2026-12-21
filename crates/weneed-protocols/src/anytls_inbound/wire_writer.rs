@@ -6,35 +6,82 @@
 
 use super::ServerWireMsg;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use weneed_anytls_session::{Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, encode_frame};
 use weneed_reality_server_flight::CancellationToken;
 
 const BATCH_MESSAGES: usize = 16;
+const WRITE_DRAIN: Duration = Duration::from_millis(250);
+
+pub(super) async fn send_control(
+    tx: &mpsc::Sender<ServerWireMsg>,
+    cmd: Command,
+    sid: u32,
+    data: Vec<u8>,
+) -> io::Result<()> {
+    tx.send(ServerWireMsg::Control { cmd, sid, data })
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+
+/// Retain ownership even when the parent future is dropped. A failed
+/// writer must release a reader waiting for a frame or a full inbox.
+pub(super) async fn supervise<T>(
+    cancel: &CancellationToken,
+    input: impl Future<Output = T>,
+    writer: impl Future<Output = io::Result<()>> + Send + 'static,
+) -> io::Result<T> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(writer);
+    let (result, joined) = tokio::select! {
+        biased;
+        result = input => {
+            cancel.cancel();
+            (Some(result), tasks.join_next().await)
+        }
+        joined = tasks.join_next() => {
+            cancel.cancel();
+            (None, joined)
+        }
+    };
+    joined
+        .ok_or_else(|| io::Error::other("missing AnyTLS writer"))?
+        .map_err(io::Error::other)??;
+    result.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "AnyTLS writer exited early"))
+}
 
 pub(super) async fn run_anytls_writer<W: AsyncWrite + Unpin>(
     mut wire: W,
     mut rx: mpsc::Receiver<ServerWireMsg>,
     cancel: CancellationToken,
     psh_max_payload: Option<usize>,
-) {
+) -> io::Result<()> {
     let mut messages = Vec::new();
     loop {
         let count = tokio::select! {
             biased;
-            () = cancel.cancelled() => return,
+            () = cancel.cancelled() => return Ok(()),
             count = rx.recv_many(&mut messages, BATCH_MESSAGES) => count,
         };
         if count == 0 {
-            return;
+            return Ok(());
         }
-        if write_batch(&mut wire, &mut messages, psh_max_payload)
-            .await
-            .is_err()
-        {
+        let output = write_batch(&mut wire, &mut messages, psh_max_payload);
+        tokio::pin!(output);
+        let result = tokio::select! {
+            biased;
+            result = &mut output => result,
+            () = cancel.cancelled() => {
+                return tokio::time::timeout(WRITE_DRAIN, output)
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+            }
+        };
+        if result.is_err() {
             cancel.cancel();
-            return;
+            return result;
         }
     }
 }

@@ -3,6 +3,7 @@
 
 use super::*;
 use tokio::io::DuplexStream;
+use weneed_anytls_session::FrameHeader;
 
 fn data(sid: u32, bytes: &[u8]) -> ServerWireMsg {
     ServerWireMsg::Data {
@@ -73,11 +74,12 @@ async fn queued_fragments_share_frames_only_across_consecutive_data_for_one_stre
         let mut tail = [0; 1];
         assert_eq!(reader.read(&mut tail).await.expect("exact EOF"), 0);
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let (written, ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(write, consume)
     })
     .await
     .expect("bounded writer must make progress under short writes");
+    written.expect("write ordered batch");
     assert!(!cancel.is_cancelled());
 }
 
@@ -110,7 +112,7 @@ async fn queued_single_fragment_flushes_before_waiting_for_more_input() {
         weneed_anytls_session::encode_frame(Command::Psh, 41, b"ping").expect("reference frame")
     );
     drop(tx);
-    run.await;
+    run.await.expect("writer exit");
     assert!(!cancel.is_cancelled());
 }
 
@@ -122,7 +124,9 @@ async fn queued_data_without_carrier_hint_preserves_the_write_boundaries() {
     drop(tx);
     let (writer, mut reader) = tokio::io::duplex(64);
     let cancel = CancellationToken::new();
-    run_anytls_writer(writer, rx, cancel.clone(), None).await;
+    run_anytls_writer(writer, rx, cancel.clone(), None)
+        .await
+        .expect("unframed writer");
     assert_eq!(frame(&mut reader).await, (Command::Psh, 1, b"one".to_vec()));
     assert_eq!(frame(&mut reader).await, (Command::Psh, 1, b"two".to_vec()));
     assert!(!cancel.is_cancelled());
