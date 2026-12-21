@@ -21,12 +21,14 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(any(test, feature = "udp-relay"))]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit};
 use tokio::task::JoinSet;
 use weneed_anytls_session::{
     ClientHelloSettings, Command, FRAME_HEADER_LEN, FrameHeader, MAX_DATA_LEN, PaddingScheme,
-    ServerSettings, TargetAddress, encode_frame, encode_frames_with_max_payload,
+    ServerSettings, TargetAddress,
 };
 use weneed_config_adapter::{
     InboundHandlerPlan, NativeAnyTlsInboundPlan, StreamNetwork, StreamSecurityPlan,
@@ -67,6 +69,9 @@ use crate::socks_raw_async_session::{
 use crate::socks_session::SocksSessionError;
 use crate::stats_hooks::NewConnectionMetadata;
 use crate::{PlatformNetworkPurpose, TcpDispatchError};
+
+mod wire_writer;
+use wire_writer::run_anytls_writer;
 
 #[cfg(feature = "udp-relay")]
 const MAX_ANYTLS_UDP_FRAME: usize = u16::MAX as usize;
@@ -924,61 +929,6 @@ impl Drop for ActiveConnStreamGuard {
     fn drop(&mut self) {
         self.active_counter.fetch_sub(1, Ordering::AcqRel);
         let _ = self.done_tx.send(self.sid);
-    }
-}
-
-async fn run_anytls_writer<W: AsyncWrite + Unpin>(
-    mut wire_wr: W,
-    mut rx: mpsc::Receiver<ServerWireMsg>,
-    cancel: CancellationToken,
-    psh_max_payload: Option<usize>,
-) {
-    let max_payload = psh_max_payload.unwrap_or(MAX_DATA_LEN);
-    loop {
-        let msg = tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            next = rx.recv() => match next {
-                Some(m) => m,
-                None => break,
-            }
-        };
-        let mut pending_batch = Vec::with_capacity(4);
-        pending_batch.push(msg);
-        while pending_batch.len() < 16 {
-            match rx.try_recv() {
-                Ok(next) => pending_batch.push(next),
-                Err(_) => break,
-            }
-        }
-        for item in pending_batch {
-            match item {
-                ServerWireMsg::Data { sid, data } => {
-                    for encoded in
-                        encode_frames_with_max_payload(Command::Psh, sid, &data, max_payload)
-                    {
-                        if wire_wr.write_all(&encoded).await.is_err() {
-                            cancel.cancel();
-                            return;
-                        }
-                    }
-                }
-                ServerWireMsg::Control { cmd, sid, data } => {
-                    let Ok(encoded) = encode_frame(cmd, sid, &data) else {
-                        cancel.cancel();
-                        return;
-                    };
-                    if wire_wr.write_all(&encoded).await.is_err() {
-                        cancel.cancel();
-                        return;
-                    }
-                }
-            }
-        }
-        if wire_wr.flush().await.is_err() {
-            cancel.cancel();
-            return;
-        }
     }
 }
 
@@ -2013,6 +1963,9 @@ async fn serve_anytls_uot_stream(
         );
     }
 }
+
+#[cfg(test)]
+mod wire_writer_tests;
 
 #[cfg(test)]
 mod anytls_inbound_edge_tests {
