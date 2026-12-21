@@ -189,6 +189,17 @@ fn response_header_and_body_survive_single_byte_fragmentation() {
 }
 
 #[test]
+fn bulk_upload_accepts_only_a_bounded_batch_of_complete_vmess_frames() {
+    let (_, upload, _) = session(Security::Aes128Gcm).into_parts();
+    let mut writer = VmessRawWriter::new(upload);
+    let input = [0x73; 16 * 1024];
+    let taken = writer.encode(&input).expect("encode first batch");
+    assert!(taken > 0 && taken < input.len());
+    assert!(writer.front().len() <= 16 * 1024);
+    assert_eq!(taken, 2 * weneed_vmess_wire::MAX_STREAM_PLAINTEXT);
+}
+
+#[test]
 fn termination_and_partial_drain_never_regenerate_or_replay_frames() {
     let (_header, upload, _response) = session(Security::Aes128Gcm).into_parts();
     let mut writer = VmessRawWriter::new(upload);

@@ -1001,9 +1001,12 @@ async fn dispatch_vmess_tcp(
         .core_session_id()
         .or_else(|| fallback_reg_guard.as_ref().map(crate::vless_raw_state::SessionRegistration::id));
 
+    let carrier_chunk = io.preferred_write_chunk().or_else(|| io.effective_max_plaintext());
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
-    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone());
+    let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone())
+        .with_carrier_chunk(carrier_chunk);
+    let response_chunk = cw.preferred_write_chunk();
     let stream_cancel = CancellationToken::new();
 
     if precheck_hijack {
@@ -1130,7 +1133,7 @@ async fn dispatch_vmess_tcp(
     }
     let initial_payload = sniff_prefix;
     let res = link_account_cancel(
-        Box::pin(session.serve_ready_split_io(
+        Box::pin(session.serve_ready_split_io_aligned(
             &mut cr,
             &mut cw,
             local_addr,
@@ -1142,6 +1145,7 @@ async fn dispatch_vmess_tcp(
             &stream_cancel,
             observer,
             report,
+            Some(response_chunk),
         )),
         cancellation,
         &auth_user.account_cancel,

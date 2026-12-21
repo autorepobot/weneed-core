@@ -144,7 +144,11 @@ impl VmessRawWriter {
         self.encoder.has_terminal_frame()
     }
 
-    /// Advances the wire encoder exactly once for this application fragment.
+    pub(crate) fn preferred_write_chunk(&self, carrier: Option<usize>) -> usize {
+        self.encoder.stream_batch_limit(carrier, 0)
+    }
+
+    /// Encodes one bounded prefix. The caller retains the unaccepted suffix.
     /// Socket cancellation never rewinds this state or the unacknowledged
     /// ciphertext retained in `pending`.
     ///
@@ -152,12 +156,26 @@ impl VmessRawWriter {
     ///
     /// Returns an `InvalidData` I/O error if body encryption fails.
     pub fn encode(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.encode_for_carrier(input, None)
+    }
+
+    pub(crate) fn encode_for_carrier(
+        &mut self,
+        input: &[u8],
+        carrier: Option<usize>,
+    ) -> io::Result<usize> {
+        let count = input.len().min(self.preferred_write_chunk(carrier));
+        let prefix = input.get(..count).ok_or(io::ErrorKind::InvalidInput)?;
         let encoded = self
             .encoder
-            .encode_stream(input)
+            .encode_stream(prefix)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        self.pending.extend_from_slice(&encoded);
-        Ok(input.len())
+        if self.pending.is_empty() {
+            self.pending = encoded;
+        } else {
+            self.pending.extend_from_slice(&encoded);
+        }
+        Ok(count)
     }
 
     /// Generates the default empty termination frame at most once. Repeated

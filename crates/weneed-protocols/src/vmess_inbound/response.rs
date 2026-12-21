@@ -48,6 +48,7 @@ impl ResponseEnd {
 pub(super) struct VmessServerWriteHalf<W> {
     inner: W,
     encoder: BodyEncoder,
+    carrier_chunk: Option<usize>,
     response_end: ResponseEnd,
     pending: Vec<u8>,
     pending_offset: usize,
@@ -68,6 +69,7 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
         Self {
             inner,
             encoder,
+            carrier_chunk: None,
             response_end,
             pending: response_header,
             pending_offset: 0,
@@ -77,6 +79,15 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
             #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
             defer_carrier: false,
         }
+    }
+
+    pub(super) fn with_carrier_chunk(mut self, chunk: Option<usize>) -> Self {
+        self.carrier_chunk = chunk;
+        self
+    }
+
+    pub(super) fn preferred_write_chunk(&self) -> usize {
+        self.encoder.stream_batch_limit(self.carrier_chunk, 0)
     }
 
     /// Framed TCP responses can carry EOF while requests are still arriving.
@@ -210,7 +221,8 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
         if self.buffered_body || self.pending_offset > 0 || self.needs_inner_flush {
             ready!(self.poll_flush_pending(cx))?;
         }
-        let take = buf.len().min(16 * 1024);
+        let limit = self.encoder.stream_batch_limit(self.carrier_chunk, self.pending.len());
+        let take = buf.len().min(limit);
         let chunk = buf
             .get(..take)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid write slice"))?;
@@ -291,6 +303,20 @@ mod tests {
             destination: None,
             body_options: opts,
         }
+    }
+
+    #[tokio::test]
+    async fn response_header_and_first_payload_fit_one_carrier_write() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut setup = request();
+        setup.command = Command::Tcp;
+        let (header, _, encoder) = ServerSession::into_parts(&setup).expect("valid response");
+        let mut writer = VmessServerWriteHalf::new(Vec::new(), encoder, header, ResponseEnd::Stream);
+        let input = [0x63; 16 * 1024];
+        let accepted = writer.write(&input).await.expect("initial response");
+        assert!(accepted > 0 && accepted < input.len());
+        assert!(writer.inner.len() <= 16 * 1024);
     }
 
     #[tokio::test]

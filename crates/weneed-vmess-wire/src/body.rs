@@ -274,6 +274,30 @@ impl BodyEncoder {
         BUFFER_SIZE - self.length_bytes() - self.security.aead_overhead() - pad_budget
     }
 
+    /// Maximum stream plaintext for one carrier write, including up to two
+    /// `VMess` frames. The carrier hint is optional. Count a first response
+    /// header only while it shares this write. Sizing must not consume the
+    /// mask, random padding or frame counter.
+    ///
+    /// A hint too small for even one byte with worst-case overhead cannot
+    /// be satisfied. Fall back to one native frame and let the carrier split
+    /// it, rather than stalling the writer or changing the framing options.
+    #[must_use]
+    pub fn stream_batch_limit(&self, carrier: Option<usize>, prefix: usize) -> usize {
+        let wire = carrier
+            .unwrap_or(2 * BUFFER_SIZE)
+            .min(2 * BUFFER_SIZE)
+            .saturating_sub(prefix);
+        if !self.options.chunk_stream {
+            return wire.max(1);
+        }
+        let payload = self.max_stream_plaintext();
+        let overhead = BUFFER_SIZE - payload;
+        let first = wire.min(BUFFER_SIZE).saturating_sub(overhead);
+        let second = wire.saturating_sub(BUFFER_SIZE + overhead);
+        if first == 0 { payload } else { first + second }
+    }
+
     const fn max_packet_plaintext(&self) -> usize {
         BUFFER_SIZE - self.length_bytes() - self.security.aead_overhead()
     }
@@ -654,6 +678,74 @@ mod tests {
         (0..length)
             .map(|index| (index.wrapping_mul(197).wrapping_add(41) & 0xff) as u8)
             .collect()
+    }
+
+    #[test]
+    fn stream_batches_budget_the_header_and_each_frame_without_advancing_state() {
+        let keys = BodyDirectionKeys {
+            body_key: [0x31; 16],
+            body_iv: [0x62; 16],
+            request_key: [0x31; 16],
+            request_iv: [0x62; 16],
+            response_key: [0x45; 16],
+            response_iv: [0x76; 16],
+            is_uplink: true,
+        };
+        for security in [Security::Aes128Gcm, Security::ChaCha20Poly1305, Security::None] {
+            for auth_len in [
+                VmessAuthLengthMode::Off,
+                VmessAuthLengthMode::Legacy,
+                VmessAuthLengthMode::Strict,
+            ] {
+                if !security.is_aead() && auth_len != VmessAuthLengthMode::Off {
+                    continue;
+                }
+                for global_padding in [true, false] {
+                    let options = BodyOptions {
+                        global_padding,
+                        auth_len,
+                        ..BodyOptions::default()
+                    };
+                    let mut encoder = BodyEncoder::new_configured(security, options, keys);
+                    let mut decoder = BodyDecoder::new_configured(security, options, keys);
+                    let per_frame = encoder.max_stream_plaintext();
+                    let cost = BUFFER_SIZE - per_frame;
+                    for limit in [256, 4096, 8192, 8192 + cost, 8193 + cost, 16_375, 16_384, usize::MAX] {
+                        for prefix in [0, 38] {
+                            let before = encoder.counter;
+                            let count = encoder.stream_batch_limit(Some(limit), prefix);
+                            assert_eq!(count, encoder.stream_batch_limit(Some(limit), prefix));
+                            assert_eq!(encoder.counter, before);
+                            assert!((1..=2 * per_frame).contains(&count));
+                            let frames = count.div_ceil(per_frame);
+                            let ceiling = limit.min(2 * BUFFER_SIZE);
+                            assert!(prefix + count + cost * frames <= ceiling);
+                            assert!(count == 2 * per_frame
+                                || prefix + count + 1 + cost * (count + 1).div_ceil(per_frame) > ceiling);
+                            let plain = patterned(count);
+                            let wire = encoder.encode_stream(&plain).expect("stream batch");
+                            assert!(wire.len() + prefix <= ceiling);
+                            let decoded = decoder.decode(&wire).expect("matching frame state");
+                            assert_eq!(decoded.len(), frames);
+                            assert_eq!(decoded.concat(), plain);
+                        }
+                    }
+                    assert_eq!(encoder.stream_batch_limit(None, 0), 2 * per_frame);
+                    assert_eq!(encoder.stream_batch_limit(Some(cost), 0), per_frame);
+                    assert_eq!(encoder.stream_batch_limit(Some(64), usize::MAX), per_frame);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unframed_stream_batches_preserve_the_carrier_limit() {
+        let mut encoder = BodyEncoder::new(Security::Zero, [7; 16], [9; 16]);
+        encoder.options = BodyOptions::from_wire_option(0, Security::Zero, false)
+            .expect("unchunked stream");
+        assert_eq!(encoder.stream_batch_limit(Some(1200), 38), 1162);
+        let payload = patterned(1162);
+        assert_eq!(encoder.encode_stream(&payload).expect("passthrough"), payload);
     }
 
     #[test]

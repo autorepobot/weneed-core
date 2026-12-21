@@ -1597,13 +1597,13 @@ impl RawBodyWriter {
     }
     /// One synchronous codec write into the infallible memory facade. None
     /// selects the plain socket write.
-    fn codec_write(&mut self, input: &[u8]) -> Option<io::Result<usize>> {
+    fn codec_write(&mut self, input: &[u8], carrier: Option<usize>) -> Option<io::Result<usize>> {
         match self {
             Self::Plain => None,
             Self::Vision(codec) => Some(std::io::Write::write(codec, input)),
             Self::Encrypted(codec) => Some(std::io::Write::write(codec, input)),
             Self::VisionEncrypted(codec) => Some(std::io::Write::write(codec, input)),
-            Self::Vmess(codec) => Some(codec.encode(input)),
+            Self::Vmess(codec) => Some(codec.encode_for_carrier(input, carrier)),
         }
     }
     /// Request-header write for encrypted bodies: the header travels inside
@@ -2620,7 +2620,8 @@ impl RawWriter {
     // Codecs stage one bounded plaintext prefix in their in-memory facade.
     // The following flush hands the encoded bytes to the transport.
     async fn stage_payload(&mut self, input: &[u8]) -> io::Result<usize> {
-        let step = self.body.codec_write(input);
+        let carrier = self.carrier_preferred_write_chunk.current().or(self.outer_max_plaintext);
+        let step = self.body.codec_write(input, carrier);
         if let Some(control) = &self.encryption_direct {
             observe_encryption_direct(&self.facts, control);
         }
@@ -2690,6 +2691,10 @@ impl RawWriter {
 
     #[must_use]
     pub fn preferred_write_chunk(&self) -> Option<usize> {
+        if let RawBodyWriter::Vmess(codec) = &self.body {
+            let carrier = self.carrier_preferred_write_chunk.current().or(self.outer_max_plaintext);
+            return Some(codec.preferred_write_chunk(carrier));
+        }
         if !matches!(self.body, RawBodyWriter::Plain) || self.pending_trojan_header.is_some() {
             return None;
         }
