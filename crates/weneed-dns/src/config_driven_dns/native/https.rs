@@ -21,6 +21,9 @@ use crate::tls_stream::DnsTlsStream as RustlsAsyncStream;
 
 use super::*;
 
+#[cfg(all(windows, test))]
+mod tfo_tests;
+
 #[derive(Clone)]
 pub(super) struct PreparedHttp {
     pub(super) endpoint: PreparedDohEndpoint,
@@ -615,18 +618,30 @@ impl Client {
                 connected.unix_gen,
             ))
         } else {
-            let (transport, permit, lease, unix_gen, trusted_peer_authed) =
+            let (mut transport, permit, lease, unix_gen, trusted_peer_authed) =
                 connect_dns_tcp_transport(PlatformNetworkPurpose::DohTcp, endpoint, io, Some(scope))
                     .await?;
             let local_tcp_addr = transport.local_tcp_addr();
+            let deferred = match &mut transport {
+                DnsTcpTransportStream::Tcp(weneed_platform_net::anti_dpi::MaybeAntiDpiTcpStream::Tfo(stream)) => {
+                    stream.opening_receipt()
+                }
+                _ => None,
+            };
             let hs = with_dns_path_admission(
                 io.platform,
                 lease.as_ref(),
                 Some(scope),
                 async {
-                    cancel_or_timeout(builder.handshake(transport), io.deadline, &mut cancellation)
-                        .await?
-                        .map_err(|_| LookupFailure::Network)
+                    let setup = async {
+                        let (sender, mut driver) = builder.handshake(transport).await
+                            .map_err(|_| LookupFailure::Network)?;
+                        if let Some(receipt) = deferred {
+                            receipt.confirm(&mut driver).await.map_err(|_| LookupFailure::Network)?;
+                        }
+                        Ok((sender, driver))
+                    };
+                    cancel_or_timeout(setup, io.deadline, &mut cancellation).await?
                 },
             )
             .await?;

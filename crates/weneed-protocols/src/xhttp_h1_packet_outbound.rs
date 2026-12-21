@@ -499,7 +499,7 @@ impl PostSocket {
             && self
                 .io
                 .network_lease()
-                .is_none_or(|lease| !lease.is_cancelled())
+                .is_none_or(|lease| !lease.is_revoked())
             && !self.io.is_tls_session_stale()
     }
 }

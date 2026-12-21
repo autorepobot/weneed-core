@@ -5,11 +5,11 @@
 //! `tcpFragment` (`tlsSni`, `tlsHello`, `tcpSegment`) splitting.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use crate::buffered_write::BufferedWrite;
+use super::write_wake::WriteWake;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
@@ -97,16 +97,15 @@ pub struct AntiDpiTcpConfig {
     pub spoof_bind: TcpSpoofBindContext,
 }
 
-type WriteTaskFuture = Pin<Box<dyn Future<Output = (OwnedWriteHalf, io::Result<()>)> + Send>>;
 
 pub struct AntiDpiTcpStream {
     read_half: OwnedReadHalf,
-    write_half: Option<OwnedWriteHalf>,
+    writer: BufferedWrite<OwnedWriteHalf>,
     cfg: AntiDpiTcpConfig,
     #[cfg(target_os = "linux")]
     netns_handle: Option<Arc<crate::netns_runtime::LinuxNetnsHandle>>,
     write_index: u64,
-    in_flight: Option<(WriteTaskFuture, usize)>,
+    write_wake: Option<Arc<WriteWake>>,
 }
 
 impl AntiDpiTcpStream {
@@ -132,12 +131,12 @@ impl AntiDpiTcpStream {
         let (read_half, write_half) = stream.into_split();
         Self {
             read_half,
-            write_half: Some(write_half),
+            writer: BufferedWrite::new(write_half),
             cfg,
             #[cfg(target_os = "linux")]
             netns_handle,
             write_index: 0,
-            in_flight: None,
+            write_wake: None,
         }
     }
 
@@ -184,7 +183,7 @@ impl AntiDpiTcpStream {
 
     #[must_use]
     pub fn blocks_post_handshake_ktls(&self) -> bool {
-        self.in_flight.is_some()
+        self.writer.is_pending()
             || self.cfg.fragment.as_ref().is_some_and(|frag| {
                 frag.enabled
                     && matches!(
@@ -637,12 +636,33 @@ async fn execute_anti_dpi_write(
     (writer, res)
 }
 
+impl AntiDpiTcpStream {
+    fn poll_submitted(&mut self, cx: &mut Context<'_>, reading: bool) -> Poll<io::Result<()>> {
+        if !self.writer.is_pending() {
+            return self.writer.poll_drain(cx);
+        }
+        let shared = self.write_wake.get_or_insert_with(Arc::default);
+        shared.register(reading, cx.waker());
+        let waker = std::task::Waker::from(Arc::clone(shared));
+        let result = self.writer.poll_drain(&mut Context::from_waker(&waker));
+        if result.is_ready() {
+            shared.notify(Some(reading));
+        }
+        result
+    }
+}
+
 impl AsyncRead for AntiDpiTcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.writer.is_pending()
+            && let Poll::Ready(Err(error)) = self.poll_submitted(cx, true)
+        {
+            return Poll::Ready(Err(error));
+        }
         Pin::new(&mut self.read_half).poll_read(cx, buf)
     }
 }
@@ -653,58 +673,33 @@ impl AsyncWrite for AntiDpiTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some((mut fut, accepted_len)) = self.in_flight.take() {
-            match fut.as_mut().poll(cx) {
-                Poll::Ready((w, res)) => {
-                    self.write_half = Some(w);
-                    return Poll::Ready(res.map(|()| accepted_len));
-                }
-                Poll::Pending => {
-                    self.in_flight = Some((fut, accepted_len));
-                    return Poll::Pending;
-                }
-            }
-        }
-
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
-        let next_idx = self.write_index.saturating_add(1);
-        if self.needs_async_intercept(next_idx) {
-            let Some(writer) = self.write_half.take() else {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            };
-            self.write_index = next_idx;
+        std::task::ready!(self.poll_submitted(cx, false))?;
+        let next = self.write_index.saturating_add(1);
+        let result = if self.needs_async_intercept(next) {
             let cfg = self.cfg.clone();
             #[cfg(target_os = "linux")]
-            let netns_handle = self.netns_handle.clone();
-            let owned = buf.to_vec();
-            let mut fut: WriteTaskFuture = Box::pin(execute_anti_dpi_write(
-                writer,
-                owned,
-                cfg,
-                #[cfg(target_os = "linux")]
-                netns_handle,
-                next_idx,
-            ));
-            return match fut.as_mut().poll(cx) {
-                Poll::Ready((w, res)) => {
-                    self.write_half = Some(w);
-                    Poll::Ready(res.map(|()| buf.len()))
-                }
-                Poll::Pending => {
-                    self.in_flight = Some((fut, buf.len()));
-                    Poll::Pending
-                }
-            };
-        }
-
-        self.write_index = next_idx;
-        let Some(writer) = self.write_half.as_mut() else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            let netns = self.netns_handle.clone();
+            self.writer.poll_submit(cx, buf.len(), |writer| {
+                execute_anti_dpi_write(
+                    writer,
+                    buf.to_vec(),
+                    cfg,
+                    #[cfg(target_os = "linux")]
+                    netns,
+                    next,
+                )
+            })
+        } else {
+            let writer = self.writer.idle_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+            Pin::new(writer).poll_write(cx, buf)
         };
-        Pin::new(writer).poll_write(cx, buf)
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.write_index = next;
+        }
+        result
     }
 
     fn poll_write_vectored(
@@ -712,81 +707,44 @@ impl AsyncWrite for AntiDpiTcpStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let next_idx = self.write_index.saturating_add(1);
-        if self.in_flight.is_none()
-            && !self.needs_async_intercept(next_idx)
-            && self.write_half.is_some()
-        {
-            if bufs.iter().all(|slice| slice.is_empty()) {
-                return Poll::Ready(Ok(0));
-            }
-            let Some(writer) = self.write_half.as_mut() else {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            };
-            let poll = Pin::new(writer).poll_write_vectored(cx, bufs);
-            if matches!(poll, Poll::Ready(Ok(n)) if n > 0) {
-                self.write_index = next_idx;
-            }
-            return poll;
-        }
         let Some(first) = bufs.iter().find(|slice| !slice.is_empty()) else {
             return Poll::Ready(Ok(0));
         };
-        self.poll_write(cx, first)
+        std::task::ready!(self.poll_submitted(cx, false))?;
+        let next = self.write_index.saturating_add(1);
+        if self.needs_async_intercept(next) {
+            return self.poll_write(cx, first);
+        }
+        let writer = self.writer.idle_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        let result = Pin::new(writer).poll_write_vectored(cx, bufs);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.write_index = next;
+        }
+        result
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.in_flight.is_none()
-            && !self.needs_async_intercept(self.write_index.saturating_add(1))
+        !self.needs_async_intercept(self.write_index.saturating_add(1))
             && self
-                .write_half
-                .as_ref()
+                .writer
+                .idle()
                 .is_some_and(AsyncWrite::is_write_vectored)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some((mut fut, accepted_len)) = self.in_flight.take() {
-            match fut.as_mut().poll(cx) {
-                Poll::Ready((w, res)) => {
-                    self.write_half = Some(w);
-                    if let Err(err) = res {
-                        return Poll::Ready(Err(err));
-                    }
-                    let _ = accepted_len;
-                }
-                Poll::Pending => {
-                    self.in_flight = Some((fut, accepted_len));
-                    return Poll::Pending;
-                }
-            }
-        }
-        let Some(writer) = self.write_half.as_mut() else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        };
+        std::task::ready!(self.poll_submitted(cx, false))?;
+        let writer = self.writer.idle_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         Pin::new(writer).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some((mut fut, accepted_len)) = self.in_flight.take() {
-            match fut.as_mut().poll(cx) {
-                Poll::Ready((w, res)) => {
-                    self.write_half = Some(w);
-                    if let Err(err) = res {
-                        return Poll::Ready(Err(err));
-                    }
-                    let _ = accepted_len;
-                }
-                Poll::Pending => {
-                    self.in_flight = Some((fut, accepted_len));
-                    return Poll::Pending;
-                }
-            }
-        }
-        let Some(writer) = self.write_half.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
+        std::task::ready!(self.poll_submitted(cx, false))?;
+        let writer = self.writer.idle_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         Pin::new(writer).poll_shutdown(cx)
     }
 }
 
 impl crate::RecordPlaintextBudget for AntiDpiTcpStream {}
+
+#[cfg(test)]
+mod write_tests;

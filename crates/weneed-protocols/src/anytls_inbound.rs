@@ -791,19 +791,23 @@ impl AnyTlsServerWriter {
         self.psh_max_payload
     }
 
-    fn send_fin_if_needed(&self) -> impl Future<Output = ()> + Send + 'static {
-        let should_send = !self.fin_sent.swap(true, Ordering::AcqRel);
+    fn send_fin_if_needed(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        // A cancelled PSH must not retain the last slot ahead of FIN.
+        self.pending_reserve = None;
+        self.shutdown_reserve = None;
+        let finished = Arc::clone(&self.fin_sent);
         let tx = self.tx.clone();
         let sid = self.sid;
         async move {
-            if should_send {
-                let _ = tx
-                    .send(ServerWireMsg::Control {
-                        cmd: Command::Fin,
-                        sid,
-                        data: Vec::new(),
-                    })
-                    .await;
+            if !finished.load(Ordering::Acquire)
+                && let Ok(slot) = tx.reserve().await
+                && !finished.swap(true, Ordering::AcqRel)
+            {
+                slot.send(ServerWireMsg::Control {
+                    cmd: Command::Fin,
+                    sid,
+                    data: Vec::new(),
+                });
             }
         }
     }
@@ -811,6 +815,8 @@ impl AnyTlsServerWriter {
 
 impl Drop for AnyTlsServerWriter {
     fn drop(&mut self) {
+        self.pending_reserve = None;
+        self.shutdown_reserve = None;
         if !self.fin_sent.swap(true, Ordering::AcqRel) {
             let _ = self.tx.try_send(ServerWireMsg::Control {
                 cmd: Command::Fin,
@@ -827,7 +833,7 @@ impl AsyncWrite for AnyTlsServerWriter {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.fin_sent.load(Ordering::Acquire) {
+        if self.fin_sent.load(Ordering::Acquire) || self.shutdown_reserve.is_some() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "AnyTLS server stream already finished",
@@ -863,11 +869,13 @@ impl AsyncWrite for AnyTlsServerWriter {
         Poll::Ready(Ok(chunk_len))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pending_reserve = None;
         Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pending_reserve = None;
         if self.shutdown_done {
             return Poll::Ready(Ok(()));
         }
@@ -1425,7 +1433,7 @@ async fn handle_anytls_substream(
 ) {
     let fin_sent = Arc::new(AtomicBool::new(false));
     let mut reader = AnyTlsServerReader::new(rx, syn_data);
-    let writer = AnyTlsServerWriter::new(
+    let mut writer = AnyTlsServerWriter::new(
         sid,
         ctx.frame_tx.clone(),
         Arc::clone(&fin_sent),
@@ -2010,6 +2018,30 @@ async fn serve_anytls_uot_stream(
 mod anytls_inbound_edge_tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[tokio::test]
+    async fn cancelled_data_reservation_does_not_starve_fin() {
+        for explicit in [true, false] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let held = tx.clone().try_reserve_owned().expect("fill wire queue");
+            let mut writer = AnyTlsServerWriter::new(77, tx, Arc::new(AtomicBool::new(false)), None);
+            std::future::poll_fn(|cx| {
+                assert!(Pin::new(&mut writer).poll_write(cx, b"cancelled").is_pending());
+                Poll::Ready(())
+            }).await;
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                if explicit {
+                    writer.shutdown().await.expect("close writer");
+                } else {
+                    writer.send_fin_if_needed().await;
+                }
+            }).await.expect("the cancelled data slot must be reusable");
+            drop(writer);
+            assert!(matches!(rx.try_recv(), Ok(ServerWireMsg::Control { sid: 77, cmd: Command::Fin, .. })));
+            assert!(rx.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn anytls_mux_carrier_allows_one_user_connection_and_caps_substreams() {

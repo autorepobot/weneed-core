@@ -215,6 +215,7 @@ impl UploadPlan {
         Ok(StreamingIo {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
             download: Box::new(ResponseReader::with_path(response, path.clone())),
+            download_finished: false,
             upload: Upload::Stream {
                 stream,
                 _slot: slot,
@@ -345,6 +346,7 @@ impl UploadPlan {
         Ok(StreamingIo {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, flights),
             download,
+            download_finished: false,
             upload,
             path,
         })
@@ -354,6 +356,7 @@ impl UploadPlan {
 pub struct StreamingIo {
     pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
     download: XhttpDownloadStream,
+    download_finished: bool,
     upload: Upload,
     path: Option<PathLease>,
 }
@@ -403,6 +406,9 @@ impl AsyncRead for StreamingIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 || self.download_finished {
+            return Poll::Ready(Ok(()));
+        }
         if let Upload::Packet(packet) = &self.upload {
             packet.observe_read(cx)?;
         }
@@ -420,6 +426,9 @@ impl AsyncRead for StreamingIo {
             && stream.duplex
             && peer_finished_response(&stream.stream, error)
         {
+            // Only this duplex stream can prove the response ended before
+            // the remote NO_ERROR reset. Preserve that decision on re-poll.
+            self.download_finished = true;
             return Poll::Ready(Ok(()));
         }
         result

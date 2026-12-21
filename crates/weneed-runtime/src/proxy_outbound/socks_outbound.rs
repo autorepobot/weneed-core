@@ -256,11 +256,12 @@ impl SocksOutboundEndpoint {
         );
         let mut owned = OwnedRawIo::new(io, Arc::clone(&facts), &self.counters)
             .map_err(|error| facts.fail(VlessRawFailure::io(Phase::Connect, &error)))?
-            .with_establishment_admission(admission);
+            .with_establishment_admission(admission.clone());
 
         self.perform_socks_tcp_handshake(&mut owned, connect_plan, target, deadline, cancel, &facts)
             .await
             .map_err(|f| facts.fail(f))?;
+        admission.commit().map_err(|e| facts.fail(super::proxy_admission_failure(e)))?;
 
         let (reader, writer) = vless_raw_io::split_body(
             owned,
@@ -1001,14 +1002,14 @@ impl SocksOutboundEndpoint {
         );
         let mut owned = OwnedRawIo::new(io, Arc::clone(&facts), &self.counters)
             .map_err(UdpDispatchError::from)?
-            .with_establishment_admission(admission);
+            .with_establishment_admission(admission.clone());
 
         self.handshake_socks5_auth(&mut owned, deadline, cancel, &facts)
             .await
             .map_err(map_raw_failure_to_tun_udp)?;
 
         let encoding = self.plan.udp_encoding().unwrap_or(SocksUdpEncoding::Native);
-        match encoding {
+        let connection = match encoding {
             SocksUdpEncoding::SingUotV2 if allow_multi_target => {
                 self.open_udp_sing_uot_v2_multi(owned, lease, logical, deadline, cancel, &facts)
                     .await
@@ -1036,7 +1037,11 @@ impl SocksOutboundEndpoint {
                 )
                 .await
             }
-        }
+        }?;
+        admission.commit()
+            .map_err(super::proxy_admission_failure)
+            .map_err(map_raw_failure_to_tun_udp)?;
+        Ok(connection)
     }
 }
 

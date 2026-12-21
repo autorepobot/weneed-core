@@ -3,7 +3,9 @@
 
 //! One raw socket/TLS owner, borrowed directional IO, and bounded metadata.
 mod termination;
+mod write_chunk;
 use termination::Upload;
+use write_chunk::WriteChunk;
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -182,7 +184,7 @@ impl NetworkRawIo {
             | NetworkTransportOperation::Flush
             | NetworkTransportOperation::Shutdown => &mut self.write_cancelled,
         };
-        if self.lease.is_cancelled() || waiter.as_mut().poll(cx).is_ready() {
+        if self.lease.is_revoked() || waiter.as_mut().poll(cx).is_ready() {
             self.lease.observe_cancellation(self.owner(operation));
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -209,6 +211,18 @@ impl NetworkRawIo {
 }
 
 impl RawIo {
+    /// Only a cleartext deferred dial can still be connecting when the
+    /// protocol library accepts its preface. TLS is already established.
+    #[must_use]
+    pub fn tcp_open_receipt(&mut self) -> Option<weneed_platform_net::platform_network::TcpOpenReceipt> {
+        match self {
+            Self::TfoPlain(io) => io.opening_receipt(),
+            Self::Network(network) => network.inner.tcp_open_receipt(),
+            Self::Prefixed(stream) => stream.io.tcp_open_receipt(),
+            _ => None,
+        }
+    }
+
     pub fn plain_or_anti_dpi(
         socket: TcpStream,
         anti_dpi: Option<weneed_platform_net::anti_dpi::AntiDpiTcpConfig>,
@@ -1217,6 +1231,8 @@ impl weneed_platform_net::RecordPlaintextBudget for RawIo {
             Self::Reality(s) => s.effective_max_plaintext(),
             Self::Tls(s) => s.effective_max_plaintext(),
             Self::Prefixed(s) => s.effective_max_plaintext(),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::Http1(s) => s.effective_max_plaintext(),
             #[cfg(feature = "transport-mkcp")]
             Self::MkcpTls { stream, .. } => stream.effective_max_plaintext(),
             _ => None,
@@ -1227,6 +1243,8 @@ impl weneed_platform_net::RecordPlaintextBudget for RawIo {
         match self {
             Self::Network(network) => network.inner.preferred_write_chunk(),
             Self::Prefixed(s) => s.preferred_write_chunk(),
+            #[cfg(feature = "transport-legacy-http")]
+            Self::Http1(s) => s.preferred_write_chunk(),
             #[cfg(feature = "transport-xhttp")]
             Self::XhttpH2(s) => s.preferred_write_chunk(),
             #[cfg(feature = "transport-xhttp")]
@@ -1673,7 +1691,7 @@ pub struct RawWriter {
     whole_connection_close: bool,
     grpc: bool,
     outer_max_plaintext: Option<usize>,
-    carrier_preferred_write_chunk: Option<usize>,
+    carrier_preferred_write_chunk: WriteChunk,
     #[cfg(feature = "transport-ws")]
     ws_retirement:
         Option<crate::ws_transport::WsMaintenance<crate::ws_transport::WsClientIo<RawIo>>>,
@@ -2005,8 +2023,7 @@ pub fn split_body(
     let mkcp_peer_close = io.inner.as_ref().and_then(RawIo::mkcp_peer_close);
     let outer_max_plaintext =
         weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
-    let carrier_preferred_write_chunk =
-        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&io);
+    let carrier_preferred_write_chunk = WriteChunk::capture(&mut io);
     let (reader, writer) = tokio::io::split(io);
     facts.update(|s| s.carrier_write_observed = true);
     (
@@ -2687,7 +2704,7 @@ impl RawWriter {
         {
             return None;
         }
-        self.carrier_preferred_write_chunk
+        self.carrier_preferred_write_chunk.current()
     }
 }
 

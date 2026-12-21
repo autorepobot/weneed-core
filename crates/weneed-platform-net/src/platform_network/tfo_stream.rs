@@ -17,9 +17,10 @@ use std::os::windows::io::AsSocket as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use socket2::{SockAddr, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream as TokioTcpStream;
@@ -28,6 +29,14 @@ use weneed_reality_server_flight::CancellationToken;
 
 use super::connect_attempt::{is_connect_pending, observe_connect_io_error};
 use super::{FailureOrigin, PlatformNetwork, PlatformNetworkError};
+
+mod admission;
+mod progress;
+mod receipt;
+pub(super) use admission::DeferredPath;
+use progress::{Interest, Progress, Unsent};
+use receipt::OpenFailure;
+pub use receipt::TcpOpenReceipt;
 
 /// Default read grace window before an empty-payload connect is triggered on read-first flows,
 /// letting client-speaks-first protocols (`copy_bidirectional`, TLS, HTTP) win with `SYN`-with-data
@@ -139,30 +148,14 @@ pub(super) struct PendingTfoSocket {
     pub(super) local_addr: Option<SocketAddr>,
     pub(super) deadline: Instant,
     pub(super) tcp_no_delay: bool,
-    pub(super) path_lease: Option<crate::PathLease>,
-    pub(super) publish_lease_on_connect: bool,
+    pub(super) path: DeferredPath,
     pub(super) egress_meta: DeferredEgressMeta,
     pub(super) cancellation: DeferredTfoCancellation,
 }
 
 impl PendingTfoSocket {
     fn check_lifetime(&self) -> Result<(), PlatformNetworkError> {
-        if self.cancellation.is_cancelled() {
-            return Err(PlatformNetworkError::Cancelled);
-        }
-        if self
-            .path_lease
-            .as_ref()
-            .is_some_and(crate::PathLease::is_cancelled)
-        {
-            return Err(PlatformNetworkError::NetworkAdmission(
-                crate::NetworkAdmissionError::StaleCandidate,
-            ));
-        }
-        if Instant::now() >= self.deadline {
-            return Err(PlatformNetworkError::DeadlineExceeded);
-        }
-        Ok(())
+        self.path.check_lifetime(&self.cancellation, self.deadline)
     }
 }
 
@@ -170,8 +163,7 @@ struct ConnectOutcome {
     stream: TokioTcpStream,
     bytes_sent: usize,
     used_tfo_syn_data: bool,
-    path_lease: Option<crate::PathLease>,
-    publish_lease_on_connect: bool,
+    path: DeferredPath,
     egress_meta: DeferredEgressMeta,
 }
 
@@ -179,7 +171,8 @@ type DeferredConnectFuture =
     Pin<Box<dyn Future<Output = Result<ConnectOutcome, (PlatformNetworkError, io::Error)>> + Send>>;
 
 struct ConnectingTfoSocket {
-    write_initiated: bool,
+    initial: Bytes,
+    progress: Arc<Progress>,
     fut: DeferredConnectFuture,
     cancel_flag: Arc<AtomicBool>,
     cancellation: DeferredTfoCancellation,
@@ -194,23 +187,28 @@ enum DeferredTfoState {
     Connected {
         stream: TokioTcpStream,
         used_tfo_syn_data: bool,
+        unsent: Option<Box<Unsent>>,
     },
     Failed {
         local_addr: Option<SocketAddr>,
         target: SocketAddr,
+        cause: Option<OpenFailure>,
     },
 }
 
 /// Async TCP stream that defers the OS TCP Fast Open connect syscall (`ConnectEx` on Windows,
 /// `connectx` on macOS/iOS, implicit-connect `sendto` on FreeBSD) until the first application
 /// write or until the read-grace timer elapses for server-speaks-first protocols.
+///
+/// A successful first write transfers ownership of a bounded prefix. Flush
+/// before relying on the connection or observing TFO usage. A subsequent
+/// read, write or shutdown also drives the connect and any unsent bytes.
 pub struct DeferredTfoTcpStream {
     state: DeferredTfoState,
+    receipt: Option<TcpOpenReceipt>,
     read_grace: Duration,
     read_grace_fut: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     read_waker: Option<Waker>,
-    write_waker: Option<Waker>,
-    flush_waker: Option<Waker>,
 }
 
 impl fmt::Debug for DeferredTfoTcpStream {
@@ -224,7 +222,7 @@ impl fmt::Debug for DeferredTfoTcpStream {
             }
             DeferredTfoState::Connecting(conn) => {
                 s.field("state", &"Connecting")
-                    .field("write_initiated", &conn.write_initiated)
+                    .field("write_initiated", &!conn.initial.is_empty())
                     .field("local_addr", &conn.local_addr)
                     .field("target", &conn.target);
             }
@@ -234,7 +232,9 @@ impl fmt::Debug for DeferredTfoTcpStream {
                 s.field("state", &"Connected")
                     .field("used_tfo_syn_data", used_tfo_syn_data);
             }
-            DeferredTfoState::Failed { local_addr, target } => {
+            DeferredTfoState::Failed {
+                local_addr, target, ..
+            } => {
                 s.field("state", &"Failed")
                     .field("local_addr", local_addr)
                     .field("target", target);
@@ -263,12 +263,25 @@ impl DeferredTfoTcpStream {
     pub(super) fn new_pending(pending: PendingTfoSocket) -> Self {
         Self {
             state: DeferredTfoState::Pending(Box::new(pending)),
+            receipt: None,
             read_grace: DEFAULT_TFO_READ_GRACE,
             read_grace_fut: None,
             read_waker: None,
-            write_waker: None,
-            flush_waker: None,
         }
+    }
+
+    /// Observe the connect and any unsent first-write bytes before a
+    /// protocol library takes ownership of this deferred socket.
+    #[must_use]
+    pub fn opening_receipt(&mut self) -> Option<TcpOpenReceipt> {
+        if self.as_tcp_stream().is_some() {
+            return None;
+        }
+        let receipt = self.receipt.get_or_insert_with(TcpOpenReceipt::new);
+        if let DeferredTfoState::Failed { cause, .. } = &self.state {
+            receipt.complete(Err(cause.clone().unwrap_or_else(OpenFailure::closed)));
+        }
+        Some(receipt.clone())
     }
 
     /// Overrides the read grace timeout before issuing a zero-byte connect on read-first flows.
@@ -286,6 +299,10 @@ impl DeferredTfoTcpStream {
                 conn.cancel_flag.store(true, Ordering::Release);
                 conn.cancellation.cancel_external();
             }
+            DeferredTfoState::Connected {
+                unsent: Some(prefix),
+                ..
+            } => prefix.cancel(),
             DeferredTfoState::Connected { .. } | DeferredTfoState::Failed { .. } => {}
         }
     }
@@ -328,14 +345,16 @@ impl DeferredTfoTcpStream {
         }
     }
 
-    /// Borrows the underlying connected Tokio [`TokioTcpStream`] once established.
+    /// Borrows the connected socket once the initial prefix has drained.
     #[must_use]
     pub const fn as_tcp_stream(&self) -> Option<&TokioTcpStream> {
         match &self.state {
-            DeferredTfoState::Connected { stream, .. } => Some(stream),
-            DeferredTfoState::Pending(_)
-            | DeferredTfoState::Connecting(_)
-            | DeferredTfoState::Failed { .. } => None,
+            DeferredTfoState::Connected {
+                stream,
+                unsent: None,
+                ..
+            } => Some(stream),
+            _ => None,
         }
     }
 
@@ -364,43 +383,21 @@ impl DeferredTfoTcpStream {
         }
     }
 
-    fn wake_write(&mut self) {
-        if let Some(waker) = self.write_waker.take() {
-            waker.wake();
-        }
-        if let Some(waker) = self.flush_waker.take() {
-            waker.wake();
-        }
-    }
-
-    fn wake_other_write(&mut self, cx: &Context<'_>) {
-        if let Some(waker) = self.write_waker.take()
-            && !waker.will_wake(cx.waker())
-        {
-            waker.wake();
-        }
-        if let Some(waker) = self.flush_waker.take()
-            && !waker.will_wake(cx.waker())
-        {
-            waker.wake();
-        }
-    }
-
-    fn start_connect_from_pending(
-        &mut self,
-        write_initiated: bool,
-        initial_payload: Vec<u8>,
-    ) -> Result<(), io::Error> {
+    fn start_connect_from_pending(&mut self, initial: Bytes) -> io::Result<()> {
         self.read_grace_fut = None;
+        // A write can supersede a reader's grace timer. That reader must
+        // re-poll the connect even if the writer never performs another IO.
+        self.wake_read();
         let prev = std::mem::replace(
             &mut self.state,
             DeferredTfoState::Failed {
                 local_addr: None,
                 target: SocketAddr::from(([0, 0, 0, 0], 0)),
+                cause: None,
             },
         );
         let DeferredTfoState::Pending(pending) = prev else {
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            return Err(io::ErrorKind::BrokenPipe.into());
         };
         let local_addr = pending
             .socket
@@ -410,27 +407,24 @@ impl DeferredTfoTcpStream {
             .or(pending.local_addr);
         let target = pending.target;
         let platform = pending.platform.clone();
-
-        if let Err(platform_err) = pending.check_lifetime() {
-            let _ = platform
+        if let Err(error) = pending.check_lifetime() {
+            let reason = platform
                 .inner
                 .counters
-                .fail(FailureOrigin::FinishTokio, platform_err);
-            self.state = DeferredTfoState::Failed { local_addr, target };
-            self.wake_read();
-            self.wake_write();
-            return Err(platform_error_to_io_error(platform_err));
+                .fail(FailureOrigin::FinishTokio, error);
+            return Err(self.fail(local_addr, target, platform_error_to_io_error(reason)));
         }
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancellation = pending.cancellation.clone();
-        let fut: DeferredConnectFuture = Box::pin(execute_tfo_connect(
+        let fut = Box::pin(execute_tfo_connect(
             *pending,
-            initial_payload,
+            initial.clone(),
             Arc::clone(&cancel_flag),
         ));
         self.state = DeferredTfoState::Connecting(Box::new(ConnectingTfoSocket {
-            write_initiated,
+            initial,
+            progress: Arc::default(),
             fut,
             cancel_flag,
             cancellation,
@@ -441,66 +435,122 @@ impl DeferredTfoTcpStream {
         Ok(())
     }
 
-    /// Polls the in-flight connect future when in `Connecting`, finalizing state transitions on
-    /// completion. Returns `Poll::Ready(Ok((write_initiated, bytes_sent)))` upon reaching
-    /// `Connected`.
-    fn poll_connecting(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<(bool, usize)>> {
-        let DeferredTfoState::Connecting(conn) = &mut self.state else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+    fn fail(
+        &mut self,
+        local_addr: Option<SocketAddr>,
+        target: SocketAddr,
+        error: io::Error,
+    ) -> io::Error {
+        // An irreversible failure must not make write_all retry the same
+        // interrupted operation indefinitely.
+        let error = if error.kind() == io::ErrorKind::Interrupted {
+            io::Error::new(io::ErrorKind::ConnectionAborted, error)
+        } else {
+            error
         };
-        let was_write_initiated = conn.write_initiated;
-        let saved_local = conn.local_addr;
-        let saved_target = conn.target;
+        let cause = OpenFailure::new(error);
+        if let Some(receipt) = self.receipt.take() {
+            receipt.complete(Err(cause.clone()));
+        }
+        let error = cause.to_io_error();
+        self.state = DeferredTfoState::Failed {
+            local_addr,
+            target,
+            cause: Some(cause),
+        };
+        error
+    }
 
-        match conn.fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(outcome)) => {
-                let platform = conn.platform.clone();
-                if outcome.publish_lease_on_connect
-                    && let Some(lease) = &outcome.path_lease
-                    && let Err(admit_err) = platform.authority.publish_candidate(lease)
-                {
-                    let platform_err = PlatformNetworkError::NetworkAdmission(admit_err);
-                    let _ = platform
-                        .inner
-                        .counters
-                        .fail(FailureOrigin::FinishTokio, platform_err);
-                    self.state = DeferredTfoState::Failed {
-                        local_addr: outcome.stream.local_addr().ok().or(saved_local),
-                        target: saved_target,
-                    };
-                    self.wake_read();
-                    self.wake_write();
-                    return Poll::Ready(Err(platform_error_to_io_error(platform_err)));
+    fn poll_connecting(&mut self, cx: &Context<'_>, interest: Interest) -> Poll<io::Result<()>> {
+        let DeferredTfoState::Connecting(conn) = &mut self.state else {
+            return Poll::Ready(Ok(()));
+        };
+        let local_addr = conn.local_addr;
+        let target = conn.target;
+        let result = ready!(
+            conn.progress
+                .poll(interest, cx, |cx| conn.fut.as_mut().poll(cx))
+        );
+        match result.and_then(|outcome| conn.finish(outcome)) {
+            Ok(state) => {
+                self.state = state;
+                if self.as_tcp_stream().is_some() && let Some(receipt) = self.receipt.take() {
+                    receipt.complete(Ok(()));
                 }
-                outcome.egress_meta.record_for_stream(&outcome.stream);
-                platform
-                    .inner
-                    .counters
-                    .connects_completed
-                    .fetch_add(1, Ordering::AcqRel);
-                let bytes_sent = outcome.bytes_sent;
-                self.state = DeferredTfoState::Connected {
-                    stream: outcome.stream,
-                    used_tfo_syn_data: outcome.used_tfo_syn_data,
-                };
-                Poll::Ready(Ok((was_write_initiated, bytes_sent)))
+                Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err((platform_err, io_err))) => {
-                let _ = conn
-                    .platform
+            Err((reason, error)) => {
+                conn.platform
                     .inner
                     .counters
-                    .fail(FailureOrigin::FinishTokio, platform_err);
-                self.state = DeferredTfoState::Failed {
-                    local_addr: saved_local,
-                    target: saved_target,
-                };
-                self.wake_read();
-                self.wake_write();
-                Poll::Ready(Err(io_err))
+                    .fail(FailureOrigin::FinishTokio, reason);
+                Poll::Ready(Err(self.fail(local_addr, target, error)))
             }
         }
+    }
+
+    fn poll_ready(&mut self, cx: &Context<'_>, interest: Interest) -> Poll<io::Result<()>> {
+        ready!(self.poll_connecting(cx, interest))?;
+        match &mut self.state {
+            DeferredTfoState::Connected { stream, unsent, .. } => {
+                if let Some(prefix) = unsent {
+                    if let Err(error) = ready!(prefix.poll_drain(stream, interest, cx)) {
+                        let local = stream.local_addr().ok();
+                        let target = prefix.target();
+                        return Poll::Ready(Err(self.fail(local, target, error)));
+                    }
+                    *unsent = None;
+                    if let Some(receipt) = self.receipt.take() {
+                        receipt.complete(Ok(()));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            DeferredTfoState::Failed { cause, .. } => Poll::Ready(Err(cause.as_ref().map_or_else(
+                || io::ErrorKind::BrokenPipe.into(),
+                OpenFailure::to_io_error,
+            ))),
+            _ => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+        }
+    }
+}
+
+impl ConnectingTfoSocket {
+    fn finish(
+        &self,
+        outcome: ConnectOutcome,
+    ) -> Result<DeferredTfoState, (PlatformNetworkError, io::Error)> {
+        if self.cancellation.is_cancelled() {
+            let reason = PlatformNetworkError::Cancelled;
+            return Err((reason, platform_error_to_io_error(reason)));
+        }
+        outcome.path.check().map_err(|reason| (reason, platform_error_to_io_error(reason)))?;
+        let unsent = Unsent::after_connect(
+            &self.initial,
+            outcome.bytes_sent,
+            self.target,
+            &self.cancellation,
+            outcome.path,
+        )
+        .map_err(|error| {
+            (
+                PlatformNetworkError::Finalize {
+                    kind: super::PlatformIoErrorKind::from_io_error(&error),
+                },
+                error,
+            )
+        })?;
+        outcome.egress_meta.record_for_stream(&outcome.stream);
+        self.platform
+            .inner
+            .counters
+            .connects_completed
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(DeferredTfoState::Connected {
+            stream: outcome.stream,
+            used_tfo_syn_data: outcome.used_tfo_syn_data,
+            unsent,
+        })
     }
 }
 
@@ -510,133 +560,94 @@ impl AsyncRead for DeferredTfoTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
-        loop {
-            match &mut this.state {
-                DeferredTfoState::Connected { stream, .. } => {
-                    return Pin::new(stream).poll_read(cx, buf);
+        if let DeferredTfoState::Pending(pending) = &mut this.state {
+            if let Err(error) = pending.check_lifetime() {
+                let local_addr = pending.local_addr;
+                let target = pending.target;
+                let reason = pending
+                    .platform
+                    .inner
+                    .counters
+                    .fail(FailureOrigin::FinishTokio, error);
+                this.read_grace_fut = None;
+                return Poll::Ready(Err(this.fail(
+                    local_addr,
+                    target,
+                    platform_error_to_io_error(reason),
+                )));
+            }
+
+            if !this.read_grace.is_zero() {
+                if this.read_grace_fut.is_none() {
+                    let grace = this.read_grace;
+                    let deadline = pending.deadline;
+                    let cancellation = pending.cancellation.clone();
+                    let path_lease = pending.path.lease().cloned();
+                    let sleep_dur = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(grace);
+                    this.read_grace_fut = Some(Box::pin(async move {
+                        tokio::select! {
+                            biased;
+                            () = cancellation.cancelled() => {}
+                            () = wait_for_lease_cancel(path_lease.as_ref()) => {}
+                            () = tokio::time::sleep(sleep_dur) => {}
+                        }
+                    }));
                 }
-                DeferredTfoState::Failed { .. } => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                }
-                DeferredTfoState::Connecting(conn) if conn.write_initiated => {
-                    // Never poll a write-initiated connect future from `poll_read`; otherwise
-                    // `bytes_sent` credit would be lost and cause duplicate data on write.
+                if let Some(grace_fut) = this.read_grace_fut.as_mut()
+                    && grace_fut.as_mut().poll(cx).is_pending()
+                {
                     this.read_waker = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
-                DeferredTfoState::Connecting(_) => {
-                    return match this.poll_connecting(cx) {
-                        Poll::Pending => {
-                            this.read_waker = Some(cx.waker().clone());
-                            Poll::Pending
-                        }
-                        Poll::Ready(Ok(_)) => {
-                            this.read_waker = None;
-                            this.wake_write();
-                            continue;
-                        }
-                        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                    };
-                }
-                DeferredTfoState::Pending(pending) => {
-                    if let Err(platform_err) = pending.check_lifetime() {
-                        let local_addr = pending.local_addr;
-                        let target = pending.target;
-                        let _ = pending
-                            .platform
-                            .inner
-                            .counters
-                            .fail(FailureOrigin::FinishTokio, platform_err);
-                        this.read_grace_fut = None;
-                        this.state = DeferredTfoState::Failed { local_addr, target };
-                        this.wake_write();
-                        return Poll::Ready(Err(platform_error_to_io_error(platform_err)));
-                    }
-
-                    if !this.read_grace.is_zero() {
-                        if this.read_grace_fut.is_none() {
-                            let grace = this.read_grace;
-                            let deadline = pending.deadline;
-                            let cancellation = pending.cancellation.clone();
-                            let path_lease = pending.path_lease.clone();
-                            let sleep_dur =
-                                deadline.saturating_duration_since(Instant::now()).min(grace);
-                            this.read_grace_fut = Some(Box::pin(async move {
-                                tokio::select! {
-                                    biased;
-                                    () = cancellation.cancelled() => {}
-                                    () = wait_for_lease_cancel(path_lease.as_ref()) => {}
-                                    () = tokio::time::sleep(sleep_dur) => {}
-                                }
-                            }));
-                        }
-                        if let Some(grace_fut) = this.read_grace_fut.as_mut()
-                            && grace_fut.as_mut().poll(cx).is_pending()
-                        {
-                            this.read_waker = Some(cx.waker().clone());
-                            return Poll::Pending;
-                        }
-                        this.read_grace_fut = None;
-                    }
-
-                    if let Err(err) = this.start_connect_from_pending(false, Vec::new()) {
-                        return Poll::Ready(Err(err));
-                    }
-                }
+                this.read_grace_fut = None;
             }
+            this.start_connect_from_pending(Bytes::new())?;
         }
+        match this.poll_ready(cx, Interest::Read) {
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending if !this.is_connected() => return Poll::Pending,
+            _ => {}
+        }
+        // A peer may need us to consume a banner before it can read the
+        // entire suffix. Keep the socket readable while the send is blocked.
+        let DeferredTfoState::Connected { stream, .. } = &mut this.state else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Pin::new(stream).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for DeferredTfoTcpStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        loop {
-            match &mut self.state {
-                DeferredTfoState::Connected { stream, .. } => {
-                    return Pin::new(stream).poll_write(cx, buf);
-                }
-                DeferredTfoState::Failed { .. } => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                }
-                DeferredTfoState::Pending(_) => {
-                    if buf.is_empty() {
-                        return Poll::Ready(Ok(0));
-                    }
-                    let take_len = buf.len().min(MAX_TFO_INITIAL_PAYLOAD);
-                    let initial_payload = buf.get(..take_len).unwrap_or(buf).to_vec();
-                    if let Err(err) = self.start_connect_from_pending(true, initial_payload) {
-                        return Poll::Ready(Err(err));
-                    }
-                }
-                DeferredTfoState::Connecting(conn) => {
-                    if conn.write_initiated && buf.is_empty() {
-                        // Do not poll `conn.fut` for an empty write while a non-empty write-initiated
-                        // connect is in flight; otherwise `bytes_sent` credit would be dropped.
-                        return Poll::Ready(Ok(0));
-                    }
-                    return match self.poll_connecting(cx) {
-                        Poll::Pending => {
-                            self.write_waker = Some(cx.waker().clone());
-                            Poll::Pending
-                        }
-                        Poll::Ready(Ok((write_initiated, bytes_sent))) => {
-                            self.wake_other_write(cx);
-                            self.wake_read();
-                            if write_initiated && bytes_sent > 0 {
-                                return Poll::Ready(Ok(bytes_sent.min(buf.len())));
-                            }
-                            continue;
-                        }
-                        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                    };
-                }
-            }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        let this = self.get_mut();
+        if matches!(this.state, DeferredTfoState::Pending(_)) {
+            let len = buf.len().min(MAX_TFO_INITIAL_PAYLOAD);
+            this.start_connect_from_pending(Bytes::copy_from_slice(&buf[..len]))?;
+            // The stream owns the complete prefix, including any bytes not
+            // sent by the OS. No later slice can receive its byte count.
+            if let Poll::Ready(Err(error)) = this.poll_connecting(cx, Interest::Submit) {
+                return Poll::Ready(Err(error));
+            }
+            return Poll::Ready(Ok(len));
+        }
+        ready!(this.poll_ready(cx, Interest::Write))?;
+        let DeferredTfoState::Connected { stream, .. } = &mut this.state else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Pin::new(stream).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -644,85 +655,60 @@ impl AsyncWrite for DeferredTfoTcpStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if let DeferredTfoState::Connected { stream, .. } = &mut self.state {
-            return Pin::new(stream).poll_write_vectored(cx, bufs);
-        }
         let Some(first) = bufs.iter().find(|slice| !slice.is_empty()) else {
             return Poll::Ready(Ok(0));
         };
-        self.poll_write(cx, first)
+        if matches!(self.state, DeferredTfoState::Pending(_)) {
+            return self.poll_write(cx, first);
+        }
+        ready!(self.poll_ready(cx, Interest::Write))?;
+        let DeferredTfoState::Connected { stream, .. } = &mut self.state else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Pin::new(stream).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        match &self.state {
-            DeferredTfoState::Connected { stream, .. } => stream.is_write_vectored(),
-            DeferredTfoState::Pending(_)
-            | DeferredTfoState::Connecting(_)
-            | DeferredTfoState::Failed { .. } => false,
-        }
+        self.as_tcp_stream()
+            .is_some_and(AsyncWrite::is_write_vectored)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
-            match &mut self.state {
-                DeferredTfoState::Pending(_) => return Poll::Ready(Ok(())),
-                DeferredTfoState::Connected { stream, .. } => {
-                    return Pin::new(stream).poll_flush(cx);
-                }
-                DeferredTfoState::Failed { .. } => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                }
-                DeferredTfoState::Connecting(conn) if conn.write_initiated => {
-                    // Never steal `poll_connecting` from a write-initiated connect in `poll_flush`,
-                    // which would discard `bytes_sent` credit and cause duplicate writes on retry.
-                    self.flush_waker = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                DeferredTfoState::Connecting(_) => match self.poll_connecting(cx) {
-                    Poll::Pending => {
-                        self.write_waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(_)) => {
-                        self.wake_other_write(cx);
-                        self.wake_read();
-                    }
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                },
-            }
+        if matches!(self.state, DeferredTfoState::Pending(_)) {
+            return Poll::Ready(Ok(()));
         }
+        ready!(self.poll_ready(cx, Interest::Flush))?;
+        let DeferredTfoState::Connected { stream, .. } = &mut self.state else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Pin::new(stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
-            match &mut self.state {
-                DeferredTfoState::Pending(pending) => {
-                    let local_addr = pending.local_addr;
-                    let target = pending.target;
-                    pending.cancellation.cancel_external();
-                    self.read_grace_fut = None;
-                    self.state = DeferredTfoState::Failed { local_addr, target };
-                    self.wake_read();
-                    self.wake_write();
-                    return Poll::Ready(Ok(()));
-                }
-                DeferredTfoState::Connected { stream, .. } => {
-                    return Pin::new(stream).poll_shutdown(cx);
-                }
-                DeferredTfoState::Failed { .. } => return Poll::Ready(Ok(())),
-                DeferredTfoState::Connecting(_) => match self.poll_connecting(cx) {
-                    Poll::Pending => {
-                        self.write_waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(_)) => {
-                        self.wake_other_write(cx);
-                        self.wake_read();
-                    }
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                },
+        if let DeferredTfoState::Pending(pending) = &self.state {
+            let local_addr = pending.local_addr;
+            let target = pending.target;
+            pending.cancellation.cancel_external();
+            self.read_grace_fut = None;
+            if let Some(receipt) = self.receipt.take() {
+                receipt.complete(Err(OpenFailure::closed()));
             }
+            self.state = DeferredTfoState::Failed {
+                local_addr,
+                target,
+                cause: None,
+            };
+            self.wake_read();
+            return Poll::Ready(Ok(()));
         }
+        if matches!(self.state, DeferredTfoState::Failed { cause: None, .. }) {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(self.poll_ready(cx, Interest::Write))?;
+        let DeferredTfoState::Connected { stream, .. } = &mut self.state else {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        };
+        Pin::new(stream).poll_shutdown(cx)
     }
 }
 
@@ -763,7 +749,7 @@ impl PlatformTcpStream {
         }
     }
 
-    /// Borrows the underlying connected Tokio [`TokioTcpStream`] if already established.
+    /// Borrows the connected socket once any deferred initial bytes have drained.
     #[must_use]
     pub const fn as_tcp_stream(&self) -> Option<&TokioTcpStream> {
         match self {
@@ -897,7 +883,7 @@ async fn wait_for_async_tcp_connect(
             let pe = PlatformNetworkError::Cancelled;
             return Err((pe, platform_error_to_io_error(pe)));
         }
-        if path_lease.is_some_and(crate::PathLease::is_cancelled) {
+        if path_lease.is_some_and(crate::PathLease::is_revoked) {
             let pe = PlatformNetworkError::NetworkAdmission(
                 crate::NetworkAdmissionError::StaleCandidate,
             );
@@ -975,7 +961,7 @@ async fn fallback_standard_async_connect(
     deadline: Instant,
     tcp_no_delay: bool,
     cancellation: &DeferredTfoCancellation,
-    path_lease: Option<&crate::PathLease>,
+    path: &DeferredPath,
 ) -> Result<TokioTcpStream, (PlatformNetworkError, io::Error)> {
     if let Err(err) = socket.set_nonblocking(true) {
         let pe = PlatformNetworkError::Finalize {
@@ -983,6 +969,7 @@ async fn fallback_standard_async_connect(
         };
         return Err((pe, err));
     }
+    path.before_connect(cancellation, deadline)?;
     let immediately_connected = match socket.connect(&SockAddr::from(target)) {
         Ok(()) => true,
         Err(err) if is_connect_pending(&err) => false,
@@ -1004,7 +991,7 @@ async fn fallback_standard_async_connect(
         )
     })?;
     if !immediately_connected {
-        wait_for_async_tcp_connect(&stream, deadline, cancellation, path_lease).await?;
+        wait_for_async_tcp_connect(&stream, deadline, cancellation, path.lease()).await?;
     }
     stream.set_nodelay(tcp_no_delay).map_err(|err| {
         (
@@ -1093,7 +1080,7 @@ fn map_windows_connect_ex_error(
     path_lease: Option<&crate::PathLease>,
 ) -> (PlatformNetworkError, io::Error) {
     observe_connect_io_error("windows_connect_ex", &err);
-    if path_lease.is_some_and(crate::PathLease::is_cancelled) {
+    if path_lease.is_some_and(crate::PathLease::is_revoked) {
         let pe =
             PlatformNetworkError::NetworkAdmission(crate::NetworkAdmissionError::StaleCandidate);
         return (pe, platform_error_to_io_error(pe));
@@ -1129,7 +1116,7 @@ fn run_windows_connect_ex_blocking(
     let is_cancelled = || {
         cancel_flag.load(Ordering::Acquire)
             || cancellation.is_cancelled()
-            || path_lease.is_some_and(crate::PathLease::is_cancelled)
+            || path_lease.is_some_and(crate::PathLease::is_revoked)
     };
     match weneed_network_source::connect_windows_tfo_blocking(
         socket.as_socket(),
@@ -1161,7 +1148,7 @@ fn run_windows_connect_ex_blocking(
 #[cfg(windows)]
 async fn execute_windows_tfo_connect(
     pending: PendingTfoSocket,
-    payload: Vec<u8>,
+    payload: Bytes,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<ConnectOutcome, (PlatformNetworkError, io::Error)> {
     let PendingTfoSocket {
@@ -1171,26 +1158,28 @@ async fn execute_windows_tfo_connect(
         local_addr: _,
         deadline,
         tcp_no_delay,
-        path_lease,
-        publish_lease_on_connect,
+        path,
         egress_meta,
         cancellation,
     } = pending;
 
     let payload_non_empty = !payload.is_empty();
     let cancel_for_blocking = cancellation.clone();
-    let lease_for_blocking = path_lease.clone();
+    let worker_path = path.clone();
     let flag_for_blocking = Arc::clone(&cancel_flag);
     let step = tokio::task::spawn_blocking(move || {
-        run_windows_connect_ex_blocking(
+        // A saturated blocking pool can keep this attempt queued across a
+        // route change. Validate after dequeue, just before ConnectEx.
+        worker_path.before_connect(&cancel_for_blocking, deadline)?;
+        Ok::<_, (PlatformNetworkError, io::Error)>(run_windows_connect_ex_blocking(
             socket,
             target,
             &payload,
             deadline,
             &flag_for_blocking,
             &cancel_for_blocking,
-            lease_for_blocking.as_ref(),
-        )
+            worker_path.lease(),
+        ))
     })
     .await
     .map_err(|join_err| {
@@ -1198,7 +1187,7 @@ async fn execute_windows_tfo_connect(
             PlatformNetworkError::Cancelled,
             io::Error::new(io::ErrorKind::ConnectionAborted, join_err),
         )
-    })?;
+    })??;
 
     match step {
         WindowsConnectExStep::Connected {
@@ -1211,8 +1200,7 @@ async fn execute_windows_tfo_connect(
                 stream,
                 bytes_sent,
                 used_tfo_syn_data: payload_non_empty && used_connect_ex && bytes_sent > 0,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1226,15 +1214,14 @@ async fn execute_windows_tfo_connect(
                 deadline,
                 tcp_no_delay,
                 &cancellation,
-                path_lease.as_ref(),
+                &path,
             )
             .await?;
             Ok(ConnectOutcome {
                 stream,
                 bytes_sent: 0,
                 used_tfo_syn_data: false,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1243,7 +1230,7 @@ async fn execute_windows_tfo_connect(
             deadline,
             &cancellation,
             &cancel_flag,
-            path_lease.as_ref(),
+            path.lease(),
         )),
     }
 }
@@ -1251,7 +1238,7 @@ async fn execute_windows_tfo_connect(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 async fn execute_darwin_tfo_connect(
     pending: PendingTfoSocket,
-    payload: Vec<u8>,
+    payload: Bytes,
 ) -> Result<ConnectOutcome, (PlatformNetworkError, io::Error)> {
     let PendingTfoSocket {
         platform,
@@ -1260,8 +1247,7 @@ async fn execute_darwin_tfo_connect(
         local_addr: _,
         deadline,
         tcp_no_delay,
-        path_lease,
-        publish_lease_on_connect,
+        path,
         egress_meta,
         cancellation,
     } = pending;
@@ -1291,7 +1277,7 @@ async fn execute_darwin_tfo_connect(
                 )
             })?;
             if !immediately_connected {
-                wait_for_async_tcp_connect(&stream, deadline, &cancellation, path_lease.as_ref())
+                wait_for_async_tcp_connect(&stream, deadline, &cancellation, path.lease())
                     .await?;
             }
             stream.set_nodelay(tcp_no_delay).map_err(|err| {
@@ -1306,8 +1292,7 @@ async fn execute_darwin_tfo_connect(
                 stream,
                 bytes_sent,
                 used_tfo_syn_data: payload_non_empty && bytes_sent > 0,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1321,15 +1306,14 @@ async fn execute_darwin_tfo_connect(
                 deadline,
                 tcp_no_delay,
                 &cancellation,
-                path_lease.as_ref(),
+                &path,
             )
             .await?;
             Ok(ConnectOutcome {
                 stream,
                 bytes_sent: 0,
                 used_tfo_syn_data: false,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1346,7 +1330,7 @@ async fn execute_darwin_tfo_connect(
 #[cfg(target_os = "freebsd")]
 async fn execute_freebsd_tfo_connect(
     pending: PendingTfoSocket,
-    payload: Vec<u8>,
+    payload: Bytes,
 ) -> Result<ConnectOutcome, (PlatformNetworkError, io::Error)> {
     let PendingTfoSocket {
         platform,
@@ -1355,8 +1339,7 @@ async fn execute_freebsd_tfo_connect(
         local_addr: _,
         deadline,
         tcp_no_delay,
-        path_lease,
-        publish_lease_on_connect,
+        path,
         egress_meta,
         cancellation,
     } = pending;
@@ -1386,7 +1369,7 @@ async fn execute_freebsd_tfo_connect(
                 )
             })?;
             if !immediately_connected {
-                wait_for_async_tcp_connect(&stream, deadline, &cancellation, path_lease.as_ref())
+                wait_for_async_tcp_connect(&stream, deadline, &cancellation, path.lease())
                     .await?;
             }
             stream.set_nodelay(tcp_no_delay).map_err(|err| {
@@ -1401,8 +1384,7 @@ async fn execute_freebsd_tfo_connect(
                 stream,
                 bytes_sent,
                 used_tfo_syn_data: payload_non_empty && bytes_sent > 0,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1416,15 +1398,14 @@ async fn execute_freebsd_tfo_connect(
                 deadline,
                 tcp_no_delay,
                 &cancellation,
-                path_lease.as_ref(),
+                &path,
             )
             .await?;
             Ok(ConnectOutcome {
                 stream,
                 bytes_sent: 0,
                 used_tfo_syn_data: false,
-                path_lease,
-                publish_lease_on_connect,
+                path,
                 egress_meta,
             })
         }
@@ -1440,7 +1421,7 @@ async fn execute_freebsd_tfo_connect(
 
 async fn execute_tfo_connect(
     pending: PendingTfoSocket,
-    payload: Vec<u8>,
+    payload: Bytes,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<ConnectOutcome, (PlatformNetworkError, io::Error)> {
     if let Err(pe) = pending.check_lifetime() {
@@ -1480,8 +1461,7 @@ async fn execute_tfo_connect(
             target,
             deadline,
             tcp_no_delay,
-            path_lease,
-            publish_lease_on_connect,
+            path,
             egress_meta,
             cancellation,
             ..
@@ -1492,15 +1472,14 @@ async fn execute_tfo_connect(
             deadline,
             tcp_no_delay,
             &cancellation,
-            path_lease.as_ref(),
+            &path,
         )
         .await?;
         Ok(ConnectOutcome {
             stream,
             bytes_sent: 0,
             used_tfo_syn_data: false,
-            path_lease,
-            publish_lease_on_connect,
+            path,
             egress_meta,
         })
     }
@@ -1511,6 +1490,12 @@ const _: () = {
     assert_send_unpin::<DeferredTfoTcpStream>();
     assert_send_unpin::<PlatformTcpStream>();
 };
+
+#[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
+mod ownership_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1659,7 +1644,11 @@ mod tests {
 
         // First write triggers Windows ConnectEx with SYN+data.
         wrapped.write_all(first_msg).await.expect("write first");
-        assert!(wrapped.used_tfo_syn_data(), "expected used_tfo_syn_data == true");
+        wrapped.flush().await.expect("commit first TFO write");
+        assert!(
+            wrapped.used_tfo_syn_data(),
+            "expected used_tfo_syn_data == true"
+        );
         assert!(wrapped.connected_tcp_stream().is_some());
 
         // local_addr and peer_addr must work AFTER first write (SO_UPDATE_CONNECT_CONTEXT).
@@ -1843,23 +1832,20 @@ mod tests {
         if let PlatformTcpStream::DeferredTfo(ref mut d) = s2 {
             d.set_read_grace(Duration::from_secs(5));
         }
-        let trigger_grace = cancel_grace.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            trigger_grace.cancel();
-        });
-        let grace_started = Instant::now();
         let mut buf = [0_u8; 8];
-        let err2 = s2
-            .read(&mut buf)
+        std::future::poll_fn(|cx| {
+            let mut read = ReadBuf::new(&mut buf);
+            assert!(Pin::new(&mut s2).poll_read(cx, &mut read).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        cancel_grace.cancel();
+        let err2 = tokio::time::timeout(Duration::from_secs(20), s2.read(&mut buf))
             .await
+            .expect("grace cancellation must wake the reader")
             .expect_err("cancelled grace stream must fail on read");
         assert_eq!(err2.kind(), std::io::ErrorKind::ConnectionAborted);
-        assert!(
-            grace_started.elapsed() < Duration::from_secs(3),
-            "cancel during read grace should wake immediately, took {:?}",
-            grace_started.elapsed()
-        );
+        assert_eq!(net.report().connects_started(), 0);
         drop(reserved);
     }
 
@@ -1887,22 +1873,7 @@ mod tests {
             )
             .await
             .expect("prepare inflight stream");
-        let trigger_inflight = cancel_inflight.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-            trigger_inflight.cancel();
-        });
-        let inflight_started = Instant::now();
-        let err3 = s3
-            .write_all(b"CANCEL-MID-CONNECT")
-            .await
-            .expect_err("mid-connect cancelled stream must fail");
-        assert_eq!(err3.kind(), std::io::ErrorKind::ConnectionAborted);
-        assert!(
-            inflight_started.elapsed() < Duration::from_secs(3),
-            "mid-connect CancelIoEx took too long: {:?}",
-            inflight_started.elapsed()
-        );
+        assert_cancel_after_admission(&mut s3, &cancel_inflight).await;
 
         // 2. Drop while in-flight connect cleanly signals cancel_flag and releases resources.
         let cancel_drop = CancellationToken::new();
@@ -1920,14 +1891,21 @@ mod tests {
             )
             .await
             .expect("prepare drop stream");
-        let timed_out = tokio::time::timeout(
-            Duration::from_millis(30),
-            s4.write_all(b"DROP-WHILE-CONNECTING"),
-        )
-        .await;
-        assert!(timed_out.is_err(), "expected write to still be pending before drop");
+        s4.write_all(b"DROP-WHILE-CONNECTING")
+            .await
+            .expect("admit first write");
+        let (flag, stop) = match &s4 {
+            PlatformTcpStream::DeferredTfo(stream) => match &stream.state {
+                super::DeferredTfoState::Connecting(conn) => {
+                    (Arc::clone(&conn.cancel_flag), conn.cancellation.clone())
+                }
+                _ => panic!("expected an in-flight connect"),
+            },
+            PlatformTcpStream::Connected(_) => panic!("expected deferred TCP"),
+        };
         drop(s4);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(flag.load(Ordering::Acquire));
+        assert!(stop.is_cancelled());
         drop(reserved);
     }
 
@@ -2064,15 +2042,41 @@ mod tests {
         assert!(matches!(stream, PlatformTcpStream::DeferredTfo(_)));
 
         stream.write_all(b"NATIVE-TFO").await.expect("write");
-        assert!(stream.used_tfo_syn_data());
         let mut reply = [0_u8; 2];
-        stream.read_exact(&mut reply).await.expect("read");
+        stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read drives the admitted write");
+        assert!(stream.used_tfo_syn_data());
         assert_eq!(&reply, b"OK");
         server.await.expect("server join");
         let report = net.report();
         assert_eq!(report.sockets_created(), 1);
         assert_eq!(report.policy_calls(), 1);
         assert_eq!(report.failures(), 0);
+    }
+
+    #[cfg(windows)]
+    async fn assert_cancel_after_admission(
+        stream: &mut PlatformTcpStream,
+        cancel: &CancellationToken,
+    ) {
+        stream
+            .write_all(b"CANCEL-MID-CONNECT")
+            .await
+            .expect("accept initial payload");
+        assert!(!stream.is_connected());
+        cancel.cancel();
+        let failure = tokio::time::timeout(Duration::from_secs(20), stream.flush())
+            .await
+            .expect("in-flight cancellation must resolve")
+            .expect_err("cancellation must fail the first flush");
+        assert_eq!(failure.kind(), std::io::ErrorKind::ConnectionAborted);
+        let next = stream
+            .write(b"must fail")
+            .await
+            .expect_err("terminal cancellation");
+        assert_eq!(next.kind(), failure.kind());
     }
 
     #[cfg(windows)]
@@ -2124,50 +2128,19 @@ mod tests {
             .into_connected_or_deferred()
             .expect_err("expected deferred TFO stream");
 
-        let write_waker_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let write_waker = Waker::from(Arc::clone(&write_waker_flag));
-        let mut wcx = Context::from_waker(&write_waker);
-
-        // First poll starts `Connecting { write_initiated: true }` on spawn_blocking -> Pending.
-        let first = Pin::new(deferred.as_mut()).poll_write(&mut wcx, payload);
-        if first.is_pending() {
-            // While `Connecting { write_initiated: true }`, `poll_flush` MUST stay Pending and
-            // NOT steal `poll_connecting`, and empty `poll_write(&[])` MUST return Ok(0) without
-            // stealing `bytes_sent`.
-            let flush_waker_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-            let flush_waker = Waker::from(Arc::clone(&flush_waker_flag));
-            let mut fcx = Context::from_waker(&flush_waker);
-            assert!(
-                Pin::new(deferred.as_mut()).poll_flush(&mut fcx).is_pending(),
-                "poll_flush must not steal write-initiated connect"
-            );
-            let empty_res = Pin::new(deferred.as_mut()).poll_write(&mut wcx, &[]);
-            assert!(
-                matches!(empty_res, Poll::Ready(Ok(0))),
-                "empty poll_write must return Ready(Ok(0)) without stealing write-initiated connect"
-            );
-            assert!(
-                !deferred.is_connected(),
-                "neither poll_flush nor empty poll_write may consume write-initiated connect"
-            );
-
-            // Now complete the pending `poll_write(payload)` cleanly.
-            let written = std::future::poll_fn(|cx| {
-                Pin::new(deferred.as_mut()).poll_write(cx, payload)
-            })
-            .await
-            .expect("complete deferred write");
-            assert_eq!(written, payload.len());
-            assert!(
-                flush_waker_flag.0.load(Ordering::Acquire),
-                "parked flush waker should be woken when write-initiated connect completes"
-            );
-        } else {
+        std::future::poll_fn(|cx| {
+            let first = Pin::new(deferred.as_mut()).poll_write(cx, payload);
             assert!(matches!(first, Poll::Ready(Ok(n)) if n == payload.len()));
-        }
-
+            let empty = Pin::new(deferred.as_mut()).poll_write(cx, &[]);
+            assert!(matches!(empty, Poll::Ready(Ok(0))));
+            Poll::Ready(())
+        })
+        .await;
+        deferred
+            .flush()
+            .await
+            .expect("flush drives write-initiated connect");
         assert!(deferred.used_tfo_syn_data());
-        deferred.flush().await.expect("flush");
         deferred.shutdown().await.expect("shutdown");
         server.await.expect("server join");
     }
@@ -2175,14 +2148,13 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_deferred_tfo_read_connect_wakes_parked_flush_and_shutdown_and_split() {
-        // Part A: deterministic waker-overwrite verification for `poll_flush` and `poll_shutdown`
-        // when `poll_read` initiates connect (`write_initiated == false`).
+        // Exercise reader, flusher and shutdown registration on the same connect.
         for test_shutdown in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
             let target = listener.local_addr().expect("listener addr");
             let server = tokio::spawn(async move {
                 let (mut srv, _) = listener.accept().await.expect("accept");
-                let _ = srv.write_all(b"HI").await;
+                srv.write_all(b"HI").await.expect("send banner");
             });
 
             let net = tfo_platform_network();
@@ -2206,33 +2178,40 @@ mod tests {
             let read_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
             let read_waker = Waker::from(Arc::clone(&read_flag));
             let mut rcx = Context::from_waker(&read_waker);
-            let mut rbuf_storage = [0_u8; 8];
-            let mut rbuf = ReadBuf::new(&mut rbuf_storage);
-            let r0 = Pin::new(deferred.as_mut()).poll_read(&mut rcx, &mut rbuf);
-            if r0.is_pending() {
-                let write_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-                let write_waker = Waker::from(Arc::clone(&write_flag));
-                let mut wcx = Context::from_waker(&write_waker);
-                let w0 = if test_shutdown {
-                    Pin::new(deferred.as_mut()).poll_shutdown(&mut wcx)
-                } else {
-                    Pin::new(deferred.as_mut()).poll_flush(&mut wcx)
-                };
-                if w0.is_pending() {
-                    // Drive completion strictly via `poll_read` (overwriting `conn.fut`'s waker).
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while !deferred.is_connected() {
-                        assert!(Instant::now() < deadline, "connect did not finish");
-                        let mut b = [0_u8; 8];
-                        let mut rb = ReadBuf::new(&mut b);
-                        let _ = Pin::new(deferred.as_mut()).poll_read(&mut rcx, &mut rb);
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut banner = [0_u8; 2];
+            let mut rbuf = ReadBuf::new(&mut banner);
+            let mut parked = None;
+            match Pin::new(deferred.as_mut()).poll_read(&mut rcx, &mut rbuf) {
+                Poll::Ready(result) => result.expect("initial banner read"),
+                Poll::Pending => {
+                    let write_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+                    let write_waker = Waker::from(Arc::clone(&write_flag));
+                    let mut wcx = Context::from_waker(&write_waker);
+                    let other = if test_shutdown {
+                        Pin::new(deferred.as_mut()).poll_shutdown(&mut wcx)
+                    } else {
+                        Pin::new(deferred.as_mut()).poll_flush(&mut wcx)
+                    };
+                    match other {
+                        Poll::Ready(result) => result.expect("write operation"),
+                        Poll::Pending => parked = Some(write_flag),
                     }
-                    assert!(
-                        write_flag.0.load(Ordering::Acquire),
-                        "write_waker must be woken when poll_read completes connect (shutdown={test_shutdown})"
-                    );
                 }
+            }
+            let received = rbuf.filled().len();
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                deferred.read_exact(&mut banner[received..]),
+            )
+            .await
+            .expect("connect did not wake read")
+            .expect("read server banner");
+            assert_eq!(&banner, b"HI");
+            if let Some(flag) = parked {
+                assert!(
+                    flag.0.load(Ordering::Acquire),
+                    "connect did not wake the parked operation (shutdown={test_shutdown})"
+                );
             }
             drop(deferred);
             server.await.expect("server join");
@@ -2266,23 +2245,35 @@ mod tests {
             .await
             .expect("prepare split stream");
         if let PlatformTcpStream::DeferredTfo(ref mut d) = stream {
-            d.set_read_grace(Duration::from_millis(10));
+            d.set_read_grace(Duration::ZERO);
         }
 
         let (mut rd, mut wr) = tokio::io::split(stream);
+        let (started, wait) = tokio::sync::oneshot::channel();
         let reader = tokio::spawn(async move {
             let mut banner = [0_u8; 6];
-            rd.read_exact(&mut banner).await.expect("split read banner");
+            let mut started = Some(started);
+            let read = rd.read_exact(&mut banner);
+            tokio::pin!(read);
+            std::future::poll_fn(|cx| {
+                let result = read.as_mut().poll(cx);
+                if let Some(signal) = started.take() {
+                    signal.send(()).expect("reader started");
+                }
+                result
+            })
+            .await
+            .expect("split read banner");
             assert_eq!(&banner, b"BANNER");
         });
         let writer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            wait.await.expect("reader polled");
             wr.flush().await.expect("split flush");
             wr.write_all(b"DONE").await.expect("split write");
             wr.shutdown().await.expect("split shutdown");
         });
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(20), async {
             reader.await.expect("reader join");
             writer.await.expect("writer join");
         })
@@ -2342,22 +2333,7 @@ mod tests {
             )
             .await
             .expect("prepare leased inflight stream");
-        let trigger_leased = cancel_leased.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-            trigger_leased.cancel();
-        });
-        let started_leased = Instant::now();
-        let err_leased = s_leased
-            .write_all(b"CANCELLED-EVENT-LEASED-INFLIGHT")
-            .await
-            .expect_err("mid-connect cancelled leased event stream must fail");
-        assert_eq!(err_leased.kind(), std::io::ErrorKind::ConnectionAborted);
-        assert!(
-            started_leased.elapsed() < Duration::from_secs(3),
-            "leased event mid-connect cancel took too long: {:?}",
-            started_leased.elapsed()
-        );
+        assert_cancel_after_admission(&mut s_leased, &cancel_leased).await;
 
         // 3. `connect_tcp_platform_event`: cancel mid-connect via caller token.
         let cancel_event = CancellationToken::new();
@@ -2372,22 +2348,7 @@ mod tests {
             )
             .await
             .expect("prepare event inflight stream");
-        let trigger_event = cancel_event.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-            trigger_event.cancel();
-        });
-        let started_event = Instant::now();
-        let err_event = s_event
-            .write_all(b"CANCELLED-EVENT-INFLIGHT")
-            .await
-            .expect_err("mid-connect cancelled event stream must fail");
-        assert_eq!(err_event.kind(), std::io::ErrorKind::ConnectionAborted);
-        assert!(
-            started_event.elapsed() < Duration::from_secs(3),
-            "event mid-connect cancel took too long: {:?}",
-            started_event.elapsed()
-        );
+        assert_cancel_after_admission(&mut s_event, &cancel_event).await;
         drop(reserved);
     }
 }

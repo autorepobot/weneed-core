@@ -99,7 +99,7 @@ impl Retirement<'_> {
         let (idle_end, driver_end) =
             retirement_limits(now, self.close_deadline, self.shutdown.get().is_some());
         let revoked = self.lease.cancelled_by(NetworkOwnerKind::QuicParent);
-        let abort = if self.graceful {
+        let abort = if self.graceful && !self.lease.is_revoked() {
             tokio::select! {
                 biased;
                 () = revoked => {
@@ -115,7 +115,7 @@ impl Retirement<'_> {
                 }
             }
         } else {
-            if self.lease.is_cancelled() {
+            if self.lease.is_revoked() {
                 drivers.counters().path_revocations.fetch_add(1, Relaxed);
             }
             true

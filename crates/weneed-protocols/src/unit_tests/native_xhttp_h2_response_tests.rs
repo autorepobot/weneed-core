@@ -11,6 +11,7 @@ enum Reply {
     Trailers,
     InvalidTrailers,
     PseudoAfterField,
+    FinishedReset,
 }
 
 async fn frame(wire: &mut TcpStream, kind: u8, flags: u8, id: u32, data: &[u8]) {
@@ -49,6 +50,11 @@ async fn response_peer(
     }
     assert_eq!(ids, [1, 3]);
     match reply {
+        Reply::FinishedReset => {
+            frame(&mut wire, 1, 4, 1, &[0x88]).await;
+            frame(&mut wire, 0, 1, 1, b"done").await;
+            frame(&mut wire, 3, 0, 1, &0_u32.to_be_bytes()).await;
+        }
         Reply::Status503 => frame(&mut wire, 1, 5, 1, b"\x08\x03503").await,
         Reply::DuplicateStatus => frame(&mut wire, 1, 5, 1, &[0x88, 0x88]).await,
         Reply::ShortBody => {
@@ -126,6 +132,7 @@ async fn h2_status_framing_and_trailers_keep_the_original_source_and_a_healthy_s
             assert!(Arc::ptr_eq(&slot.flow.parent, &sibling_slot.flow.parent));
             let mut data = Vec::new();
             let result = subject.read_to_end(&mut data).await;
+            let first_error = result.as_ref().err().map(io::Error::kind);
             match reply {
                 Reply::Status503 => {
                     let error = result.unwrap_err();
@@ -159,6 +166,15 @@ async fn h2_status_framing_and_trailers_keep_the_original_source_and_a_healthy_s
                     assert!(subject.trailers.is_none());
                 }
             }
+            let mut next = [0; 1];
+            match first_error {
+                Some(kind) => assert_eq!(
+                    subject.read(&mut next).await.expect_err("failed response became EOF").kind(),
+                    kind,
+                    "{reply:?}"
+                ),
+                None => assert_eq!(subject.read(&mut next).await.expect("stable EOF"), 0),
+            }
             data.clear();
             sibling.read_to_end(&mut data).await.unwrap();
             assert_eq!(data, b"sibling");
@@ -172,4 +188,40 @@ async fn h2_status_framing_and_trailers_keep_the_original_source_and_a_healthy_s
         .await
         .unwrap_or_else(|_| panic!("H2 response stalled for {reply:?}"));
     }
+}
+
+#[tokio::test]
+async fn completed_duplex_download_retains_eof_after_a_no_error_reset() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (done, stop) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(response_peer(listener, Reply::FinishedReset, stop));
+        let cancel = CancellationToken::new();
+        let dial = Dial {
+            server: address,
+            scope: None,
+            deadline: Instant::now() + Duration::from_secs(25),
+            cancel: &cancel,
+        };
+        let tasks = DriverRegistry::new();
+        let plan = plan(1, 4);
+        let slot = plan.pool.reserve(&tasks, &dial, SlotKind::Fixed, async {
+            Ok(RawIo::Plain(TcpStream::connect(address).await.expect("connect")))
+        }).await.expect("duplex slot");
+        let mut subject = open(&plan, slot, &cancel).await;
+        let (sibling_slot, mut sibling) = reader(&plan, &tasks, &dial).await;
+        // The sibling's response is ordered after both END_STREAM and RST.
+        let mut bytes = Vec::new();
+        sibling.read_to_end(&mut bytes).await.expect("sibling");
+        assert_eq!(bytes, b"sibling");
+        bytes.clear();
+        subject.read_to_end(&mut bytes).await.expect("complete response");
+        assert_eq!(bytes, b"done");
+        assert_eq!(subject.read(&mut [0; 1]).await.expect("sticky EOF"), 0);
+        drop((subject, sibling, sibling_slot));
+        done.send(()).expect("release");
+        peer.await.expect("peer");
+        assert!(tasks.shutdown(WAIT).await);
+    }).await.expect("ordered duplex response deadline");
 }

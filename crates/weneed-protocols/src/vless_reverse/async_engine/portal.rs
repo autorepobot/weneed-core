@@ -28,7 +28,7 @@ use super::super::ledger::{
     DrainTrigger, WorkerPoolLedger, effective_drain_timeout, portal_pool_digest,
 };
 use super::super::wire::{
-    CONTROL_HEARTBEAT_INTERVAL, CONTROL_SESSION_ID, ControlState, MUX_OPT_DATA, MUX_OPT_ERROR,
+    CONTROL_HEARTBEAT_INTERVAL, CONTROL_SESSION_ID, ControlState, MUX_OPT_DATA,
     MuxFrame, MuxNet, MuxSourcePair, MuxStatus, MuxTarget, encode_control_message,
 };
 use super::handoff::ActiveReversePools;
@@ -43,6 +43,8 @@ use super::streams::{
 };
 
 mod session;
+#[cfg(test)]
+mod pressure_tests;
 pub(crate) use session::PortalSession;
 use session::WorkerFuture;
 
@@ -268,8 +270,13 @@ impl PortalPool {
                 .insert(id, handle);
             (id, substreams)
         };
+        let registration = session::Registration {
+            pool: self.clone(),
+            id: worker_id,
+            cancel: worker_cancel.clone(),
+            streams: Arc::clone(&substreams),
+        };
         self.0.active_notify.notify_waiters();
-
         let pool = self.clone();
         Box::pin(async move {
             let policy_guard = admitted_policy;
@@ -317,18 +324,7 @@ impl PortalPool {
                     tunnel_io.await;
                 }
             }
-            substreams.disconnect();
-            pool.0
-                .workers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&worker_id);
-            pool.0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove_worker(worker_id);
-            pool.0.drain_notify.notify_waiters();
+            drop(registration);
         })
     }
 
@@ -350,16 +346,22 @@ impl PortalPool {
             };
             match frame.status {
                 MuxStatus::New => {
-                    if !frame.target.as_ref().is_some_and(MuxTarget::is_reverse_control) {
-                        // Bridge is not expected to initiate business New on Portal.
-                        let _ = writer_tx.try_send(MuxFrame {
-                            session_id: frame.session_id,
-                            status: MuxStatus::End,
-                            opt: MUX_OPT_ERROR,
-                            target: None,
-                            endpoints: None,
-                            payload: None,
-                        });
+                    if frame.session_id != CONTROL_SESSION_ID
+                        && !frame.target.as_ref().is_some_and(MuxTarget::is_reverse_control)
+                        && read_substreams.sender(frame.session_id).is_none()
+                    {
+                        // Never queue an error END for a live ID. The slot
+                        // may take time to obtain, so recheck at publication.
+                        let slot = tokio::select! {
+                            biased;
+                            () = read_cancel.cancelled() => break,
+                            () = inbound_cancel.cancelled() => break,
+                            result = writer_tx.reserve() => match result {
+                                Ok(slot) => slot,
+                                Err(_) => break,
+                            },
+                        };
+                        read_substreams.reject_unknown(frame.session_id, slot);
                     }
                 }
                 MuxStatus::Keep => {
@@ -419,6 +421,9 @@ impl PortalPool {
             let notified = self.0.active_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if self.0.shutdown_flag.load(Ordering::Acquire) {
+                return Err(TcpDispatchError::Cancelled);
+            }
             let preferred = self.0.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner).preferred_worker();
             let Some(worker_id) = preferred else {
                 if self.0.shutdown_flag.load(Ordering::Acquire) {
@@ -453,6 +458,7 @@ impl PortalPool {
                 () = cancel.cancelled() => return Err(TcpDispatchError::Cancelled),
                 () = worker.cancel.cancelled() => None,
                 () = tokio::time::sleep_until(deadline.into()) => return Err(TcpDispatchError::DeadlineExceeded),
+                () = &mut notified => continue,
                 slots = worker.substreams.reserve(&worker.writer_tx) => slots,
             };
             let Some(slots) = slots else {
@@ -515,6 +521,7 @@ impl PortalPool {
         };
         control.send();
         worker.drain_enqueued.store(true, Ordering::Release);
+        self.0.active_notify.notify_waiters();
         let runtime_budget =
             effective_drain_timeout(self.0.drain_timeout_secs, DrainTrigger::Runtime);
         if !runtime_budget.is_zero() && let Some(deadline) = started_at.checked_add(runtime_budget) {

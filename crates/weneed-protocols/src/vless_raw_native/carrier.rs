@@ -159,7 +159,18 @@ impl RawEndpoint {
     ) -> Result<RawIo, VlessRawFailure> {
         #[cfg(feature = "transport-grpc")]
         if let super::transport::Transport::Grpc(pool) = &self.transport {
-            let deadlines = crate::GrpcDeadlineHandle::default();
+            use super::types::RawProtocolRuntime;
+
+            // A separate response header is validated by the VLESS or VMess
+            // decoder. Trojan and Shadowsocks go straight to their body codecs.
+            let deadlines = match &self.protocol {
+                RawProtocolRuntime::Trojan(_) | RawProtocolRuntime::Shadowsocks(_) => {
+                    crate::GrpcDeadlineHandle::through_response_headers()
+                }
+                RawProtocolRuntime::Vless(_) | RawProtocolRuntime::Vmess(_) => {
+                    crate::GrpcDeadlineHandle::default()
+                }
+            };
             if facts.grpc_deadlines.set(deadlines.clone()).is_err() {
                 return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Internal)));
             }

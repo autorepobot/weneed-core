@@ -182,10 +182,12 @@ impl MkcpDriverFailure {
     }
 
     fn io_error(self) -> io::Error {
-        self.raw_os_error.map_or_else(
+        let error = self.raw_os_error.map_or_else(
             || io::Error::new(self.kind, "mKCP transport ended"),
             io::Error::from_raw_os_error,
-        )
+        );
+        // The driver has exited. No later IO can retry this operation.
+        weneed_platform_net::buffered_write::terminal_io_error(error)
     }
 }
 
@@ -1170,6 +1172,15 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_stopped_driver_cannot_signal_retryable_interruption() {
+        let failure = super::MkcpDriverFailure {
+            kind: io::ErrorKind::Interrupted,
+            raw_os_error: None,
+        };
+        assert_eq!(failure.io_error().kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]

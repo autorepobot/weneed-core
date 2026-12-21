@@ -455,17 +455,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for EncryptedServerReader<R> {
 
 /// Write half of one established encrypted server session.
 ///
-/// The codec accepts plaintext only when its previous record fully committed
-/// into the infallible facade, so one `poll_write` never seals twice. When
-/// the socket cannot accept the whole ciphertext immediately the accepted
-/// count is retained in `accepted_pending` and only reported once the facade
-/// drains; a retried `poll_write` resumes the ciphertext drain instead of
-/// re-sealing plaintext or re-advancing the nonce.
+/// Acceptance into the bounded facade commits the plaintext once. Later
+/// writes drain the previous ciphertext before the codec sees new input,
+/// even when a caller cancels and retries with a different buffer.
 pub struct EncryptedServerWriter<W> {
     io: W,
     codec: EncryptedVlessStream<BodyFacadeWrite>,
-    accepted_pending: Option<usize>,
-    accepted_direct: bool,
+    drain: weneed_platform_net::buffered_write::DrainState,
     registration: WriterRegistration,
     direct: Option<EncryptionDirectControl>,
 }
@@ -503,9 +499,10 @@ impl<W> EncryptedServerWriter<W> {
     where
         W: AsyncWrite + Unpin,
     {
+        self.drain.check()?;
         let result = self.drain_facade_inner(cx);
         self.refresh_registration();
-        result
+        self.drain.finish(cx, result)
     }
 
     fn drain_facade_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
@@ -574,41 +571,24 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for EncryptedServerWriter<W> {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let accepted = if let Some(accepted) = this.accepted_pending {
-            accepted
-        } else {
-            match this.poll_direct_commit(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-            match this.codec.write(input) {
-                Ok(0) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                }
-                Ok(accepted) => {
-                    this.accepted_pending = Some(accepted);
-                    this.accepted_direct = this.codec.is_direct_write();
-                    this.refresh_registration();
-                    accepted
-                }
-                Err(error) => {
-                    this.refresh_registration();
-                    return Poll::Ready(Err(error));
-                }
-            }
-        };
-        match this.drain_facade(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                this.accepted_pending = None;
-                if this.accepted_direct && let Some(direct) = &this.direct {
-                    direct.raw_write_accepted_add(accepted);
-                }
-                Poll::Ready(Ok(accepted))
-            }
+        this.drain.check()?;
+        std::task::ready!(this.poll_direct_commit(cx))?;
+        if !this.codec.get_mut().front().is_empty() {
+            std::task::ready!(this.drain_facade(cx))?;
         }
+        let accepted = this.codec.write(input);
+        this.refresh_registration();
+        let accepted = accepted?;
+        if accepted == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        if this.codec.is_direct_write() && let Some(direct) = &this.direct {
+            direct.raw_write_accepted_add(accepted);
+        }
+        if let Poll::Ready(Err(error)) = this.drain_facade(cx) {
+            this.drain.defer(error);
+        }
+        Poll::Ready(Ok(accepted))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -688,8 +668,7 @@ where
         writer: EncryptedServerWriter {
             io: io_write,
             codec: enc_write,
-            accepted_pending: None,
-            accepted_direct: false,
+            drain: weneed_platform_net::buffered_write::DrainState::default(),
             registration: WriterRegistration::new(buffers, writer_codec_capacity),
             direct: None,
         },

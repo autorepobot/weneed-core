@@ -19,6 +19,7 @@
 
 pub mod accept_stop;
 pub mod anti_dpi;
+pub mod buffered_write;
 pub mod connection_budget;
 pub mod event_bus;
 #[cfg(feature = "tun-tcp")]

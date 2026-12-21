@@ -5,6 +5,8 @@
 //! Gates belong to the test connector/server, never to a replacement pool.
 mod network_evolution;
 mod route_scope;
+#[cfg(windows)]
+mod tfo;
 #[cfg(feature = "experimental-vless-raw-async")]
 mod same_instance;
 use std::net::{Ipv4Addr, SocketAddr};

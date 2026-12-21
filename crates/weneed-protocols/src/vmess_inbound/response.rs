@@ -51,7 +51,8 @@ pub(super) struct VmessServerWriteHalf<W> {
     response_end: ResponseEnd,
     pending: Vec<u8>,
     pending_offset: usize,
-    committed_input_len: Option<usize>,
+    buffered_body: bool,
+    drain: weneed_platform_net::buffered_write::DrainState,
     needs_inner_flush: bool,
     #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
     defer_carrier: bool,
@@ -70,7 +71,8 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
             response_end,
             pending: response_header,
             pending_offset: 0,
-            committed_input_len: None,
+            buffered_body: false,
+            drain: weneed_platform_net::buffered_write::DrainState::default(),
             needs_inner_flush: false,
             #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
             defer_carrier: false,
@@ -131,6 +133,12 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
     }
 
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drain.check()?;
+        let result = self.poll_response(cx);
+        self.drain.finish(cx, result)
+    }
+
+    fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.pending_offset < self.pending.len() {
             let Some(remaining) = self.pending.get(self.pending_offset..) else {
                 break;
@@ -150,6 +158,7 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
             self.needs_inner_flush = false;
         }
+        self.buffered_body = false;
         Poll::Ready(Ok(()))
     }
 
@@ -190,16 +199,16 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(committed) = self.committed_input_len {
-            ready!(self.poll_flush_pending(cx))?;
-            self.committed_input_len = None;
-            return Poll::Ready(Ok(committed));
-        }
-        if self.pending_offset > 0 || self.needs_inner_flush {
-            ready!(self.poll_flush_pending(cx))?;
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        // The header may have failed before its first byte advanced the
+        // cursor. Never advance the encoder after a terminal drain error.
+        self.drain.check()?;
+        // An untouched response header may share the first application
+        // write. A previously encoded body must drain before accepting more.
+        if self.buffered_body || self.pending_offset > 0 || self.needs_inner_flush {
+            ready!(self.poll_flush_pending(cx))?;
         }
         let take = buf.len().min(16 * 1024);
         let chunk = buf
@@ -210,21 +219,21 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
             .encode_stream(chunk)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.pending.extend_from_slice(&encoded);
-        self.committed_input_len = Some(take);
-        ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
+        self.buffered_body = true;
+        if let Poll::Ready(Err(error)) = self.poll_flush_pending(cx) {
+            self.drain.defer(error);
+        }
         Poll::Ready(Ok(take))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        self.drain.finish(cx, result)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_flush_pending(cx))?;
-        self.committed_input_len = None;
         // The response header and any accepted payload must drain first.
         // A received Close prevents admission of a new terminal frame only.
         if !self.encoder.is_terminated() && self.response_end.accepts_terminal() {
@@ -244,13 +253,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for VmessServerWriteHalf<W> {
                 self.pending_offset = 0;
             }
         }
-        ready!(self.poll_flush_pending(cx))?;
-        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        ready!(self.as_mut().poll_flush(cx))?;
         #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
         if self.defer_carrier && self.encoder.is_terminated() {
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let result = Pin::new(&mut self.inner)
+            .poll_shutdown(cx)
+            .map_err(weneed_platform_net::buffered_write::terminal_io_error);
+        self.drain.finish(cx, result)
     }
 }
 
@@ -326,6 +337,110 @@ mod tests {
                 .expect("released transport");
             assert_eq!(wire, &header[..if partially_sent { 3 } else { 0 }]);
         }
+    }
+
+    #[tokio::test]
+    async fn ownership_regression_vmess_interrupted_write_and_flush() {
+        use tokio::io::AsyncWriteExt as _;
+        use weneed_platform_net::test_support::WriteFault;
+        let mut request = request();
+        request.command = Command::Tcp;
+        for stream in [
+            WriteFault::after(3, io::ErrorKind::Interrupted),
+            WriteFault::on_flush(io::ErrorKind::Interrupted),
+        ] {
+            let (header, _, encoder) = ServerSession::into_parts(&request).expect("response");
+            let (mut expected, _, mut reference) =
+                ServerSession::into_parts(&request).expect("reference");
+            expected.extend(reference.encode_stream(b"first").expect("first"));
+            expected.extend(reference.encode_stream(b"!").expect("next"));
+            let mut writer = VmessServerWriteHalf::new(stream, encoder, header, ResponseEnd::Stream);
+            writer.write_all(b"first").await.expect("first payload");
+            writer.write_all(b"!").await.expect("next payload");
+            writer.flush().await.expect("flush");
+            assert_eq!(writer.inner.bytes, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_header_at_offset_zero_never_accepts_a_subsequent_body() {
+        use tokio::io::AsyncWriteExt as _;
+        use weneed_platform_net::test_support::WriteFault;
+        let mut request = request();
+        request.command = Command::Tcp;
+        let (header, _, encoder) = ServerSession::into_parts(&request).expect("response");
+        let inner = WriteFault::after(0, io::ErrorKind::ConnectionReset);
+        let mut writer = VmessServerWriteHalf::new(inner, encoder, header.clone(), ResponseEnd::Stream);
+        assert_eq!(writer.flush().await.expect_err("first header write").kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(writer.write(&[]).await.expect("empty"), 0);
+        assert_eq!(writer.write(b"never accepted").await.expect_err("terminal header").kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(writer.shutdown().await.expect_err("terminal close").kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(writer.pending, header);
+        assert!(!writer.buffered_body);
+        assert_eq!(writer.inner.bytes.as_slice(), b"");
+    }
+
+    #[tokio::test]
+    async fn failed_idle_carrier_flush_is_terminal_for_vmess() {
+        use tokio::io::AsyncWriteExt as _;
+        use weneed_platform_net::test_support::WriteFault;
+        let mut request = request();
+        request.command = Command::Tcp;
+        let (header, _, encoder) = ServerSession::into_parts(&request).expect("response");
+        let mut writer = VmessServerWriteHalf::new(WriteFault::default(), encoder, header, ResponseEnd::Stream);
+        writer.flush().await.expect("header");
+        writer.inner = WriteFault::on_flush(io::ErrorKind::BrokenPipe);
+        assert_eq!(writer.flush().await.expect_err("carrier").kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(writer.flush().await.expect_err("repeat").kind(), io::ErrorKind::BrokenPipe);
+        assert!(writer.write(b"late").await.is_err());
+        assert_eq!(writer.inner.bytes.as_slice(), b"");
+    }
+
+    #[tokio::test]
+    async fn ownership_regression_hard_error_is_reported_after_admission() {
+        use tokio::io::AsyncWriteExt as _;
+        use weneed_platform_net::test_support::WriteFault;
+        let mut request = request();
+        request.command = Command::Tcp;
+        let (header, _, encoder) = ServerSession::into_parts(&request).expect("response");
+        let inner = WriteFault::after(3, io::ErrorKind::ConnectionReset);
+        let mut writer = VmessServerWriteHalf::new(inner, encoder, header, ResponseEnd::Stream);
+        assert_eq!(writer.write(b"first").await.expect("owned body"), 5);
+        let error = writer.flush().await.expect_err("deferred error");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(writer.write(b"other").await.is_err());
+        assert!(writer.shutdown().await.is_err());
+        assert_eq!(writer.inner.bytes.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn buffered_response_accounts_each_new_stream_write_once() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut request = request();
+        request.command = Command::Tcp;
+        let (header, _, encoder) = ServerSession::into_parts(&request).expect("response");
+        let (mut expected, _, mut reference) = ServerSession::into_parts(&request).expect("reference");
+        expected.extend(reference.encode_stream(b"first").expect("first"));
+        expected.extend(reference.encode_stream(b"!").expect("next"));
+        let (stream, mut peer) = tokio::io::duplex(3);
+        let mut writer = VmessServerWriteHalf::new(stream, encoder, header, ResponseEnd::Stream);
+        poll_fn(|cx| {
+            assert!(matches!(Pin::new(&mut writer).poll_write(cx, b"first"), Poll::Ready(Ok(5))));
+            assert!(Pin::new(&mut writer).poll_write(cx, b"cancelled").is_pending());
+            Poll::Ready(())
+        }).await;
+        let send = async move {
+            assert_eq!(writer.write(b"!").await.expect("new payload"), 1);
+            writer.flush().await.expect("flush");
+        };
+        let read = async {
+            let mut actual = Vec::new();
+            peer.read_to_end(&mut actual).await.expect("read");
+            assert_eq!(actual, expected);
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(send, read);
+        }).await.expect("header and both bodies must drain");
     }
 
     #[tokio::test]

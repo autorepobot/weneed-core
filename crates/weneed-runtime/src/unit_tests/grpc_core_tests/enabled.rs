@@ -35,6 +35,10 @@ mod coexistence;
 #[path = "keepalive_config.rs"]
 mod keepalive_config;
 
+#[cfg(feature = "udp-relay")]
+#[path = "mux_retirement.rs"]
+mod mux_retirement;
+
 fn roundtrip(multi: bool) {
     let Pair { client, server } = Pair::plain(multi);
     for salt in [17, 43] {

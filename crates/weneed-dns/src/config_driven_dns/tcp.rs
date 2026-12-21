@@ -224,7 +224,7 @@ impl Connection {
             biased;
             () = path_cancelled(self.lease.as_ref()) => Err(LookupFailure::NetworkScope),
             result = with_dns_path_admission(platform, self.lease.as_ref(), scope, query_io) => {
-                if result.is_ok() && self.lease.as_ref().is_some_and(crate::PathLease::is_cancelled) {
+                if result.is_ok() && self.lease.as_ref().is_some_and(crate::PathLease::is_revoked) {
                     Err(LookupFailure::NetworkScope)
                 } else {
                     result
@@ -253,7 +253,7 @@ impl Connection {
         // and its TLS authentication generation / certificate chain must remain valid.
         self.lease
             .as_ref()
-            .is_none_or(|lease| !lease.is_cancelled())
+            .is_none_or(|lease| !lease.is_revoked())
             && !self
                 .tls_guard
                 .as_ref()

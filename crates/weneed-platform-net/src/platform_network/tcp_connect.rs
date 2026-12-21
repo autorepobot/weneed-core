@@ -20,7 +20,7 @@ use super::connect_attempt::{
 };
 use super::socket_options::{OutboundSocketOptionContext, suppress_tfo_for_network_selection};
 use super::tfo_stream::{
-    DeferredEgressMeta, DeferredTfoCancellation, DeferredTfoTcpStream, PendingTfoSocket,
+    DeferredEgressMeta, DeferredPath, DeferredTfoCancellation, DeferredTfoTcpStream, PendingTfoSocket,
     PlatformTcpStream,
 };
 use super::{
@@ -42,7 +42,6 @@ struct DeferredTfoTarget<'a> {
     source: Option<IpAddr>,
     deadline: Instant,
     supplied_lease: Option<&'a crate::PathLease>,
-    publish_lease_on_connect: bool,
 }
 
 impl PlatformNetwork {
@@ -277,7 +276,7 @@ impl PlatformNetwork {
             };
             check_tokio_lifetime(deadline, cancellation, &wake)?;
             if let Some(lease) = &lease {
-                if lease.is_cancelled() {
+                if lease.is_revoked() {
                     return Err(PlatformNetworkError::NetworkAdmission(
                         crate::NetworkAdmissionError::StaleCandidate,
                     ));
@@ -437,7 +436,6 @@ impl PlatformNetwork {
                 source,
                 deadline,
                 supplied_lease: None,
-                publish_lease_on_connect: false,
             },
             tfo_cancel,
             || {
@@ -495,7 +493,6 @@ impl PlatformNetwork {
                 source,
                 deadline,
                 supplied_lease: lease.as_ref(),
-                publish_lease_on_connect: true,
             },
             tfo_cancel,
             || {
@@ -561,7 +558,7 @@ impl PlatformNetwork {
                 res = &mut connect_fut => res?,
             };
             check()?;
-            if lease.is_cancelled() {
+            if lease.is_revoked() {
                 return Err(PlatformNetworkError::NetworkAdmission(
                     crate::NetworkAdmissionError::StaleCandidate,
                 ));
@@ -582,7 +579,7 @@ impl PlatformNetwork {
         let source = selected_lease_source(&lease, source, target.is_ipv4())?;
         let check_with_lease = || {
             check()?;
-            if lease.is_cancelled() {
+            if lease.is_revoked() {
                 Err(PlatformNetworkError::NetworkAdmission(
                     crate::NetworkAdmissionError::StaleCandidate,
                 ))
@@ -675,7 +672,7 @@ impl PlatformNetwork {
         let source = selected_lease_source(&lease, source, target.is_ipv4())?;
         let check_with_lease = || {
             check()?;
-            if lease.is_cancelled() {
+            if lease.is_revoked() {
                 Err(PlatformNetworkError::NetworkAdmission(
                     crate::NetworkAdmissionError::StaleCandidate,
                 ))
@@ -691,7 +688,6 @@ impl PlatformNetwork {
                 source,
                 deadline,
                 supplied_lease: Some(&lease),
-                publish_lease_on_connect: true,
             },
             tfo_cancel,
             || {
@@ -759,7 +755,7 @@ impl PlatformNetwork {
             res = &mut connect_fut => res?,
         };
         check()?;
-        if lease.is_cancelled() {
+        if lease.is_revoked() {
             return Err(PlatformNetworkError::NetworkAdmission(
                 crate::NetworkAdmissionError::StaleCandidate,
             ));
@@ -899,7 +895,6 @@ impl PlatformNetwork {
             source,
             deadline,
             supplied_lease,
-            publish_lease_on_connect,
         } = req;
         let PreparedBoundTcpSocket {
             socket,
@@ -934,8 +929,7 @@ impl PlatformNetwork {
             local_addr,
             deadline,
             tcp_no_delay,
-            path_lease,
-            publish_lease_on_connect,
+            path: DeferredPath::new(&self.authority, path_lease),
             egress_meta: DeferredEgressMeta {
                 enabled: record_connected_egress,
                 bind_interface: applied_bind_interface.map(String::into_boxed_str),

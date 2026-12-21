@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Test-only ownership of loopback socket workers.
+//! Test-only ownership of loopback workers and controlled IO failures.
+
+mod write_fault;
+pub use write_fault::WriteFault;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};

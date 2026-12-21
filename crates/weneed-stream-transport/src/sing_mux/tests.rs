@@ -2,6 +2,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use super::wire::SESSION_VERSION_1;
+use super::wire::{YAMUX_FLAG_ACK, YAMUX_FLAG_SYN, YAMUX_HEADER_LEN, YAMUX_INITIAL_WINDOW, YAMUX_TYPE_DATA, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_VERSION, SMUX_VERSION_1, SMUX_VERSION_2, SMUX_CMD_PSH, SMUX_CMD_SYN, SMUX_HEADER_LEN};
+
+mod carrier_progress;
+mod flow_control;
+mod h2_close;
+mod padding_io;
+mod smux_credit;
+mod writer_pressure;
 
 #[tokio::test]
 async fn sing_mux_all_protocols_and_padding_roundtrip() {

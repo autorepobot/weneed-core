@@ -202,26 +202,40 @@ pub(crate) async fn serve_inbound_sing_mux_io<IO>(
     cancellation: &CancellationToken,
 ) -> Result<(), AsyncSocksSessionError>
 where
-    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
+    IO: AsyncRead
+        + AsyncWrite
+        + weneed_platform_net::RecordPlaintextBudget
+        + Unpin
+        + Send
+        + 'static,
 {
-    let outer_max_plaintext = stream.effective_max_plaintext();
+    let carrier_budget = stream
+        .preferred_write_chunk()
+        .or_else(|| stream.effective_max_plaintext());
     let session_cancel = CancellationToken::new();
-    let mut session = SingMuxServerSession::accept_connection_with_record_budget(
+    let per_conn_limit = usize::try_from(ctx.max_streams_per_connection).unwrap_or(usize::MAX);
+    let accept = SingMuxServerSession::accept_with_limits(
         NonSpinningMuxIo(stream),
         require_padding,
-        outer_max_plaintext,
+        carrier_budget,
+        ctx.establishment_timeout,
+        per_conn_limit,
         session_cancel,
-    )
-    .await
-    .map_err(|e| {
-        crate::SocksSessionError::Handshake(crate::SocksHandshakeIoError::Read { kind: e.kind() })
-    })?;
+    );
+    let mut session = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Ok(()),
+        result = accept => result.map_err(|e| {
+            crate::SocksSessionError::Handshake(crate::SocksHandshakeIoError::Read { kind: e.kind() })
+        })?,
+    };
 
     let mut tasks = JoinSet::new();
-    let per_conn_limit = usize::try_from(ctx.max_streams_per_connection).unwrap_or(usize::MAX);
+    let mut rejections = JoinSet::new();
     let mut brutal_exchanged = false;
     loop {
         while tasks.try_join_next().is_some() {}
+        while rejections.try_join_next().is_some() {}
         let next = tokio::select! {
             biased;
             () = cancellation.cancelled() => break,
@@ -238,12 +252,12 @@ where
             && crate::sing_mux::is_brutal_exchange_destination(&sub.request.destination)
         {
             if brutal_exchanged {
-                tokio::spawn(async move {
-                    let _ = sub
-                        .stream
-                        .send_error_and_close("duplicate brutal bandwidth exchange")
-                        .await;
-                });
+                reject_stream(
+                    &mut rejections,
+                    sub,
+                    "duplicate brutal bandwidth exchange",
+                    ctx.establishment_timeout,
+                );
                 continue;
             }
             brutal_exchanged = true;
@@ -257,9 +271,12 @@ where
         }
         while tasks.try_join_next().is_some() {}
         if per_conn_limit > 0 && tasks.len() >= per_conn_limit {
-            tokio::spawn(async move {
-                let _ = sub.stream.send_error_and_close("stream limit exceeded").await;
-            });
+            reject_stream(
+                &mut rejections,
+                sub,
+                "stream limit exceeded",
+                ctx.establishment_timeout,
+            );
             continue;
         }
         let sub_ctx = ctx.clone();
@@ -270,8 +287,34 @@ where
     }
     let _ = ctx.take_brutal_tcp();
     session.close();
+    rejections.shutdown().await;
     while tasks.join_next().await.is_some() {}
+    if session.receive_timed_out() {
+        return Err(crate::SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Uplink,
+            operation: crate::SocksRelayOperation::Read,
+            kind: std::io::ErrorKind::TimedOut,
+        }
+        .into());
+    }
     Ok(())
+}
+
+// Saturation must not create a second unbounded set of reply tasks.
+// Dropping a rejected stream still closes its application half.
+fn reject_stream(
+    replies: &mut JoinSet<std::io::Result<()>>,
+    sub: InboundMuxStream,
+    reason: &'static str,
+    timeout: Duration,
+) {
+    if replies.len() < crate::sing_mux::MAX_PENDING_REQUESTS {
+        replies.spawn(async move {
+            tokio::time::timeout(timeout, sub.stream.send_error_and_close(reason))
+                .await
+                .map_err(|_| std::io::ErrorKind::TimedOut)?
+        });
+    }
 }
 
 pub(super) async fn handle_brutal_exchange_substream(

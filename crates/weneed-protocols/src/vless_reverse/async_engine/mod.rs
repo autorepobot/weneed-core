@@ -4,6 +4,7 @@
 mod activation;
 mod bridge;
 mod handoff;
+mod payload;
 mod portal;
 mod runtime;
 mod streams;

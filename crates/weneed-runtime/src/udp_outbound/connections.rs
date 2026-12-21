@@ -207,9 +207,10 @@ impl VmessUdpSession {
         VmessReader<tokio::io::ReadHalf<crate::vless_raw_io::OwnedRawIo>>,
         VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>,
     ) {
+        let facts = self.io.facts();
         let (read, write) = tokio::io::split(self.io);
         (
-            VmessReader::new(read, self.response),
+            VmessReader::new(read, self.response, facts),
             VmessWriter::new(write, self.encoder),
         )
     }

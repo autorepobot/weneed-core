@@ -31,7 +31,7 @@ pub use dial_selection::{
 };
 pub use owned_socket::OutboundSocket;
 pub use purpose::{PlatformNetworkCoverage, PlatformNetworkPurpose};
-pub use tfo_stream::{DEFAULT_TFO_READ_GRACE, DeferredTfoTcpStream, PlatformTcpStream};
+pub use tfo_stream::{DEFAULT_TFO_READ_GRACE, DeferredTfoTcpStream, PlatformTcpStream, TcpOpenReceipt};
 pub use types::*;
 
 #[cfg(any(

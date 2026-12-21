@@ -436,7 +436,7 @@ fn early_client_close(
 fn map_h2_error_with_lease(lease: Option<&crate::PathLease>, error: h2::Error) -> io::Error {
     if error.is_io()
         && let Some(lease) = lease
-        && lease.is_cancelled()
+        && lease.is_revoked()
     {
         lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
         return io::Error::new(
@@ -449,7 +449,7 @@ fn map_h2_error_with_lease(lease: Option<&crate::PathLease>, error: h2::Error) -
 
 fn map_send_closed_with_lease(lease: Option<&crate::PathLease>) -> io::Error {
     if let Some(lease) = lease
-        && lease.is_cancelled()
+        && lease.is_revoked()
     {
         lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
         return io::Error::new(
@@ -582,6 +582,29 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_and_h2_error_paths_respect_pre_signal_revocation() {
+        let authority = crate::NetworkAuthority::default();
+        let lease = authority
+            .commit_candidate(authority.begin_candidate().expect("route"))
+            .expect("registered path");
+        let (client, _server) = tokio::io::duplex(64);
+        let mut raw = RawIo::with_network_lease(RawIo::TestStream(client), lease.clone());
+        let (entered, release) = lease.arm_cancellation_probe_for_test();
+        let worker = std::thread::spawn(move || authority.stop());
+        entered.recv_timeout(Duration::from_secs(15)).expect("revocation");
+        assert!(!lease.is_cancelled());
+        let rejected = raw.write(b"stale").await.expect_err("stale raw write");
+        let closed = map_send_closed_with_lease(Some(&lease));
+        release.send(()).expect("signal lease");
+        worker.join().expect("stop authority");
+        for error in [rejected, closed] {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            let cause = error.get_ref().expect("typed path error");
+            assert!(cause.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>());
+        }
     }
 
     #[tokio::test]

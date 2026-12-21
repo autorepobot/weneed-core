@@ -84,7 +84,8 @@ pub(super) fn spawn(
                 .acquire_owned()
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))?;
-            let (io, facts) = connector(deadline, attempt.cancellation.clone()).await?;
+            let (mut io, facts) = connector(deadline, attempt.cancellation.clone()).await?;
+            let deferred = io.tcp_open_receipt();
             if let (Some(authority), Some(scope)) = (&authority, attempt.scope) {
                 authority
                     .publish_resolution(scope, ())
@@ -124,6 +125,9 @@ pub(super) fn spawn(
                 builder.max_send_frame_size(cap);
             }
             let (sender, mut connection) = builder.handshake(io).await.map_err(io::Error::other)?;
+            if let Some(receipt) = deferred {
+                receipt.confirm(&mut connection).await?;
+            }
             let ping = connection
                 .ping_pong()
                 .ok_or_else(|| io::Error::other("gRPC parent PING owner missing"))?;

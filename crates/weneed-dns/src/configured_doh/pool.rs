@@ -1203,7 +1203,7 @@ impl DohConnection {
             && !self
                 .path_lease
                 .as_ref()
-                .is_some_and(crate::PathLease::is_cancelled)
+                .is_some_and(crate::PathLease::is_revoked)
             && !self
                 .tls_guard
                 .as_ref()
@@ -1222,7 +1222,7 @@ impl DohConnection {
         if self
             .path_lease
             .as_ref()
-            .is_some_and(crate::PathLease::is_cancelled)
+            .is_some_and(crate::PathLease::is_revoked)
         {
             return DohFailure::NetworkScope;
         }
@@ -1251,7 +1251,7 @@ impl DohConnection {
         if self
             .path_lease
             .as_ref()
-            .is_some_and(crate::PathLease::is_cancelled)
+            .is_some_and(crate::PathLease::is_revoked)
         {
             return DohFailure::NetworkScope;
         }

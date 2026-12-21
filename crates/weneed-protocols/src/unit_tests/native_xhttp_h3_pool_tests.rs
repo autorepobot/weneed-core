@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use weneed_platform_net::NetworkCancellationCause;
 use weneed_h3_transport::{
     endpoint::{H3EndpointOwner, STEP_TIMEOUT, bounded},
     error::H3Error,
@@ -366,6 +367,10 @@ impl NativeClient {
     }
 
     async fn send(&self, payloads: &[&[u8]]) -> String {
+        self.send_with_live_download(payloads).await.0
+    }
+
+    async fn send_with_live_download(&self, payloads: &[&[u8]]) -> (String, VlessRawUploadReady) {
         let facts = Arc::new(RawSessionFacts::new());
         let target = Destination::new(Network::Tcp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 443);
         let ready = self
@@ -378,9 +383,10 @@ impl NativeClient {
             )
             .await
             .unwrap();
-        let RawUploadReady::Vless(VlessRawUploadReady { mut writer, .. }) = ready else {
+        let RawUploadReady::Vless(mut ready) = ready else {
             panic!("expected an H3 VLESS session")
         };
+        let writer = &mut ready.writer;
         let id = writer.session_id().unwrap().to_owned();
         assert_ne!(id.as_str(), "");
         for &payload in payloads {
@@ -390,7 +396,7 @@ impl NativeClient {
             writer.finish_upload().await.unwrap(),
             crate::VlessRawUploadEnd::XhttpPacketUploadsDrained { .. }
         ));
-        id
+        (id, ready)
     }
 
     async fn shutdown(&self) {
@@ -406,14 +412,17 @@ impl NativeClient {
         assert_eq!(terminal.drain_timeouts, 0, "{terminal:?}");
     }
 
-    async fn wait_parent_end(&self) {
+    async fn parent_end(&self) -> Result<(), tokio::time::error::Elapsed> {
         tokio::time::timeout(STEP_TIMEOUT, async {
             while self.registry.snapshot().connections != 0 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
-        .expect("H3 parent retained after observed QUIC close");
+    }
+
+    async fn wait_parent_end(&self) {
+        self.parent_end().await.expect("H3 parent retained after observed QUIC close");
     }
 }
 
@@ -618,6 +627,76 @@ async fn h3_pool_preserves_local_h3_protocol_violation_driver_failure() {
         !terminal.clean(),
         "local H3 protocol violation was lost: {terminal:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_parent_observes_revocation_before_the_token_is_signalled() {
+    exercise_live_revocation(NetworkCancellationCause::ScopeStop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_parent_observes_path_removal_before_the_token_is_signalled() {
+    exercise_live_revocation(NetworkCancellationCause::SourceSnapshot).await;
+}
+
+async fn exercise_live_revocation(expected: NetworkCancellationCause) {
+    let close = ControlledClose {
+        code: Some(0x100),
+        response_finished: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let server = TestServer::start(Some(close.clone()), None);
+    let client = NativeClient::new(&server);
+    // Keep the real stream reservation alive. Otherwise the independent
+    // idle timer can retire the parent even when the socket never wakes it.
+    let (id, held) = client.send_with_live_download(&[b"marker"]).await;
+    assert!(client.registry.snapshot().streams > 0);
+    tokio::time::timeout(STEP_TIMEOUT, close.response_finished.notified())
+        .await
+        .expect("server parked after acknowledging marker");
+    let authority = client.platform.network_authority().clone();
+    let ids = authority.test_active_lease_ids();
+    assert_eq!(ids.len(), 1, "expected one H3 socket: {ids:?}");
+    let lease = authority.test_path_lease(*ids.first().expect("lease id")).expect("live H3 lease");
+    let (entered, release) = lease.arm_cancellation_probe_for_test();
+    let worker = thread::spawn(move || {
+        if expected == NetworkCancellationCause::ScopeStop {
+            authority.stop();
+        } else {
+            let next = crate::PathId(2);
+            authority.apply_snapshot(crate::NetworkSourceSnapshot {
+                source_epoch: 1,
+                accepted_sequence: 2,
+                default_ipv4: Some(next),
+                paths: vec![crate::NetworkPath::new(next, None)],
+                resolver_view: 1,
+            }).expect("remove original H3 path");
+        }
+    });
+    let cause = entered.recv_timeout(STEP_TIMEOUT).expect("revoked before token notification");
+    assert_eq!(cause, expected);
+    assert!(!lease.is_cancelled());
+    assert!(lease.is_revoked());
+    // The peer's final datagram wakes the endpoint while the signal is held.
+    close.release.notify_one();
+    let ended = client.parent_end().await;
+    let before_signal = client.registry.snapshot();
+    assert!(!lease.is_cancelled());
+    release.send(()).expect("finish revocation");
+    worker.join().expect("stop authority");
+    assert!(lease.is_cancelled());
+    drop(lease);
+    drop(held);
+    client.shutdown().await;
+    let terminal = client.registry.snapshot();
+    verify_packets(&server, 1, &[(&id, "1", b"marker")]);
+    server.stop();
+    assert!(ended.is_ok(), "active H3 parent needed late cancellation after {cause:?}: {before_signal:?}");
+    assert!(before_signal.streams > 0, "lost live reservation: {before_signal:?}");
+    assert_eq!(before_signal.h3_driver_failures, 0, "{before_signal:?}");
+    assert_eq!(terminal.sockets_opened, terminal.sockets_closed, "{terminal:?}");
+    assert_eq!(terminal.tasks_started, terminal.tasks_joined, "{terminal:?}");
+    assert!(terminal.clean(), "{terminal:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

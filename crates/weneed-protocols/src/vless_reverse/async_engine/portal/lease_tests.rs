@@ -182,6 +182,41 @@ async fn cancelling_an_open_while_the_writer_is_full_leaves_no_session() {
 }
 
 #[tokio::test]
+async fn shutdown_interrupts_an_open_already_waiting_on_a_full_worker() {
+    let mut pair = Pair::new().await;
+    let stream = pair.open().await;
+    let opened = pair.reader.read_mux_frame().await.expect("initial stream");
+    assert_eq!(opened.status, MuxStatus::New);
+    let permits = pair.reserve_remaining();
+    {
+        let cancel = CancellationToken::new();
+        let target = Destination::new(
+            weneed_routing_core::Network::Tcp,
+            weneed_routing_core::Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            80,
+        );
+        let open = pair
+            .pool
+            .open_substream(&target, None, None, Instant::now() + LIMIT, &cancel);
+        tokio::pin!(open);
+        std::future::poll_fn(|cx| {
+            assert!(open.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        pair.pool.begin_shutdown();
+        let outcome = tokio::time::timeout(LIMIT, open)
+            .await
+            .expect("shutdown wake");
+        assert!(matches!(outcome, Err(TcpDispatchError::Cancelled)));
+        assert_eq!(pair.active(), 1);
+    }
+    drop(permits);
+    drop(stream);
+    pair.finish();
+}
+
+#[tokio::test]
 async fn data_pressure_cannot_drop_the_terminal_or_worker_drain_frames() {
     let mut pair = Pair::new().await;
     let session = pair.open().await;

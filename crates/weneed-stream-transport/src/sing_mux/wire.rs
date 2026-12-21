@@ -87,7 +87,6 @@ pub(super) const SMUX_CMD_UPD: u8 = 4;
 pub(super) const SMUX_HEADER_LEN: usize = 8;
 pub(super) const SMUX_MAX_FRAME_SIZE: usize = 32 * 1024;
 pub(super) const SMUX_DEFAULT_WINDOW: u32 = 65_536;
-pub(super) const SMUX_MAX_OPEN_BUFFER: u32 = 4 * 1024 * 1024;
 
 pub(super) const YAMUX_VERSION: u8 = 0;
 pub(super) const YAMUX_TYPE_DATA: u8 = 0;
@@ -276,7 +275,7 @@ pub struct SingMuxPaddingStream<S> {
     pub(super) writes_remaining: usize,
     pub(super) write_frame: Vec<u8>,
     pub(super) write_pos: usize,
-    pub(super) write_app_len: usize,
+    drain: weneed_platform_net::buffered_write::DrainState,
 }
 
 impl<S> SingMuxPaddingStream<S> {
@@ -291,7 +290,7 @@ impl<S> SingMuxPaddingStream<S> {
             writes_remaining: PADDING_FRAME_LIMIT,
             write_frame: Vec::new(),
             write_pos: 0,
-            write_app_len: 0,
+            drain: weneed_platform_net::buffered_write::DrainState::default(),
         }
     }
 }
@@ -396,54 +395,89 @@ impl<S: AsyncRead + Unpin> AsyncRead for SingMuxPaddingStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> SingMuxPaddingStream<S> {
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.drain.check()?;
+        let result = self.poll_remaining_frame(cx);
+        self.drain.finish(cx, result)
+    }
+
+    fn poll_remaining_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_frame.len() {
+            let rest = &self.write_frame[self.write_pos..];
+            let n = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, rest))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.write_pos += n;
+        }
+        if self.writes_remaining == 0 && self.write_frame.capacity() != 0 {
+            self.write_frame = Vec::new();
+        } else {
+            self.write_frame.clear();
+        }
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn submit_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let max = usize::from(u16::MAX);
+        let mut count = 0;
+        for slice in slices {
+            count += slice.len().min(max - count);
+            if count == max {
+                break;
+            }
+        }
+        if count == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let padding = random_padding_len()?;
+        let len = u16::try_from(count).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let pad = u16::try_from(padding).map_err(|_| io::ErrorKind::InvalidInput)?;
+        self.write_frame.reserve(4 + count + padding);
+        self.write_frame.extend_from_slice(&len.to_be_bytes());
+        self.write_frame.extend_from_slice(&pad.to_be_bytes());
+        let mut left = count;
+        for slice in slices {
+            let take = left.min(slice.len());
+            self.write_frame.extend_from_slice(&slice[..take]);
+            left -= take;
+            if left == 0 {
+                break;
+            }
+        }
+        self.write_frame.resize(4 + count + padding, 0);
+        self.writes_remaining -= 1;
+
+        // At most one complete frame is owned here. Its suffix may block, but
+        // the input is already accepted and must never be reported twice.
+        if let Poll::Ready(Err(error)) = self.poll_frame(cx) {
+            self.drain.defer(error);
+        }
+        Poll::Ready(Ok(count))
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if this.writes_remaining == 0 && this.write_pos >= this.write_frame.len() {
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        if this.write_pos >= this.write_frame.len() {
-            let take = buf.len().min(usize::from(u16::MAX));
-            let pad_len = random_padding_len()?;
-            let data_len_u16 = u16::try_from(take)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame overflow"))?;
-            let pad_len_u16 = u16::try_from(pad_len)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "padding overflow"))?;
-            this.write_frame.clear();
-            this.write_frame.reserve(4 + take + pad_len);
-            this.write_frame
-                .extend_from_slice(&data_len_u16.to_be_bytes());
-            this.write_frame
-                .extend_from_slice(&pad_len_u16.to_be_bytes());
-            if let Some(chunk) = buf.get(..take) {
-                this.write_frame.extend_from_slice(chunk);
-            }
-            this.write_frame.resize(4 + take + pad_len, 0);
-            this.write_pos = 0;
-            this.write_app_len = take;
+        std::task::ready!(self.poll_frame(cx))?;
+        if self.writes_remaining == 0 {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
         }
-        while let Some(remaining) = this.write_frame.get(this.write_pos..)
-            && !remaining.is_empty()
-        {
-            match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        let consumed = this.write_app_len;
-        this.write_frame.clear();
-        this.write_pos = 0;
-        this.write_app_len = 0;
-        this.writes_remaining = this.writes_remaining.saturating_sub(1);
-        Poll::Ready(Ok(consumed))
+        let prefix = &buf[..buf.len().min(usize::from(u16::MAX))];
+        self.submit_frame(cx, &[io::IoSlice::new(prefix)])
     }
 
     fn poll_write_vectored(
@@ -451,107 +485,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxPaddingStream<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if this.writes_remaining == 0 && this.write_pos >= this.write_frame.len() {
-            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if bufs.iter().all(|slice| slice.is_empty()) {
+            return Poll::Ready(Ok(0));
         }
-        if this.write_pos >= this.write_frame.len() {
-            let max_take = usize::from(u16::MAX);
-            let mut take = 0_usize;
-            for slice in bufs {
-                let rem = max_take.saturating_sub(take);
-                if rem == 0 {
-                    break;
-                }
-                take = take.saturating_add(slice.len().min(rem));
-            }
-            if take == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            let pad_len = random_padding_len()?;
-            let data_len_u16 = u16::try_from(take)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame overflow"))?;
-            let pad_len_u16 = u16::try_from(pad_len)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "padding overflow"))?;
-            this.write_frame.clear();
-            this.write_frame.reserve(4 + take + pad_len);
-            this.write_frame
-                .extend_from_slice(&data_len_u16.to_be_bytes());
-            this.write_frame
-                .extend_from_slice(&pad_len_u16.to_be_bytes());
-            let mut copied = 0_usize;
-            for slice in bufs {
-                let rem = take.saturating_sub(copied);
-                if rem == 0 {
-                    break;
-                }
-                let n = slice.len().min(rem);
-                if let Some(chunk) = slice.get(..n) {
-                    this.write_frame.extend_from_slice(chunk);
-                    copied = copied.saturating_add(n);
-                }
-            }
-            this.write_frame.resize(4 + take + pad_len, 0);
-            this.write_pos = 0;
-            this.write_app_len = take;
+        std::task::ready!(self.poll_frame(cx))?;
+        if self.writes_remaining == 0 {
+            return Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         }
-        while let Some(remaining) = this.write_frame.get(this.write_pos..)
-            && !remaining.is_empty()
-        {
-            match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        let consumed = this.write_app_len;
-        this.write_frame.clear();
-        this.write_pos = 0;
-        this.write_app_len = 0;
-        this.writes_remaining = this.writes_remaining.saturating_sub(1);
-        Poll::Ready(Ok(consumed))
+        self.submit_frame(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.writes_remaining > 0
-            || self.write_pos < self.write_frame.len()
-            || self.inner.is_write_vectored()
+        self.writes_remaining > 0 || self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        while let Some(remaining) = this.write_frame.get(this.write_pos..)
-            && !remaining.is_empty()
-        {
-            match Pin::new(&mut this.inner).poll_write(cx, remaining) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                }
-                Poll::Ready(Ok(n)) => this.write_pos += n,
-            }
-        }
-        if !this.write_frame.is_empty() {
-            this.write_frame.clear();
-            this.write_pos = 0;
-            this.write_app_len = 0;
-            this.writes_remaining = this.writes_remaining.saturating_sub(1);
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        std::task::ready!(self.poll_frame(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(res) = self.as_mut().poll_flush(cx) {
-            if res.is_err() {
-                return Poll::Ready(res);
-            }
-        } else {
-            return Poll::Pending;
-        }
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

@@ -730,7 +730,7 @@ impl RealityClientConnector {
     {
         let started_at = Instant::now();
         check_native_cancellation(RealityClientPhase::TcpDial, &cancellation)?;
-        if lease.is_cancelled() {
+        if lease.is_revoked() {
             return Err(RealityClientRuntimeError::Platform(
                 PlatformNetworkError::Cancelled,
             ));

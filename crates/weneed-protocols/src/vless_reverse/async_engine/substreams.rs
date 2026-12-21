@@ -10,11 +10,13 @@ use super::super::wire::{
     CONTROL_SESSION_ID, ControlState, MUX_OPT_DATA, MuxFrame, MuxStatus, MuxTarget,
     encode_control_message,
 };
+use super::payload::end_frame;
 use super::runtime::DrainSignal;
 use super::streams::SUBSTREAM_CHANNEL_CAP;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use weneed_reality_server_flight::CancellationToken;
 
 /// Reserve the control stream's drain and end before publishing the worker.
 pub(super) struct ControlFrames {
@@ -75,6 +77,7 @@ impl ControlFrames {
 struct Entry {
     sender: mpsc::Sender<Vec<u8>>,
     terminal: mpsc::OwnedPermit<MuxFrame>,
+    closed: CancellationToken,
 }
 
 pub(super) struct Substreams {
@@ -129,6 +132,7 @@ impl Substreams {
     /// sequential stream IDs and never reuses an ID after closure.
     pub(super) fn publish(self: &Arc<Self>, slots: Slots, frame: MuxFrame) -> Opened {
         let id = frame.session_id;
+        let closed = CancellationToken::new();
         let (sender, receiver) = mpsc::channel(SUBSTREAM_CHANNEL_CAP);
         self.entries
             .lock()
@@ -138,6 +142,7 @@ impl Substreams {
                 Entry {
                     sender,
                     terminal: slots.terminal,
+                    closed: closed.clone(),
                 },
             );
         let writer = slots.opening.send(frame);
@@ -148,6 +153,7 @@ impl Substreams {
             closer: SubstreamCloser {
                 table: Arc::clone(self),
                 id,
+                closed,
             },
             pair_payload_cap: self.pair_payload_cap,
         }
@@ -161,6 +167,16 @@ impl Substreams {
             .map(|s| s.sender.clone())
     }
 
+    pub(super) fn reject_unknown(&self, id: u16, slot: mpsc::Permit<'_, MuxFrame>) {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if id != CONTROL_SESSION_ID && !entries.contains_key(&id) {
+            slot.send(end_frame(id, super::super::wire::MUX_OPT_ERROR));
+        }
+    }
+
     pub(super) fn finish(&self, id: u16, local: bool) {
         let entry = self
             .entries
@@ -168,15 +184,9 @@ impl Substreams {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         let Some(entry) = entry else { return };
+        entry.closed.cancel();
         if local {
-            entry.terminal.send(MuxFrame {
-                session_id: id,
-                status: MuxStatus::End,
-                opt: 0,
-                target: None,
-                endpoints: None,
-                payload: None,
-            });
+            entry.terminal.send(end_frame(id, 0));
         }
         let idle = self
             .ledger
@@ -197,16 +207,52 @@ impl Substreams {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        drop(entries);
+        for entry in entries.into_values() {
+            entry.closed.cancel();
+        }
     }
 }
 
 pub(super) struct SubstreamCloser {
     table: Arc<Substreams>,
     id: u16,
+    closed: CancellationToken,
 }
 
 impl SubstreamCloser {
+    /// Reserve before locking the table, then linearize publication with
+    /// removal. END must never make its released slot usable by a stale writer.
+    pub(super) async fn send<T>(
+        &self,
+        writer: &mpsc::Sender<MuxFrame>,
+        cancel: &CancellationToken,
+        commit: impl FnOnce(mpsc::OwnedPermit<MuxFrame>) -> T + Send,
+    ) -> std::io::Result<T> {
+        use std::io::ErrorKind;
+        let slot = match writer.clone().try_reserve_owned() {
+            Ok(slot) => slot,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(ErrorKind::BrokenPipe.into()),
+            Err(mpsc::error::TrySendError::Full(tx)) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ErrorKind::Interrupted.into()),
+                () = self.closed.cancelled() => return Err(ErrorKind::BrokenPipe.into()),
+                slot = tx.reserve_owned() => slot.map_err(|_| ErrorKind::BrokenPipe)?,
+            },
+        };
+        let entries = self
+            .table
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancel.is_cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if !entries.contains_key(&self.id) || writer.is_closed() {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        Ok(commit(slot))
+    }
+
     pub(super) fn emit_end(&self) {
         self.table.finish(self.id, true);
     }

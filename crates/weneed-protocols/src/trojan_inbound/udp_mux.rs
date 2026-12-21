@@ -249,7 +249,10 @@ pub(super) async fn serve_trojan_go_mux_session(
     let _ = dispatcher;
     let mut session = TrojanGoSmuxServerSession::accept_connection(io, session_cancel.clone());
     let mut sub_tasks = JoinSet::new();
-    let per_conn_limit = services.max_streams_per_connection as usize;
+    let per_conn_limit = usize::try_from(services.max_streams_per_connection).unwrap_or(usize::MAX);
+    let opening = Arc::new(tokio::sync::Semaphore::new(
+        weneed_stream_transport::sing_mux::MAX_PENDING_REQUESTS,
+    ));
 
     loop {
         while sub_tasks.try_join_next().is_some() {}
@@ -259,16 +262,17 @@ pub(super) async fn serve_trojan_go_mux_session(
             _ = sub_tasks.join_next(), if !sub_tasks.is_empty() => continue,
             sub = session.accept_stream() => sub,
         };
-        let Some(mut sub) = next else {
+        let Some(sub) = next else {
             break;
         };
         while sub_tasks.try_join_next().is_some() {}
         if per_conn_limit > 0 && sub_tasks.len() >= per_conn_limit {
-            tokio::spawn(async move {
-                let _ = sub.shutdown().await;
-            });
+            // FramedStream drops its own FIN without spawning another task.
             continue;
         }
+        let Ok(opening_slot) = Arc::clone(&opening).try_acquire_owned() else {
+            continue;
+        };
         let prep = prepared.clone();
         let identity = Arc::clone(&prepared.identity);
         let auth = auth_user.clone();
@@ -287,6 +291,7 @@ pub(super) async fn serve_trojan_go_mux_session(
         sub_tasks.spawn(async move {
             Box::pin(handle_trojan_go_mux_substream(
                 sub,
+                opening_slot,
                 prep,
                 identity,
                 auth,
@@ -319,6 +324,14 @@ pub(super) async fn serve_trojan_go_mux_session(
         while sub_tasks.join_next().await.is_some() {}
     }
 
+    if session.receive_timed_out() {
+        return Err(crate::SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Uplink,
+            operation: crate::SocksRelayOperation::Read,
+            kind: std::io::ErrorKind::TimedOut,
+        }
+        .into());
+    }
     if session_cancel.is_cancelled() {
         Ok(AsyncRawSocksSessionTermination::Cancelled)
     } else {
@@ -333,6 +346,7 @@ pub(super) async fn serve_trojan_go_mux_session(
 )]
 pub(super) async fn handle_trojan_go_mux_substream(
     mut sub: Box<dyn weneed_stream_transport::sing_mux::MuxSubStream>,
+    opening_slot: tokio::sync::OwnedSemaphorePermit,
     prep: PreparedTrojanInbound,
     identity: Arc<InboundIdentity>,
     auth: TrojanAuthenticatedUser,
@@ -363,30 +377,24 @@ pub(super) async fn handle_trojan_go_mux_substream(
                 consumed,
             }) => break (cmd, dest, consumed),
             Ok(DecodeStatus::NeedMore { .. }) => {}
-            Err(_) => {
-                let _ = sub.shutdown().await;
-                return;
-            }
+            Err(_) => return,
         }
         let Ok(n) = select_establishment(sub.read(&mut chunk), Some(deadline), &cancel).await
         else {
-            let _ = sub.shutdown().await;
             return;
         };
         if n == 0 {
-            let _ = sub.shutdown().await;
             return;
         }
         let Some(slice) = chunk.get(..n) else {
-            let _ = sub.shutdown().await;
             return;
         };
         header_buf.extend_from_slice(slice);
         if header_buf.len() > 512 {
-            let _ = sub.shutdown().await;
             return;
         }
     };
+    drop(opening_slot);
 
     if cmd == TrojanCommand::Mux || is_forbidden_mux_substream_dest(&dest) {
         let _ = sub.shutdown().await;

@@ -494,7 +494,7 @@ impl<S: Send + Sync + 'static> Attempt<S> {
                     if let Err(error) = pool.check(&self.cancel, self.deadline) {
                         error.into()
                     } else {
-                        if !io.lease.is_cancelled()
+                        if !io.lease.is_revoked()
                             && let Some(tx) = reply.take()
                             && tx.send(Ok(Arc::clone(&session))).is_ok()
                         {
@@ -582,7 +582,7 @@ impl SessionIo {
                 stop,
                 shutdown,
                 lease: &self.lease,
-                graceful: !self.lease.is_cancelled(),
+                graceful: !self.lease.is_revoked(),
                 endpoint_kind: "pooled",
                 close_deadline,
             }
@@ -598,16 +598,21 @@ impl SessionIo {
         self.endpoint.close(self.code.into(), b"");
         let now = Instant::now();
         let end = shutdown.get().copied().unwrap_or(now + STOP_BUDGET);
-        let abort = tokio::select! {
-            biased;
-            () = self.lease.cancelled_by(NetworkOwnerKind::QuicParent) => {
-                counters.path_revocations.fetch_add(1, Relaxed);
-                true
-            }
-            () = self.endpoint.wait_idle() => false,
-            () = tokio::time::sleep_until(end.min(now + IDLE_GRACE).into()) => {
-                counters.pool_grace_expirations.fetch_add(1, Relaxed);
-                true
+        let abort = if self.lease.is_revoked() {
+            counters.path_revocations.fetch_add(1, Relaxed);
+            true
+        } else {
+            tokio::select! {
+                biased;
+                () = self.lease.cancelled_by(NetworkOwnerKind::QuicParent) => {
+                    counters.path_revocations.fetch_add(1, Relaxed);
+                    true
+                }
+                () = self.endpoint.wait_idle() => false,
+                () = tokio::time::sleep_until(end.min(now + IDLE_GRACE).into()) => {
+                    counters.pool_grace_expirations.fetch_add(1, Relaxed);
+                    true
+                }
             }
         };
         drop(self.endpoint);

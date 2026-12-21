@@ -124,6 +124,13 @@ impl TransportOwner {
     pub(crate) async fn shutdown(mut self, started: Instant, limit: Duration) -> TransportShutdown {
         self.stop_endpoints(started, limit).await;
         self.io_owner.send_replace(None);
+        // A pooled mux carrier can retain an RPC after the last application
+        // stream leaves. Join the carrier before its parent takes a final
+        // snapshot. All the pools share the original shutdown deadline.
+        let deadline = started.checked_add(limit).unwrap_or(started);
+        for pool in &self.mux_pools {
+            self.endpoints_clean &= pool.shutdown_bounded(deadline).await;
+        }
         #[cfg(feature = "transport-grpc")]
         let grpc = if let Some(pool) = &self.grpc {
             Some(pool.shutdown().await)
@@ -134,9 +141,6 @@ impl TransportOwner {
             #[cfg(feature = "quic")]
             || limit.saturating_sub(started.elapsed()),
         ).await;
-        for pool in &self.mux_pools {
-            pool.shutdown().await;
-        }
         #[cfg(feature = "transport-mkcp")]
         let mkcp = if let Some(drivers) = &self.mkcp {
             drivers

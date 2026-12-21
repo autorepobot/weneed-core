@@ -9,6 +9,7 @@ use weneed_routing_core::InclusiveRangeU64;
 pub mod tcp_fragment;
 pub mod tls_spoof;
 pub mod udp_noise;
+mod write_wake;
 
 pub use tcp_fragment::{AntiDpiTcpConfig, AntiDpiTcpStream, MaybeAntiDpiTcpStream};
 pub use tls_spoof::TcpSpoofBindContext;

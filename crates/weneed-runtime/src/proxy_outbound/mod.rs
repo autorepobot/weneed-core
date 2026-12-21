@@ -42,6 +42,14 @@ use crate::{
 
 const MAX_HTTP_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_H2_DATA_CHUNK: usize = 16 * 1024;
+
+fn proxy_admission_failure(error: crate::NetworkAdmissionError) -> VlessRawFailure {
+    VlessRawFailure::new(
+        Phase::Connect,
+        Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
+    )
+}
+
 #[cfg(feature = "udp-relay")]
 const MAX_UDP_FRAME: usize = 65_535;
 #[cfg(feature = "udp-relay")]
@@ -366,10 +374,13 @@ fn select_dial_source(
 pub(crate) struct H2DriverHandle {
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed: Arc<AtomicBool>,
+    // The peer, TLS connection and DATA budget belong to the same
+    // generation, including CONNECT streams opened from the pool.
+    data_cap: Option<usize>,
 }
 
 impl H2DriverHandle {
-    fn spawn<F>(fut: F) -> Arc<Self>
+    fn spawn<F>(data_cap: Option<usize>, fut: F) -> Arc<Self>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -382,6 +393,7 @@ impl H2DriverHandle {
         Arc::new(Self {
             task: Mutex::new(Some(handle)),
             closed,
+            data_cap,
         })
     }
 
@@ -453,7 +465,7 @@ pub(crate) struct ProxyH2Writer {
     counters: Arc<RawCounters>,
     finished_upload: Option<VlessRawUploadEnd>,
     closed: bool,
-    _driver: Arc<H2DriverHandle>,
+    driver: Arc<H2DriverHandle>,
 }
 
 pub(crate) enum ProxyStreamWriter {
@@ -527,6 +539,13 @@ impl NativeSocksWrite for ProxyStreamWriter {
         None
     }
 
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        match self {
+            Self::Raw(writer) => writer.preferred_write_chunk(),
+            Self::H2(writer) => writer.driver.data_cap,
+        }
+    }
+
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         match self {
             Self::Raw(writer) => writer.write(input).await,
@@ -550,7 +569,9 @@ impl NativeSocksWrite for ProxyStreamWriter {
                         .fail(VlessRawFailure::io(Phase::Write, &io_err));
                     return Err(io_err);
                 }
-                let requested = input.len().min(MAX_H2_DATA_CHUNK);
+                let requested = input
+                    .len()
+                    .min(h2_writer.driver.data_cap.unwrap_or(MAX_H2_DATA_CHUNK));
                 send_stream.reserve_capacity(requested);
                 let cap = loop {
                     let existing = send_stream.capacity();

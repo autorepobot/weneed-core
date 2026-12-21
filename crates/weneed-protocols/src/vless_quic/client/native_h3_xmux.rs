@@ -191,7 +191,7 @@ impl H3PacketWriter {
         let mut changes = parent.activity.subscribe();
         loop {
             drop(changes.borrow_and_update());
-            if parent.lease.is_cancelled() {
+            if parent.lease.is_revoked() {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             if limits.exhausted() {
@@ -215,6 +215,7 @@ impl H3PacketWriter {
                 return Ok(true);
             }
             tokio::select! {
+                () = parent.lease.cancelled_by(crate::NetworkOwnerKind::QuicParent) => return Err(io::ErrorKind::ConnectionAborted.into()),
                 _ = parent.conn.closed() => return Err(io::ErrorKind::ConnectionAborted.into()),
                 result = changes.changed() => result.map_err(|_| io::ErrorKind::ConnectionAborted)?,
             }

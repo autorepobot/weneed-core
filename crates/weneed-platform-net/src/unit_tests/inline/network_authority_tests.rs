@@ -44,6 +44,88 @@ fn authority() -> NetworkAuthority {
 }
 
 #[test]
+fn deferred_connect_can_publish_inside_an_admitted_poll() {
+    let authority = authority();
+    let lease = authority
+        .commit_candidate(authority.begin_candidate().expect("initial selection"))
+        .expect("register candidate");
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        let result = authority.with_establishment_admission(Some(&lease), Some(lease.scope()), || {
+            authority.publish_candidate(&lease)
+        });
+        tx.send(result).expect("publication observer");
+    });
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("deferred publication must not reacquire the outer poll's registry lock");
+    worker.join().expect("admission worker");
+    assert_eq!(outcome, Ok(Ok(())));
+}
+
+#[test]
+fn publication_distinguishes_current_establishment_from_a_retained_binding() {
+    let network = authority();
+    let lease = network
+        .commit_candidate(network.begin_candidate().expect("initial selection"))
+        .expect("register candidate");
+    let other = authority();
+    assert_eq!(
+        other.publish_candidate(&lease),
+        Err(NetworkAdmissionError::StaleCandidate)
+    );
+    network
+        .apply_snapshot(snapshot(1, 2, 2, vec![path(1, 1), path(2, 2)], 1))
+        .expect("select another usable path");
+    assert_eq!(network.with_path_lease_admission(&lease, || ()), Ok(()));
+    assert_eq!(
+        network.publish_candidate(&lease),
+        Err(NetworkAdmissionError::StaleCandidate)
+    );
+    network.stop();
+    assert_eq!(network.publish_candidate(&lease), Err(NetworkAdmissionError::Stopped));
+}
+
+#[test]
+fn reappearing_binding_cannot_readmit_a_selected_lease_before_signal() {
+    let network = authority();
+    let lease = network
+        .commit_candidate(network.begin_candidate().expect("selected path"))
+        .expect("register old binding");
+    let (entered, release) = lease.arm_cancellation_probe_for_test();
+    let retiring = network.clone();
+    let worker = thread::spawn(move || {
+        retiring.apply_snapshot(snapshot(1, 2, 2, vec![path(2, 2)], 1))
+    });
+    assert_eq!(
+        entered.recv_timeout(Duration::from_secs(15)).expect("begin path revocation"),
+        NetworkCancellationCause::SourceSnapshot
+    );
+    network
+        .apply_snapshot(snapshot(1, 3, 1, vec![path(1, 1), path(2, 2)], 1))
+        .expect("restore the physical binding");
+    let replacement = network
+        .commit_candidate(network.begin_candidate().expect("replacement path"))
+        .expect("register replacement binding");
+    assert!(!lease.is_cancelled());
+    assert!(lease.is_revoked());
+    assert!(!replacement.is_revoked());
+    lease.observe_cancellation(NetworkOwnerKind::RawIo);
+    assert!(!all_causal_events(&network).iter().any(|event| {
+        event.kind == NetworkCausalEventKind::OwnerCancellationObserved
+            && event.lease_id == Some(lease.id())
+    }));
+    let stale = network.with_path_lease_admission(&lease, || ());
+    let current = network.with_path_lease_admission(&replacement, || ());
+    release.send(()).expect("allow cancellation");
+    worker.join().expect("update thread").expect("remove old path");
+    assert_eq!(stale, Err(NetworkAdmissionError::StaleCandidate));
+    assert_eq!(current, Ok(()));
+    assert!(lease.is_cancelled());
+    assert!(!replacement.is_cancelled());
+}
+
+#[test]
 fn update_before_commit_rejects_the_old_candidate() {
     let authority = authority();
     let candidate = authority.begin_candidate().unwrap();
@@ -855,6 +937,7 @@ fn external_token_cancellation_and_late_abort_cannot_be_relabelled_source() {
     let aborts = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&aborts);
     lease.cancellation_token().cancel();
+    assert!(lease.is_revoked());
     lease.observe_cancellation(NetworkOwnerKind::RawIo);
     lease.register_abort(move || {
         observed.fetch_add(1, Ordering::AcqRel);

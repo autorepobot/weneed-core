@@ -123,7 +123,7 @@ pub(crate) async fn connect_outbound_unix_stream(
     if cancel.is_cancelled() {
         return Err(VlessRawFailure::new(Phase::Connect, Kind::Cancelled));
     }
-    if lease.is_cancelled() {
+    if lease.is_revoked() {
         return Err(VlessRawFailure::new(
             Phase::Connect,
             Kind::Platform(PlatformNetworkError::Cancelled),

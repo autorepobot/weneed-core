@@ -10,6 +10,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(8);
+
+#[path = "xhttp_h2_revocation_tests.rs"]
+mod revocation;
+
 type Incoming = (
     http::Request<h2::RecvStream>,
     h2::server::SendResponse<Bytes>,

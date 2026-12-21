@@ -181,6 +181,7 @@ struct DeadlineState {
     write: Option<Instant>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    establish_on_headers: bool,
     cancelled: bool,
     stop_read_admission: bool,
 }
@@ -189,6 +190,15 @@ struct DeadlineState {
 #[derive(Clone, Default)]
 pub struct GrpcDeadlineHandle(Arc<Mutex<DeadlineState>>);
 impl GrpcDeadlineHandle {
+    /// The inner protocol has no separate response handshake. The RPC still
+    /// needs valid initial headers and keeps its independent total deadline.
+    pub(crate) fn through_response_headers() -> Self {
+        Self(Arc::new(Mutex::new(DeadlineState {
+            establish_on_headers: true,
+            ..DeadlineState::default()
+        })))
+    }
+
     /// Checks cancellation and the local read or write deadline while registering the task waker.
     ///
     /// # Errors
@@ -457,7 +467,7 @@ impl GrpcStream {
         let Some(lease) = self.network_lease() else {
             return false;
         };
-        if !lease.is_cancelled() {
+        if !lease.is_revoked() {
             return false;
         }
         lease.observe_cancellation(crate::NetworkOwnerKind::GrpcStream);
@@ -750,7 +760,7 @@ impl GrpcStream {
         if let Some(error) = &self.error {
             return Err(io::Error::new(error.kind(), Arc::clone(error)));
         }
-        let (local, cancelled) = {
+        let (local, cancelled, establish_on_headers) = {
             let mut state = self
                 .deadlines
                 .0
@@ -761,14 +771,19 @@ impl GrpcStream {
             } else {
                 state.write_waker = Some(cx.waker().clone());
             }
-            (if read { state.read } else { state.write }, state.cancelled)
+            (
+                if read { state.read } else { state.write },
+                state.cancelled,
+                state.establish_on_headers,
+            )
         };
         if self.establishment_deadline.is_some()
             && self.response.is_none()
-            && self
-                .session_facts
-                .as_ref()
-                .is_none_or(|facts| facts.response_validated())
+            && (establish_on_headers
+                || self
+                    .session_facts
+                    .as_ref()
+                    .is_none_or(|facts| facts.response_validated()))
         {
             self.establishment_deadline = None;
         }

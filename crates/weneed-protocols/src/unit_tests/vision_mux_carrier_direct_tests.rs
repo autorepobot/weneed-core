@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Adversarial unit and wire-level tests for `VisionMuxCarrierIo` covering:
-//! 1. `poll_flush` and `poll_shutdown` driving pending `write_fut` to completion.
+//! 1. `poll_flush` and `poll_shutdown` driving buffered writes to completion.
 //! 2. Post-`CMD=0x02` peer TLS 1.3 `KeyUpdate` and alert races emitting zero outer TLS bytes.
 
 use std::io;
@@ -25,6 +25,111 @@ use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use weneed_stream_transport::reality_direct::RealityDirectControl;
 
 const TEST_USER_ID: [u8; 16] = *b"0123456789abcdef";
+
+struct ReadFault {
+    polls: Arc<AtomicUsize>,
+    kind: io::ErrorKind,
+}
+
+impl AsyncRead for ReadFault {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(Err(io::Error::new(self.kind, "injected carrier read failure")))
+    }
+}
+
+#[tokio::test]
+async fn vision_mux_failed_reads_never_turn_into_eof_or_break_the_writer() {
+    for (kind, expected) in [
+        (io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionReset),
+        (io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut carrier = VisionMuxCarrierIo::new(
+            ReadFault { polls: Arc::clone(&polls), kind },
+            tokio::io::sink(),
+            Vec::new(),
+            TEST_USER_ID,
+        );
+        for _ in 0..2 {
+            let error = carrier.read(&mut [0]).await.expect_err("terminal read");
+            assert_eq!(error.kind(), expected);
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        carrier.write_all(b"other half").await.expect("independent upload");
+        carrier.shutdown().await.expect("close upload");
+    }
+}
+
+#[tokio::test]
+async fn vision_mux_empty_read_has_no_carrier_side_effects() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut carrier = VisionMuxCarrierIo::new(
+        ReadFault { polls: Arc::clone(&polls), kind: io::ErrorKind::ConnectionReset },
+        tokio::io::sink(),
+        Vec::new(),
+        TEST_USER_ID,
+    );
+    assert_eq!(carrier.read(&mut []).await.expect("no capacity"), 0);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+}
+
+struct ShutdownFault {
+    wait: tokio::sync::oneshot::Receiver<()>,
+    error: io::ErrorKind,
+}
+
+impl AsyncWrite for ShutdownFault {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(Pin::new(&mut self.wait).poll(cx)).expect("release shutdown");
+        Poll::Ready(Err(self.error.into()))
+    }
+}
+
+#[tokio::test]
+async fn vision_mux_shutdown_fences_flush_and_latches_the_first_error() {
+    for (error, expected) in [
+        (io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted),
+        (io::ErrorKind::BrokenPipe, io::ErrorKind::BrokenPipe),
+    ] {
+        for parked in [false, true] {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let mut carrier = VisionMuxCarrierIo::new(
+                tokio::io::empty(), ShutdownFault { wait, error }, Vec::new(), TEST_USER_ID,
+            );
+            if parked {
+                std::future::poll_fn(|cx| {
+                    assert!(Pin::new(&mut carrier).poll_shutdown(cx).is_pending());
+                    assert!(Pin::new(&mut carrier).poll_flush(cx).is_pending());
+                    Poll::Ready(())
+                }).await;
+            }
+            release.send(()).expect("signal shutdown");
+            let failure = std::future::poll_fn(|cx| {
+                if parked { Pin::new(&mut carrier).poll_flush(cx) } else { Pin::new(&mut carrier).poll_shutdown(cx) }
+            }).await.expect_err("failed close");
+            assert_eq!(failure.kind(), expected);
+            if error == io::ErrorKind::Interrupted {
+                assert_eq!(failure.get_ref().and_then(|e| e.downcast_ref::<io::Error>()).map(io::Error::kind), Some(error));
+            }
+            assert_eq!(carrier.shutdown().await.expect_err("repeated close").kind(), expected);
+            assert_eq!(carrier.flush().await.expect_err("repeated flush").kind(), expected);
+            assert_eq!(carrier.write(b"after close").await.expect_err("later write").kind(), expected);
+        }
+    }
+}
 
 fn build_tls13_record(content_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
@@ -172,7 +277,9 @@ async fn assert_poll_flush_drives_pending_write_fut() {
     let payload = b"backpressured-flush-payload";
     std::future::poll_fn(|cx| {
         let poll = Pin::new(&mut carrier).poll_write(cx, payload);
-        assert!(poll.is_pending(), "gated writer must make poll_write Pending");
+        assert!(matches!(poll, Poll::Ready(Ok(n)) if n == payload.len()));
+        assert!(Pin::new(&mut carrier).poll_write(cx, b"cancelled").is_pending());
+        assert!(Pin::new(&mut carrier).poll_flush(cx).is_pending());
         Poll::Ready(())
     })
     .await;
@@ -224,7 +331,7 @@ async fn assert_poll_shutdown_drives_pending_write_fut() {
     assert_eq!(decoded_ch, client_hello);
 
     // Downlink first writes ServerHello (classified as TLS 1.3), then writes
-    // ApplicationData while the writer is gated Pending so CMD=0x02 sits inside write_fut.
+    // The transition remains buffered until the underlying writer is released.
     state.release.store(true, Ordering::Release);
     carrier
         .write_all(&synthetic_inner_tls13_server_hello())
@@ -234,10 +341,9 @@ async fn assert_poll_shutdown_drives_pending_write_fut() {
     let downlink_app = build_tls13_record(0x17, &[0xAB; 48]);
     std::future::poll_fn(|cx| {
         let poll = Pin::new(&mut carrier).poll_write(cx, &downlink_app);
-        assert!(
-            poll.is_pending(),
-            "gated writer must leave direct-transition write_fut pending"
-        );
+        assert!(matches!(poll, Poll::Ready(Ok(n)) if n == downlink_app.len()));
+        assert!(Pin::new(&mut carrier).poll_write(cx, b"cancelled").is_pending());
+        assert!(Pin::new(&mut carrier).poll_shutdown(cx).is_pending());
         Poll::Ready(())
     })
     .await;

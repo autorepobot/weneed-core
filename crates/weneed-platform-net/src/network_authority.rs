@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::network_causal::{
@@ -341,6 +341,9 @@ struct LeaseInner {
     scope: ResolverScope,
     path: NetworkPath,
     requires_resolver_view: bool,
+    // Decided under the registry lock. Signalling the token and running
+    // physical abort callbacks must remain outside that lock.
+    revoked: AtomicBool,
     cancellation: CancellationToken,
     #[cfg(feature = "tun-tcp")]
     cancellation_state: Arc<Mutex<LeaseCancellationState>>,
@@ -545,6 +548,14 @@ impl PathLease {
         self.inner.cancellation.is_cancelled()
     }
 
+    /// A revoked binding cannot be used again, even if its address reappears
+    /// before the cancellation signal arrives. External token clones can
+    /// independently cancel a binding without an authority update.
+    #[must_use]
+    pub fn is_revoked(&self) -> bool {
+        self.inner.revoked.load(Ordering::Acquire) || self.is_cancelled()
+    }
+
     /// Stable physical lease identity within this authority instance.
     #[must_use]
     pub fn id(&self) -> u64 {
@@ -605,7 +616,11 @@ impl PathLease {
     }
 
     pub fn observe_cancellation(&self, owner: NetworkOwnerKind) {
-        self.inner.observe_cancellation(owner);
+        // Selection alone has no signal identity. In particular, do not
+        // contend for cancellation_state while a notification is pending.
+        if self.is_cancelled() {
+            self.inner.observe_cancellation(owner);
+        }
     }
 
     #[must_use]
@@ -667,21 +682,24 @@ struct AuthorityState {
     last_confirmed_binding_losses: Vec<ConfirmedBindingLoss>,
 }
 
-#[derive(Clone, Copy)]
-#[cfg_attr(
-    not(any(
-        feature = "transport-grpc",
-        feature = "quic"
-    )),
-    allow(
-        dead_code,
-        reason = "admission watch fields are read by wait_for_scope_invalidation when gRPC/QUIC/H3 transport features are enabled"
-    )
-)]
 struct AuthorityAdmission {
     scope: ResolverScope,
     stopped: bool,
     source_error: Option<NetworkSourceError>,
+    selected: Option<NetworkPath>,
+}
+
+impl AuthorityAdmission {
+    // Candidates always originate on the selected path. Keep its binding and
+    // generation in one published value, never on separate observation clocks.
+    fn capture(id: u64, state: &AuthorityState) -> Self {
+        Self {
+            scope: scope_locked(id, state),
+            stopped: state.stopped,
+            source_error: state.selection_error,
+            selected: state.default_ipv4.and_then(|key| state.paths.get(&key)).cloned(),
+        }
+    }
 }
 
 struct AuthorityInner {
@@ -782,34 +800,26 @@ impl NetworkAuthority {
             .is_some_and(|source| source.selection_knowledge_required());
         let (release_sender, release_receiver) = std::sync::mpsc::channel();
         let id = NEXT_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed);
-        let (admission, _) = tokio::sync::watch::channel(AuthorityAdmission {
-            scope: ResolverScope {
-                authority_id: id,
-                selection_version: 1,
-                path_version: 1,
-                resolver_version: 1,
-            },
-            stopped: false,
-            source_error: None,
-        });
+        let state = AuthorityState {
+            source_epoch,
+            accepted_sequence,
+            resolver_view,
+            default_ipv4,
+            paths,
+            follow_system,
+            selection_version: 1,
+            path_version: 1,
+            resolver_version: 1,
+            ..AuthorityState::default()
+        };
+        let (admission, _) = tokio::sync::watch::channel(AuthorityAdmission::capture(id, &state));
         let (network_change, _) = tokio::sync::watch::channel(0u64);
         Self {
             inner: Arc::new(AuthorityInner {
                 id,
                 admission,
                 network_change,
-                state: Mutex::new(AuthorityState {
-                    source_epoch,
-                    accepted_sequence,
-                    resolver_view,
-                    default_ipv4,
-                    paths,
-                    follow_system,
-                    selection_version: 1,
-                    path_version: 1,
-                    resolver_version: 1,
-                    ..AuthorityState::default()
-                }),
+                state: Mutex::new(state),
                 release_sender,
                 release_receiver: Mutex::new(release_receiver),
                 source,
@@ -897,11 +907,7 @@ impl NetworkAuthority {
         }
         if state.selection_error != Some(error) {
             state.selection_error = Some(error);
-            let _ = self.inner.admission.send_replace(AuthorityAdmission {
-                scope: scope_locked(self.inner.id, &state),
-                stopped: false,
-                source_error: Some(error),
-            });
+            self.publish_admission(&state);
         }
         Ok(())
     }
@@ -1016,11 +1022,7 @@ impl NetworkAuthority {
             state.path_version += u64::from(selected_path_changed);
             state.resolver_version += u64::from(resolver_changed);
             if selected_path_changed || resolver_changed || admission_restored {
-                let _ = self.inner.admission.send_replace(AuthorityAdmission {
-                    scope: scope_locked(self.inner.id, &state),
-                    stopped: false,
-                    source_error: None,
-                });
+                self.publish_admission(&state);
             }
             if topology_changed {
                 self.inner
@@ -1185,11 +1187,7 @@ impl NetworkAuthority {
             state.last_confirmed_binding_loss = accepted_losses.last().cloned();
             state.last_confirmed_binding_losses = accepted_losses;
             if selected_path_changed {
-                let _ = self.inner.admission.send_replace(AuthorityAdmission {
-                    scope: scope_locked(self.inner.id, &state),
-                    stopped: false,
-                    source_error: state.selection_error,
-                });
+                self.publish_admission(&state);
                 self.inner
                     .network_change
                     .send_modify(|seq| *seq = seq.wrapping_add(1));
@@ -1351,6 +1349,7 @@ impl NetworkAuthority {
                 scope: candidate.scope,
                 path: candidate.path,
                 requires_resolver_view: candidate.requires_resolver_view,
+                revoked: AtomicBool::new(false),
                 cancellation: CancellationToken::new(),
                 #[cfg(feature = "tun-tcp")]
                 cancellation_state: Arc::new(Mutex::new(LeaseCancellationState::default())),
@@ -1374,20 +1373,33 @@ impl NetworkAuthority {
         Ok(lease)
     }
 
-    /// Publishes a completed physical or protocol handshake only if its exact
-    /// network dependency is still current. The check and update are serialized
-    /// by the same authority mutex, making update-before-publish deterministic.
+    fn publish_admission(&self, state: &AuthorityState) {
+        self.inner
+            .admission
+            .send_replace(AuthorityAdmission::capture(self.inner.id, state));
+    }
+
+    /// Checks a completed handshake against the selection published by the
+    /// last update. A deferred connect can complete inside an admitted poll
+    /// which already holds the registry lock. Never reacquire it here.
     ///
     /// # Errors
     ///
     /// Rejects stale or stopped resources; the caller must drop their IO.
     pub fn publish_candidate(&self, lease: &PathLease) -> Result<(), NetworkAdmissionError> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.check_current_locked(&state, lease, NetworkAdmissionError::StaleCandidate)
+        let current = self.inner.admission.borrow();
+        if current.stopped {
+            return Err(NetworkAdmissionError::Stopped);
+        }
+        if let Some(error) = current.source_error {
+            return Err(NetworkAdmissionError::Source(error));
+        }
+        self.check_candidate(
+            lease,
+            current.scope,
+            current.selected.as_ref(),
+            NetworkAdmissionError::StaleCandidate,
+        )
     }
 
     /// New `FollowDefault` work has a stronger contract than an existing stream:
@@ -1498,7 +1510,7 @@ impl NetworkAuthority {
             return Err(NetworkAdmissionError::Stopped);
         }
         if !Weak::ptr_eq(&lease.inner.authority, &Arc::downgrade(&self.inner))
-            || lease.is_cancelled()
+            || lease.is_revoked()
             || !state
                 .paths
                 .get(&lease.path().id)
@@ -1516,21 +1528,30 @@ impl NetworkAuthority {
         stale_error: NetworkAdmissionError,
     ) -> Result<(), NetworkAdmissionError> {
         Self::check_new_admission_locked(state)?;
+        self.check_candidate(
+            lease,
+            scope_locked(self.inner.id, state),
+            state.paths.get(&lease.path().id),
+            stale_error,
+        )
+    }
+
+    fn check_candidate(
+        &self,
+        lease: &PathLease,
+        scope: ResolverScope,
+        path: Option<&NetworkPath>,
+        stale_error: NetworkAdmissionError,
+    ) -> Result<(), NetworkAdmissionError> {
         if !Weak::ptr_eq(&lease.inner.authority, &Arc::downgrade(&self.inner)) {
             return Err(stale_error);
         }
-        if lease.is_cancelled()
-            || !lease.scope().matches_establishment(
-                scope_locked(self.inner.id, state),
-                lease.inner.requires_resolver_view,
-            )
+        if lease.is_revoked()
+            || !lease.scope().matches_establishment(scope, lease.inner.requires_resolver_view)
         {
             return Err(stale_error);
         }
-        let Some(path) = state.paths.get(&lease.path().id) else {
-            return Err(stale_error);
-        };
-        if !path.retains_binding(lease.path()) {
+        if !path.is_some_and(|path| path.id == lease.path().id && path.retains_binding(lease.path())) {
             return Err(stale_error);
         }
         Ok(())
@@ -1629,11 +1650,7 @@ impl NetworkAuthority {
             }
             state.stopped = true;
             self.inner.observation.mark_stopped();
-            let _ = self.inner.admission.send_replace(AuthorityAdmission {
-                scope: scope_locked(self.inner.id, &state),
-                stopped: true,
-                source_error: state.selection_error,
-            });
+            self.publish_admission(&state);
             state.leases.retain(|_, lease| lease.strong_count() != 0);
             let stopped = self.inner.observation.record(
                 NetworkCausalEventBuilder::new(
@@ -1768,6 +1785,7 @@ fn select_leases_for_cancellation(
     leases
         .into_iter()
         .map(|lease| {
+            lease.revoked.store(true, Ordering::Release);
             let selected = recorder.record(
                 NetworkCausalEventBuilder::new(
                     recorder.authority_id(),
@@ -1857,6 +1875,11 @@ impl NetworkAuthority {
 
     #[must_use]
     pub fn test_lease_cancellation_token(&self, id: u64) -> Option<CancellationToken> {
+        self.test_path_lease(id).map(|lease| lease.cancellation_token())
+    }
+
+    #[must_use]
+    pub fn test_path_lease(&self, id: u64) -> Option<PathLease> {
         self.inner
             .state
             .lock()
@@ -1864,7 +1887,7 @@ impl NetworkAuthority {
             .leases
             .get(&id)
             .and_then(Weak::upgrade)
-            .map(|lease| lease.cancellation.clone())
+            .map(|inner| PathLease { inner })
     }
 }
 

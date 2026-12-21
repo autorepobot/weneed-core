@@ -325,7 +325,7 @@ where
     C: Fn() -> Result<(), PlatformNetworkError>,
 {
     check()?;
-    if path_lease.is_some_and(crate::PathLease::is_cancelled) {
+    if path_lease.is_some_and(crate::PathLease::is_revoked) {
         return Err(PlatformNetworkError::NetworkAdmission(
             crate::NetworkAdmissionError::StaleCandidate,
         ));
@@ -458,7 +458,7 @@ pub(super) fn check_lifetime_with_lease(
     lease: Option<&crate::PathLease>,
 ) -> Result<(), PlatformNetworkError> {
     check_lifetime(deadline, cancellation)?;
-    if lease.is_some_and(crate::PathLease::is_cancelled) {
+    if lease.is_some_and(crate::PathLease::is_revoked) {
         return Err(PlatformNetworkError::NetworkAdmission(
             crate::NetworkAdmissionError::StaleCandidate,
         ));

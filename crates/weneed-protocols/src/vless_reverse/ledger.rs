@@ -258,6 +258,19 @@ impl WorkerPoolLedger {
         }
     }
 
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(super) fn admit_bridge_stream(&mut self, worker_id: u64, limit: usize) -> bool {
+        if !self.workers.iter().any(|worker| {
+            worker.id == worker_id
+                && matches!(worker.state, WorkerState::Active | WorkerState::Connecting)
+                && worker.active_substreams < limit
+        }) {
+            return false;
+        }
+        self.mark_active(worker_id);
+        self.record_incoming_substream(worker_id)
+    }
+
     pub fn record_incoming_substream(&mut self, worker_id: u64) -> bool {
         if let Some(entry) = self.workers.iter_mut().find(|w| w.id == worker_id) {
             entry.active_substreams += 1;

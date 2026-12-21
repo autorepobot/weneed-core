@@ -727,6 +727,39 @@ fn error_has_path_lease_invalidation(error: &io::Error) -> bool {
 }
 
 #[tokio::test]
+async fn grpc_stream_rejects_a_revoked_lease_before_token_notification() {
+    bounded(async {
+        let mut server = Server::new().await;
+        let authority = NetworkAuthority::from_snapshot(network_snapshot(1, 1, &[1]))
+            .expect("initial network snapshot");
+        let platform = PlatformNetwork::default().with_network_authority(authority.clone());
+        let pool = network_pool(
+            &authority,
+            &platform,
+            BTreeMap::from([(PathId(1), server.address)]),
+            GrpcCorePolicy::strict(),
+        );
+        let mut client = pool.open(Instant::now() + BOUND, &CancellationToken::new())
+            .await.expect("active gRPC stream");
+        let server_stream = server.request().await.stream();
+        let lease = client.network_lease().expect("published path").clone();
+        let (entered, release) = lease.arm_cancellation_probe_for_test();
+        let stop = authority.clone();
+        let worker = std::thread::spawn(move || stop.stop());
+        entered.recv_timeout(BOUND).expect("authority revocation");
+        assert!(!lease.is_cancelled());
+        let error = client.write(b"stale").await.expect_err("no stale gRPC submission");
+        assert!(error_has_path_lease_invalidation(&error), "{error:?}");
+        release.send(()).expect("finish stop");
+        worker.join().expect("authority worker");
+        drop((lease, client, server_stream));
+        assert_joined(pool.shutdown().await);
+        assert_eq!(authority.snapshot().active_leases, 0);
+        server.close().await;
+    }).await;
+}
+
+#[tokio::test]
 async fn invalidated_path_lease_preserves_typed_cancellation_on_active_grpc_stream() {
     bounded(async {
         let mut server = Server::new().await;

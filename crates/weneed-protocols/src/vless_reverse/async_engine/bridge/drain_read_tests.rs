@@ -73,7 +73,7 @@ async fn check_partial_frame(cut: usize, event: Interruption) {
                 blocked: Arc::clone(&blocked),
             }),
         },
-        Arc::new(Mutex::new(HashMap::from([(2, tx)]))),
+        admission::Routes::with_stream(2, tx),
         writer,
         None,
         cancel.clone(),

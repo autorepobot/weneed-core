@@ -21,6 +21,9 @@ use crate::socks_async_session::{
 };
 use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 
+#[cfg(test)]
+mod flush_tests;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum UploadStopPolicy {
     StopAdmissions,
@@ -375,16 +378,25 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
     let read_cap = weneed_platform_net::aligned_read_len(buf_len, client_preferred_write_chunk);
     let mut buffer = vec![0_u8; read_cap];
+    let rate_limited = monitor.is_some_and(|m| m.rate_limiter().is_some());
+    let mut dirty = false;
     loop {
         // A local packet-up close stops the next GET read. Bytes from a read
         // that already completed must finish writing to the frontend.
-        let read = match stop_reads {
-            Some(stop) => tokio::select! {
-                biased;
-                () = stop.cancelled() => return Ok(None),
-                read = reader.read(&mut buffer) => read,
-            },
-            None => reader.read(&mut buffer).await,
+        let next = async {
+            match stop_reads {
+                Some(stop) => tokio::select! {
+                    biased;
+                    () = stop.cancelled() => None,
+                    read = reader.read(&mut buffer) => Some(read),
+                },
+                None => Some(reader.read(&mut buffer).await),
+            }
+        };
+        let Some(read) =
+            next_download(next, client, counters, observer, dirty, rate_limited).await?
+        else {
+            return Ok(None);
         };
         let count = read.map_err(|error| {
             classify_upstream_error(
@@ -415,21 +427,21 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
             let Some(chunk) = buffer.get(committed..count) else {
                 break;
             };
-            let written = write_socket(
-                client,
-                chunk,
-                &mut counters.pending_writes,
-                observer,
-            )
-            .await
-            .map_err(|error| {
-                capture_write_failure(counters, SocksRelayDirection::Downlink, chunk.len(), &error);
-                DirectionRelayError::Session(relay_error(
-                    SocksRelayDirection::Downlink,
-                    SocksRelayOperation::Write,
-                    &error,
-                ))
-            })?;
+            let written = write_socket(client, chunk, &mut counters.pending_writes, observer)
+                .await
+                .map_err(|error| {
+                    capture_write_failure(
+                        counters,
+                        SocksRelayDirection::Downlink,
+                        chunk.len(),
+                        &error,
+                    );
+                    DirectionRelayError::Session(relay_error(
+                        SocksRelayDirection::Downlink,
+                        SocksRelayOperation::Write,
+                        &error,
+                    ))
+                })?;
             if written == 0 {
                 return Err(DirectionRelayError::Session(
                     SocksSessionError::RelayWriteZero {
@@ -447,7 +459,71 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
             committed += written;
             first_application(counters, SocksRelayDirection::Downlink, observer);
         }
+        dirty = true;
     }
+}
+
+// A ready read continues the transfer without a per-chunk flush barrier.
+// Before waiting on input, rate limiting, EOF or a graceful stop, drive
+// any accepted suffix to completion. Never drop a partially polled read.
+async fn next_download(
+    read: impl Future<Output = Option<io::Result<usize>>> + Send,
+    client: &mut (dyn AsyncWrite + Unpin + Send),
+    counters: &mut AsyncSocksDirectionCounters,
+    observer: &dyn AsyncSocksSessionObserver,
+    dirty: bool,
+    rate_limited: bool,
+) -> Result<Option<io::Result<usize>>, DirectionRelayError> {
+    if !dirty {
+        return Ok(read.await);
+    }
+    tokio::pin!(read);
+    let mut terminal = None;
+    let mut guard = Some(SocketPending {
+        observer,
+        write: true,
+        active: false,
+    });
+    poll_fn(|cx| {
+        let Some(wait) = guard.as_mut() else {
+            return read.as_mut().poll(cx).map(Ok);
+        };
+        // A blocked flush can consume a read wake. If it finishes on a
+        // later poll we must check the same read again on that turn.
+        let check_input = !rate_limited && !wait.active;
+        if check_input {
+            match read.as_mut().poll(cx) {
+                Poll::Ready(Some(Ok(n))) if n != 0 => return Poll::Ready(Ok(Some(Ok(n)))),
+                Poll::Ready(done) => terminal = Some(done),
+                Poll::Pending => {}
+            }
+        }
+        match Pin::new(&mut *client).poll_flush(cx) {
+            Poll::Pending => {
+                wait.started(&mut counters.pending_writes);
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(error)) => {
+                capture_write_failure(counters, SocksRelayDirection::Downlink, 0, &error);
+                return Poll::Ready(Err(DirectionRelayError::Session(relay_error(
+                    SocksRelayDirection::Downlink,
+                    SocksRelayOperation::Write,
+                    &error,
+                ))));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        drop(guard.take());
+        if let Some(done) = terminal.take() {
+            return Poll::Ready(Ok(done));
+        }
+        if check_input {
+            // An immediate flush leaves the initial read notification armed.
+            return Poll::Pending;
+        }
+        read.as_mut().poll(cx).map(Ok)
+    })
+    .await
 }
 
 fn capture_write_failure(

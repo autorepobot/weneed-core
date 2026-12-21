@@ -850,12 +850,16 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
             return Err(TcpDispatchError::RouteRejected);
         }
         check_dispatch_lifetime(deadline, cancel)?;
-        self.platform
-            .network_authority()
-            .publish_candidate(&lease)
-            .map_err(|error| {
-                TcpDispatchError::Platform(crate::PlatformNetworkError::NetworkAdmission(error))
-            })?;
+        let authority = self.platform.network_authority();
+        if proxy_protocol == 0 {
+            socket.publish_direct_relay(authority, &lease)
+        } else {
+            // The PROXY header still belongs to connection establishment.
+            authority.publish_candidate(&lease)
+        }
+        .map_err(|error| {
+            TcpDispatchError::Platform(crate::PlatformNetworkError::NetworkAdmission(error))
+        })?;
         facts.update(|state| {
             state.tcp_connected_at = Some(Instant::now());
             state.tcp_or_tls_ready_at = state.tcp_connected_at;

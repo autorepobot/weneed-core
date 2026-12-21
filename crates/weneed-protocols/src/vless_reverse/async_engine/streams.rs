@@ -472,84 +472,21 @@ impl NativeSocksWrite for ReverseStreamWriter {
         self.pair_payload_cap
     }
 
-    async fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
-        if self.cancel.is_cancelled() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        if input.is_empty() {
+            return Ok(0);
         }
-        let total = input.len();
-        while !input.is_empty() {
-            if input.len() > MAX_MUX_TCP_CHUNK
-                && self
-                    .pair_payload_cap
-                    .is_some_and(|cap| input.len() <= cap)
-                && let Ok(first_permit) = self.writer_tx.try_reserve()
-            {
-                if let Ok(second_permit) = self.writer_tx.try_reserve() {
-                    let first_len = input.len().div_ceil(2);
-                    let (first, second) = input.split_at_checked(first_len).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "reverse mux chunk split exceeded input slice",
-                        )
-                    })?;
-                    first_permit.send(MuxFrame {
-                        session_id: self.session_id,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: None,
-                        endpoints: None,
-                        payload: Some(first.to_vec()),
-                    });
-                    second_permit.send(MuxFrame {
-                        session_id: self.session_id,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: None,
-                        endpoints: None,
-                        payload: Some(second.to_vec()),
-                    });
-                    break;
-                }
-                let take = input.len().min(MAX_MUX_TCP_CHUNK);
-                let (chunk, rest) = input.split_at_checked(take).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reverse mux chunk split exceeded input slice",
-                    )
-                })?;
-                first_permit.send(MuxFrame {
-                    session_id: self.session_id,
-                    status: MuxStatus::Keep,
-                    opt: MUX_OPT_DATA,
-                    target: None,
-                    endpoints: None,
-                    payload: Some(chunk.to_vec()),
-                });
-                input = rest;
-                continue;
-            }
-            let take = input.len().min(MAX_MUX_TCP_CHUNK);
-            let (chunk, rest) = input.split_at_checked(take).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "reverse mux chunk split exceeded input slice",
+        self.closer
+            .send(&self.writer_tx, &self.cancel, |slot| {
+                super::payload::tcp_payload(
+                    self.session_id,
+                    input,
+                    self.pair_payload_cap,
+                    slot,
+                    &self.writer_tx,
                 )
-            })?;
-            let frame = MuxFrame {
-                session_id: self.session_id,
-                status: MuxStatus::Keep,
-                opt: MUX_OPT_DATA,
-                target: None,
-                endpoints: None,
-                payload: Some(chunk.to_vec()),
-            };
-            self.writer_tx
-                .send(frame)
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            input = rest;
-        }
-        Ok(total)
+            })
+            .await
     }
 
     fn close_session(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
@@ -622,17 +559,18 @@ impl ReverseUdpWriter {
                 "UDP datagram exceeds 64KiB Mux limit",
             ));
         }
-        self.writer_tx
-            .send(MuxFrame {
-                session_id: self.session_id,
-                status: MuxStatus::Keep,
-                opt: MUX_OPT_DATA,
-                target: Some(self.target.clone()),
-                endpoints: None,
-                payload: Some(payload.to_vec()),
+        self.closer
+            .send(&self.writer_tx, &self.cancel, |slot| {
+                slot.send(MuxFrame {
+                    session_id: self.session_id,
+                    status: MuxStatus::Keep,
+                    opt: MUX_OPT_DATA,
+                    target: Some(self.target.clone()),
+                    endpoints: None,
+                    payload: Some(payload.to_vec()),
+                });
             })
             .await
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 
     /// Publish the terminal frame through the stream's reserved slot.

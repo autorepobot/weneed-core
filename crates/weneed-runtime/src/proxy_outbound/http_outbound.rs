@@ -30,7 +30,7 @@ use crate::vless_raw_state::{
     LiveGuard, RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
     VlessRawPhase as Phase,
 };
-use crate::{CoreVlessClientConfig, PlatformNetwork, PlatformNetworkError};
+use crate::{CoreVlessClientConfig, PlatformNetwork};
 
 use super::socks_udp::map_dispatch_deadline;
 use super::{
@@ -45,7 +45,8 @@ const H2_PROXY_MAX_HEADER_LIST_BYTES: u32 = 16 * 1024;
 struct ReadyH2Client {
     sender: h2::client::SendRequest<Bytes>,
     driver: Arc<H2DriverHandle>,
-    network_lease_id: Option<u64>,
+    lease: Option<crate::PathLease>,
+    scope: Option<crate::ResolverScope>,
     generation: u64,
 }
 
@@ -54,7 +55,7 @@ pub(super) struct PooledH2Client {
     pub(super) scope: Option<crate::ResolverScope>,
     pub(super) sender: h2::client::SendRequest<Bytes>,
     pub(super) driver: Arc<H2DriverHandle>,
-    pub(super) network_lease_id: Option<u64>,
+    lease: Option<crate::PathLease>,
     pub(super) tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
 }
 
@@ -192,12 +193,13 @@ impl HttpOutboundEndpoint {
                 );
                 let mut owned = OwnedRawIo::new(io, Arc::clone(&facts), &self.counters)
                     .map_err(|error| facts.fail(VlessRawFailure::io(Phase::Connect, &error)))?
-                    .with_establishment_admission(admission);
+                    .with_establishment_admission(admission.clone());
 
                 let prefix = self
                     .handshake_h1(&mut owned, target, deadline, cancel, &facts)
                     .await
                     .map_err(|f| facts.fail(f))?;
+                admission.commit().map_err(|e| facts.fail(super::proxy_admission_failure(e)))?;
                 let (reader, writer) = vless_raw_io::split_body(
                     owned,
                     vless_raw_io::RawResponseOwner::Direct,
@@ -250,7 +252,8 @@ impl HttpOutboundEndpoint {
                     .then(|| ReadyH2Client {
                         sender: p.sender.clone(),
                         driver: Arc::clone(&p.driver),
-                        network_lease_id: p.network_lease_id,
+                        lease: p.lease.clone(),
+                        scope: p.scope,
                         generation: p.generation,
                     })
             })
@@ -258,16 +261,14 @@ impl HttpOutboundEndpoint {
         let Some(mut client) = snapshot else {
             return Ok(None);
         };
-        let _ = self
-            .platform
-            .network_authority()
+        let authority = self.platform.network_authority();
+        authority
             .begin_candidate_scoped(expected_scope)
-            .map_err(|error| {
-                VlessRawFailure::new(
-                    Phase::Connect,
-                    Kind::Platform(PlatformNetworkError::NetworkAdmission(error)),
-                )
-            })?;
+            .map_err(super::proxy_admission_failure)?;
+        if authority.with_establishment_admission(client.lease.as_ref(), client.scope, || ()).is_err() {
+            self.evict_h2_generation(client.generation);
+            return Ok(None);
+        }
         let ready_fut = poll_fn(|cx| client.sender.poll_ready(cx));
         let res = tokio::select! {
             biased;
@@ -278,18 +279,16 @@ impl HttpOutboundEndpoint {
         if res.is_ok() {
             Ok(Some(client))
         } else {
-            let mut guard = self
-                .h2_cached
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard
-                .as_ref()
-                .is_some_and(|p| p.generation == client.generation)
-            {
-                *guard = None;
-            }
+            self.evict_h2_generation(client.generation);
             Ok(None)
         }
+    }
+
+    fn evict_h2_generation(&self, generation: u64) {
+        let retired = self.h2_cached.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|entry| entry.generation == generation);
+        drop(retired);
     }
 
     fn record_pooled_h2_connected(&self, facts: &RawSessionFacts) {
@@ -311,7 +310,7 @@ impl HttpOutboundEndpoint {
         (
             h2::client::SendRequest<Bytes>,
             Arc<H2DriverHandle>,
-            Option<u64>,
+            Option<crate::PathLease>,
             Option<crate::ResolverScope>,
             Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
         ),
@@ -331,7 +330,7 @@ impl HttpOutboundEndpoint {
             facts: &conn_facts,
             counters: &self.counters,
         };
-        let (io, _, scope) = self
+        let (mut io, _, scope) = self
             .security
             .connect_target(&dial)
             .await
@@ -349,52 +348,71 @@ impl HttpOutboundEndpoint {
         }
 
         let lease = io.network_lease().cloned();
-        let network_lease_id = lease.as_ref().map(crate::PathLease::id);
         let tls_guard = io
             .effective_tls_session_guard()
             .or_else(|| conn_facts.tls_session_guard());
-        #[cfg(feature = "tun-tcp")]
-        if let Some(lease) = &lease {
-            facts.install_network_cancellation_probe(lease.cancellation_probe());
-        }
         let admission = EstablishmentAdmission::new(
             self.platform.network_authority().clone(),
             scope,
-            lease,
+            lease.clone(),
             true,
         );
+        let deferred = io.tcp_open_receipt();
         let owned = OwnedRawIo::new(io, Arc::clone(&conn_facts), &self.counters)
             .map_err(|error| facts.fail(VlessRawFailure::io(Phase::Connect, &error)))?
-            .with_establishment_admission(admission);
+            .with_establishment_admission(admission.clone());
 
         let mut builder = h2::client::Builder::new();
         apply_client_receive_windows(&mut builder)
             .max_header_list_size(H2_PROXY_MAX_HEADER_LIST_BYTES);
-        if let Some(limit) =
-            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&owned)
-            && let Some(cap) = limit.checked_sub(9).and_then(|v| u32::try_from(v).ok())
-            && cap >= 256
+        let data_cap = weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&owned)
+            .and_then(|limit| limit.checked_sub(9))
+            .filter(|&payload| payload >= 256)
+            .map(|payload| payload.min(super::MAX_H2_DATA_CHUNK));
+        if let Some(cap) = data_cap.and_then(|value| u32::try_from(value).ok())
         {
             builder.max_send_frame_size(cap);
         }
         let handshake = builder.handshake(owned);
-        let (mut sender, conn) = tokio::select! {
+        let (mut sender, mut conn) = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(facts.fail(VlessRawFailure::new(Phase::RequestHeader, Kind::Cancelled))),
             () = tokio::time::sleep_until(deadline.into()) => return Err(facts.fail(VlessRawFailure::new(Phase::RequestHeader, Kind::Deadline))),
             res = handshake => res.map_err(|e| facts.fail(VlessRawFailure::io(Phase::RequestHeader, &h2_to_io_error(&e))))?,
         };
-        let driver = H2DriverHandle::spawn(async move {
-            let _ = conn.await;
-        });
+        if let Some(receipt) = deferred {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Cancelled))),
+                () = tokio::time::sleep_until(deadline.into()) => return Err(facts.fail(VlessRawFailure::new(Phase::Connect, Kind::Deadline))),
+                result = receipt.confirm(&mut conn) => result.map_err(|err| facts.fail(VlessRawFailure::io(Phase::Connect, &err)))?,
+            }
+        }
+        // Drive the connection locally until promotion. No driver poll can
+        // race the transition from candidate admission to bound-path IO.
         let ready_fut = poll_fn(|cx| sender.poll_ready(cx));
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(facts.fail(VlessRawFailure::new(Phase::RequestHeader, Kind::Cancelled))),
             () = tokio::time::sleep_until(deadline.into()) => return Err(facts.fail(VlessRawFailure::new(Phase::RequestHeader, Kind::Deadline))),
+            result = &mut conn => {
+                let error = result.err().map_or_else(
+                    || io::Error::from(io::ErrorKind::UnexpectedEof),
+                    |e| h2_to_io_error(&e),
+                );
+                return Err(facts.fail(VlessRawFailure::io(Phase::Connect, &error)));
+            }
             res = ready_fut => res.map_err(|e| facts.fail(VlessRawFailure::io(Phase::RequestHeader, &h2_to_io_error(&e))))?,
         }
-        Ok((sender, driver, network_lease_id, scope, tls_guard))
+        admission.commit().map_err(|e| facts.fail(super::proxy_admission_failure(e)))?;
+        let driver = H2DriverHandle::spawn(data_cap, async move {
+            if let Err(error) = conn.await {
+                crate::h2_diag_observe::note_lifecycle_event("http_proxy:h2_driver_error", || {
+                    format!("remote={},reason={:?},io={}", error.is_remote(), error.reason(), error.is_io())
+                });
+            }
+        });
+        Ok((sender, driver, lease, scope, tls_guard))
     }
 
     pub(super) async fn begin_h2_pooled(
@@ -435,25 +453,28 @@ impl HttpOutboundEndpoint {
                 .await;
         }
 
-        let (sender, driver, network_lease_id, scope, tls_guard) = self
+        let (sender, driver, lease, scope, tls_guard) = self
             .dial_fresh_h2_connection(expected_scope, deadline, cancel, &facts)
             .await?;
 
         let generation = *next_gen;
         *next_gen += 1;
+        let candidate = PooledH2Client {
+            generation,
+            scope,
+            sender: sender.clone(),
+            driver: Arc::clone(&driver),
+            lease: lease.clone(),
+            tls_guard,
+        };
         let evicted = {
             let mut guard = self
                 .h2_cached
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(PooledH2Client {
-                generation,
-                scope,
-                sender: sender.clone(),
-                driver: Arc::clone(&driver),
-                network_lease_id,
-                tls_guard,
-            })
+            self.platform.network_authority()
+                .with_establishment_admission(lease.as_ref(), scope, || guard.replace(candidate))
+                .map_err(|e| facts.fail(super::proxy_admission_failure(e)))?
         };
         drop(next_gen);
         drop(evicted);
@@ -462,7 +483,8 @@ impl HttpOutboundEndpoint {
         let client = ReadyH2Client {
             sender,
             driver,
-            network_lease_id,
+            lease,
+            scope,
             generation,
         };
         self.open_h2_connect_stream(client, target, deadline, cancel, facts)
@@ -586,25 +608,22 @@ impl HttpOutboundEndpoint {
         let request = req_builder
             .body(())
             .map_err(|_| facts.fail(VlessRawFailure::new(Phase::RequestHeader, Kind::Internal)))?;
-        let (resp_fut, send_stream) = match client.sender.send_request(request, false) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let mut guard = self
-                    .h2_cached
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard
-                    .as_ref()
-                    .is_some_and(|p| p.generation == client.generation)
-                {
-                    *guard = None;
-                }
-                return Err(facts.fail(VlessRawFailure::io(
-                    Phase::RequestHeader,
-                    &h2_to_io_error(&e),
-                )));
-            }
-        };
+        #[cfg(feature = "tun-tcp")]
+        if let Some(lease) = &client.lease {
+            facts.install_network_cancellation_probe(lease.cancellation_probe());
+        }
+        // Readiness can race a topology change. Serialize the final CONNECT
+        // submission against that change, not the lifetime of existing streams.
+        let submitted = self.platform.network_authority().with_establishment_admission(
+            client.lease.as_ref(), client.scope, || client.sender.send_request(request, false),
+        );
+        let (resp_fut, send_stream) = submitted
+            .map_err(super::proxy_admission_failure)
+            .and_then(|res| res.map_err(|e| VlessRawFailure::io(Phase::RequestHeader, &h2_to_io_error(&e))))
+            .map_err(|error| {
+                self.evict_h2_generation(client.generation);
+                facts.fail(error)
+            })?;
         facts.update(|s| s.request_submitted_at = Some(Instant::now()));
 
         let response = tokio::select! {
@@ -642,9 +661,9 @@ impl HttpOutboundEndpoint {
                 counters: Arc::clone(&self.counters),
                 finished_upload: None,
                 closed: false,
-                _driver: client.driver,
+                driver: client.driver,
             })),
-            network_lease_id: client.network_lease_id,
+            network_lease_id: client.lease.as_ref().map(crate::PathLease::id),
         })
     }
 }
@@ -727,6 +746,12 @@ fn http_outbound_alpn_is_compatible(
         },
     }
 }
+
+#[cfg(all(windows, test))]
+mod tfo_tests;
+
+#[cfg(test)]
+mod h2_admission_tests;
 
 #[cfg(test)]
 mod http_outbound_alpn_tests {
@@ -883,6 +908,19 @@ mod http_outbound_wire_window_tests {
         .await
         .expect("HTTP/2 CONNECT handshake must finish within timeout")
         .expect("HTTP/2 CONNECT handshake must succeed");
+
+        assert_eq!(
+            crate::native_socks_transport::NativeSocksWrite::preferred_write_chunk(&tunnel.writer),
+            Some(16_384 - 9),
+        );
+        {
+            let cached = endpoint.h2_cached.lock().expect("cached parent");
+            let parent = cached.as_ref().expect("fresh connection entered pool");
+            let ProxyStreamWriter::H2(writer) = &tunnel.writer else {
+                panic!("CONNECT must use HTTP/2");
+            };
+            assert!(Arc::ptr_eq(&parent.driver, &writer.driver));
+        }
 
         let mut received = [0_u8; 12];
         let read_len = tokio::time::timeout(

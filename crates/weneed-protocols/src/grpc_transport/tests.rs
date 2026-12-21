@@ -21,6 +21,7 @@ const BOUND: Duration = Duration::from_secs(5);
 const SMALL_WINDOW: u32 = 1_024;
 const LOCAL_WAIT: Duration = Duration::from_millis(100);
 
+mod establishment;
 mod request_terminal;
 
 fn past_deadline() -> Instant {

@@ -238,8 +238,7 @@ fn test_writer<W: AsyncWrite + Unpin>(
     EncryptedServerWriter {
         io,
         codec,
-        accepted_pending: None,
-        accepted_direct: false,
+        drain: weneed_platform_net::buffered_write::DrainState::default(),
         registration,
         direct: None,
     }
@@ -388,6 +387,45 @@ fn write_through_server(
     }
 }
 
+#[tokio::test]
+async fn ownership_regression_encrypted_prefix_is_never_reencoded() {
+    use tokio::io::AsyncWriteExt as _;
+    use weneed_platform_net::test_support::WriteFault;
+    let (client_crypto, server_crypto, mut wire) = one_rtt_pair(XorMode::Native);
+    let buffers = EncryptionServerBufferState::new();
+    let (_reader, codec) = test_reader(ScriptedRead::default(), server_crypto, &buffers);
+    let sink = WriteFault::after(3, io::ErrorKind::Interrupted);
+    let mut writer = test_writer(sink, codec, &buffers);
+    writer.write_all(b"first").await.expect("first write");
+    writer.write_all(b"!").await.expect("new write");
+    writer.flush().await.expect("drain");
+    wire.extend_from_slice(&writer.io.bytes);
+    let mut client = EncryptedVlessStream::new(Cursor::new(wire), client_crypto).expect("client");
+    let mut decoded = [0; 6];
+    client.read_exact(&mut decoded).expect("two writes");
+    assert_eq!(&decoded, b"first!");
+    assert_eq!(client.read(&mut [0; 1]).expect("EOF"), 0);
+}
+
+#[tokio::test]
+async fn ownership_regression_direct_write_counts_even_when_drain_fails() {
+    use tokio::io::AsyncWriteExt as _;
+    use weneed_platform_net::test_support::WriteFault;
+    let (_, server_crypto, _) = one_rtt_pair(XorMode::Native);
+    let buffers = EncryptionServerBufferState::new();
+    let (_reader, codec) = test_reader(ScriptedRead::default(), server_crypto, &buffers);
+    let sink = WriteFault::after(2, io::ErrorKind::BrokenPipe);
+    let mut writer = test_writer(sink, codec, &buffers);
+    let control = EncryptionDirectControl::default();
+    writer.install_direct_control(control.clone());
+    control.request_write();
+    assert_eq!(writer.write(b"first").await.expect("admission"), 5);
+    assert_eq!(control.snapshot().raw_write_accepted_bytes, 5);
+    assert_eq!(writer.flush().await.expect_err("failed drain").kind(), io::ErrorKind::BrokenPipe);
+    assert!(writer.shutdown().await.is_err());
+    assert_eq!(writer.io.bytes.len(), 2);
+}
+
 #[test]
 fn write_direct_commits_only_after_drain_and_flush_each_xor_mode() {
     for xor in [XorMode::Native, XorMode::XorPublic, XorMode::Random] {
@@ -470,7 +508,7 @@ fn write_direct_flush_failure_never_switches_and_recovers() {
 
 #[test]
 fn write_direct_backpressure_defers_commit_until_drained() {
-    let (_client_crypto, server_crypto, _padding) = one_rtt_pair(XorMode::Native);
+    let (client_crypto, server_crypto, mut padding) = one_rtt_pair(XorMode::Native);
     let buffers = EncryptionServerBufferState::new();
     let (_reader, write_codec) =
         test_reader(ScriptedRead::default(), server_crypto, &buffers);
@@ -481,12 +519,13 @@ fn write_direct_backpressure_defers_commit_until_drained() {
     let mut writer = test_writer(sink, write_codec, &buffers);
     let control = EncryptionDirectControl::default();
     writer.install_direct_control(control.clone());
-    // The framed record is larger than the budget: its facade drain
-    // pends, so the accepted count is not yet reported.
+    // The facade owns the record while only three wire bytes have drained.
     match poll_once(|cx| Pin::new(&mut writer).poll_write(cx, b"framed-part")) {
-        Poll::Pending => {}
-        other @ Poll::Ready(_) => panic!("backpressured write must pend, got {other:?}"),
+        Poll::Ready(Ok(11)) => {}
+        other => panic!("facade must acknowledge its own record, got {other:?}"),
     }
+    assert_eq!(writer.io.written.len(), 3);
+    assert!(poll_once(|cx| Pin::new(&mut writer).poll_write(cx, b"discarded")).is_pending());
     control.request_write();
     // The commit point cannot complete while the old ciphertext is stuck.
     assert!(matches!(
@@ -502,19 +541,20 @@ fn write_direct_backpressure_defers_commit_until_drained() {
     }
     assert!(control.snapshot().write_committed);
     assert!(writer.codec.is_direct_write());
-    // The pended accepted count of the final framed write still reports.
-    match poll_once(|cx| Pin::new(&mut writer).poll_write(cx, b"direct-part")) {
-        Poll::Ready(Ok(accepted)) => assert_eq!(accepted, 11),
-        other => panic!("retained framed count must surface first: {other:?}"),
-    }
-    match poll_once(|cx| Pin::new(&mut writer).poll_write(cx, b"direct-part")) {
-        Poll::Ready(Ok(accepted)) => assert_eq!(accepted, 11),
-        other => panic!("direct write must follow, got {other:?}"),
-    }
+    // Change the input after a cancelled write. Only the new bytes count.
+    write_through_server(&mut writer, b"d").expect("first direct byte");
+    write_through_server(&mut writer, b"irect-part").expect("remaining direct bytes");
     let snapshot = control.snapshot();
-    // Exactly one 11-byte plaintext was accepted in direct mode; the
-    // first 11 bytes were framed and must not be counted as raw.
+    // Only the eleven direct bytes count, regardless of the two slice sizes.
     assert_eq!(snapshot.raw_write_accepted_bytes, 11);
+    padding.extend_from_slice(&writer.io.written);
+    let mut peer = EncryptedVlessStream::new(Cursor::new(padding), client_crypto).expect("peer");
+    let mut bytes = [0; 11];
+    peer.read_exact(&mut bytes).expect("framed payload");
+    assert_eq!(&bytes, b"framed-part");
+    peer.enter_direct_read().expect("transition");
+    peer.read_exact(&mut bytes).expect("direct payload");
+    assert_eq!(&bytes, b"direct-part");
 }
 
 #[test]
@@ -643,7 +683,7 @@ fn review_direct_flush_pending_propagates_wake_and_preserves_wire() {
                 assert_eq!(writer.io.sink.written, old_wire);
                 assert!(!control.snapshot().write_committed);
                 assert_eq!(control.snapshot().raw_write_accepted_bytes, 0);
-                assert!(writer.accepted_pending.is_none());
+                assert_eq!(writer.codec.get_mut().queued_len(), 0);
             }
             assert_eq!(notifications.0.load(Ordering::SeqCst), 0);
             writer.io.hold_flush = false;
@@ -747,7 +787,9 @@ fn review_direct_pending_old_write_error_drops_live_capacity_without_commit() {
     let mut writer = test_writer(transport, codec, &buffers);
     let control = EncryptionDirectControl::default();
     writer.install_direct_control(control.clone());
-    assert!(poll_once(|cx| Pin::new(&mut writer).poll_write(cx, FRAMED)).is_pending());
+    assert!(matches!(poll_once(|cx| Pin::new(&mut writer).poll_write(cx, FRAMED)),
+        Poll::Ready(Ok(n)) if n == FRAMED.len()));
+    assert!(poll_once(|cx| Pin::new(&mut writer).poll_flush(cx)).is_pending());
     let held = buffers.snapshot();
     assert!(held.facade_capacity > 0 && held.facade_bytes > 0);
     // Inject a request while the old stack is still held, then fail the

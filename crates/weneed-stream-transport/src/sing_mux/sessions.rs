@@ -1,7 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::{Mutex, Bytes, mpsc, SmuxOutboundFrame, AtomicU32, Arc, BTreeMap, YamuxOutboundFrame, io, Notify, AtomicBool, AtomicUsize, CancellationToken, JoinHandle, AsyncRead, AsyncWrite, SingMuxProtocol, SessionRequest, SESSION_VERSION_1, AsyncWriteExt, MuxSubStream, SingMuxPaddingStream, H2_STREAM_WINDOW, H2_CONN_WINDOW, H2_MAX_FRAME_SIZE, H2_PING_INTERVAL, Ordering, WRITER_QUEUE_CAPACITY, StreamRequest, SingMuxClientStream, TrackedMuxStream, map_h2_error, H2ClientStreamIo, STREAM_CHANNEL_CAPACITY, SMUX_DEFAULT_WINDOW, SMUX_VERSION_1, SMUX_CMD_SYN, SmuxStreamState, YAMUX_INITIAL_WINDOW, YAMUX_TYPE_WINDOW_UPDATE, YAMUX_FLAG_SYN, YamuxStreamState, BrutalTcpHandle, Destination, Address, BRUTAL_EXCHANGE_DOMAIN, AsyncReadExt, BRUTAL_MIN_SPEED_BPS, read_uvarint_async, MAX_STREAM_ERROR_LEN, SingMuxServerStream, ACCEPT_QUEUE_CAPACITY, H2ServerStreamIo, SMUX_HEADER_LEN, SMUX_MAX_OPEN_BUFFER, SMUX_VERSION_2, SMUX_MAX_FRAME_SIZE, SMUX_CMD_NOP, SMUX_CMD_PSH, SMUX_CMD_FIN, SMUX_CMD_UPD, YAMUX_HEADER_LEN, YAMUX_MAX_FRAME_SIZE, YAMUX_VERSION, YAMUX_TYPE_DATA, YAMUX_TYPE_PING, YAMUX_FLAG_ACK, YAMUX_FLAG_FIN, YAMUX_FLAG_RST};
+use super::admission::Requests;
+use super::driver::{Accept, FramedSession, ReceiveTimeout};
+use super::frames::Framing;
+use super::smux_yamux::ActiveStream;
+use super::wire::{
+    ACCEPT_QUEUE_CAPACITY, BRUTAL_EXCHANGE_DOMAIN, BRUTAL_MIN_SPEED_BPS, H2_CONN_WINDOW,
+    H2_MAX_FRAME_SIZE, H2_PING_INTERVAL, H2_STREAM_WINDOW, MAX_STREAM_ERROR_LEN, SESSION_VERSION_1,
+    SMUX_HEADER_LEN, SMUX_MAX_FRAME_SIZE, YAMUX_HEADER_LEN, YAMUX_MAX_FRAME_SIZE,
+    read_uvarint_async,
+};
+use super::{
+    Address, Arc, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, AtomicUsize,
+    BrutalTcpHandle, Bytes, CancellationToken, Destination, H2StreamIo,
+    JoinHandle, Mutex, MuxSubStream, Ordering, SessionRequest, SingMuxClientStream,
+    SingMuxPaddingStream, SingMuxProtocol, SingMuxServerStream, StreamRequest, TrackedMuxStream,
+    io, map_h2_error, mpsc,
+};
 
 const H2_FRAME_HEADER_LEN: usize = 9;
 const MIN_ALIGNED_H2_SEND_FRAME_BYTES: usize = 256;
@@ -34,32 +50,7 @@ const fn sing_mux_aligned_payload(
 
 pub(super) enum ClientSessionBackend {
     H2(Mutex<h2::client::SendRequest<Bytes>>),
-    Smux {
-        writer_tx: mpsc::Sender<SmuxOutboundFrame>,
-        next_sid: AtomicU32,
-        streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
-        max_send_payload: usize,
-    },
-    Yamux {
-        writer_tx: mpsc::Sender<YamuxOutboundFrame>,
-        next_sid: AtomicU32,
-        streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>>,
-        max_send_payload: usize,
-    },
-}
-
-pub(super) struct SmuxPeerEntry {
-    pub(super) tx: mpsc::Sender<Result<Bytes, io::Error>>,
-    pub(super) peer_window: Arc<AtomicU32>,
-    pub(super) peer_window_notify: Arc<Notify>,
-    pub(super) peer_fin: Arc<AtomicBool>,
-}
-
-pub(super) struct YamuxPeerEntry {
-    pub(super) tx: mpsc::Sender<Result<Bytes, io::Error>>,
-    pub(super) send_window: Arc<AtomicU32>,
-    pub(super) send_window_notify: Arc<Notify>,
-    pub(super) peer_closed: Arc<AtomicBool>,
+    Framed(Arc<FramedSession>),
 }
 
 pub struct SingMuxClientSession {
@@ -120,10 +111,6 @@ impl SingMuxClientSession {
         Self::start_with_stream_and_record_budget(io, protocol, outer_max_plaintext, cancel).await
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep protocol dispatch and driver startup for h2mux, smux, and yamux in one constructor"
-    )]
     pub(super) async fn start_with_stream_and_record_budget(
         io: Box<dyn MuxSubStream>,
         protocol: SingMuxProtocol,
@@ -144,10 +131,9 @@ impl SingMuxClientSession {
                     let cap_u32 = u32::try_from(frame_cap).unwrap_or(H2_MAX_FRAME_SIZE);
                     builder.max_send_frame_size(cap_u32);
                 }
-                let (sender, mut conn) = builder
-                    .handshake(io)
-                    .await
-                    .map_err(|err| io::Error::other(format!("h2mux client handshake failed: {err}")))?;
+                let (sender, mut conn) = builder.handshake(io).await.map_err(|err| {
+                    io::Error::other(format!("h2mux client handshake failed: {err}"))
+                })?;
                 let ping = conn.ping_pong();
                 let closed_flag = Arc::clone(&closed);
                 let cancel_flag = cancel.clone();
@@ -192,59 +178,21 @@ impl SingMuxClientSession {
                     tasks: Mutex::new(tasks),
                 })
             }
-            SingMuxProtocol::Smux => {
-                let max_send_payload = preferred_write_chunk.unwrap_or(SMUX_MAX_FRAME_SIZE);
-                let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-                let streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>> =
-                    Arc::new(Mutex::new(BTreeMap::new()));
-                let task = spawn_smux_driver(
+            SingMuxProtocol::Smux | SingMuxProtocol::Yamux => {
+                let framing = if protocol == SingMuxProtocol::Yamux {
+                    Framing::Yamux
+                } else {
+                    Framing::SmuxV1
+                };
+                let session = FramedSession::new(framing, preferred_write_chunk);
+                let task = session.spawn(
                     io,
-                    writer_rx,
-                    writer_tx.clone(),
-                    Arc::clone(&streams),
-                    None,
-                    max_send_payload,
-                    preferred_write_chunk,
+                    Accept::Client,
                     Arc::clone(&closed),
                     cancel.clone(),
                 );
                 Ok(Self {
-                    backend: ClientSessionBackend::Smux {
-                        writer_tx,
-                        next_sid: AtomicU32::new(1),
-                        streams,
-                        max_send_payload,
-                    },
-                    preferred_write_chunk,
-                    active_streams,
-                    closed,
-                    cancel,
-                    tasks: Mutex::new(vec![task]),
-                })
-            }
-            SingMuxProtocol::Yamux => {
-                let max_send_payload = preferred_write_chunk.unwrap_or(YAMUX_MAX_FRAME_SIZE);
-                let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-                let streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>> =
-                    Arc::new(Mutex::new(BTreeMap::new()));
-                let task = spawn_yamux_driver(
-                    io,
-                    writer_rx,
-                    writer_tx.clone(),
-                    Arc::clone(&streams),
-                    None,
-                    max_send_payload,
-                    preferred_write_chunk,
-                    Arc::clone(&closed),
-                    cancel.clone(),
-                );
-                Ok(Self {
-                    backend: ClientSessionBackend::Yamux {
-                        writer_tx,
-                        next_sid: AtomicU32::new(1),
-                        streams,
-                        max_send_payload,
-                    },
+                    backend: ClientSessionBackend::Framed(session),
                     preferred_write_chunk,
                     active_streams,
                     closed,
@@ -268,10 +216,6 @@ impl SingMuxClientSession {
         self.active_streams.load(Ordering::Acquire)
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep per-protocol stream open, registration, and rollback in one atomic method"
-    )]
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
@@ -282,149 +226,32 @@ impl SingMuxClientSession {
         if self.is_closed() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
-        let res: io::Result<TrackedMuxStream> = match &self.backend {
+        let active = ActiveStream::new(Arc::clone(&self.active_streams));
+        let tracked = match &self.backend {
             ClientSessionBackend::H2(sender) => {
                 let mut guard = sender.lock().await;
-                let ready = std::future::poll_fn(|cx| guard.poll_ready(cx)).await;
-                if let Err(err) = ready {
+                if let Err(err) = std::future::poll_fn(|cx| guard.poll_ready(cx)).await {
                     self.closed.store(true, Ordering::Release);
-                    Err(map_h2_error(&err))
-                } else {
-                    let req = http::Request::builder()
-                        .uri("https://localhost/")
-                        .body(())
-                        .map_err(|_| io::Error::other("invalid h2mux request"))?;
-                    let (response, send_stream) = guard
-                        .send_request(req, false)
-                        .map_err(|err| map_h2_error(&err))?;
-                    Ok(TrackedMuxStream::new(
-                        H2ClientStreamIo::new(send_stream, response),
-                        Arc::clone(&self.active_streams),
-                    ))
+                    return Err(map_h2_error(&err));
                 }
+                let req = http::Request::builder()
+                    .uri("https://localhost/")
+                    .body(())
+                    .map_err(|_| io::Error::other("invalid h2mux request"))?;
+                let (response, send_stream) = guard
+                    .send_request(req, false)
+                    .map_err(|err| map_h2_error(&err))?;
+                TrackedMuxStream::new(H2StreamIo::client(send_stream, response), active)
             }
-            ClientSessionBackend::Smux {
-                writer_tx,
-                next_sid,
-                streams,
-                max_send_payload,
-            } => {
-                let sid = next_sid.fetch_add(2, Ordering::Relaxed);
-                let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                let peer_window = Arc::new(AtomicU32::new(SMUX_DEFAULT_WINDOW));
-                let peer_window_notify = Arc::new(Notify::new());
-                let peer_fin = Arc::new(AtomicBool::new(false));
-                streams.lock().await.insert(
-                    sid,
-                    SmuxPeerEntry {
-                        tx: recv_tx,
-                        peer_window: Arc::clone(&peer_window),
-                        peer_window_notify: Arc::clone(&peer_window_notify),
-                        peer_fin: Arc::clone(&peer_fin),
-                    },
-                );
-                if writer_tx
-                    .send(SmuxOutboundFrame {
-                        version: SMUX_VERSION_1,
-                        cmd: SMUX_CMD_SYN,
-                        sid,
-                        payload: Bytes::new(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    streams.lock().await.remove(&sid);
-                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
-                } else {
-                    Ok(TrackedMuxStream::new(
-                        SmuxStreamState {
-                            sid,
-                            version: SMUX_VERSION_1,
-                            recv_rx,
-                            recv_buf: Bytes::new(),
-                            recv_eof: false,
-                            consumed_since_upd: 0,
-                            peer_window,
-                            peer_window_notify,
-                            peer_fin,
-                            writer_tx: writer_tx.clone(),
-                            max_send_payload: *max_send_payload,
-                            send_fin_sent: false,
-                            pending_send: None,
-                        },
-                        Arc::clone(&self.active_streams),
-                    ))
-                }
-            }
-            ClientSessionBackend::Yamux {
-                writer_tx,
-                next_sid,
-                streams,
-                max_send_payload,
-            } => {
-                let sid = next_sid.fetch_add(2, Ordering::Relaxed);
-                let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                let send_window = Arc::new(AtomicU32::new(YAMUX_INITIAL_WINDOW));
-                let send_window_notify = Arc::new(Notify::new());
-                let peer_closed = Arc::new(AtomicBool::new(false));
-                streams.lock().await.insert(
-                    sid,
-                    YamuxPeerEntry {
-                        tx: recv_tx,
-                        send_window: Arc::clone(&send_window),
-                        send_window_notify: Arc::clone(&send_window_notify),
-                        peer_closed: Arc::clone(&peer_closed),
-                    },
-                );
-                if writer_tx
-                    .send(YamuxOutboundFrame {
-                        frame_type: YAMUX_TYPE_WINDOW_UPDATE,
-                        flags: YAMUX_FLAG_SYN,
-                        sid,
-                        length: 0,
-                        payload: Bytes::new(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    streams.lock().await.remove(&sid);
-                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
-                } else {
-                    Ok(TrackedMuxStream::new(
-                        YamuxStreamState {
-                            sid,
-                            recv_rx,
-                            recv_buf: Bytes::new(),
-                            recv_eof: false,
-                            consumed_since_upd: 0,
-                            send_window,
-                            send_window_notify,
-                            peer_closed,
-                            writer_tx: writer_tx.clone(),
-                            max_send_payload: *max_send_payload,
-                            send_fin_sent: false,
-                            pending_wait: None,
-                        },
-                        Arc::clone(&self.active_streams),
-                    ))
-                }
+            ClientSessionBackend::Framed(session) => {
+                TrackedMuxStream::new(session.open().await?, active)
             }
         };
-        match res {
-            Ok(tracked) => SingMuxClientStream::new_with_preferred_write_chunk(
-                tracked,
-                request,
-                self.preferred_write_chunk,
-            )
-            .inspect_err(|_| {
-                // `tracked` drops here and decrements `active_streams` if `StreamRequest::encode` fails.
-            }),
-            Err(err) => {
-                self.active_streams.fetch_sub(1, Ordering::AcqRel);
-                Err(err)
-            }
-        }
+        SingMuxClientStream::new_with_preferred_write_chunk(
+            tracked,
+            request,
+            self.preferred_write_chunk,
+        )
     }
 
     /// # Errors
@@ -522,12 +349,23 @@ impl SingMuxClientSession {
     }
 }
 
+impl Drop for SingMuxClientSession {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel.cancel();
+        for task in self.tasks.get_mut().drain(..) {
+            task.abort();
+        }
+    }
+}
+
 pub struct InboundMuxStream {
     pub request: StreamRequest,
     pub stream: SingMuxServerStream<Box<dyn MuxSubStream>>,
 }
 
 pub struct SingMuxServerSession {
+    receive_timeout: Option<ReceiveTimeout>,
     pub(super) accept_rx: mpsc::Receiver<io::Result<InboundMuxStream>>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
@@ -557,7 +395,7 @@ impl SingMuxServerSession {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn accept_connection_with_record_budget<IO>(
-        mut io: IO,
+        io: IO,
         require_padding: bool,
         outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
@@ -565,30 +403,79 @@ impl SingMuxServerSession {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let req = SessionRequest::read_from(&mut io).await?;
-        if require_padding && !req.padding {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "sing-mux requirePadding rejected unpadded session",
-            ));
-        }
-        let io: Box<dyn MuxSubStream> = if req.padding {
-            Box::new(SingMuxPaddingStream::new(io))
-        } else {
-            Box::new(io)
-        };
-        Self::start_with_stream_and_record_budget(io, req.protocol, outer_max_plaintext, cancel)
-            .await
+        Self::accept_with_limits(
+            io,
+            require_padding,
+            outer_max_plaintext,
+            std::time::Duration::from_secs(30),
+            ACCEPT_QUEUE_CAPACITY,
+            cancel,
+        )
+        .await
     }
 
-    pub(super) async fn start_with_stream_and_record_budget(
+    /// Use the host establishment deadline and a bounded number of
+    /// unfinished stream headers per physical connection.
+    ///
+    /// # Errors
+    /// Reports cancellation, handshake timeout or an invalid transport header.
+    pub async fn accept_with_limits<IO>(
+        mut io: IO,
+        require_padding: bool,
+        outer_max_plaintext: Option<usize>,
+        timeout: std::time::Duration,
+        pending: usize,
+        cancel: CancellationToken,
+    ) -> io::Result<Self>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let limit = if pending == 0 {
+            ACCEPT_QUEUE_CAPACITY
+        } else {
+            pending.min(ACCEPT_QUEUE_CAPACITY)
+        };
+        let setup = async {
+            let req = SessionRequest::read_from(&mut io).await?;
+            if require_padding && !req.padding {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "sing-mux requirePadding rejected unpadded session",
+                ));
+            }
+            let io: Box<dyn MuxSubStream> = if req.padding {
+                Box::new(SingMuxPaddingStream::new(io))
+            } else {
+                Box::new(io)
+            };
+            Self::start_with_stream_and_record_budget(
+                io,
+                req.protocol,
+                outer_max_plaintext,
+                timeout,
+                limit,
+                cancel.clone(),
+            )
+            .await
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+            result = tokio::time::timeout(timeout, setup) => result.map_err(|_| io::ErrorKind::TimedOut)?,
+        }
+    }
+
+    async fn start_with_stream_and_record_budget(
         io: Box<dyn MuxSubStream>,
         protocol: SingMuxProtocol,
         outer_max_plaintext: Option<usize>,
+        timeout: std::time::Duration,
+        pending: usize,
         cancel: CancellationToken,
     ) -> io::Result<Self> {
-        let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
+        let (accept_tx, accept_rx) = mpsc::channel(pending);
         let closed = Arc::new(AtomicBool::new(false));
+        let mut receive_timeout = None;
         let preferred_write_chunk = sing_mux_aligned_payload(protocol, outer_max_plaintext);
         let mut tasks = Vec::new();
         match protocol {
@@ -602,12 +489,12 @@ impl SingMuxServerSession {
                     let cap_u32 = u32::try_from(frame_cap).unwrap_or(H2_MAX_FRAME_SIZE);
                     builder.max_send_frame_size(cap_u32);
                 }
-                let mut conn = builder
-                    .handshake(io)
-                    .await
-                    .map_err(|err| io::Error::other(format!("h2mux server handshake failed: {err}")))?;
+                let mut conn = builder.handshake(io).await.map_err(|err| {
+                    io::Error::other(format!("h2mux server handshake failed: {err}"))
+                })?;
                 let cancel_flag = cancel.clone();
                 let closed_flag = Arc::clone(&closed);
+                let mut requests = Requests::new(accept_tx, timeout, preferred_write_chunk);
                 tasks.push(tokio::spawn(async move {
                     loop {
                         let next = tokio::select! {
@@ -617,6 +504,14 @@ impl SingMuxServerSession {
                         };
                         match next {
                             Some(Ok((req, mut respond))) => {
+                                let slot = match requests.reserve() {
+                                    Ok(Some(slot)) => slot,
+                                    Ok(None) => {
+                                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                };
                                 let Ok(resp) = http::Response::builder()
                                     .status(http::StatusCode::OK)
                                     .body(())
@@ -627,63 +522,34 @@ impl SingMuxServerSession {
                                     continue;
                                 };
                                 let recv_stream = req.into_body();
-                                let mut stream: Box<dyn MuxSubStream> =
-                                    Box::new(H2ServerStreamIo::new(send_stream, recv_stream));
-                                let accept_tx = accept_tx.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(req) = StreamRequest::read_from(&mut stream).await {
-                                        let _ = accept_tx
-                                            .send(Ok(InboundMuxStream {
-                                                request: req,
-                                                stream: SingMuxServerStream::new_with_preferred_write_chunk(
-                                                    stream,
-                                                    preferred_write_chunk,
-                                                ),
-                                            }))
-                                            .await;
-                                    }
-                                });
+                                let stream = H2StreamIo::server(send_stream, recv_stream);
+                                requests.start(slot, Box::new(stream));
                             }
                             Some(Err(_)) | None => break,
                         }
                     }
                     closed_flag.store(true, Ordering::Release);
+                    requests.shutdown().await;
                 }));
             }
-            SingMuxProtocol::Smux => {
-                let max_send_payload = preferred_write_chunk.unwrap_or(SMUX_MAX_FRAME_SIZE);
-                let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-                let streams = Arc::new(Mutex::new(BTreeMap::new()));
-                tasks.push(spawn_smux_driver(
+            SingMuxProtocol::Smux | SingMuxProtocol::Yamux => {
+                let framing = if protocol == SingMuxProtocol::Yamux {
+                    Framing::Yamux
+                } else {
+                    Framing::SmuxV1
+                };
+                let session = FramedSession::new(framing, preferred_write_chunk);
+                receive_timeout = Some(session.receive_timeout.clone());
+                tasks.push(session.spawn(
                     io,
-                    writer_rx,
-                    writer_tx,
-                    streams,
-                    Some(accept_tx),
-                    max_send_payload,
-                    preferred_write_chunk,
-                    Arc::clone(&closed),
-                    cancel.clone(),
-                ));
-            }
-            SingMuxProtocol::Yamux => {
-                let max_send_payload = preferred_write_chunk.unwrap_or(YAMUX_MAX_FRAME_SIZE);
-                let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-                let streams = Arc::new(Mutex::new(BTreeMap::new()));
-                tasks.push(spawn_yamux_driver(
-                    io,
-                    writer_rx,
-                    writer_tx,
-                    streams,
-                    Some(accept_tx),
-                    max_send_payload,
-                    preferred_write_chunk,
+                    Accept::Server(Requests::new(accept_tx, timeout, preferred_write_chunk)),
                     Arc::clone(&closed),
                     cancel.clone(),
                 ));
             }
         }
         Ok(Self {
+            receive_timeout,
             accept_rx,
             closed,
             cancel,
@@ -706,6 +572,15 @@ impl SingMuxServerSession {
         }
     }
 
+    /// A blocked inbound delivery expired, even if sibling streams later
+    /// completed normally. Inspect this after the accept loop terminates.
+    #[must_use]
+    pub fn receive_timed_out(&self) -> bool {
+        self.receive_timeout
+            .as_ref()
+            .is_some_and(ReceiveTimeout::recorded)
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
@@ -723,6 +598,7 @@ impl Drop for SingMuxServerSession {
 
 /// Server-side raw `smux` v1 session for Trojan-Go `CMD = 0x7F` multiplexing (`KeepAliveDisabled = true`).
 pub struct TrojanGoSmuxServerSession {
+    receive_timeout: ReceiveTimeout,
     pub(super) accept_rx: mpsc::Receiver<Box<dyn MuxSubStream>>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
@@ -735,21 +611,16 @@ impl TrojanGoSmuxServerSession {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
-        let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-        let streams = Arc::new(Mutex::new(BTreeMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let task = spawn_smux_driver_inner(
+        let session = FramedSession::new(Framing::SmuxV1, None);
+        let task = session.spawn(
             Box::new(io),
-            writer_rx,
-            writer_tx,
-            streams,
-            SmuxInboundMode::RawV1(accept_tx),
-            SMUX_MAX_FRAME_SIZE,
-            None,
+            Accept::RawV1(accept_tx),
             Arc::clone(&closed),
             cancel.clone(),
         );
         Self {
+            receive_timeout: session.receive_timeout.clone(),
             accept_rx,
             closed,
             cancel,
@@ -765,6 +636,12 @@ impl TrojanGoSmuxServerSession {
         }
     }
 
+    /// Reports a prior receive stall without cancelling healthy streams.
+    #[must_use]
+    pub fn receive_timed_out(&self) -> bool {
+        self.receive_timeout.recorded()
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
@@ -778,435 +655,14 @@ impl Drop for TrojanGoSmuxServerSession {
     }
 }
 
-pub(super) enum SmuxInboundMode {
-    None,
-    SingMux(mpsc::Sender<io::Result<InboundMuxStream>>),
-    RawV1(mpsc::Sender<Box<dyn MuxSubStream>>),
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Smux driver carries outbound frame budget alongside its existing channels and lifecycle handles"
-)]
-pub(super) fn spawn_smux_driver(
-    io: Box<dyn MuxSubStream>,
-    writer_rx: mpsc::Receiver<SmuxOutboundFrame>,
-    writer_tx: mpsc::Sender<SmuxOutboundFrame>,
-    streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
-    inbound_accept: Option<mpsc::Sender<io::Result<InboundMuxStream>>>,
-    max_send_payload: usize,
-    preferred_write_chunk: Option<usize>,
-    closed: Arc<AtomicBool>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    let mode = match inbound_accept {
-        Some(tx) => SmuxInboundMode::SingMux(tx),
-        None => SmuxInboundMode::None,
-    };
-    spawn_smux_driver_inner(
-        io,
-        writer_rx,
-        writer_tx,
-        streams,
-        mode,
-        max_send_payload,
-        preferred_write_chunk,
-        closed,
-        cancel,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Keep smux frame decode, window update, stream dispatch, and teardown in one driver loop"
-)]
-pub(super) fn spawn_smux_driver_inner(
-    io: Box<dyn MuxSubStream>,
-    mut writer_rx: mpsc::Receiver<SmuxOutboundFrame>,
-    writer_tx: mpsc::Sender<SmuxOutboundFrame>,
-    streams: Arc<Mutex<BTreeMap<u32, SmuxPeerEntry>>>,
-    mode: SmuxInboundMode,
-    max_send_payload: usize,
-    preferred_write_chunk: Option<usize>,
-    closed: Arc<AtomicBool>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    let raw_v1_only = matches!(mode, SmuxInboundMode::RawV1(_));
-    tokio::spawn(async move {
-        let (mut rd, mut wr) = tokio::io::split(io);
-        let cancel_w = cancel.clone();
-        let writer_task = tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    () = cancel_w.cancelled() => break,
-                    item = writer_rx.recv() => match item {
-                        Some(frame) => frame,
-                        None => break,
-                    }
-                };
-                let encoded = frame.encode();
-                if wr.write_all(&encoded).await.is_err() {
-                    break;
-                }
-            }
-            let _ = wr.shutdown().await;
-        });
-
-        let mut hdr = [0u8; SMUX_HEADER_LEN];
-        let mut peer_open_window = SMUX_MAX_OPEN_BUFFER;
-        loop {
-            let read_res = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = rd.read_exact(&mut hdr) => res,
-            };
-            if read_res.is_err() {
-                break;
-            }
-            let version = hdr[0];
-            if version != SMUX_VERSION_1 && (raw_v1_only || version != SMUX_VERSION_2) {
-                break;
-            }
-            let cmd = hdr[1];
-            let len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-            let sid = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            if len > SMUX_MAX_FRAME_SIZE {
-                break;
-            }
-            let mut payload = vec![0u8; len];
-            if len > 0
-                && tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => true,
-                    res = rd.read_exact(&mut payload) => res.is_err(),
-                }
-            {
-                break;
-            }
-
-            match cmd {
-                SMUX_CMD_NOP => {}
-                SMUX_CMD_SYN => {
-                    if !matches!(mode, SmuxInboundMode::None) {
-                        let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                        let peer_window = Arc::new(AtomicU32::new(SMUX_DEFAULT_WINDOW));
-                        let peer_window_notify = Arc::new(Notify::new());
-                        let peer_fin = Arc::new(AtomicBool::new(false));
-                        {
-                            let mut guard = streams.lock().await;
-                            if guard.contains_key(&sid) {
-                                continue;
-                            }
-                            guard.insert(
-                                sid,
-                                SmuxPeerEntry {
-                                    tx: recv_tx,
-                                    peer_window: Arc::clone(&peer_window),
-                                    peer_window_notify: Arc::clone(&peer_window_notify),
-                                    peer_fin: Arc::clone(&peer_fin),
-                                },
-                            );
-                        }
-                        let mut sub: Box<dyn MuxSubStream> = Box::new(SmuxStreamState {
-                            sid,
-                            version,
-                            recv_rx,
-                            recv_buf: Bytes::new(),
-                            recv_eof: false,
-                            consumed_since_upd: 0,
-                            peer_window,
-                            peer_window_notify,
-                            peer_fin,
-                            writer_tx: writer_tx.clone(),
-                            max_send_payload,
-                            send_fin_sent: false,
-                            pending_send: None,
-                        });
-                        match &mode {
-                            SmuxInboundMode::SingMux(accept_tx) => {
-                                let tx = accept_tx.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(req) = StreamRequest::read_from(&mut sub).await {
-                                        let _ = tx
-                                            .send(Ok(InboundMuxStream {
-                                                request: req,
-                                                stream: SingMuxServerStream::new_with_preferred_write_chunk(
-                                                    sub,
-                                                    preferred_write_chunk,
-                                                ),
-                                            }))
-                                            .await;
-                                    }
-                                });
-                            }
-                            SmuxInboundMode::RawV1(accept_tx) => {
-                                let tx = accept_tx.clone();
-                                tokio::spawn(async move {
-                                    let _ = tx.send(sub).await;
-                                });
-                            }
-                            SmuxInboundMode::None => {}
-                        }
-                    }
-                }
-                SMUX_CMD_PSH => {
-                    let entry = { streams.lock().await.get(&sid).map(|e| e.tx.clone()) };
-                    if let Some(tx) = entry {
-                        if version == SMUX_VERSION_2 {
-                            peer_open_window = peer_open_window
-                                .saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
-                            let _ = peer_open_window;
-                        }
-                        let _ = tx.send(Ok(Bytes::from(payload))).await;
-                    }
-                }
-                SMUX_CMD_FIN => {
-                    let entry = streams.lock().await.remove(&sid);
-                    if let Some(e) = entry {
-                        e.peer_fin.store(true, Ordering::Release);
-                        let _ = e.tx.send(Ok(Bytes::new())).await;
-                    }
-                }
-                SMUX_CMD_UPD => {
-                    if version == SMUX_VERSION_2
-                        && let Some(&win_bytes) = payload.get(4..).and_then(|s| s.first_chunk::<4>())
-                    {
-                        let win = u32::from_le_bytes(win_bytes);
-                        if let Some(e) = streams.lock().await.get(&sid) {
-                            e.peer_window.store(win, Ordering::Release);
-                            e.peer_window_notify.notify_waiters();
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-        closed.store(true, Ordering::Release);
-        let mut guard = streams.lock().await;
-        for (_, entry) in std::mem::take(&mut *guard) {
-            entry.peer_fin.store(true, Ordering::Release);
-            let _ = entry
-                .tx
-                .try_send(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
-        }
-        writer_task.abort();
-    })
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Keep yamux frame decode, SYN/ACK/FIN/window dispatch, and teardown in one driver loop"
-)]
-pub(super) fn spawn_yamux_driver(
-    io: Box<dyn MuxSubStream>,
-    mut writer_rx: mpsc::Receiver<YamuxOutboundFrame>,
-    writer_tx: mpsc::Sender<YamuxOutboundFrame>,
-    streams: Arc<Mutex<BTreeMap<u32, YamuxPeerEntry>>>,
-    inbound_accept: Option<mpsc::Sender<io::Result<InboundMuxStream>>>,
-    max_send_payload: usize,
-    preferred_write_chunk: Option<usize>,
-    closed: Arc<AtomicBool>,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let (mut rd, mut wr) = tokio::io::split(io);
-        let cancel_w = cancel.clone();
-        let writer_task = tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    () = cancel_w.cancelled() => break,
-                    item = writer_rx.recv() => match item {
-                        Some(frame) => frame,
-                        None => break,
-                    }
-                };
-                let encoded = frame.encode();
-                if wr.write_all(&encoded).await.is_err() {
-                    break;
-                }
-            }
-            let _ = wr.shutdown().await;
-        });
-
-        let mut hdr = [0u8; YAMUX_HEADER_LEN];
-        loop {
-            let read_res = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = rd.read_exact(&mut hdr) => res,
-            };
-            if read_res.is_err() {
-                break;
-            }
-            if hdr[0] != YAMUX_VERSION {
-                break;
-            }
-            let frame_type = hdr[1];
-            let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
-            let sid = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            let len_val = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-
-            let payload = if frame_type == YAMUX_TYPE_DATA {
-                let dlen = usize::try_from(len_val).unwrap_or(usize::MAX);
-                if dlen > YAMUX_INITIAL_WINDOW as usize {
-                    break;
-                }
-                let mut data = vec![0u8; dlen];
-                if dlen > 0
-                    && tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => true,
-                        res = rd.read_exact(&mut data) => res.is_err(),
-                    }
-                {
-                    break;
-                }
-                Some(Bytes::from(data))
-            } else {
-                None
-            };
-
-            match frame_type {
-                YAMUX_TYPE_PING => {
-                    if flags & YAMUX_FLAG_SYN != 0 && flags & YAMUX_FLAG_ACK == 0 {
-                        let _ = writer_tx
-                            .send(YamuxOutboundFrame {
-                                frame_type: YAMUX_TYPE_PING,
-                                flags: YAMUX_FLAG_ACK,
-                                sid: 0,
-                                length: len_val,
-                                payload: Bytes::new(),
-                            })
-                            .await;
-                    }
-                }
-                YAMUX_TYPE_DATA | YAMUX_TYPE_WINDOW_UPDATE => {
-                    if (flags & YAMUX_FLAG_SYN != 0)
-                        && let Some(accept_tx) = &inbound_accept
-                        && sid != 0
-                    {
-                        let (recv_tx, recv_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                        let initial_send_win = if frame_type == YAMUX_TYPE_WINDOW_UPDATE {
-                            YAMUX_INITIAL_WINDOW.saturating_add(len_val)
-                        } else {
-                            YAMUX_INITIAL_WINDOW
-                        };
-                        let send_window = Arc::new(AtomicU32::new(initial_send_win));
-                        let send_window_notify = Arc::new(Notify::new());
-                        let peer_closed = Arc::new(AtomicBool::new(false));
-                        {
-                            let mut guard = streams.lock().await;
-                            guard.entry(sid).or_insert_with(|| YamuxPeerEntry {
-                                tx: recv_tx.clone(),
-                                send_window: Arc::clone(&send_window),
-                                send_window_notify: Arc::clone(&send_window_notify),
-                                peer_closed: Arc::clone(&peer_closed),
-                            });
-                        }
-                        if let Some(ref data) = payload
-                            && !data.is_empty()
-                        {
-                            let _ = recv_tx.send(Ok(data.clone())).await;
-                        }
-                        if flags & (YAMUX_FLAG_FIN | YAMUX_FLAG_RST) != 0 {
-                            peer_closed.store(true, Ordering::Release);
-                            let _ = recv_tx.send(Ok(Bytes::new())).await;
-                        }
-                        let _ = writer_tx
-                            .try_send(YamuxOutboundFrame {
-                                frame_type: YAMUX_TYPE_WINDOW_UPDATE,
-                                flags: YAMUX_FLAG_ACK,
-                                sid,
-                                length: 0,
-                                payload: Bytes::new(),
-                            });
-                        let mut sub: Box<dyn MuxSubStream> = Box::new(YamuxStreamState {
-                            sid,
-                            recv_rx,
-                            recv_buf: Bytes::new(),
-                            recv_eof: false,
-                            consumed_since_upd: 0,
-                            send_window,
-                            send_window_notify,
-                            peer_closed,
-                            writer_tx: writer_tx.clone(),
-                            max_send_payload,
-                            send_fin_sent: false,
-                            pending_wait: None,
-                        });
-                        let tx = accept_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(req) = StreamRequest::read_from(&mut sub).await {
-                                let _ = tx
-                                    .send(Ok(InboundMuxStream {
-                                        request: req,
-                                        stream: SingMuxServerStream::new_with_preferred_write_chunk(
-                                            sub,
-                                            preferred_write_chunk,
-                                        ),
-                                    }))
-                                    .await;
-                            }
-                        });
-                        continue;
-                    }
-
-                    if frame_type == YAMUX_TYPE_WINDOW_UPDATE
-                        && len_val > 0
-                        && let Some(entry) = streams.lock().await.get(&sid)
-                    {
-                        entry.send_window.fetch_add(len_val, Ordering::AcqRel);
-                        entry.send_window_notify.notify_waiters();
-                    }
-                    if let Some(data) = payload
-                        && !data.is_empty()
-                    {
-                        let tx = streams.lock().await.get(&sid).map(|e| e.tx.clone());
-                        if let Some(tx) = tx {
-                            let _ = tx.send(Ok(data)).await;
-                        }
-                    }
-                    if flags & (YAMUX_FLAG_FIN | YAMUX_FLAG_RST) != 0 {
-                        let entry = streams.lock().await.remove(&sid);
-                        if let Some(e) = entry {
-                            e.peer_closed.store(true, Ordering::Release);
-                            let _ = e.tx.send(Ok(Bytes::new())).await;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-        closed.store(true, Ordering::Release);
-        let mut guard = streams.lock().await;
-        for (_, entry) in std::mem::take(&mut *guard) {
-            entry.peer_closed.store(true, Ordering::Release);
-            let _ = entry
-                .tx
-                .try_send(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
-        }
-        writer_task.abort();
-    })
-}
-
 #[cfg(test)]
 mod bounded_shutdown_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
     fn test_session(task: JoinHandle<()>, cancel: CancellationToken) -> SingMuxClientSession {
-        let (writer_tx, _writer_rx) = mpsc::channel(1);
         SingMuxClientSession {
-            backend: ClientSessionBackend::Smux {
-                writer_tx,
-                next_sid: AtomicU32::new(1),
-                streams: Arc::new(Mutex::new(BTreeMap::new())),
-                max_send_payload: SMUX_MAX_FRAME_SIZE,
-            },
+            backend: ClientSessionBackend::Framed(FramedSession::new(Framing::SmuxV1, None)),
             preferred_write_chunk: None,
             active_streams: Arc::new(AtomicUsize::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
@@ -1223,7 +679,11 @@ mod bounded_shutdown_tests {
             worker_cancel.cancelled().await;
         });
         let session = test_session(task, cancel);
-        assert!(session.shutdown_bounded(Instant::now() + Duration::from_secs(5)).await);
+        assert!(
+            session
+                .shutdown_bounded(Instant::now() + Duration::from_secs(5))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1240,4 +700,3 @@ mod bounded_shutdown_tests {
         );
     }
 }
-

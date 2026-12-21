@@ -308,6 +308,34 @@ async fn fixed_path_stage_rejects_pending_and_late_handshake_results() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn revoked_doh_slot_is_unhealthy_before_token_notification() {
+    let (platform, lease) = path_context();
+    let (_tx, terminal) = watch::channel(None);
+    let connection = DohConnection {
+        generation: 1,
+        sender: Mutex::new(None),
+        terminal,
+        driver: Mutex::new(None),
+        path_lease: Some(lease.clone()),
+        tls_guard: None,
+    };
+    assert!(connection.is_healthy());
+    let (entered, release) = lease.arm_cancellation_probe_for_test();
+    let stop = platform.network_authority().clone();
+    let worker = std::thread::spawn(move || stop.stop());
+    entered.recv_timeout(Duration::from_secs(15)).expect("begin revocation");
+    assert!(!lease.is_cancelled());
+    let healthy = connection.is_healthy();
+    let terminal = connection.terminal_failure();
+    let failure = connection.refine_fatal_failure(DohFailure::H2PeerEof);
+    release.send(()).expect("let stop complete");
+    worker.join().expect("authority stopped");
+    assert!(!healthy, "revoked DoH slot remains reusable");
+    assert_eq!(terminal, DohFailure::NetworkScope);
+    assert_eq!(failure, DohFailure::NetworkScope);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn fixed_path_parent_driver_cancels_and_old_retirement_preserves_replacement() {
     let (platform, lease) = path_context();
     let pool = DohConnectionPool::<u64>::test_roots_with_network(

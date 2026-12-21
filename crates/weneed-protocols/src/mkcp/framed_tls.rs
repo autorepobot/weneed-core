@@ -60,7 +60,15 @@ pub(crate) struct Inbound {
     retirement: Retirement,
 }
 
-impl weneed_platform_net::RecordPlaintextBudget for Inbound {}
+impl weneed_platform_net::RecordPlaintextBudget for Inbound {
+    fn effective_max_plaintext(&self) -> Option<usize> {
+        self.tls.effective_max_plaintext()
+    }
+
+    fn preferred_write_chunk(&self) -> Option<usize> {
+        weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&self.tls)
+    }
+}
 
 impl Inbound {
     pub(crate) fn new(tls: Accepted) -> (Self, Retirement) {
@@ -90,6 +98,18 @@ impl AsyncWrite for Inbound {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.tls).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tls).poll_write_vectored(cx, slices)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tls.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

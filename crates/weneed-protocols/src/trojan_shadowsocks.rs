@@ -185,7 +185,7 @@ pub struct ShadowsocksAeadStream<IO> {
     write_nonce: [u8; 12],
     write_buf: Vec<u8>,
     write_pos: usize,
-    pending_committed: Option<usize>,
+    drain: weneed_platform_net::buffered_write::DrainState,
 }
 
 impl<IO> weneed_platform_net::RecordPlaintextBudget for ShadowsocksAeadStream<IO> {}
@@ -225,7 +225,7 @@ impl<IO> ShadowsocksAeadStream<IO> {
             write_nonce: [0u8; 12],
             write_buf: Vec::new(),
             write_pos: 0,
-            pending_committed: None,
+            drain: weneed_platform_net::buffered_write::DrainState::default(),
         }
     }
 
@@ -238,6 +238,15 @@ impl<IO> ShadowsocksAeadStream<IO> {
     }
 
     fn drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        IO: AsyncWrite + Unpin,
+    {
+        self.drain.check()?;
+        let result = self.poll_ciphertext(cx);
+        self.drain.finish(cx, result)
+    }
+
+    fn poll_ciphertext(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
         IO: AsyncWrite + Unpin,
     {
@@ -473,15 +482,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ShadowsocksAeadStream<IO> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if this.write_pos < this.write_buf.len() {
-            ready!(this.drain_write_buf(cx))?;
-            if let Some(committed) = this.pending_committed.take() {
-                return Poll::Ready(Ok(committed));
-            }
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        ready!(this.drain_write_buf(cx))?;
         let take = buf.len().min(MAX_SS_CHUNK_LEN);
         let payload_slice = buf.get(..take).ok_or_else(|| {
             io::Error::new(
@@ -534,10 +538,11 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ShadowsocksAeadStream<IO> {
             .map_err(|_| io::Error::other("Shadowsocks payload seal failed"))?;
         this.write_buf.extend_from_slice(&payload_block);
 
-        this.pending_committed = Some(take);
-        ready!(this.drain_write_buf(cx))?;
-        let committed = this.pending_committed.take().unwrap_or(take);
-        Poll::Ready(Ok(committed))
+        // The ciphertext is owned now. Only its unsent suffix crosses polls.
+        if let Poll::Ready(Err(error)) = this.drain_write_buf(cx) {
+            this.drain.defer(error);
+        }
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -586,6 +591,48 @@ mod tests {
             hex_str(&md5_digest(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")),
             "d174ab98d277d9f5a5611c2c9f419d9f"
         );
+    }
+
+    #[tokio::test]
+    async fn ownership_regression_ss_interrupted_after_prefix() {
+        use weneed_platform_net::test_support::WriteFault;
+        let cipher = TrojanShadowsocksCipher::Aes128Gcm;
+        let inner = WriteFault::after(3, io::ErrorKind::Interrupted);
+        let mut client = ShadowsocksAeadStream::new_with_parts(inner, cipher, "test");
+        client.write_all(b"first").await.expect("first payload");
+        client.write_all(b"!").await.expect("second payload");
+        client.flush().await.expect("flush");
+        let mut peer = ShadowsocksAeadStream::new_with_parts(
+            client.get_ref().bytes.as_slice(), cipher, "test",
+        );
+        let mut actual = Vec::new();
+        peer.read_to_end(&mut actual).await.expect("decode");
+        assert_eq!(actual, b"first!");
+    }
+
+    #[tokio::test]
+    async fn short_writes_never_report_a_previous_plaintext_count() {
+        let (tx, rx) = tokio::io::duplex(1);
+        let cipher = TrojanShadowsocksCipher::Aes128Gcm;
+        let mut client = ShadowsocksAeadStream::new_with_parts(tx, cipher, "test");
+        let mut peer = ShadowsocksAeadStream::new_with_parts(rx, cipher, "test");
+        std::future::poll_fn(|cx| {
+            assert!(matches!(Pin::new(&mut client).poll_write(cx, b"first"), Poll::Ready(Ok(5))));
+            assert!(Pin::new(&mut client).poll_write(cx, b"cancel").is_pending());
+            Poll::Ready(())
+        }).await;
+        let send = async {
+            assert_eq!(client.write(b"!").await.expect("next write"), 1);
+            client.shutdown().await.expect("shutdown");
+        };
+        let receive = async {
+            let mut actual = Vec::new();
+            peer.read_to_end(&mut actual).await.expect("read");
+            assert_eq!(actual, b"first!");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(send, receive);
+        }).await.expect("one-byte carrier must drain");
     }
 
     #[tokio::test]

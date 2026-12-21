@@ -110,9 +110,10 @@ fn create_group_cancelled_direct_lease(
     let candidate = auth.begin_candidate().ok()?;
     let lease = auth.commit_candidate(candidate).ok()?;
     if group_cancel.is_cancelled()
+        || bucket_cancel.is_cancelled()
         || orig_lease
             .as_ref()
-            .is_some_and(crate::PathLease::is_cancelled)
+            .is_some_and(crate::PathLease::is_revoked)
     {
         auth.stop();
         return Some((auth, lease));
@@ -136,6 +137,37 @@ fn create_group_cancelled_direct_lease(
         drop(orig_lease);
     });
     Some((auth, lease))
+}
+
+#[cfg(test)]
+mod direct_lease_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_revoked_origin_or_cancelled_bucket_cannot_publish_an_active_lease() {
+        let authority = crate::NetworkAuthority::default();
+        let original = authority
+            .commit_candidate(authority.begin_candidate().expect("initial selection"))
+            .expect("initial lease");
+        let (entered, release) = original.arm_cancellation_probe_for_test();
+        let worker = std::thread::spawn(move || authority.stop());
+        entered.recv_timeout(std::time::Duration::from_secs(15)).expect("stop");
+        assert!(!original.is_cancelled());
+        let (_auth, derived) = create_group_cancelled_direct_lease(
+            Some(original), crate::outbound_group::GroupCancellation::default(), CancellationToken::new(),
+        ).expect("derived lease");
+        let rejected = derived.is_revoked();
+        release.send(()).expect("signal lease");
+        worker.join().expect("join stop");
+        assert!(rejected);
+
+        let bucket = CancellationToken::new();
+        bucket.cancel();
+        let (_auth, derived) = create_group_cancelled_direct_lease(
+            None, crate::outbound_group::GroupCancellation::default(), bucket,
+        ).expect("bucket lease");
+        assert!(derived.is_revoked());
+    }
 }
 
 fn build_server_udp_ingress(

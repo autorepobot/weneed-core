@@ -350,15 +350,21 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
 pub(crate) struct VmessReader<R> {
     pub(super) io: R,
     pub(super) response: ClientResponse,
+    facts: Arc<crate::vless_raw_state::RawSessionFacts>,
     pub(super) prefix: Vec<u8>,
     pub(super) packets: VecDeque<Vec<u8>>,
     pub(super) end: Option<UdpDispatchError>,
 }
 impl<R> VmessReader<R> {
-    pub(super) fn new(io: R, response: ClientResponse) -> Self {
+    pub(super) fn new(
+        io: R,
+        response: ClientResponse,
+        facts: Arc<crate::vless_raw_state::RawSessionFacts>,
+    ) -> Self {
         Self {
             io,
             response,
+            facts,
             prefix: Vec::with_capacity(MAX_VMESS_RESPONSE_HEADER),
             packets: VecDeque::new(),
             end: None,
@@ -421,6 +427,12 @@ impl<R: AsyncRead + Unpin> VmessReader<R> {
             if consumed > self.prefix.len() {
                 return Err(UdpDispatchError::Wire);
             }
+            // Native datagrams bypass the TCP response reader. Publish the
+            // same authenticated header boundary to the carrier deadline.
+            self.facts.update(|state| {
+                state.response_header_bytes = consumed;
+                state.response_validated_at = Some(std::time::Instant::now());
+            });
             let body = self.prefix.split_off(consumed);
             self.prefix.clear();
             self.decode_body(&body)?;

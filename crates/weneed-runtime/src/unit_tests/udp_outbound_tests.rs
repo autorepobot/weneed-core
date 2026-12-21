@@ -1016,8 +1016,12 @@ async fn vmess_coalesced_response_queues_all_packets_before_terminal_eof() {
     assert!(wire.len() <= MAX_VMESS_RESPONSE_HEADER);
     let (reader_io, mut peer_io) = tokio::io::duplex(1024);
     peer_io.write_all(&wire).await.unwrap();
-    let mut reader = VmessReader::new(reader_io, response);
+    let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let mut reader = VmessReader::new(reader_io, response, Arc::clone(&facts));
     assert_eq!(reader.recv().await.unwrap(), b"a");
+    let validated = facts.snapshot();
+    assert!(validated.response_validated_at.is_some());
+    assert!((1..wire.len()).contains(&validated.response_header_bytes));
     assert_eq!(reader.packets.len(), 1);
     assert!(reader.end.is_some());
     assert_eq!(reader.recv().await.unwrap(), b"b");
@@ -1031,13 +1035,16 @@ async fn vmess_coalesced_response_queues_all_packets_before_terminal_eof() {
 async fn vmess_fragmented_response_survives_recv_future_cancellation() {
     let (response, wire) = vmess_response_fixture(&[b"cancel-safe"], false);
     let (reader_io, mut peer_io) = tokio::io::duplex(1024);
-    let mut reader = VmessReader::new(reader_io, response);
+    let facts = Arc::new(crate::vless_raw_state::RawSessionFacts::new());
+    let mut reader = VmessReader::new(reader_io, response, Arc::clone(&facts));
     peer_io.write_all(&wire[..11]).await.unwrap();
     assert_pending_once(reader.recv());
+    assert!(facts.snapshot().response_validated_at.is_none());
     peer_io.write_all(&wire[11..45]).await.unwrap();
     assert_pending_once(reader.recv());
     peer_io.write_all(&wire[45..]).await.unwrap();
     assert_eq!(reader.recv().await.unwrap(), b"cancel-safe");
+    assert!(facts.snapshot().response_validated_at.is_some());
     drop(peer_io);
     assert!(matches!(
         reader.recv().await,

@@ -685,10 +685,22 @@ impl ParentPool {
         let (sender, mut driver) = h2_builder
             .handshake(io)
             .await
-            .map_err(h2_failure)?;
+            .map_err(|error| h2_failure_with_path(path.as_ref(), error))?;
         tokio::select! {
-            settings = settings => settings.map_err(|_| failure(Kind::ProtocolVersion))?,
-            _ = &mut driver => return Err(failure(Kind::Io(io::ErrorKind::UnexpectedEof))),
+            settings = settings => settings.map_err(|_| {
+                if path.as_ref().is_some_and(PathLease::is_revoked) {
+                    failure(Kind::Cancelled)
+                } else {
+                    failure(Kind::ProtocolVersion)
+                }
+            })?,
+            result = &mut driver => return Err(match result {
+                Err(error) => h2_failure_with_path(path.as_ref(), error),
+                Ok(()) => failure(Kind::Io(io::ErrorKind::UnexpectedEof)),
+            }),
+        }
+        if path.as_ref().is_some_and(PathLease::is_revoked) {
+            return Err(failure(Kind::Cancelled));
         }
         let mut keepalive = self
             .keep_alive
@@ -746,7 +758,7 @@ impl ParentPool {
                     () = stop.cancelled() => return Ok(()),
                     () = wait_for_path(guard.0.path.as_ref()) => return Ok(()),
                     () = guard.0.wait_idle() => break,
-                    result = &mut driver => return result.map_err(io::Error::other),
+                    result = &mut driver => return driver_result(guard.0.path.as_ref(), result),
                     event = std::future::poll_fn(|cx| match keepalive.as_mut() {
                         Some(ka) => ka.poll_event(cx, true),
                         None => Poll::Pending,
@@ -762,8 +774,10 @@ impl ParentPool {
                 biased;
                 () = stop.cancelled() => Ok(()),
                 () = wait_for_path(guard.0.path.as_ref()) => Ok(()),
-                result = tokio::time::timeout(PARENT_CLOSE_GRACE, &mut driver) =>
-                    result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?.map_err(io::Error::other),
+                result = tokio::time::timeout(PARENT_CLOSE_GRACE, &mut driver) => {
+                    let result = result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+                    driver_result(guard.0.path.as_ref(), result)
+                }
             }
         })?;
         Ok(parent)
@@ -870,7 +884,7 @@ impl Parent {
 
     fn can_submit(&self) -> bool {
         self.alive.load(Ordering::Acquire)
-            && self.path.as_ref().is_none_or(|path| !path.is_cancelled())
+            && self.path.as_ref().is_none_or(|path| !path.is_revoked())
             && !self.is_tls_stale()
     }
 
@@ -1083,7 +1097,7 @@ impl Reservation {
                 .parent()
                 .path
                 .as_ref()
-                .is_some_and(PathLease::is_cancelled)
+                .is_some_and(PathLease::is_revoked)
         {
             return Err(failure(Kind::Cancelled));
         }
@@ -1122,7 +1136,7 @@ impl Reservation {
             drop(changes.borrow_and_update());
             {
                 let mut limits = parent.limits();
-                if parent.path.as_ref().is_some_and(PathLease::is_cancelled) {
+                if parent.path.as_ref().is_some_and(PathLease::is_revoked) {
                     return Err(failure(Kind::Cancelled));
                 }
                 if !parent.accepts_new_streams() || limits.expired() || limits.requests == Some(0) {
@@ -1157,7 +1171,7 @@ impl Reservation {
         end: bool,
     ) -> Result<(ResponseFuture, SendStream<Bytes>), VlessRawFailure> {
         let path = self.parent().path.as_ref();
-        if path.is_some_and(PathLease::is_cancelled) {
+        if path.is_some_and(PathLease::is_revoked) {
             return Err(failure(Kind::Cancelled));
         }
         debug_assert!(self.held && !self.sent);
@@ -1195,6 +1209,8 @@ enum ReadState {
     Headers(ResponseFuture),
     Body(h2::RecvStream),
     End,
+    Revoked,
+    Failed(io::ErrorKind),
 }
 
 pub struct DownloadIo {
@@ -1237,23 +1253,19 @@ impl ResponseReader {
     }
 }
 
-impl AsyncRead for ResponseReader {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl ResponseReader {
+    fn poll_response(
+        &mut self,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
+        let this = self;
         while this.buffered.is_empty() {
             let path = this.path.as_ref();
             match &mut this.state {
                 ReadState::Headers(headers) => {
                     let result = ready!(Pin::new(headers).poll(cx))
                         .map_err(|error| map_h2_io_error(path, error));
-                    this.state = ReadState::End;
                     let response = result?;
                     if response.status() != StatusCode::OK {
                         return Poll::Ready(Err(io::Error::other(
@@ -1272,13 +1284,12 @@ impl AsyncRead for ResponseReader {
                         this.buffered = bytes;
                     }
                     Some(Err(error)) => {
-                        this.state = ReadState::End;
                         return Poll::Ready(Err(map_h2_io_error(path, error)));
                     }
                     None => {
                         let trailers = ready!(body.poll_trailers(cx));
-                        this.state = ReadState::End;
                         let trailers = trailers.map_err(|error| map_h2_io_error(path, error))?;
+                        this.state = ReadState::End;
                         #[cfg(test)]
                         {
                             this.trailers = trailers;
@@ -1290,6 +1301,8 @@ impl AsyncRead for ResponseReader {
                     }
                 },
                 ReadState::End => return Poll::Ready(Ok(())),
+                ReadState::Revoked => return Poll::Ready(Err(invalidated_path())),
+                ReadState::Failed(kind) => return Poll::Ready(Err((*kind).into())),
             }
         }
         let count = output.remaining().min(this.buffered.len());
@@ -1298,39 +1311,71 @@ impl AsyncRead for ResponseReader {
     }
 }
 
+impl AsyncRead for ResponseReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let result = self.poll_response(cx, output);
+        if let Poll::Ready(Err(error)) = &result {
+            // Keep the original error (including a peer RST) on first
+            // delivery. Repeated reads must never synthesize clean EOF.
+            self.state = match error.get_ref() {
+                Some(cause) if cause.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>() => {
+                    ReadState::Revoked
+                }
+                _ => ReadState::Failed(error.kind()),
+            };
+        }
+        result
+    }
+}
+
+fn invalidated_path() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        crate::vless_raw_state::NetworkPathLeaseInvalidated,
+    )
+}
+
+fn revoked_path(path: Option<&PathLease>) -> bool {
+    let Some(path) = path.filter(|lease| lease.is_revoked()) else {
+        return false;
+    };
+    path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+    true
+}
+
+fn driver_result(path: Option<&PathLease>, result: Result<(), h2::Error>) -> io::Result<()> {
+    match result {
+        // NetworkRawIo can stop the driver before the token wakes this
+        // supervisor. Protocol errors and unrelated close errors still count.
+        Err(error) if error.get_io().is_some_and(|e| e.kind() == io::ErrorKind::ConnectionAborted)
+            && revoked_path(path) => Ok(()),
+        other => other.map_err(io::Error::other),
+    }
+}
+
 pub(super) fn map_h2_io_error(path: Option<&PathLease>, error: h2::Error) -> io::Error {
-    if error.is_io()
-        && let Some(path) = path
-        && path.is_cancelled()
-    {
-        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
-        return io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            crate::vless_raw_state::NetworkPathLeaseInvalidated,
-        );
+    if error.is_io() && revoked_path(path) {
+        return invalidated_path();
     }
     io::Error::other(error)
 }
 
 pub(super) fn map_h2_send_closed(path: Option<&PathLease>) -> io::Error {
-    if let Some(path) = path
-        && path.is_cancelled()
-    {
-        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
-        return io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            crate::vless_raw_state::NetworkPathLeaseInvalidated,
-        );
+    if revoked_path(path) {
+        return invalidated_path();
     }
     io::ErrorKind::BrokenPipe.into()
 }
 
 fn h2_failure_with_path(path: Option<&PathLease>, error: h2::Error) -> VlessRawFailure {
-    if error.is_io()
-        && let Some(path) = path
-        && path.is_cancelled()
-    {
-        path.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+    if error.is_io() && revoked_path(path) {
         return failure(Kind::Cancelled);
     }
     h2_failure(error)

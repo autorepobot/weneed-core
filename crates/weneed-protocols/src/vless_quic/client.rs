@@ -1758,13 +1758,16 @@ async fn supervise_established_parent(
         () = parent.aborted.cancelled() => (false, false),
         () = parent.lease.cancelled_by(NetworkOwnerKind::QuicParent) => (false, false),
         () = wait_for_scope_change(authority, scope.filter(|_| protocol.is_dns())) => (false, false),
-        () = stop.cancelled() => (!parent.lease.is_cancelled(), false),
+        () = stop.cancelled() => (true, false),
         failed = http3_failed => (true, failed),
         _ = parent.conn.closed() => (true, false),
         () = wait_for_unexpected_dns_stream(&parent.conn, protocol) => (true, false),
         () = parent.retire_idle() => (true, false),
     };
-    let graceful = graceful && !parent.lease.is_cancelled() && !parent.aborted.is_cancelled();
+    // A denied socket read can end Quinn before the lease's cancellation
+    // notification reaches this supervisor. Use the authority decision here.
+    let graceful = graceful && !parent.aborted.is_cancelled();
+    let revoked = parent.lease.is_revoked();
     #[cfg(feature = "transport-xhttp-h3")]
     let driver_failed = driver_failed && !stop.is_cancelled();
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1778,6 +1781,10 @@ async fn supervise_established_parent(
             Some(quinn::ConnectionError::ConnectionClosed(close)) => {
                 close.error_code != quinn::TransportErrorCode::NO_ERROR
             }
+            // The endpoint driver exits on a refused physical socket read.
+            // A peer close or a local H3 violation remains independently fatal.
+            Some(quinn::ConnectionError::TransportError(error))
+                if error.code == quinn::TransportErrorCode::INTERNAL_ERROR && revoked => false,
             Some(quinn::ConnectionError::LocallyClosed) | None => driver_failed,
             Some(_) => true,
         };
@@ -1791,7 +1798,7 @@ async fn supervise_established_parent(
     if parent.conn.close_reason().is_none() {
         parent.conn.close(protocol.close_code().into(), b"");
     }
-    graceful
+    graceful && !revoked
 }
 
 struct ParentAuthEnv<'a> {
@@ -2391,6 +2398,7 @@ impl Client {
 
     #[cfg(all(
         test,
+        feature = "transport-quic",
         feature = "transport-xhttp-h3",
         feature = "experimental-h3"
     ))]
@@ -3316,6 +3324,7 @@ impl PreparedDnsQuic {
 
     #[cfg(all(
         test,
+        feature = "transport-quic",
         feature = "transport-xhttp-h3",
         feature = "experimental-h3"
     ))]
@@ -3326,6 +3335,7 @@ impl PreparedDnsQuic {
 
     #[cfg(all(
         test,
+        feature = "transport-quic",
         feature = "transport-xhttp-h3",
         feature = "experimental-h3"
     ))]

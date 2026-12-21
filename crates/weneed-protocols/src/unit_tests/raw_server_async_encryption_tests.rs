@@ -1853,12 +1853,20 @@ fn encrypted_async_write_pending_then_hard_error_is_terminal() {
         let mut cx = std::task::Context::from_waker(waker);
         let payload = b"pending-then-hard-error";
         let first = std::pin::Pin::new(&mut writer).poll_write(&mut cx, payload);
-        assert!(matches!(first, std::task::Poll::Pending));
+        assert!(matches!(first, std::task::Poll::Ready(Ok(n)) if n == payload.len()));
         let sealed = buffers.snapshot().facade_bytes;
         assert!(
             sealed > 0,
             "the first poll sealed the record into the facade"
         );
+        // The facade owns the plaintext. The carrier blocked during the
+        // first poll, and its subsequent hard error must reach flush.
+        let flushed = std::pin::Pin::new(&mut writer).poll_flush(&mut cx);
+        assert!(matches!(
+            flushed, std::task::Poll::Ready(Err(error))
+                if error.kind() == io::ErrorKind::ConnectionAborted
+        ));
+        assert_eq!(buffers.snapshot().facade_bytes, sealed);
         for attempt in 1..=2 {
             let step = std::pin::Pin::new(&mut writer).poll_write(&mut cx, payload);
             match step {

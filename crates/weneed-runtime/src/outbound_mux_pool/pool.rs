@@ -450,8 +450,11 @@ impl OutboundMuxPool {
             .await?;
         let tls_guard = tls_facts.tls_session_guard();
         let carrier = RawMuxCarrierIo::new(ready.reader, ready.writer);
-        let outer_max_plaintext =
-            weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&carrier);
+        // An immediate carrier (e.g. gRPC) may have a tighter payload limit
+        // than its underlying TLS stream. Deduct mux framing from that limit.
+        let carrier_budget =
+            weneed_platform_net::RecordPlaintextBudget::preferred_write_chunk(&carrier)
+                .or_else(|| weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&carrier));
         let carrier_cancel = CancellationToken::new();
 
         if let Some(proto) = map_sing_mux_proto(self.plan.protocol) {
@@ -459,7 +462,7 @@ impl OutboundMuxPool {
                 biased;
                 () = cancel.cancelled() => return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::Cancelled)),
                 () = tokio::time::sleep_until(deadline.into()) => return Err(VlessRawFailure::new(Phase::RequestHeader, Kind::Deadline)),
-                res = SingMuxClientSession::connect_with_record_budget(carrier, proto, self.plan.padding, outer_max_plaintext, carrier_cancel.clone()) => {
+                res = SingMuxClientSession::connect_with_record_budget(carrier, proto, self.plan.padding, carrier_budget, carrier_cancel.clone()) => {
                     res.map_err(|_| VlessRawFailure::new(Phase::RequestHeader, Kind::Internal))?
                 }
             };
@@ -642,23 +645,6 @@ impl OutboundMuxPool {
         }
         })
         .await
-    }
-
-    pub(crate) async fn shutdown(&self) {
-        self.pool_cancel.cancel();
-        let carriers = {
-            let mut guard = self.state.lock().await;
-            guard.closed = true;
-            std::mem::take(&mut guard.carriers)
-        };
-        self.state_changed.notify_waiters();
-        for c in carriers {
-            c.cancel.cancel();
-            match &c.backend {
-                CarrierBackend::SingMux(s) => s.shutdown().await,
-                CarrierBackend::MuxCool(s) => s.shutdown().await,
-            }
-        }
     }
 
     pub(crate) async fn shutdown_bounded(&self, deadline: Instant) -> bool {

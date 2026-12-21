@@ -415,7 +415,6 @@ pub(super) async fn serve_trojan_wire_io(
         return Ok(AsyncRawSocksSessionTermination::Cancelled);
     }
 
-    let io = AutoFlushIo::new(io);
     let result = match header.command {
         TrojanCommand::TcpConnect => {
             if is_forbidden_sing_uot_domain(&header.destination) {
@@ -452,7 +451,7 @@ pub(super) async fn serve_trojan_wire_io(
                     );
                     mux_ctx.parent_policy = parent_policy.clone();
                     let prefixed = PrefixedIo {
-                        io,
+                        io: AutoFlushIo::new(io),
                         prefix: Bytes::from(trailing_prefix),
                     };
                     let mux_res = serve_inbound_sing_mux_io(
@@ -501,7 +500,7 @@ pub(super) async fn serve_trojan_wire_io(
                 );
                 mux_ctx.parent_policy = parent_policy.clone();
                 let prefixed = PrefixedIo {
-                    io,
+                    io: AutoFlushIo::new(io),
                     prefix: Bytes::from(trailing_prefix),
                 };
                 let mux_res =
@@ -517,8 +516,10 @@ pub(super) async fn serve_trojan_wire_io(
                 drop(parent_policy);
                 mux_res
             } else {
+                // The ordinary relay flushes on input stalls, rate limiting
+                // and close. DNS interception flushes each response itself.
                 Box::pin(serve_trojan_tcp_relay(
-                    Box::new(io),
+                    io,
                     header.destination,
                     trailing_prefix,
                     &auth_user,
@@ -565,7 +566,7 @@ pub(super) async fn serve_trojan_wire_io(
                         .as_ref()
                         .and_then(|p| p.rate_limiter().cloned());
                     Box::pin(serve_trojan_native_udp_session(
-                        Box::new(io),
+                        Box::new(AutoFlushIo::new(io)),
                         trailing_prefix,
                         &auth_user,
                         udp_rate_limiter,
@@ -583,7 +584,7 @@ pub(super) async fn serve_trojan_wire_io(
             }
         }
         TrojanCommand::VisionTcp => {
-            let mut io = io;
+            let mut io = AutoFlushIo::new(io);
             let mut trailing_prefix = trailing_prefix;
             verify_vision_sync_marker_pre_dial(
                 &mut io,
@@ -624,7 +625,7 @@ pub(super) async fn serve_trojan_wire_io(
         }
         TrojanCommand::VisionXudp => {
             if prepared.plan.udp_relay() {
-                let mut io = io;
+                let mut io = AutoFlushIo::new(io);
                 let mut trailing_prefix = trailing_prefix;
                 verify_vision_sync_marker_pre_dial(
                     &mut io,
@@ -699,7 +700,7 @@ pub(super) async fn serve_trojan_wire_io(
                 );
                 let parent_policy = admitted_policy.map(Arc::new);
                 let prefixed = PrefixedIo {
-                    io,
+                    io: AutoFlushIo::new(io),
                     prefix: Bytes::from(trailing_prefix),
                 };
                 let mux_res = Box::pin(serve_trojan_go_mux_session(
@@ -730,7 +731,7 @@ pub(super) async fn serve_trojan_wire_io(
 
 pub struct AutoFlushIo<IO> {
     pub(super) inner: IO,
-    pub(super) pending_written: Option<usize>,
+    flush_error: Option<io::Error>,
     pub(super) needs_flush: bool,
 }
 
@@ -738,7 +739,7 @@ impl<IO> AutoFlushIo<IO> {
     pub const fn new(inner: IO) -> Self {
         Self {
             inner,
-            pending_written: None,
+            flush_error: None,
             needs_flush: false,
         }
     }
@@ -767,54 +768,31 @@ impl<IO: AsyncRead + Unpin> AsyncRead for AutoFlushIo<IO> {
 }
 
 impl<IO: AsyncWrite + Unpin> AutoFlushIo<IO> {
-    fn poll_pending_flush(
+    fn poll_write_with(
         &mut self,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<Option<usize>>> {
-        let Some(written) = self.pending_written.take() else {
-            return std::task::Poll::Ready(Ok(None));
-        };
-        if self.needs_flush {
-            match Pin::new(&mut self.inner).poll_flush(cx) {
-                std::task::Poll::Pending => {
-                    self.pending_written = Some(written);
-                    return std::task::Poll::Pending;
-                }
-                std::task::Poll::Ready(Err(err)) => {
-                    self.needs_flush = false;
-                    return std::task::Poll::Ready(Err(err));
-                }
-                std::task::Poll::Ready(Ok(())) => {
-                    self.needs_flush = false;
-                }
-            }
-        }
-        std::task::Poll::Ready(Ok(Some(written)))
-    }
-
-    fn finish_write_flush(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-        written: usize,
+        submit: impl FnOnce(
+            Pin<&mut IO>,
+            &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<usize>>,
     ) -> std::task::Poll<io::Result<usize>> {
-        if written == 0 {
-            return std::task::Poll::Ready(Ok(0));
+        use std::task::{Poll, ready};
+
+        if self.needs_flush {
+            ready!(Pin::new(&mut *self).poll_flush(cx))?;
         }
-        self.needs_flush = true;
-        match Pin::new(&mut self.inner).poll_flush(cx) {
-            std::task::Poll::Pending => {
-                self.pending_written = Some(written);
-                std::task::Poll::Pending
-            }
-            std::task::Poll::Ready(Err(err)) => {
-                self.needs_flush = false;
-                std::task::Poll::Ready(Err(err))
-            }
-            std::task::Poll::Ready(Ok(())) => {
-                self.needs_flush = false;
-                std::task::Poll::Ready(Ok(written))
+        let count = ready!(submit(Pin::new(&mut self.inner), cx))?;
+        if count > 0 {
+            // Eagerly flush, but once the inner stream accepts the bytes we
+            // owe this caller their count. Only flush state may cross polls.
+            self.needs_flush = true;
+            match Pin::new(&mut self.inner).poll_flush(cx) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(())) => self.needs_flush = false,
+                Poll::Ready(Err(error)) => self.flush_error = Some(error),
             }
         }
+        Poll::Ready(Ok(count))
     }
 }
 
@@ -824,11 +802,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        if let Some(written) = std::task::ready!(self.poll_pending_flush(cx))? {
-            return std::task::Poll::Ready(Ok(written));
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
         }
-        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, buf))?;
-        self.finish_write_flush(cx, written)
+        self.poll_write_with(cx, |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -836,11 +813,10 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
         cx: &mut std::task::Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> std::task::Poll<io::Result<usize>> {
-        if let Some(written) = std::task::ready!(self.poll_pending_flush(cx))? {
-            return std::task::Poll::Ready(Ok(written));
+        if bufs.iter().all(|slice| slice.is_empty()) {
+            return std::task::Poll::Ready(Ok(0));
         }
-        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
-        self.finish_write_flush(cx, written)
+        self.poll_write_with(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -851,11 +827,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AutoFlushIo<IO> {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        let res = Pin::new(&mut self.inner).poll_flush(cx);
-        if matches!(res, std::task::Poll::Ready(Ok(()))) {
-            self.needs_flush = false;
+        if let Some(error) = self.flush_error.take() {
+            return std::task::Poll::Ready(Err(error));
         }
-        res
+        self.needs_flush = true;
+        std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.needs_flush = false;
+        std::task::Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(
@@ -1199,6 +1177,36 @@ mod auto_flush_vectored_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn changing_the_buffer_after_a_pending_flush_cannot_replay_an_old_count() {
+        for vectored in [true, false] {
+            let mut io = AutoFlushIo::new(PendingFlushVectoredSink {
+                vectored_slice_lens: Vec::new(),
+                captured: Vec::new(),
+                flush_calls: 0,
+                pending_once: true,
+            });
+            let admitted = std::future::poll_fn(|cx| {
+                let slice = io::IoSlice::new(b"first");
+                let result = if vectored {
+                    Pin::new(&mut io).poll_write_vectored(cx, &[slice])
+                } else {
+                    Pin::new(&mut io).poll_write(cx, b"first")
+                };
+                Poll::Ready(result)
+            }).await;
+            let n = if vectored {
+                io.write(b"!").await
+            } else {
+                io.write_vectored(&[io::IoSlice::new(b"!")]).await
+            }.expect("new input");
+            assert_eq!(n, 1, "old input must not count towards a new write");
+            assert!(matches!(admitted, Poll::Ready(Ok(5))));
+            io.flush().await.expect("complete pending writes");
+            assert_eq!(io.inner.captured, b"first!");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn auto_flush_io_forwards_vectored_write_and_handles_pending_flush() {
         let sink = PendingFlushVectoredSink {
             vectored_slice_lens: Vec::new(),
@@ -1218,9 +1226,12 @@ mod auto_flush_vectored_tests {
         assert_eq!(io.inner.captured.len(), 16_384);
         assert_eq!(&io.inner.captured[..9], header.as_slice());
         assert_eq!(&io.inner.captured[9..], payload.as_slice());
+        assert_eq!(io.inner.flush_calls, 1);
+        assert!(io.needs_flush);
+        io.flush().await.expect("complete deferred flush");
         assert_eq!(io.inner.flush_calls, 2);
         assert!(!io.needs_flush);
-        assert!(io.pending_written.is_none());
+        assert!(io.flush_error.is_none());
     }
 }
 

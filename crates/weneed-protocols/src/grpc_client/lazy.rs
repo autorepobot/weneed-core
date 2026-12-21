@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -22,6 +22,7 @@ type OpenFuture = Pin<Box<dyn Future<Output = io::Result<GrpcStream>> + Send>>;
 
 struct Opening {
     future: OpenFuture,
+    write_chunk: Option<Arc<OnceLock<usize>>>,
     deadline: Instant,
     rpc_is_first_deadline: bool,
     timer: GrpcLocalTimer,
@@ -68,6 +69,15 @@ pub struct GrpcClientIo {
 }
 
 impl GrpcClientIo {
+    /// A split writer may outlive the lazy admission state. Never expose a
+    /// guessed budget, nor retain the parent or an RPC from the query handle.
+    pub(crate) fn opening_write_chunk(&mut self) -> Option<Arc<OnceLock<usize>>> {
+        let State::Opening(opening) = &mut self.state else {
+            return None;
+        };
+        Some(Arc::clone(opening.write_chunk.get_or_insert_with(Arc::default)))
+    }
+
     #[cfg(test)]
     pub(super) fn opening_deadline_for_test(&self) -> Instant {
         let State::Opening(opening) = &self.state else {
@@ -154,6 +164,7 @@ impl GrpcClientIo {
             Ok(rpc_deadline) => {
                 let opening_cancellation = cancellation.clone();
                 State::Opening(Opening {
+                    write_chunk: None,
                     future: Box::pin(async move {
                         pool.open_at_scoped(
                             establishment_deadline,
@@ -258,6 +269,12 @@ impl GrpcClientIo {
                 Some(OpeningStep::Ready(stream)) => {
                     let mut stream = (*stream).with_deadline_handle(self.deadlines.clone());
                     stream.observe_session(Arc::clone(&self.facts));
+                    if let State::Opening(opening) = &self.state
+                        && let Some(hint) = &opening.write_chunk
+                        && let Some(chunk) = stream.preferred_write_chunk()
+                    {
+                        hint.get_or_init(|| chunk);
+                    }
                     self.state = State::Ready(Box::new(stream));
                     // H2's admission future may retain only the last waker. Both
                     // logical directions must see the single state transition.
@@ -325,3 +342,6 @@ impl Drop for GrpcClientIo {
         self.deadlines.detach();
     }
 }
+
+#[cfg(test)]
+mod budget_tests;

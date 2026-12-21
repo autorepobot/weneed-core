@@ -525,9 +525,11 @@ impl NativeSocksWrite for MuxTcpStreamWriter {
                 if cancel.is_cancelled() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
-                let n = wr.write(input).await?;
-                wr.flush().await?;
-                Ok(n)
+                // The mux driver owns and drains each accepted frame, even
+                // when no more application data arrives. A per-frame flush
+                // here serializes the producer behind the physical socket.
+                // Explicit upload completion still waits for flush and FIN.
+                wr.write(input).await
             }
             Self::MuxCool {
                 session_id,

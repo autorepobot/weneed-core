@@ -222,13 +222,7 @@ impl AsyncSocksSessionObserver for NullMuxObserver {
     fn observe(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
 }
 
-fn remap_mux_interrupted(err: io::Error) -> io::Error {
-    if err.kind() == io::ErrorKind::Interrupted {
-        io::Error::new(io::ErrorKind::ConnectionAborted, err)
-    } else {
-        err
-    }
-}
+use weneed_platform_net::buffered_write::terminal_io_error as remap_mux_interrupted;
 
 /// Wraps an `AsyncRead`/`AsyncWrite` carrier so `io::ErrorKind::Interrupted` maps to
 /// `ConnectionAborted` instead of spinning tokio's read/write loops.
@@ -322,9 +316,21 @@ type VisionWriteState = (
 #[cfg(feature = "experimental-vless-raw-async")]
 type VisionReadFut = Pin<Box<dyn Future<Output = (VisionReadState, io::Result<Vec<u8>>)> + Send>>;
 #[cfg(feature = "experimental-vless-raw-async")]
-type VisionWriteFut = Pin<Box<dyn Future<Output = (VisionWriteState, io::Result<usize>)> + Send>>;
+use weneed_platform_net::buffered_write::BufferedWrite;
 #[cfg(feature = "experimental-vless-raw-async")]
-type VisionShutdownFut = Pin<Box<dyn Future<Output = (DynVisionWriter, io::Result<()>)> + Send>>;
+enum VisionReadEnd {
+    Open,
+    Eof,
+    Failed(io::ErrorKind),
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+enum VisionWriteEnd {
+    Open,
+    Closing,
+    Closed,
+    Failed(io::ErrorKind),
+}
 
 #[cfg(feature = "experimental-vless-raw-async")]
 pub struct VisionMuxCarrierIo {
@@ -333,11 +339,10 @@ pub struct VisionMuxCarrierIo {
     prefix: Vec<u8>,
     out_buf: Vec<u8>,
     out_off: usize,
-    read_eof: bool,
+    read_end: VisionReadEnd,
     allow_direct: bool,
-    write_state: Option<VisionWriteState>,
-    write_fut: Option<VisionWriteFut>,
-    shutdown_fut: Option<VisionShutdownFut>,
+    write_state: BufferedWrite<VisionWriteState>,
+    write_end: VisionWriteEnd,
 }
 
 #[cfg(feature = "experimental-vless-raw-async")]
@@ -359,11 +364,10 @@ impl VisionMuxCarrierIo {
             prefix,
             out_buf: Vec::new(),
             out_off: 0,
-            read_eof: false,
+            read_end: VisionReadEnd::Open,
             allow_direct: false,
-            write_state: Some((Box::new(writer), downlink, None, None)),
-            write_fut: None,
-            shutdown_fut: None,
+            write_state: BufferedWrite::new((Box::new(writer), downlink, None, None)),
+            write_end: VisionWriteEnd::Open,
         }
     }
 
@@ -405,11 +409,10 @@ impl VisionMuxCarrierIo {
             prefix,
             out_buf: Vec::new(),
             out_off: 0,
-            read_eof: false,
+            read_end: VisionReadEnd::Open,
             allow_direct,
-            write_state: Some((Box::new(writer), downlink, reality_direct, None)),
-            write_fut: None,
-            shutdown_fut: None,
+            write_state: BufferedWrite::new((Box::new(writer), downlink, reality_direct, None)),
+            write_end: VisionWriteEnd::Open,
         }
     }
 
@@ -437,11 +440,10 @@ impl VisionMuxCarrierIo {
             prefix,
             out_buf: Vec::new(),
             out_off: 0,
-            read_eof: false,
+            read_end: VisionReadEnd::Open,
             allow_direct: false,
-            write_state: Some((Box::new(writer), downlink, None, None)),
-            write_fut: None,
-            shutdown_fut: None,
+            write_state: BufferedWrite::new((Box::new(writer), downlink, None, None)),
+            write_end: VisionWriteEnd::Open,
         }
     }
 
@@ -488,11 +490,10 @@ impl VisionMuxCarrierIo {
             prefix,
             out_buf: Vec::new(),
             out_off: 0,
-            read_eof: false,
+            read_end: VisionReadEnd::Open,
             allow_direct,
-            write_state: Some((Box::new(writer), downlink, reality_direct, encryption_direct)),
-            write_fut: None,
-            shutdown_fut: None,
+            write_state: BufferedWrite::new((Box::new(writer), downlink, reality_direct, encryption_direct)),
+            write_end: VisionWriteEnd::Open,
         }
     }
 
@@ -520,11 +521,10 @@ impl VisionMuxCarrierIo {
             prefix,
             out_buf: Vec::new(),
             out_off: 0,
-            read_eof: false,
+            read_end: VisionReadEnd::Open,
             allow_direct: false,
-            write_state: Some((Box::new(writer), downlink, None, None)),
-            write_fut: None,
-            shutdown_fut: None,
+            write_state: BufferedWrite::new((Box::new(writer), downlink, None, None)),
+            write_end: VisionWriteEnd::Open,
         }
     }
 }
@@ -540,6 +540,9 @@ impl AsyncRead for VisionMuxCarrierIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let allow_direct = self.allow_direct;
         loop {
             if let Some(avail) = self.out_buf.get(self.out_off..)
@@ -556,8 +559,10 @@ impl AsyncRead for VisionMuxCarrierIo {
                 }
                 return Poll::Ready(Ok(()));
             }
-            if self.read_eof {
-                return Poll::Ready(Ok(()));
+            match self.read_end {
+                VisionReadEnd::Open => {}
+                VisionReadEnd::Eof => return Poll::Ready(Ok(())),
+                VisionReadEnd::Failed(kind) => return Poll::Ready(Err(kind.into())),
             }
             if let Some(fut) = self.read_fut.as_mut() {
                 match fut.as_mut().poll(cx) {
@@ -567,7 +572,7 @@ impl AsyncRead for VisionMuxCarrierIo {
                         self.read_state = Some(state);
                         match res {
                             Ok(chunk) if chunk.is_empty() => {
-                                self.read_eof = true;
+                                self.read_end = VisionReadEnd::Eof;
                                 return Poll::Ready(Ok(()));
                             }
                             Ok(chunk) => {
@@ -575,7 +580,8 @@ impl AsyncRead for VisionMuxCarrierIo {
                                 self.out_off = 0;
                             }
                             Err(err) => {
-                                self.read_eof = true;
+                                let err = remap_mux_interrupted(err);
+                                self.read_end = VisionReadEnd::Failed(err.kind());
                                 return Poll::Ready(Err(err));
                             }
                         }
@@ -680,130 +686,103 @@ impl AsyncWrite for VisionMuxCarrierIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let allow_direct = self.allow_direct;
-        if let Some(fut) = self.write_fut.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((state, res)) => {
-                    self.write_fut = None;
-                    self.write_state = Some(state);
-                    return Poll::Ready(res);
-                }
-            }
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let Some((mut writer, mut downlink, reality_direct, encryption_direct)) =
-            self.write_state.take()
-        else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        };
+        match self.write_end {
+            VisionWriteEnd::Open => {}
+            VisionWriteEnd::Closing | VisionWriteEnd::Closed => {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            VisionWriteEnd::Failed(kind) => return Poll::Ready(Err(kind.into())),
+        }
+        let allow_direct = self.allow_direct;
         let take = buf.len().min(MAX_MUX_TCP_CHUNK);
-        let slice = buf.get(..take).unwrap_or(buf).to_vec();
-        let fut: VisionWriteFut = Box::pin(async move {
-            let res: io::Result<usize> = async {
-                downlink.start(&slice).map_err(io::Error::other)?;
-                while !downlink.is_idle() {
-                    if !allow_direct && downlink.is_direct() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Vision direct bypass forbidden on Mux",
-                        ));
-                    }
-                    let chunk = downlink.output().to_vec();
-                    if !chunk.is_empty() {
-                        writer.write_all(&chunk).await?;
-                    }
-                    downlink.consume(chunk.len()).map_err(io::Error::other)?;
-                    if downlink.take_direct_transition() {
-                        if let Some(ctrl) = &reality_direct {
-                            ctrl.request_write();
+        self.write_state.poll_submit(
+            cx,
+            take,
+            |(mut writer, mut downlink, reality_direct, encryption_direct)| {
+                let slice = buf[..take].to_vec();
+                async move {
+                    let res: io::Result<()> = async {
+                        downlink.start(&slice).map_err(io::Error::other)?;
+                        while !downlink.is_idle() {
+                            if !allow_direct && downlink.is_direct() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Vision direct bypass forbidden on Mux",
+                                ));
+                            }
+                            let chunk = downlink.output().to_vec();
+                            if !chunk.is_empty() {
+                                writer.write_all(&chunk).await?;
+                            }
+                            downlink.consume(chunk.len()).map_err(io::Error::other)?;
+                            if downlink.take_direct_transition() {
+                                if let Some(ctrl) = &reality_direct {
+                                    ctrl.request_write();
+                                }
+                                if let Some(ctrl) = &encryption_direct {
+                                    ctrl.request_write();
+                                }
+                                writer.flush().await?;
+                            }
                         }
-                        if let Some(ctrl) = &encryption_direct {
-                            ctrl.request_write();
+                        if !allow_direct && downlink.is_direct() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Vision direct bypass forbidden on Mux",
+                            ));
                         }
                         writer.flush().await?;
+                        Ok(())
                     }
+                    .await;
+                    ((writer, downlink, reality_direct, encryption_direct), res)
                 }
-                if !allow_direct && downlink.is_direct() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Vision direct bypass forbidden on Mux",
-                    ));
-                }
-                writer.flush().await?;
-                Ok(slice.len())
-            }
-            .await;
-            ((writer, downlink, reality_direct, encryption_direct), res)
-        });
-        let fut = self.write_fut.insert(fut);
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((state, res)) => {
-                self.write_fut = None;
-                self.write_state = Some(state);
-                Poll::Ready(res)
-            }
-        }
+            },
+        )
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(fut) = self.write_fut.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((state, res)) => {
-                    self.write_fut = None;
-                    self.write_state = Some(state);
-                    res?;
-                }
-            }
+        if !matches!(self.write_end, VisionWriteEnd::Open) {
+            return self.poll_shutdown(cx);
         }
-        if let Some((writer, _, _, _)) = self.write_state.as_mut() {
-            Pin::new(&mut **writer).poll_flush(cx)
-        } else {
-            Poll::Ready(Ok(()))
+        let result = std::task::ready!(self.poll_writer_end(cx, false));
+        if let Err(error) = &result {
+            self.write_end = VisionWriteEnd::Failed(error.kind());
+            drop(self.write_state.take_idle());
         }
+        Poll::Ready(result)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(fut) = self.shutdown_fut.as_mut() {
-            return match fut.as_mut().poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready((writer, res)) => {
-                    self.shutdown_fut = None;
-                    drop(writer);
-                    Poll::Ready(res)
-                }
-            };
+        match self.write_end {
+            VisionWriteEnd::Closed => return Poll::Ready(Ok(())),
+            VisionWriteEnd::Failed(kind) => return Poll::Ready(Err(kind.into())),
+            VisionWriteEnd::Open | VisionWriteEnd::Closing => self.write_end = VisionWriteEnd::Closing,
         }
-        if let Some(fut) = self.write_fut.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((state, res)) => {
-                    self.write_fut = None;
-                    self.write_state = Some(state);
-                    res?;
-                }
-            }
-        }
-        let Some((mut writer, _, _, _)) = self.write_state.take() else {
-            return Poll::Ready(Ok(()));
+        let result = std::task::ready!(self.poll_writer_end(cx, true));
+        self.write_end = match &result {
+            Ok(()) => VisionWriteEnd::Closed,
+            Err(error) => VisionWriteEnd::Failed(error.kind()),
         };
-        let fut: VisionShutdownFut = Box::pin(async move {
-            let r = writer.shutdown().await;
-            (writer, r)
-        });
-        let fut = self.shutdown_fut.insert(fut);
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((writer, res)) => {
-                self.shutdown_fut = None;
-                drop(writer);
-                Poll::Ready(res)
-            }
-        }
+        drop(self.write_state.take_idle());
+        Poll::Ready(result)
+    }
+}
+
+#[cfg(feature = "experimental-vless-raw-async")]
+impl VisionMuxCarrierIo {
+    fn poll_writer_end(&mut self, cx: &mut Context<'_>, closing: bool) -> Poll<io::Result<()>> {
+        std::task::ready!(self.write_state.poll_drain(cx))?;
+        let (writer, _, _, _) = self.write_state.idle_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        let result = if closing {
+            Pin::new(&mut **writer).poll_shutdown(cx)
+        } else {
+            Pin::new(&mut **writer).poll_flush(cx)
+        };
+        result.map_err(remap_mux_interrupted)
     }
 }
 

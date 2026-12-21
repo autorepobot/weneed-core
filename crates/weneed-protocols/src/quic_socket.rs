@@ -177,7 +177,9 @@ impl UdpClientCarrier {
             authority,
             lease,
             scope: None,
-            established: Mutex::new(false),
+            // PreparedUdpSocket::register already published the physical
+            // root. Only each connection's transmitter is still a candidate.
+            established: Mutex::new(true),
         }
     }
 
@@ -550,14 +552,17 @@ impl Socket {
         }
         self.read_one(cx, buffer).map_ok(Some)
     }
+}
 
-    fn is_authority_stopped(error: &io::Error) -> bool {
-        let inner = error.get_ref().and_then(|e| e.downcast_ref::<NetworkAdmissionError>());
-        error.kind() == io::ErrorKind::ConnectionAborted
-            && inner == Some(&NetworkAdmissionError::Stopped)
+impl AsyncUdpSocket for Socket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Writable {
+            socket: Arc::clone(&self.udp),
+            future: None,
+        })
     }
 
-    fn send_transmit(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         debug_assert!(transmit.segment_size.is_none());
         if let Some(noise_lock) = &self.udp_noise {
             let mut state = noise_lock
@@ -594,20 +599,6 @@ impl Socket {
         }
         Ok(())
     }
-}
-
-impl AsyncUdpSocket for Socket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable {
-            socket: Arc::clone(&self.udp),
-            future: None,
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        self.send_transmit(transmit)
-            .or_else(|e| Self::is_authority_stopped(&e).then_some(()).ok_or(e))
-    }
 
     fn poll_recv(
         &self,
@@ -638,8 +629,6 @@ impl AsyncUdpSocket for Socket {
                     return Poll::Ready(Ok(1));
                 }
                 Ok(Some(_) | None) => {}
-                // Authority shutdown fences I/O; the lease owner retires the endpoint.
-                Err(error) if Self::is_authority_stopped(&error) => return Poll::Pending,
                 // ICMP errors on a shared socket lack a reliable per-connection identity.
                 #[cfg(feature = "transport-xhttp-h3")]
                 Err(error)
@@ -939,12 +928,66 @@ impl UdpPoller for Writable {
     }
 }
 
+#[cfg(test)]
+#[path = "unit_tests/quic_socket_admission.rs"]
+mod admission_tests;
+
 #[cfg(all(test, feature = "transport-xhttp-h3"))]
 mod tests {
     use super::*;
     use crate::{NetworkPath, NetworkSourceSnapshot, PathId};
     use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn shared_receiver_keeps_bound_peers_when_the_default_moves() {
+        let authority = NetworkAuthority::default();
+        let lease = authority.commit_candidate(authority.begin_candidate().expect("initial route"))
+            .expect("register UDP root");
+        let peers = SharedPeers::default();
+        let mut senders = Vec::new();
+        let mut registrations = Vec::new();
+        for _ in 0..2 {
+            let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind peer");
+            registrations.push(peers.register(peer.local_addr().expect("peer address")));
+            senders.push(peer);
+        }
+        let root = Socket::new(
+            OutboundSocket::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("root"), None),
+            #[cfg(feature = "transport-quic")]
+            PacketProtection::unwrapped(),
+            Some(UdpClientCarrier::shared_receiver(peers, authority.clone(), lease.clone())),
+        );
+        let addr = root.local_addr().expect("root address");
+        let snapshot = |sequence, paths| NetworkSourceSnapshot {
+            source_epoch: 1, accepted_sequence: sequence, default_ipv4: Some(PathId(2)),
+            paths, resolver_view: 1,
+        };
+        let next = NetworkPath::new(PathId(2), None);
+        authority.apply_snapshot(snapshot(2, vec![NetworkPath::new(PathId(1), None), next.clone()]))
+            .expect("retain the original binding");
+        assert!(authority.admit_follow_default(&lease).is_err());
+        for peer in &senders {
+            let address = peer.local_addr().expect("peer address");
+            peer.send_to(b"bound", addr).await.expect("datagram on retained path");
+            let mut data = [0_u8; 32];
+            let mut buffers = [io::IoSliceMut::new(&mut data)];
+            let mut meta = [RecvMeta::default()];
+            let count = tokio::time::timeout(Duration::from_secs(15),
+                std::future::poll_fn(|cx| root.poll_recv(cx, &mut buffers, &mut meta)))
+                .await.expect("receive on retained root").expect("peer still admitted");
+            assert_eq!(count, 1);
+            assert_eq!(meta[0].addr, address);
+            assert_eq!(&data[..meta[0].len], b"bound");
+        }
+        authority.apply_snapshot(snapshot(3, vec![next])).expect("remove bound path");
+        let mut data = [0_u8; 32];
+        let error = tokio::time::timeout(Duration::from_secs(15),
+            std::future::poll_fn(|cx| root.read_one(cx, &mut data)))
+            .await.expect("revoked socket must stop").expect_err("root still running");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        drop(registrations);
+    }
 
     #[tokio::test]
     async fn stale_handshake_transmitter_leaves_an_authenticated_peer_on_the_shared_socket() {
@@ -1017,100 +1060,6 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn authority_stop_fences_quic_socket_before_lease_cancellation() {
-        use weneed_platform_net::network_causal::NetworkCancellationCause;
-
-        let authority = NetworkAuthority::default();
-        let path = PathId(1);
-        assert!(
-            authority
-                .apply_snapshot(NetworkSourceSnapshot {
-                    source_epoch: 1,
-                    accepted_sequence: 2,
-                    default_ipv4: Some(path),
-                    paths: vec![NetworkPath::new(path, Some(Ipv4Addr::LOCALHOST.into()))],
-                    resolver_view: 1,
-                })
-                .unwrap()
-                .accepted
-        );
-        let lease = authority
-            .commit_candidate(authority.begin_candidate().unwrap())
-            .unwrap();
-        let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        peer.set_nonblocking(true).unwrap();
-        let socket = Socket::new(
-            OutboundSocket::new(
-                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
-                None,
-            ),
-            #[cfg(feature = "transport-quic")]
-            PacketProtection::unwrapped(),
-            Some(UdpClientCarrier::new_hopping(
-                authority.clone(),
-                lease.clone(),
-                None,
-                true,
-            )),
-        );
-
-        let bound = Duration::from_secs(3);
-        let marker = b"queued";
-        peer.send_to(marker, socket.local_addr().unwrap()).unwrap();
-        let mut bytes = [0_u8; 32];
-        let (n, _) = tokio::time::timeout(bound, socket.udp.peek_from(&mut bytes))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&bytes[..n], marker);
-
-        tokio::task::spawn_blocking(move || {
-            std::thread::scope(|scope| {
-                // On unwind, close the probe channels before the scope joins.
-                let (entered, release) = lease.arm_cancellation_probe_for_test();
-                let worker = scope.spawn(move || authority.stop());
-                assert_eq!(
-                    entered.recv_timeout(bound).unwrap(),
-                    NetworkCancellationCause::ScopeStop,
-                );
-                assert!(!lease.is_cancelled());
-
-                socket
-                    .try_send(&Transmit {
-                        destination: peer.local_addr().unwrap(),
-                        ecn: None,
-                        contents: b"fenced",
-                        segment_size: None,
-                        src_ip: None,
-                    })
-                    .unwrap();
-                let mut cx = Context::from_waker(std::task::Waker::noop());
-                assert!(
-                    socket
-                        .poll_recv(
-                            &mut cx,
-                            &mut [IoSliceMut::new(&mut bytes)],
-                            &mut [RecvMeta::default()],
-                        )
-                        .is_pending()
-                );
-                let (n, _) = socket.udp.try_recv_from(&mut bytes).unwrap();
-                assert_eq!(&bytes[..n], marker);
-                assert_eq!(
-                    peer.recv_from(&mut bytes).unwrap_err().kind(),
-                    io::ErrorKind::WouldBlock,
-                );
-
-                drop(release);
-                worker.join().unwrap();
-                assert!(lease.is_cancelled());
-            });
-        })
-        .await
-        .unwrap();
     }
 
     fn make_noise_plan(marker: &[u8], reset_secs: u64) -> Arc<weneed_routing_core::UdpNoisePlan> {

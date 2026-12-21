@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::AsyncRead;
+#[cfg(test)]
+use tokio::io::AsyncWrite;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use weneed_config_adapter::NativeVlessReverseInboundPlan;
 use weneed_reality_server_flight::CancellationToken;
@@ -32,31 +34,29 @@ use super::super::ledger::{
     DrainTrigger, WorkerPoolLedger, WorkerState, effective_drain_timeout,
 };
 use super::super::wire::{
-    BRIDGE_CONTROL_INACTIVITY_TIMEOUT, ControlState, MAX_MUX_TCP_CHUNK, MUX_OPT_DATA,
-    MUX_OPT_ERROR, MuxFrame, MuxNet, MuxSourcePair, MuxStatus, MuxTarget, decode_control_message,
+    BRIDGE_CONTROL_INACTIVITY_TIMEOUT, ControlState, MuxFrame, MuxNet, MuxSourcePair, MuxStatus,
+    MuxTarget, decode_control_message,
 };
+#[cfg(any(feature = "udp-relay", test))]
+use super::super::wire::MUX_OPT_DATA;
+use super::super::wire::MUX_OPT_ERROR;
 use super::runtime::{CloseBudget, DrainSignal, ReverseIoRuntime, ReverseShutdown};
 use super::streams::{
     SUBSTREAM_CHANNEL_CAP, WRITER_CMD_CAP, WorkerReadHalf, WorkerWriteHalf, WriteLoopExit,
     reverse_pair_payload_cap,
 };
 
+mod admission;
 mod dial;
+mod drain;
+mod writer;
+use writer::{BridgeTcpWriteHalf, Terminal};
 #[cfg(test)]
 mod drain_read_tests;
+#[cfg(test)]
+mod pressure_tests;
 
-type ReadSubMap = Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>;
-
-fn send_mux_end(writer_tx: &mpsc::Sender<MuxFrame>, session_id: u16, opt: u8) {
-    let _ = writer_tx.try_send(MuxFrame {
-        session_id,
-        status: MuxStatus::End,
-        opt,
-        target: None,
-        endpoints: None,
-        payload: None,
-    });
-}
+type ReadSubMap = Arc<admission::Routes>;
 
 pub struct BridgeDispatchTargets {
     pub dispatcher: Arc<dyn NativeTcpDispatcher<Session = RawUploadReady>>,
@@ -114,161 +114,6 @@ impl AsyncSocksSessionObserver for NullSubstreamObserver {
         None
     }
     fn observe(&self, _event: AsyncSocksSessionEvent, _at: Instant) {}
-}
-
-pub(super) type ReserveFuture = Pin<
-    Box<
-        dyn std::future::Future<
-                Output = Result<mpsc::OwnedPermit<MuxFrame>, mpsc::error::SendError<()>>,
-            > + Send,
-    >,
->;
-
-pub(super) struct BridgeTcpWriteHalf {
-    pub(super) session_id: u16,
-    pub(super) writer_tx: mpsc::Sender<MuxFrame>,
-    pub(super) reserve_fut: Option<ReserveFuture>,
-    pub(super) ended: Arc<AtomicBool>,
-    pub(super) pair_payload_cap: Option<usize>,
-}
-
-impl BridgeTcpWriteHalf {
-    pub(super) const fn preferred_write_chunk(&self) -> Option<usize> {
-        self.pair_payload_cap
-    }
-
-    pub(super) fn send_end(&self) {
-        if !self.ended.swap(true, Ordering::AcqRel) {
-            let _ = self.writer_tx.try_send(MuxFrame {
-                session_id: self.session_id,
-                status: MuxStatus::End,
-                opt: 0,
-                target: None,
-                endpoints: None,
-                payload: None,
-            });
-        }
-    }
-}
-
-impl AsyncWrite for BridgeTcpWriteHalf {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let take = buf.len().min(MAX_MUX_TCP_CHUNK);
-        if take == 0 {
-            return std::task::Poll::Ready(Ok(0));
-        }
-        let Some(payload) = buf.get(..take) else {
-            return std::task::Poll::Ready(Ok(0));
-        };
-        if this.reserve_fut.is_none()
-            && buf.len() > MAX_MUX_TCP_CHUNK
-            && this
-                .pair_payload_cap
-                .is_some_and(|cap| buf.len() <= cap)
-            && let Ok(first_permit) = this.writer_tx.clone().try_reserve_owned()
-        {
-            if let Ok(second_permit) = this.writer_tx.clone().try_reserve_owned() {
-                let first_len = buf.len().div_ceil(2);
-                if let (Some(first), Some(second)) = (buf.get(..first_len), buf.get(first_len..)) {
-                    let _ = first_permit.send(MuxFrame {
-                        session_id: this.session_id,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: None,
-                        endpoints: None,
-                        payload: Some(first.to_vec()),
-                    });
-                    let _ = second_permit.send(MuxFrame {
-                        session_id: this.session_id,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: None,
-                        endpoints: None,
-                        payload: Some(second.to_vec()),
-                    });
-                    return std::task::Poll::Ready(Ok(buf.len()));
-                }
-            }
-            let _ = first_permit.send(MuxFrame {
-                session_id: this.session_id,
-                status: MuxStatus::Keep,
-                opt: MUX_OPT_DATA,
-                target: None,
-                endpoints: None,
-                payload: Some(payload.to_vec()),
-            });
-            return std::task::Poll::Ready(Ok(take));
-        }
-        if this.reserve_fut.is_none() {
-            match this.writer_tx.clone().try_reserve_owned() {
-                Ok(permit) => {
-                    let _ = permit.send(MuxFrame {
-                        session_id: this.session_id,
-                        status: MuxStatus::Keep,
-                        opt: MUX_OPT_DATA,
-                        target: None,
-                        endpoints: None,
-                        payload: Some(payload.to_vec()),
-                    });
-                    return std::task::Poll::Ready(Ok(take));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return std::task::Poll::Ready(Err(io::Error::from(
-                        io::ErrorKind::BrokenPipe,
-                    )));
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-            }
-        }
-        let fut = this
-            .reserve_fut
-            .get_or_insert_with(|| Box::pin(this.writer_tx.clone().reserve_owned()));
-        match fut.as_mut().poll(cx) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Ok(permit)) => {
-                this.reserve_fut = None;
-                let _ = permit.send(MuxFrame {
-                    session_id: this.session_id,
-                    status: MuxStatus::Keep,
-                    opt: MUX_OPT_DATA,
-                    target: None,
-                    endpoints: None,
-                    payload: Some(payload.to_vec()),
-                });
-                std::task::Poll::Ready(Ok(take))
-            }
-            std::task::Poll::Ready(Err(_)) => {
-                this.reserve_fut = None;
-                std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
-            }
-        }
-    }
-
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        self.send_end();
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for BridgeTcpWriteHalf {
-    fn drop(&mut self) {
-        self.send_end();
-    }
 }
 
 pub(super) struct BridgeTcpReadHalf {
@@ -372,8 +217,7 @@ impl BridgePool {
             carrier_write_budget,
         };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
-        let substreams: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let substreams = ReadSubMap::default();
 
         let read_task = self.run_bridge_read_loop(
             worker_id,
@@ -383,13 +227,12 @@ impl BridgePool {
             pair_payload_cap,
             worker_cancel.clone(),
         );
-        let write_task = run_bridge_write_loop(write_half, writer_rx, worker_cancel);
-
-        tokio::join!(read_task, write_task);
-        substreams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let write_task = run_bridge_write_loop(write_half, writer_rx, worker_cancel.clone());
+        Box::pin(self.supervise_io(worker_id, &worker_cancel, async {
+            tokio::join!(read_task, write_task);
+        }))
+        .await;
+        substreams.disconnect();
     }
 
     fn is_worker_draining(&self, worker_id: u64) -> bool {
@@ -431,7 +274,7 @@ impl BridgePool {
         &self,
         worker_id: u64,
         mut read_half: WorkerReadHalf,
-        read_subs: Arc<Mutex<HashMap<u16, mpsc::Sender<Vec<u8>>>>>,
+        read_subs: ReadSubMap,
         read_tx: mpsc::Sender<MuxFrame>,
         pair_payload_cap: Option<usize>,
         read_cancel: CancellationToken,
@@ -488,11 +331,17 @@ impl BridgePool {
                 continue;
             }
             let known_ctrl_sid = control_sid.load(Ordering::Acquire);
-            let is_ctrl = frame
-                .target
-                .as_ref()
-                .is_some_and(MuxTarget::is_reverse_control)
-                || (known_ctrl_sid != 0 && usize::from(frame.session_id) == known_ctrl_sid);
+            let control_target = frame.target.as_ref().is_some_and(MuxTarget::is_reverse_control);
+            let known_control = known_ctrl_sid != 0 && usize::from(frame.session_id) == known_ctrl_sid;
+            // A duplicate NEW cannot repurpose a live stream or rebind
+            // the worker's control ID, even during retirement.
+            if frame.status == MuxStatus::New
+                && (known_control
+                    || (control_target && (known_ctrl_sid != 0 || read_subs.owns(frame.session_id))))
+            {
+                continue;
+            }
+            let is_ctrl = control_target || known_control;
             if is_ctrl {
                 if self.handle_bridge_control_frame(
                     worker_id,
@@ -562,29 +411,18 @@ impl BridgePool {
                     pair_payload_cap,
                     read_cancel,
                     drain_flag,
-                );
+                ).await;
             }
             MuxStatus::Keep => {
-                let tx = read_subs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&frame.session_id)
-                    .cloned();
-                if let Some(tx) = tx
-                    && let Some(payload) = frame.payload
+                if let Some(payload) = frame.payload
+                    && let Some((token, tx)) = read_subs.sender(frame.session_id)
                     && tx.send(payload).await.is_err()
                 {
-                    read_subs
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&frame.session_id);
+                    read_subs.close_input(frame.session_id, Some(token));
                 }
             }
             MuxStatus::End => {
-                read_subs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&frame.session_id);
+                read_subs.close_input(frame.session_id, None);
             }
             MuxStatus::KeepAlive => {}
         }
@@ -669,6 +507,9 @@ impl BridgePool {
             }
             self.0.dial_notify.notify_waiters();
         }
+        if entered_drain {
+            self.0.drain_notify.notify_waiters();
+        }
         entered_drain
             && self
                 .0
@@ -682,7 +523,7 @@ impl BridgePool {
         clippy::too_many_arguments,
         reason = "New substream setup carries the worker's reverse pair payload budget alongside existing handles"
     )]
-    fn handle_bridge_new_substream(
+    async fn handle_bridge_new_substream(
         &self,
         worker_id: u64,
         frame: MuxFrame,
@@ -692,60 +533,53 @@ impl BridgePool {
         read_cancel: &CancellationToken,
         read_drain_flag: &Arc<AtomicBool>,
     ) {
-        let is_draining = read_drain_flag.load(Ordering::Acquire)
-            || matches!(
-                self.0
-                    .ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state_of(worker_id),
-                Some(WorkerState::DrainPending | WorkerState::Draining)
-            );
-        if is_draining {
-            send_mux_end(read_tx, frame.session_id, MUX_OPT_ERROR);
+        // Check before waiting on the writer: a duplicate must not
+        // borrow a terminal credit or reject the existing generation.
+        if read_subs.owns(frame.session_id) {
+            return;
+        }
+        // The caller races the entire admission against cancellation and
+        // the drain deadline. No map entry is visible before this reservation.
+        let Ok(mut terminal) = Terminal::reserve(read_tx, frame.session_id).await else {
+            read_cancel.cancel();
+            return;
+        };
+        if read_drain_flag.load(Ordering::Acquire) || read_cancel.is_cancelled() {
+            terminal.reject();
             return;
         }
         let Some(target) = frame.target else {
+            terminal.reject();
             return;
         };
         let endpoints = frame.endpoints;
         let (sub_tx, sub_rx) = mpsc::channel(SUBSTREAM_CHANNEL_CAP);
         if let Some(init) = frame.payload
             && !init.is_empty()
+            && sub_tx.try_send(init).is_err()
         {
-            let _ = sub_tx.try_send(init);
+            terminal.reject();
+            return;
         }
-        read_subs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(frame.session_id, sub_tx);
-        {
-            let mut ledger = self
-                .0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.0.shutdown.is_cancelled() || !matches!(
-                ledger.state_of(worker_id), Some(WorkerState::Active | WorkerState::Connecting)
-            ) {
-                drop(ledger);
-                read_subs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&frame.session_id);
-                send_mux_end(read_tx, frame.session_id, MUX_OPT_ERROR);
+        let lease = match admission::Lease::register(
+            self,
+            worker_id,
+            read_subs,
+            frame.session_id,
+            sub_tx,
+            read_tx.max_capacity(),
+        ) {
+            Ok(lease) => terminal.bind(lease),
+            Err(admission::Refused::Duplicate) => {
+                terminal.disarm();
                 return;
             }
-            ledger.mark_active(worker_id);
-            ledger.record_incoming_substream(worker_id);
-            if ledger.request_scale_up(
-                usize::try_from(self.0.plan.max_workers()).unwrap_or(32),
-                self.0.plan.scale_up_streams(),
-            ) {
-                self.0.dial_notify.notify_waiters();
+            Err(admission::Refused::Exhausted | admission::Refused::Unavailable) => {
+                terminal.reject();
+                return;
             }
-        }
-        let sid = frame.session_id;
-        let sp_pool = self.clone();
+        };
         let sp_tx = read_tx.clone();
-        let sp_subs = Arc::clone(read_subs);
         let sp_cancel = read_cancel.clone();
         let targets = {
             let current = self.0.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -754,7 +588,7 @@ impl BridgePool {
         self.0.io_runtime.spawn_tracked(async move {
             Box::pin(Self::serve_bridge_substream(
                 targets,
-                sid,
+                terminal,
                 target,
                 endpoints,
                 sub_rx,
@@ -763,19 +597,7 @@ impl BridgePool {
                 sp_cancel,
             ))
             .await;
-            sp_subs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&sid);
-            let reap = sp_pool
-                .0
-                .ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .substream_ended(worker_id);
-            if reap {
-                sp_pool.0.drain_notify.notify_waiters();
-            }
+            drop(lease);
         });
     }
 
@@ -783,9 +605,9 @@ impl BridgePool {
         clippy::too_many_arguments,
         reason = "Bridge substream entry forwards the worker's reverse pair payload budget to TCP substreams"
     )]
-    pub(super) async fn serve_bridge_substream(
+    async fn serve_bridge_substream(
         targets: Arc<BridgeDispatchTargets>,
-        session_id: u16,
+        mut terminal: Terminal,
         target: MuxTarget,
         endpoints: Option<MuxSourcePair>,
         sub_rx: mpsc::Receiver<Vec<u8>>,
@@ -798,21 +620,19 @@ impl BridgePool {
             .map_or((None, None), MuxSourcePair::to_socket_addrs);
         let effective_local = local_addr_opt
             .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-        let ended = Arc::new(AtomicBool::new(false));
         let Ok(host) = target.addr.to_host() else {
-            send_mux_end(&writer_tx, session_id, MUX_OPT_ERROR);
+            terminal.reject();
             return;
         };
         let deadline = Instant::now() + targets.establishment_timeout.max(Duration::from_secs(10));
         match target.net {
             MuxNet::Tcp => {
                 Box::pin(serve_bridge_tcp_substream(
-                    session_id,
                     target.port,
                     &host,
                     (source_addr, local_addr_opt, effective_local),
                     &targets,
-                    (sub_rx, &writer_tx, &ended),
+                    (sub_rx, writer_tx, terminal),
                     pair_payload_cap,
                     (deadline, &worker_cancel),
                 ))
@@ -822,7 +642,7 @@ impl BridgePool {
                 #[cfg(feature = "udp-relay")]
                 {
                     if !Box::pin(serve_bridge_udp_substream(
-                        session_id,
+                        terminal.id(),
                         &target,
                         host,
                         source_addr,
@@ -832,17 +652,14 @@ impl BridgePool {
                     ))
                     .await
                     {
-                        return;
+                        terminal.reject();
                     }
                 }
                 #[cfg(not(feature = "udp-relay"))]
                 {
-                    let _ = (sub_rx, &ended);
+                    terminal.reject();
                 }
             }
-        }
-        if !ended.swap(true, Ordering::AcqRel) {
-            send_mux_end(&writer_tx, session_id, 0);
         }
     }
 
@@ -996,12 +813,7 @@ async fn serve_bridge_tcp_dns_hijack(
     .await;
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Bridge TCP substream carries the worker's reverse pair payload budget into BridgeTcpWriteHalf"
-)]
 async fn serve_bridge_tcp_substream(
-    session_id: u16,
     target_port: u16,
     host: &Host,
     (source_addr, local_addr_opt, effective_local): (
@@ -1010,10 +822,10 @@ async fn serve_bridge_tcp_substream(
         SocketAddr,
     ),
     targets: &BridgeDispatchTargets,
-    (sub_rx, writer_tx, ended): (
+    (sub_rx, writer_tx, terminal): (
         mpsc::Receiver<Vec<u8>>,
-        &mpsc::Sender<MuxFrame>,
-        &Arc<AtomicBool>,
+        mpsc::Sender<MuxFrame>,
+        Terminal,
     ),
     pair_payload_cap: Option<usize>,
     (deadline, worker_cancel): (Instant, &CancellationToken),
@@ -1032,13 +844,7 @@ async fn serve_bridge_tcp_substream(
         off: 0,
         eof: false,
     };
-    let mut mux_writer = BridgeTcpWriteHalf {
-        session_id,
-        writer_tx: writer_tx.clone(),
-        reserve_fut: None,
-        ended: Arc::clone(ended),
-        pair_payload_cap,
-    };
+    let mut mux_writer = BridgeTcpWriteHalf::new(writer_tx, terminal, pair_payload_cap);
     let reg_guard = targets.registry.register();
     let mut sniff_source = crate::native_socks_transport::BufferedStreamSniffSource::new(
         &mut mux_reader,
@@ -1076,9 +882,7 @@ async fn serve_bridge_tcp_substream(
         }
         _ => {
             drop(reg_guard);
-            if !ended.swap(true, Ordering::AcqRel) {
-                send_mux_end(writer_tx, session_id, MUX_OPT_ERROR);
-            }
+            mux_writer.reject();
             return;
         }
     };
@@ -1156,48 +960,53 @@ async fn relay_bridge_udp_packets(
     mut sub_rx: mpsc::Receiver<Vec<u8>>,
     writer_tx: &mpsc::Sender<MuxFrame>,
     worker_cancel: &CancellationToken,
-) -> (u64, u64) {
+) -> (u64, u64, bool) {
     let (mut udp_reader, mut udp_writer) = conn.split();
-    let up_bytes = AtomicU64::new(0);
-    let down_bytes = AtomicU64::new(0);
+    let mut up_bytes = 0_u64;
+    let mut down_bytes = 0_u64;
+    // Mux END retires the datagram association. A silent UDP peer has no
+    // independent EOF, so joining both directions could hold a worker forever.
     let upload = async {
         while let Some(pkt) = sub_rx.recv().await {
             if udp_writer.send(&pkt).await.is_err() {
-                break;
+                return false;
             }
-            up_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+            up_bytes = up_bytes.saturating_add(pkt.len() as u64);
         }
-        let _ = udp_writer.finish().await;
+        true
     };
     let download = async {
         while let Ok(pkt) = udp_reader.recv().await {
             let pkt_len = pkt.len() as u64;
-            if writer_tx
-                .send(MuxFrame {
-                    session_id,
-                    status: MuxStatus::Keep,
-                    opt: MUX_OPT_DATA,
-                    target: Some(target.clone()),
-                    endpoints: None,
-                    payload: Some(pkt),
-                })
-                .await
-                .is_err()
-            {
+            if writer_tx.send(MuxFrame {
+                session_id,
+                status: MuxStatus::Keep,
+                opt: MUX_OPT_DATA,
+                target: Some(target.clone()),
+                endpoints: None,
+                payload: Some(pkt),
+            }).await.is_err() {
                 break;
             }
-            down_bytes.fetch_add(pkt_len, Ordering::Relaxed);
+            down_bytes = down_bytes.saturating_add(pkt_len);
+        }
+        false
+    };
+    let finished = tokio::select! {
+        biased;
+        () = worker_cancel.cancelled() => false,
+        done = upload => done,
+        done = download => done,
+    };
+    drop(udp_reader);
+    let closed = tokio::select! {
+        biased;
+        () = worker_cancel.cancelled() => false,
+        result = tokio::time::timeout(WorkerWriteHalf::GRACEFUL_SHUTDOWN_BOUND, udp_writer.close()) => {
+            matches!(result, Ok(Ok(())))
         }
     };
-    tokio::select! {
-        biased;
-        () = worker_cancel.cancelled() => {}
-        () = async { let _ = tokio::join!(upload, download); } => {}
-    }
-    (
-        up_bytes.load(Ordering::Relaxed),
-        down_bytes.load(Ordering::Relaxed),
-    )
+    (up_bytes, down_bytes, finished && closed)
 }
 
 #[cfg(feature = "udp-relay")]
@@ -1211,7 +1020,6 @@ async fn serve_bridge_udp_substream(
     (deadline, worker_cancel): (Instant, &CancellationToken),
 ) -> bool {
     let Some(udp_disp) = &targets.udp_dispatcher else {
-        send_mux_end(writer_tx, session_id, MUX_OPT_ERROR);
         return false;
     };
     let dest = Destination::new(weneed_routing_core::Network::Udp, host, target.port);
@@ -1253,21 +1061,16 @@ async fn serve_bridge_udp_substream(
                 },
                 worker_cancel.clone(),
             ) else {
-                send_mux_end(writer_tx, session_id, MUX_OPT_ERROR);
                 return false;
             };
             open
         }
-        Err(_) => {
-            send_mux_end(writer_tx, session_id, MUX_OPT_ERROR);
-            return false;
-        }
+        Err(_) => return false,
     };
     let Some(conn) = open.connection else {
-        send_mux_end(writer_tx, session_id, 0);
-        return false;
+        return true;
     };
-    let (up, down) =
+    let (up, down, clean) =
         relay_bridge_udp_packets(session_id, target, conn, sub_rx, writer_tx, worker_cancel).await;
     let outbound_tag = targets
         .outbound_tags
@@ -1280,7 +1083,7 @@ async fn serve_bridge_udp_substream(
         up,
         down,
     );
-    true
+    clean
 }
 
 #[cfg(test)]
@@ -1404,7 +1207,7 @@ mod tests {
             carrier_write_budget: None,
         };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
-        let substreams = Arc::new(Mutex::new(HashMap::new()));
+        let substreams = ReadSubMap::default();
         let cancel = CancellationToken::new();
 
         let p = pool.clone();
@@ -1473,7 +1276,7 @@ mod tests {
             carrier_write_budget: None,
         };
         let (writer_tx, writer_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
-        let substreams = Arc::new(Mutex::new(HashMap::new()));
+        let substreams = ReadSubMap::default();
         let cancel = CancellationToken::new();
 
         let p = pool.clone();
@@ -1527,7 +1330,7 @@ mod tests {
         let (bridge_io2, mut peer_io2) = tokio::io::duplex(64 * 1024);
         let (br2, bw2) = tokio::io::split(bridge_io2);
         let (out_tx, out_rx) = mpsc::channel::<MuxFrame>(WRITER_CMD_CAP);
-        let substreams2 = Arc::new(Mutex::new(HashMap::new()));
+        let substreams2 = ReadSubMap::default();
         let cancel2 = CancellationToken::new();
 
         let p2 = pool_inf.clone();
@@ -1973,7 +1776,7 @@ mod tests {
                     prefix_off: 0,
                     io: Box::pin(br),
                 },
-                Arc::new(Mutex::new(HashMap::new())),
+                ReadSubMap::default(),
                 writer_tx,
                 None,
                 worker_cancel.clone(),
@@ -2104,7 +1907,7 @@ mod tests {
                     prefix_off: 0,
                     io: Box::pin(ir),
                 },
-                Arc::new(Mutex::new(HashMap::new())),
+                ReadSubMap::default(),
                 itx,
                 None,
                 idle_cancel.clone(),
@@ -2179,7 +1982,7 @@ mod tests {
                     prefix_off: 0,
                     io: Box::pin(sr),
                 },
-                Arc::new(Mutex::new(HashMap::new())),
+                ReadSubMap::default(),
                 stx,
                 None,
                 stall_cancel.clone(),

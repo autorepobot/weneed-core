@@ -1195,7 +1195,7 @@ pub(super) async fn query_udp(
         biased;
         () = path_cancelled => Err(LookupFailure::NetworkScope),
         result = with_dns_path_admission(platform, path_lease.as_ref(), scope, query_io) => {
-            if result.is_ok() && path_lease.as_ref().is_some_and(crate::PathLease::is_cancelled) {
+            if result.is_ok() && path_lease.as_ref().is_some_and(crate::PathLease::is_revoked) {
                 Err(LookupFailure::NetworkScope)
             } else {
                 result

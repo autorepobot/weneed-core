@@ -112,7 +112,7 @@ impl Session {
 
     fn available(&self) -> bool {
         !self.retired.load(Ordering::Acquire)
-            && !self.lease.is_cancelled()
+            && !self.lease.is_revoked()
             && self.conn.close_reason().is_none()
             && !self.tls.is_stale()
     }

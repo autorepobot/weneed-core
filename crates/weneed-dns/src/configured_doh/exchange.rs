@@ -371,6 +371,9 @@ pub(super) async fn run_connection_driver<F>(
         () = path_cancelled(lease_guard.lease.as_ref()) => DohDriverTerminal::NetworkScope,
         result = driver => match result {
             Ok(()) => DohDriverTerminal::Clean,
+            Err(error) if error.is_io()
+                && lease_guard.lease.as_ref().is_some_and(crate::PathLease::is_revoked) =>
+                    DohDriverTerminal::NetworkScope,
             Err(error) => classify_driver_error(&error),
         },
     };

@@ -43,8 +43,8 @@ const MUX_CARRIER_KEEPALIVE: Duration = Duration::from_secs(10);
 // ============================================================================
 
 type CarrierReadFuture = Pin<Box<dyn Future<Output = (RawReader, io::Result<Vec<u8>>)> + Send>>;
-type CarrierWriteFuture = Pin<Box<dyn Future<Output = (RawWriter, io::Result<usize>)> + Send>>;
-type CarrierShutdownFuture = Pin<Box<dyn Future<Output = (RawWriter, io::Result<()>)> + Send>>;
+mod carrier_writer;
+use carrier_writer::CarrierWriter;
 
 pub(crate) struct RawMuxCarrierIo {
     reader: Option<RawReader>,
@@ -52,9 +52,7 @@ pub(crate) struct RawMuxCarrierIo {
     read_buf: Vec<u8>,
     read_off: usize,
     read_eof: bool,
-    writer: Option<RawWriter>,
-    write_fut: Option<CarrierWriteFuture>,
-    shutdown_fut: Option<CarrierShutdownFuture>,
+    writer: CarrierWriter<RawWriter>,
 }
 
 impl RawMuxCarrierIo {
@@ -65,9 +63,7 @@ impl RawMuxCarrierIo {
             read_buf: Vec::new(),
             read_off: 0,
             read_eof: false,
-            writer: Some(writer),
-            write_fut: None,
-            shutdown_fut: None,
+            writer: CarrierWriter::new(writer),
         }
     }
 }
@@ -129,7 +125,9 @@ impl AsyncRead for RawMuxCarrierIo {
                             this.read_buf = chunk;
                             this.read_off = 0;
                         }
-                        Err(err) => return Poll::Ready(Err(err)),
+                        Err(err) => return Poll::Ready(Err(
+                            weneed_platform_net::buffered_write::terminal_io_error(err),
+                        )),
                     }
                 }
             }
@@ -143,42 +141,7 @@ impl AsyncWrite for RawMuxCarrierIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if let Some(fut) = &mut this.write_fut {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((writer, res)) => {
-                    this.writer = Some(writer);
-                    this.write_fut = None;
-                    return Poll::Ready(res);
-                }
-            }
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let Some(mut writer) = this.writer.take() else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        };
-        let take = buf.len().min(32 * 1024);
-        let Some(payload) = buf.get(..take).map(<[u8]>::to_vec) else {
-            this.writer = Some(writer);
-            return Poll::Ready(Ok(0));
-        };
-        let mut fut: CarrierWriteFuture = Box::pin(async move {
-            let res = writer.write(&payload).await;
-            (writer, res)
-        });
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => {
-                this.write_fut = Some(fut);
-                Poll::Pending
-            }
-            Poll::Ready((writer, res)) => {
-                this.writer = Some(writer);
-                Poll::Ready(res)
-            }
-        }
+        Pin::new(&mut self.writer).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -186,105 +149,29 @@ impl AsyncWrite for RawMuxCarrierIo {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if let Some(fut) = &mut this.write_fut {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((writer, res)) => {
-                    this.writer = Some(writer);
-                    this.write_fut = None;
-                    return Poll::Ready(res);
-                }
-            }
-        }
-        let max_take: usize = 32 * 1024;
-        let mut payload = Vec::new();
-        for slice in bufs {
-            let rem = max_take.saturating_sub(payload.len());
-            if rem == 0 {
-                break;
-            }
-            let take = slice.len().min(rem);
-            if let Some(chunk) = slice.get(..take) {
-                payload.extend_from_slice(chunk);
-            }
-        }
-        if payload.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let Some(mut writer) = this.writer.take() else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        };
-        let mut fut: CarrierWriteFuture = Box::pin(async move {
-            let res = writer.write(&payload).await;
-            (writer, res)
-        });
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => {
-                this.write_fut = Some(fut);
-                Poll::Pending
-            }
-            Poll::Ready((writer, res)) => {
-                this.writer = Some(writer);
-                Poll::Ready(res)
-            }
-        }
+        Pin::new(&mut self.writer).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
         true
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if let Some(fut) = &mut this.write_fut {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready((writer, _res)) => {
-                    this.writer = Some(writer);
-                    this.write_fut = None;
-                }
-            }
-        }
-        if this.shutdown_fut.is_none() {
-            let Some(mut writer) = this.writer.take() else {
-                return Poll::Ready(Ok(()));
-            };
-            this.shutdown_fut = Some(Box::pin(async move {
-                let _ = writer.finish_upload().await;
-                let res = writer.close_session().await;
-                (writer, res)
-            }));
-        }
-        let Some(fut) = &mut this.shutdown_fut else {
-            return Poll::Ready(Ok(()));
-        };
-        match fut.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((writer, res)) => {
-                this.writer = Some(writer);
-                this.shutdown_fut = None;
-                Poll::Ready(res)
-            }
-        }
+        Pin::new(&mut self.writer).poll_shutdown(cx)
     }
 }
 
 impl weneed_platform_net::RecordPlaintextBudget for RawMuxCarrierIo {
     fn effective_max_plaintext(&self) -> Option<usize> {
-        self.writer
-            .as_ref()
-            .and_then(RawWriter::effective_max_plaintext)
+        self.writer.idle().and_then(RawWriter::effective_max_plaintext)
     }
 
     fn preferred_write_chunk(&self) -> Option<usize> {
-        self.writer
-            .as_ref()
-            .and_then(RawWriter::preferred_write_chunk)
+        self.writer.idle().and_then(RawWriter::preferred_write_chunk)
     }
 }
 
