@@ -61,7 +61,11 @@ fn reserved_test_ports() -> &'static Mutex<HashSet<u16>> {
 }
 
 fn claim_unique_port<T>(mut try_bind: impl FnMut(u16) -> io::Result<(u16, T)>) -> u16 {
-    const NON_EPHEMERAL_BASE: u16 = 24_000;
+    const NON_EPHEMERAL_BASE: u16 = if cfg!(target_os = "freebsd") {
+        4_000
+    } else {
+        24_000
+    };
     const NON_EPHEMERAL_SPAN: u16 = 6_000;
     static NEXT_STEP: AtomicUsize = AtomicUsize::new(0);
 
