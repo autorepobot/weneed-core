@@ -20,7 +20,7 @@ transport-xhttp-h3 = ["experimental-h3"]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 http.workspace = true
-ruzstd = { path = "../../vendor/ruzstd-0.9.1" }
+ruzstd = "=0.9.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_core.workspace = true
 serde_json = { workspace = true, features = ["unbounded_depth"] }

@@ -38,7 +38,7 @@ members = [
     "crates/weneed-quic-transport",
     "crates/weneed-h3-transport",
 ]
-exclude = ["vendor/smoltcp-0.14.0", "vendor/aws-lc-sys", "vendor/rustls", "vendor/quinn", "vendor/h3", "vendor/h2", "vendor/ruzstd-0.9.1", "vendor/twox-hash-2.1.5", "vendor/aws-lc-rs"]
+exclude = ["vendor/aws-lc-sys", "vendor/rustls", "vendor/quinn", "vendor/h3", "vendor/h2", "vendor/aws-lc-rs"]
 resolver = "3"
 
 [workspace.package]
@@ -99,7 +99,6 @@ quinn = { path = "vendor/quinn/quinn" }
 quinn-proto = { path = "vendor/quinn/quinn-proto" }
 quinn-udp = { path = "vendor/quinn/quinn-udp" }
 rustls = { path = "vendor/rustls" }
-twox-hash = { path = "vendor/twox-hash-2.1.5" }
 
 [profile.release]
 # Compact async state machines while keeping panic = "unwind" for FFI & host
