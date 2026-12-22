@@ -215,8 +215,10 @@ jobs:
 
           git -C "$worktree" add .packit.yaml weneed-core.spec
 
-          git -C "$worktree" commit \
-            -m "ci: prepare temporary RHEL 10 Copr test packaging"
+          if ! git -C "$worktree" diff --cached --quiet; then
+            git -C "$worktree" commit \
+              -m "ci: prepare temporary RHEL 10 Copr test packaging"
+          fi
 
           echo "PACKIT_WORKTREE=$worktree" >> "$GITHUB_ENV"
 
