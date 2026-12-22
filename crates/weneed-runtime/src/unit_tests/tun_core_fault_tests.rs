@@ -126,7 +126,6 @@ async fn tun_late_physical_node_dns_cannot_dial_after_resolver_view_change() {
             NoDns,
             FirstAddress, network.clone(), policy(), None, facts.clone(),
         ).unwrap();
-        let authority = prepared.network_authority();
         let (core_io, client_io) = MemoryPacketIo::pair(MTU, 2).unwrap();
         let core = prepared.start(core_io, TunTcpConfig::default()).await.unwrap();
         let (owner, _stream, _) = client(
@@ -136,7 +135,7 @@ async fn tun_late_physical_node_dns_cannot_dial_after_resolver_view_change() {
         entered.await.unwrap();
         let mut changed = view(2, false, false);
         changed.resolver_view = 2;
-        facts.publish(&authority, changed).await;
+        facts.publish(&core, changed).await;
         release.send(()).unwrap();
         wait_finished(&core, 1).await;
         dns_task.await.unwrap();

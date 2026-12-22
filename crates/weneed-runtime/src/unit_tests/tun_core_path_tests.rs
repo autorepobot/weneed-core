@@ -4,8 +4,8 @@
 //! Injected OS fact transactions exercise the production monitor and leases.
 use super::*;
 use crate::{
-    NetworkAuthority, NetworkChangeNotifier, NetworkChangeSource, NetworkFactReducer, NetworkPath,
-    NetworkSource, NetworkSourceError, NetworkSourceSnapshot, PathId,
+    NetworkChangeNotifier, NetworkChangeSource, NetworkFactReducer, NetworkPath, NetworkSource,
+    NetworkSourceError, NetworkSourceSnapshot, PathId,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,17 +32,24 @@ impl Facts {
             stops: AtomicUsize::new(0),
         })
     }
-    async fn publish(&self, authority: &NetworkAuthority, snapshot: NetworkSourceSnapshot) {
+    async fn publish(&self, core: &TunCore, snapshot: NetworkSourceSnapshot) {
         let sequence = snapshot.accepted_sequence;
         *self.current.lock().unwrap() = snapshot;
         self.notifier.lock().unwrap().as_ref().unwrap().notify();
         tokio::time::timeout(BOUND, async {
-            while authority.snapshot().accepted_sequence < sequence {
+            // Authority acceptance precedes cancellation and temporary lease release.
+            while core
+                .network_monitor_snapshot()
+                .expect("observed TUN core must have a network monitor")
+                .last_sequence
+                < sequence
+            {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
         .unwrap();
+        assert!(core.network_authority().snapshot().accepted_sequence >= sequence);
     }
 }
 impl NetworkSource for Facts {
@@ -170,14 +177,14 @@ async fn tun_network_default_change_retains_old_lease_removes_only_invalid_addre
         );
         echo(&mut other_stream, b"independent-core-before-change").await;
 
-        facts.publish(&authority, view(2, true, false)).await;
+        facts.publish(&main, view(2, true, false)).await;
         echo(&mut old, b"old-path-still-valid-after-default-switch").await;
         let (new_target, new_peer, new_task) = observed_echo_target().await;
         let (new_source, new_link) = peers.pop().unwrap();
         let (new_owner, mut new, _) = client(new_source, new_link, new_target);
         echo(&mut new, b"new-selected-path-one").await;
         assert_eq!(new_peer.await.unwrap(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-        facts.publish(&authority, view(3, true, true)).await;
+        facts.publish(&main, view(3, true, true)).await;
         old_task.await.unwrap();
         wait_finished(&main, 1).await;
         let causal = authority.network_causal_events(0, 512);

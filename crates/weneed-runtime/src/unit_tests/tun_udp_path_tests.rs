@@ -210,7 +210,6 @@ async fn tun_dns_production_source_chain_expires_identity_retains_and_invalidate
         let socket_policy = Arc::new(DnsSourcePolicyAudit::default());
         let platform = PlatformNetwork::new(socket_policy.clone(), PlatformNetworkCoverage::all());
         let prepared = observed(&value, platform.clone(), facts.clone());
-        let authority = prepared.network_authority();
         let (device, mut link) = MemoryPacketIo::pair(MTU, 64).unwrap();
         mark_phase("normal configured owner start");
         let core = prepared.start(device, TunTcpConfig::default()).await.unwrap();
@@ -263,7 +262,7 @@ async fn tun_dns_production_source_chain_expires_identity_retains_and_invalidate
         mark_phase("production default and resolver-view change");
         let mut changed = view(2, true, false);
         changed.resolver_view = 2;
-        facts.publish(&authority, changed).await;
+        facts.publish(&core, changed).await;
         mark_phase("late DNS answer rejected before publication");
         upstream.send_to(&late_answer, late_peer).await.unwrap();
         while core.dns_snapshot().unwrap().stale_drops < 1 { tokio::time::sleep(Duration::from_millis(1)).await; }
@@ -299,7 +298,7 @@ async fn tun_dns_production_source_chain_expires_identity_retains_and_invalidate
         mark_phase("production old address removal cancels old lease");
         let mut invalid = view(3, true, true);
         invalid.resolver_view = 2;
-        facts.publish(&authority, invalid).await;
+        facts.publish(&core, invalid).await;
         while core.udp_snapshot().tasks_joined < 1 { tokio::time::sleep(Duration::from_millis(1)).await; }
         mark_phase("valid current lease survives address transaction");
         send(&mut link, current, destination, b"current-lease-valid").await;
@@ -347,7 +346,7 @@ async fn udp_default_switch_old_binding_invalidation_late_reply_and_instance_iso
         target.send_to(b"old", old_peer).await.unwrap();
         receive(&mut link, old, destination, b"old").await;
 
-        facts.publish(&authority, view(2, true, false)).await;
+        facts.publish(&core, view(2, true, false)).await;
         send(&mut link, old, destination, b"retained").await;
         let (count, retained) = target.recv_from(&mut buffer).await.unwrap();
         assert_eq!(retained, old_peer);
@@ -369,7 +368,7 @@ async fn udp_default_switch_old_binding_invalidation_late_reply_and_instance_iso
         target.send_to(&buffer[..count], other_peer).await.unwrap();
         receive(&mut other_link, old, destination, b"other-instance").await;
 
-        facts.publish(&authority, view(3, true, true)).await;
+        facts.publish(&core, view(3, true, true)).await;
         while core.udp_snapshot().tasks_joined < 1 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
