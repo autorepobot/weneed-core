@@ -18,15 +18,21 @@
 Safety · Portability · Reliability
 
 <a href="https://www.rust-lang.org/">
-  <img src="https://img.shields.io/badge/Rust_1.100.1-5162D7?style=flat" alt="Rust">
+  <img src="https://badgewind.agmmnn.workers.dev/Rust_1.100.1?badgeStyle=bg-(@5162D7),rounded-md&leftStyle=bg-transparent,px-3,py-1&font=secular-one" alt="Rust">
 </a>
 <a href="Cargo.toml">
-  <img src="https://img.shields.io/badge/Edition_2024-358451?style=flat" alt="Edition">
+  <img src="https://badgewind.agmmnn.workers.dev/Edition_2024?badgeStyle=bg-(@358451),rounded-md&leftStyle=bg-transparent,px-3,py-1&font=secular-one" alt="Edition">
 </a>
 <a href="LICENSE">
-  <img src="https://img.shields.io/badge/BSD--3--Clause-B13F5B?style=flat" alt="License">
+  <img src="https://badgewind.agmmnn.workers.dev/BSD--3--Clause?badgeStyle=bg-(@B13F5B),rounded-md&leftStyle=bg-transparent,px-3,py-1&font=secular-one" alt="License">
 </a>
 
+</p>
+<p align="center">
+  <a href="https://github.com/autorepobot/weneed-core/releases">
+    <img src="https://img.shields.io/badge/Download/下载-B13F5B?style=for-the-badge" alt="Download/下载">
+  </a>
+</p>
 </div>
 
 ---
