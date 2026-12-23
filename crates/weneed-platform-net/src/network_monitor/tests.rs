@@ -459,11 +459,12 @@ fn worker_panic_revokes_admission_before_owner_shutdown() {
     wait_until(|| authority.snapshot().stopped);
     assert!(monitor.status().stopped);
     assert!(authority.snapshot().stopped);
-    assert!(lease.is_cancelled());
+    assert!(lease.is_revoked());
     assert!(matches!(
         authority.begin_candidate(),
         Err(NetworkAdmissionError::Stopped)
     ));
+    wait_until(|| lease.is_cancelled());
     let notifications = monitor.status().notifications;
     source.notifier().notify();
     assert_eq!(monitor.status().notifications, notifications);
