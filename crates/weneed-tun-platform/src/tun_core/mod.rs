@@ -525,16 +525,12 @@ pub async fn spawn_tun_stacks(
                 dev.dns_config.sibling_tun_ips.push((v4, v6));
             }
             if has_dev_runtime_addrs {
-                let count = ipv4_addrs.len().max(ipv6_addrs.len());
-                for idx in 0..count {
-                    active_tun_subnets.push_runtime(ActiveTunSubnet::from_addresses(
-                        tun.netns().map(Box::from),
-                        weneed_tun_tcp::TunInterfaceAddresses {
-                            ipv4: ipv4_addrs.get(idx).copied(),
-                            ipv6: ipv6_addrs.get(idx).copied(),
-                        },
-                    ));
-                }
+                // Keep all addresses of one TUN together for the own-IP exception.
+                active_tun_subnets.push_runtime(ActiveTunSubnet {
+                    netns: tun.netns().map(Box::from),
+                    ipv4: ipv4_addrs.iter().map(|&(ip, plen)| (ip, plen, ip)).collect(),
+                    ipv6: ipv6_addrs.iter().map(|&(ip, plen)| (ip, plen, ip)).collect(),
+                });
             } else if let Some(rt_addrs) = runtime_override {
                 active_tun_subnets.push_runtime(ActiveTunSubnet::from_addresses(
                     tun.netns().map(Box::from),
@@ -787,6 +783,78 @@ mod tun_send_parts_tests {
         assert!(!sibling.packets_ready());
     }
 }
+
+#[cfg(test)]
+mod tun_runtime_subnet_tests {
+    use super::*;
+    use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
+
+    #[tokio::test]
+    async fn runtime_aliases_remain_in_one_tun_subnet_entry() {
+        let cfg = serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "tun-in",
+                "protocol": "tun",
+                "settings": {
+                    "address": ["192.0.2.1/24", "192.0.2.5/24", "2001:db8::1/64", "2001:db8::5/64"],
+                    "mtu": 1500,
+                    "stack": "weneed",
+                    "dns": {"mode": "disabled"},
+                    "route": {"autoRoute": false}
+                }
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let plan = parse_native_config_json_for_platform(
+            &cfg.to_string(),
+            None,
+            TunHostPlatform::Linux,
+        )
+        .unwrap();
+        let tun = plan.tuns()[0].clone();
+        let subnets = ActiveTunSubnets::default();
+        let authority = NetworkAuthority::default();
+        let (device, _peer) = weneed_tun_tcp::MemoryPacketIo::pair(1500, 64).unwrap();
+        let device: Box<dyn PacketIo> = Box::new(device);
+        let dev = PreparedDeviceInput {
+            io: CorePacketIo {
+                inner: OwnedPacketIo::new(device),
+                stop: CoreStop::new(authority.clone()),
+            },
+            runtime_ipv4_addresses: Some(tun.ipv4_addresses().to_vec()),
+            runtime_ipv6_addresses: Some(tun.ipv6_addresses().to_vec()),
+            runtime_mtu: Some(1500),
+            tun: Some(tun),
+            tcp_config: TunTcpConfig::default(),
+            udp_config: TunUdpConfig::default(),
+            dns_config: TunDnsConfig::default(),
+        };
+        let spawned = spawn_tun_stacks(vec![dev], &authority, None, 0, None, false, &subnets)
+            .await
+            .unwrap();
+
+        let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
+        for target in ["192.0.2.1", "192.0.2.5", "2001:db8::1", "2001:db8::5"] {
+            assert_eq!(
+                subnets.is_self_loop(None, target.parse().unwrap()),
+                block_own_ip,
+                "{target}"
+            );
+        }
+        for neighbor in ["192.0.2.9", "2001:db8::9"] {
+            assert!(
+                subnets.is_self_loop(None, neighbor.parse().unwrap()),
+                "{neighbor}"
+            );
+        }
+        for stack in spawned.stacks {
+            stack.stop().await.unwrap();
+        }
+    }
+}
+
 mod pac;
 pub use owner_and_flow::run_owner;
 pub use pac::{

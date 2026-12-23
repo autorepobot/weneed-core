@@ -57,12 +57,10 @@ impl ActiveTunSubnet {
     fn contains_self_loop_target(&self, ip: IpAddr) -> bool {
         let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
         match ip.to_canonical() {
-            IpAddr::V4(target) => self.ipv4.iter().any(|&(local, plen, _)| {
-                v4_in_prefix(target, local, plen) && (block_own_ip || target != local)
-            }),
-            IpAddr::V6(target) => self.ipv6.iter().any(|&(local, plen, _)| {
-                v6_in_prefix(target, local, plen) && (block_own_ip || target != local)
-            }),
+            IpAddr::V4(t) => (block_own_ip || !self.ipv4.iter().any(|a| a.0 == t))
+                && self.ipv4.iter().any(|&(ip, len, _)| v4_in_prefix(t, ip, len)),
+            IpAddr::V6(t) => (block_own_ip || !self.ipv6.iter().any(|a| a.0 == t))
+                && self.ipv6.iter().any(|&(ip, len, _)| v6_in_prefix(t, ip, len)),
         }
     }
 }
@@ -132,5 +130,45 @@ impl ActiveTunSubnets {
         runtime
             .iter()
             .any(|tun| tun.netns.as_deref() == netns && tun.contains_self_loop_target(target_ip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_address_exception_is_scoped_to_one_tun() {
+        let v4 = |host| Ipv4Addr::new(192, 0, 2, host);
+        let v6 = |host| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host);
+        let subnets = ActiveTunSubnets {
+            configured: Arc::from([ActiveTunSubnet {
+                netns: None,
+                ipv4: vec![(v4(1), 24, v4(1)), (v4(5), 24, v4(5))],
+                ipv6: vec![(v6(1), 64, v6(1)), (v6(5), 64, v6(5))],
+            }]),
+            ..Default::default()
+        };
+        let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
+        for target in [v4(1).into(), v4(5).into(), v6(1).into(), v6(5).into()] {
+            assert_eq!(subnets.is_self_loop(None, target), block_own_ip, "{target}");
+        }
+        for neighbor in [v4(9).into(), v6(9).into()] {
+            assert!(subnets.is_self_loop(None, neighbor), "{neighbor}");
+        }
+        for outside in ["198.51.100.1", "2001:db9::1"] {
+            assert!(!subnets.is_self_loop(None, outside.parse().unwrap()));
+        }
+
+        // The first TUN's own addresses are neighbors of the second TUN.
+        subnets.push_runtime(ActiveTunSubnet {
+            netns: None,
+            ipv4: vec![(v4(9), 24, v4(9))],
+            ipv6: vec![(v6(9), 64, v6(9))],
+        });
+        for target in [v4(1).into(), v6(1).into()] {
+            assert!(subnets.is_self_loop(None, target), "{target}");
+            assert!(!subnets.is_self_loop(Some("other"), target), "{target}");
+        }
     }
 }
