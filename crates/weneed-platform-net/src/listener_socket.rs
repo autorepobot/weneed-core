@@ -7,9 +7,8 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 #[cfg(all(unix, any(test, feature = "test-support")))]
 use std::path::PathBuf;
-use std::sync::Arc;
-#[cfg(windows)]
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -204,12 +203,42 @@ fn to_network_source_tuning(
     }
 }
 
+const TUNING_WARNING_LIMIT: usize = 64;
+const TUNING_WARNING_WINDOW: Duration = Duration::from_secs(60);
+
 fn emit_tuning_warnings(log_runtime: Option<&LogRuntime>, warnings: Vec<String>) {
-    if let Some(log) = log_runtime {
-        for msg in warnings {
+    static RECENT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    for msg in warnings {
+        if let Some(log) = log_runtime {
             log.emit_runtime(NativeLogLevel::Warn, "network.inbound", &msg);
+        } else {
+            // DNS and temporary SOCKS listeners can lack an explicit logger.
+            emit_recent_tuning_warning(
+                &RECENT,
+                &msg,
+                Instant::now(),
+                crate::log_runtime::emit_global_runtime_warn,
+            );
         }
     }
+}
+
+fn emit_recent_tuning_warning(
+    recent: &Mutex<Vec<(String, Instant)>>,
+    message: &str,
+    now: Instant,
+    emit: impl FnOnce(&str, &str),
+) {
+    let mut recent = recent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    recent.retain(|(_, at)| now.saturating_duration_since(*at) < TUNING_WARNING_WINDOW);
+    if recent.len() >= TUNING_WARNING_LIMIT || recent.iter().any(|(seen, _)| seen == message) {
+        return;
+    }
+    recent.push((message.to_owned(), now));
+    drop(recent);
+    emit("network.inbound", message);
 }
 
 #[cfg(windows)]
@@ -219,6 +248,7 @@ fn apply_socket2_common_options(
     is_tcp: bool,
     is_ipv6: bool,
     is_tproxy: bool,
+    log_runtime: Option<&LogRuntime>,
 ) -> io::Result<()> {
     if is_ipv6 {
         socket.set_only_v6(!options.dual_stack.unwrap_or(false))?;
@@ -240,7 +270,14 @@ fn apply_socket2_common_options(
             let ka = TcpKeepalive::new()
                 .with_time(Duration::from_secs(idle.max(1)))
                 .with_interval(Duration::from_secs(interval.max(1)));
-            let _ = socket.set_tcp_keepalive(&ka);
+            if let Err(err) = socket.set_tcp_keepalive(&ka) {
+                emit_tuning_warnings(
+                    log_runtime,
+                    vec![format!(
+                        "tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
+                    )],
+                );
+            }
         }
     }
     Ok(())
@@ -277,7 +314,7 @@ pub fn bind_configured_tcp_listener(
         let _ = is_transparent;
         let tuning = to_network_source_tuning(options, true, addr.is_ipv6(), false);
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-        apply_socket2_common_options(&socket, options, true, addr.is_ipv6(), false)?;
+        apply_socket2_common_options(&socket, options, true, addr.is_ipv6(), false, log_runtime)?;
         let warnings = weneed_network_source::apply_windows_socket_tuning(
             socket.as_socket(),
             &tuning,
@@ -351,9 +388,10 @@ pub fn bind_configured_udp_listener(
     #[cfg(windows)]
     {
         use std::os::windows::io::AsSocket as _;
-        let tuning = to_network_source_tuning(options, false, addr.is_ipv6(), is_tproxy);
+        let is_ipv6 = addr.is_ipv6();
+        let tuning = to_network_source_tuning(options, false, is_ipv6, is_tproxy);
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        apply_socket2_common_options(&socket, options, false, addr.is_ipv6(), is_tproxy)?;
+        apply_socket2_common_options(&socket, options, false, is_ipv6, is_tproxy, log_runtime)?;
         let warnings = weneed_network_source::apply_windows_socket_tuning(
             socket.as_socket(),
             &tuning,
@@ -502,7 +540,17 @@ pub fn apply_accepted_tcp_options(
         let ka = TcpKeepalive::new()
             .with_time(std::time::Duration::from_secs(idle.max(1)))
             .with_interval(std::time::Duration::from_secs(interval.max(1)));
-        let _ = sock.set_tcp_keepalive(&ka);
+        if let Err(err) = sock.set_tcp_keepalive(&ka) {
+            static RECENT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+            emit_recent_tuning_warning(
+                &RECENT,
+                &format!(
+                    "accepted tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
+                ),
+                Instant::now(),
+                crate::log_runtime::emit_global_runtime_warn,
+            );
+        }
     }
 }
 
@@ -793,6 +841,32 @@ pub use stream_io::InboundStreamIo;
 #[cfg(test)]
 mod temp_socket_options_tests {
     use super::*;
+
+    #[test]
+    fn tuning_warnings_without_logger_are_emitted_and_bounded() {
+        let now = Instant::now();
+        let recent = Mutex::new(Vec::new());
+        let emit_at = |msg: &str, at| {
+            let mut emitted = false;
+            emit_recent_tuning_warning(&recent, msg, at, |module, warning| {
+                assert_eq!(module, "network.inbound");
+                assert_eq!(warning, msg);
+                emitted = true;
+            });
+            emitted
+        };
+        for i in 0..TUNING_WARNING_LIMIT {
+            let msg = format!("TCP_KEEPINTVL({i}) degraded");
+            assert!(emit_at(&msg, now));
+            assert!(!emit_at(&msg, now));
+        }
+        let other = "SO_KEEPALIVE(1) degraded";
+        assert!(!emit_at(other, now));
+        let expired = now + TUNING_WARNING_WINDOW;
+        assert!(emit_at(other, expired));
+        assert!(emit_at("TCP_KEEPINTVL(0) degraded", expired));
+        assert!(!emit_at(other, expired));
+    }
 
     #[test]
     fn temp_socket_options_preserve_physical_domain_and_clear_port_sharing_flags() {

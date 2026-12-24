@@ -279,9 +279,16 @@ impl PlatformNetwork {
                     let ka = TcpKeepalive::new()
                         .with_time(Duration::from_secs(idle.max(1)))
                         .with_interval(Duration::from_secs(interval.max(1)));
-                    let _ = socket.set_tcp_keepalive(&ka);
-                } else {
-                    let _ = socket.set_keepalive(false);
+                    // Unix retries keepalive tuning after protect.
+                    if let Err(err) = socket.set_tcp_keepalive(&ka)
+                        && cfg!(windows)
+                    {
+                        self.emit_dial_warning_once(&format!(
+                            "tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
+                        ));
+                    }
+                } else if let Err(err) = socket.set_keepalive(false) {
+                    self.emit_dial_warning_once(&format!("SO_KEEPALIVE(0) degraded: {err}"));
                 }
             }
         }

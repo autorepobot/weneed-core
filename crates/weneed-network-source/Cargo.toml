@@ -19,6 +19,10 @@ netlink-packet-route = { version = "0.34", default-features = false }
 netlink-sys = { version = "0.9", default-features = false }
 socket2 = "0.6"
 
+# Linux socket-option getters used by the keepalive regression test.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+socket2 = { workspace = true, features = ["all"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",

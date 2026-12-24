@@ -877,11 +877,17 @@ pub fn apply_darwin_socket_tuning_fd(
             let _ = set_darwin_sockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, c_int::from(nodelay));
         }
         if let Some((idle, interval)) = options.tcp_keep_alive {
-            let _ = set_darwin_sockopt_int(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
             let idle_i = c_int::try_from(idle.max(1)).unwrap_or(c_int::MAX);
             let int_i = c_int::try_from(interval.max(1)).unwrap_or(c_int::MAX);
-            let _ = set_darwin_sockopt_int(fd, IPPROTO_TCP, TCP_KEEPALIVE, idle_i);
-            let _ = set_darwin_sockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, int_i);
+            for (level, option, value, name) in [
+                (SOL_SOCKET, SO_KEEPALIVE, 1, "SO_KEEPALIVE"),
+                (IPPROTO_TCP, TCP_KEEPALIVE, idle_i, "TCP_KEEPALIVE"),
+                (IPPROTO_TCP, TCP_KEEPINTVL, int_i, "TCP_KEEPINTVL"),
+            ] {
+                if let Err(err) = set_darwin_sockopt_int(fd, level, option, value) {
+                    warnings.push(format!("{name}({value}) degraded: {err}"));
+                }
+            }
         }
         if options.tcp_fast_open
             && let Err(err) = set_darwin_sockopt_int(fd, IPPROTO_TCP, TCP_FASTOPEN_FORCE_ENABLE, 1)

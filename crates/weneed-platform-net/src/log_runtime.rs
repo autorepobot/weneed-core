@@ -36,7 +36,7 @@ pub fn emit_global_runtime_warn(module: &str, message: &str) {
         logger.emit_runtime(NativeLogLevel::Warn, module, message);
     } else {
         let canonical = canonicalize_runtime_module(module);
-        eprintln!("WARN [{canonical}] {message}");
+        let _ = writeln!(io::stderr().lock(), "WARN [{canonical}] {message}");
     }
 }
 
