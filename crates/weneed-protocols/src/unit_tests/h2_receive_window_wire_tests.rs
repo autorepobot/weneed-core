@@ -419,7 +419,7 @@ mod server_wire_helpers {
 
     pub(super) async fn verify_inbound_server_first_flight(inbound_json: serde_json::Value) {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        verify_first_flight_on(inbound_json, client, InboundStreamIo::Duplex(server)).await;
+        verify_first_flight_on(inbound_json, client, InboundStreamIo::Duplex(server), None).await;
     }
 
     #[cfg(feature = "transport-grpc")]
@@ -434,14 +434,20 @@ mod server_wire_helpers {
         let server = accepted.unwrap().0.into_std().unwrap();
         let probe = server.try_clone().unwrap(); // Same accepted socket, not the client.
         let server = TcpStream::from_std(server).unwrap();
-        verify_first_flight_on(inbound_json, client.unwrap(), InboundStreamIo::Tcp(server)).await;
-        assert_eq!(probe.nodelay().unwrap(), nodelay);
+        verify_first_flight_on(
+            inbound_json,
+            client.unwrap(),
+            InboundStreamIo::Tcp(server),
+            Some((&probe, nodelay)),
+        )
+        .await;
     }
 
     async fn verify_first_flight_on(
         inbound_json: serde_json::Value,
         mut wire_client: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
         server_io: InboundStreamIo,
+        nodelay_probe: Option<(&std::net::TcpStream, bool)>,
     ) {
         let config_json = serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
@@ -559,6 +565,11 @@ mod server_wire_helpers {
                 .await
                 .expect("server carrier should emit valid HTTP/2 first-flight frames");
             assert_data_plane_server_first_flight(&flight);
+            // Read the accepted socket before closing the peer, since FreeBSD
+            // rejects TCP option queries once the connection has been dropped.
+            if let Some((probe, nodelay)) = nodelay_probe {
+                assert_eq!(probe.nodelay().unwrap(), nodelay);
+            }
             drop(wire_client);
         };
         tokio::join!(serve_future, client_future);
