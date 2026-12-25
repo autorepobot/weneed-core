@@ -108,7 +108,7 @@ impl CreateOptions {
     /// Returns `InvalidInput` for an invalid name, nil GUID, MTU, or ring size.
     pub fn validate_named(&self) -> io::Result<()> {
         if self.name.is_empty()
-            || self.name.len() > 127
+            || self.name.encode_utf16().count() > 127
             || self
                 .name
                 .bytes()
@@ -228,6 +228,39 @@ mod tests {
         for name in ["wnlab0", "wnlab%", "wnlab%d", "wnlab*"] {
             options.name = name.into();
             assert!(options.validate_named().is_ok(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn named_adapter_validation_counts_utf16_code_units() {
+        let mut options = CreateOptions {
+            name: String::new(),
+            guid: AdapterGuid([1; 16]),
+            mtu: 1500,
+            ring_capacity: 0x2_0000,
+        };
+        for name in [
+            "a".repeat(127),
+            "网".repeat(43),
+            "网".repeat(127),
+            "🌐".repeat(32),
+            "🌐".repeat(63),
+            format!("{}网", "🌐".repeat(63)),
+        ] {
+            options.name = name;
+            assert!(options.validate_named().is_ok(), "{:?}", options.name);
+        }
+        for name in [
+            "a".repeat(128),
+            "网".repeat(128),
+            "🌐".repeat(64),
+            format!("{}网网", "🌐".repeat(63)),
+        ] {
+            options.name = name;
+            assert_eq!(
+                options.validate_named().expect_err(&options.name).kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
     }
 
