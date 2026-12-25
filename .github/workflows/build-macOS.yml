@@ -1,0 +1,270 @@
+# SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: Weneed Core - macOS 27 / Xcode 16.4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '3'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  xcode-16-4:
+    name: Weneed Core / Xcode 16.4 / ${{ matrix.target }}
+    runs-on: xcode-27
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, arch: arm64}
+          - {target: x86_64-apple-darwin, arch: x86_64}
+
+    env:
+      XCODE_APP: /Applications/Xcode_16.4.app
+      ARCHIVE_URL: https://github.com/autorepobot/xcode-archive/releases/download/16.4
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+
+    steps:
+      - name: Inspect runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never delete Xcode on a self-hosted machine.
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          case "$(sw_vers -productVersion)" in
+            27|27.*) ;;
+            *) echo "Expected macOS 27"; exit 1 ;;
+          esac
+          sw_vers
+          xcodebuild -version
+          df -h /
+
+      - name: Uninstall Xcode 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=()
+          for app in /Applications/Xcode*.app; do
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)
+            case "$version" in
+              27|27.*) apps+=("$app") ;;
+            esac
+          done
+
+          if [ "${#apps[@]}" -eq 0 ]; then
+            echo "No Xcode 27 installation found."
+            exit 1
+          fi
+
+          # Collect all paths first, including versioned symlinks.
+          printf 'Removing %s\n' "${apps[@]}"
+          for app in "${apps[@]}"; do
+            sudo rm -rf -- "$app"
+          done
+          df -h /
+
+      - name: Download and verify Xcode 16.4 volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/xcode-16.4"
+          mkdir -p "$work"
+          cd "$work"
+          for part in Xcode_16.4.z01 Xcode_16.4.zip; do
+            curl --fail --location --retry 4 --retry-all-errors \
+              --output "$part" "$ARCHIVE_URL/$part"
+          done
+
+          cat <<'SHA256' | shasum -a 256 -c -
+          f60fae66ce93e5aed83344b6ff85ef27da1935ae3f6417d038ff526092039a70  Xcode_16.4.z01
+          2bda00e2e425e1fca086796b7ea2461e89370e5290e2acec150af7aa77abc893  Xcode_16.4.zip
+          SHA256
+
+      - name: Restore and install original XIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/xcode-16.4"
+
+          zip -s 0 Xcode_16.4.zip --out Xcode_full.zip
+          rm -f Xcode_16.4.z01 Xcode_16.4.zip
+
+          unzip -q Xcode_full.zip Xcode_16.4.xip
+          rm -f Xcode_full.zip
+
+          # xip checks Apple's signature during expansion.
+          xip --expand Xcode_16.4.xip
+          test -x Xcode.app/Contents/Developer/usr/bin/xcodebuild
+          test ! -e "$XCODE_APP"
+          test ! -L "$XCODE_APP"
+          sudo mv Xcode.app "$XCODE_APP"
+          rm -f Xcode_16.4.xip
+
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$XCODE_APP/Contents/Info.plist")
+          test "$version" = 16.4
+          df -h /
+
+      - name: Select and fully initialize Xcode 16.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+
+          # Experimental: installs shared components and accepts the license.
+          # Run only on the disposable GitHub-hosted runner.
+          sudo env DEVELOPER_DIR="$DEVELOPER_DIR" \
+            "$DEVELOPER_DIR/usr/bin/xcodebuild" -runFirstLaunch
+
+          "$DEVELOPER_DIR/usr/bin/xcodebuild" -checkFirstLaunchStatus
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - name: Verify Xcode and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset SDKROOT TOOLCHAINS
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -version | grep -Fx 'Xcode 16.4'
+          xcodebuild -showsdks
+
+          clang_path="$(xcrun --find clang)"
+          ld_path="$(xcrun --find ld)"
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          printf 'clang: %s\nld: %s\nSDK: %s\n' "$clang_path" "$ld_path" "$sdk"
+
+          for path in "$clang_path" "$ld_path" "$sdk"; do
+            case "$path" in
+              "$XCODE_APP"/*) ;;
+              *) echo "Unexpected toolchain path: $path"; exit 1 ;;
+            esac
+          done
+          test "$sdk_version" = 15.5
+          "$clang_path" --version
+          "$ld_path" -version_details
+
+          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/xcode-smoke.c"
+          "$clang_path" -isysroot "$sdk" -v \
+            "$RUNNER_TEMP/xcode-smoke.c" -o "$RUNNER_TEMP/xcode-smoke"
+          "$RUNNER_TEMP/xcode-smoke"
+          echo "Xcode 16.4 initialization and native compile/link passed."
+
+          cxx_path="$(xcrun --find clang++)"
+          ar_path="$(xcrun --find ar)"
+          for path in "$cxx_path" "$ar_path"; do
+            case "$path" in
+              "$XCODE_APP"/*) ;;
+              *) echo "Unexpected toolchain path: $path"; exit 1 ;;
+            esac
+          done
+          {
+            echo "SDKROOT=$sdk"
+            echo "CC=$clang_path"
+            echo "CXX=$cxx_path"
+            echo "AR=$ar_path"
+            echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$clang_path"
+            echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=$clang_path"
+          } >> "$GITHUB_ENV"
+          dirname "$clang_path" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Check Rust and selected Apple toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(rustc --version | awk '{print $2}')" = "$RUST_VERSION"
+          test "$SDKROOT" = "$(xcrun --sdk macosx --show-sdk-path)"
+          test "$CC" = "$(xcrun --find clang)"
+          test "$CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER" = "$CC"
+          test "$CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER" = "$CC"
+          rustc -vV
+          "$CC" --version
+
+      - name: Enable and verify Rosetta for Intel tests
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Verify real Intel executable support instead of assuming Rosetta.
+          smoke="$RUNNER_TEMP/xcode-smoke-x86_64"
+          "$CC" -arch x86_64 -isysroot "$SDKROOT" \
+            "$RUNNER_TEMP/xcode-smoke.c" -o "$smoke"
+          lipo "$smoke" -verify_arch x86_64
+          if ! /usr/bin/arch -x86_64 "$smoke"; then
+            # Only on the disposable GitHub-hosted runner.
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          # Failure is fatal: compile-only never counts as a test pass.
+          /usr/bin/arch -x86_64 "$smoke"
+          echo 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER=/usr/bin/arch -x86_64' >> "$GITHUB_ENV"
+
+      - name: Configure loopback and run Clippy
+        shell: bash
+        run: |
+          # BSD loopback tests require additional local IPv4 aliases.
+          for ip in 127.0.0.2 127.0.0.3; do
+            if ! ifconfig lo0 | grep -Fq "inet $ip "; then
+              sudo ifconfig lo0 inet "$ip" netmask 255.255.255.255 alias
+            fi
+          done
+          cargo clippy --locked -p weneed-runtime --bin weneed-core --features production --target "$TARGET" -- -D warnings
+
+      - name: Test workspace
+        id: workspace_tests
+        shell: bash
+        run: |
+          if ! python3 -c 'import time; print(f"started_ns={time.time_ns()}")' >> "$GITHUB_OUTPUT"; then
+            echo "Could not record the test start time for crash diagnostics."
+          fi
+          cargo test --locked --workspace --lib --tests --features weneed-runtime/production --target "$TARGET"
+
+      - name: Summarize macOS test crashes
+        if: failure() && steps.workspace_tests.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TEST_STARTED_NS: ${{ steps.workspace_tests.outputs.started_ns }}
+        run: python3 -B .github/scripts/macos_test_crashes.py
+
+      - name: Build and package
+        shell: bash
+        run: |
+          cargo build --locked --release -p weneed-runtime --bin weneed-core --features production --target "$TARGET"
+          binary="target/$TARGET/release/weneed-core"
+          lipo "$binary" -verify_arch "$ARCH"
+          vtool -show-build "$binary"
+          if [[ "$ARCH" == x86_64 ]]; then
+            /usr/bin/arch -x86_64 "$binary" --version
+          else
+            "$binary" --version
+          fi
+          tar -czf "Weneed-Core-$TARGET.tar.gz" -C "$(dirname "$binary")" weneed-core -C "$GITHUB_WORKSPACE" LICENSE THIRD_PARTY_LICENSES
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Weneed-Core-${{ matrix.target }}
+          path: Weneed-Core-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
