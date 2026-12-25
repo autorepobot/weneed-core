@@ -2468,9 +2468,19 @@ pub fn process_rss_bytes() -> Option<u64> {
 /// Counts currently open file descriptors from `/proc/self/fd`.
 #[must_use]
 pub fn process_open_fds() -> Option<u64> {
-    let entries = std::fs::read_dir("/proc/self/fd").ok()?;
-    let count = entries.filter_map(Result::ok).count();
-    u64::try_from(count).ok()
+    let path = "/proc/self/fd";
+    let count = std::fs::metadata(path).ok()?.len();
+    // Linux 6.2 and newer expose the FD count as the directory size.
+    if count != 0 {
+        return Some(count);
+    }
+
+    // Older kernels require enumeration, which opens one FD of its own.
+    std::fs::read_dir(path)
+        .ok()?
+        .try_fold(0_u64, |n, entry| entry.and(Ok(n + 1)))
+        .ok()?
+        .checked_sub(1)
 }
 
 fn apply_linux_tcp_tuning_fd(

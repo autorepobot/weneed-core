@@ -161,6 +161,14 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn fdevname_r(fd: c_int, buf: *mut c_char, len: c_int) -> *mut c_char;
+    fn sysctl(
+        name: *const c_int,
+        namelen: c_uint,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *const c_void,
+        newlen: usize,
+    ) -> c_int;
     fn sysctlbyname(
         name: *const c_char,
         oldp: *mut c_void,
@@ -791,11 +799,28 @@ pub fn process_rss_bytes() -> Option<u64> {
     }
 }
 
-/// Counts open FDs via `/dev/fd` on FreeBSD when mounted.
+/// Counts open FDs via the FreeBSD kernel's current-process FD counter.
 #[must_use]
 pub fn process_open_fds() -> Option<u64> {
-    let entries = std::fs::read_dir("/dev/fd").ok()?;
-    u64::try_from(entries.filter_map(Result::ok).count()).ok()
+    const CTL_KERN: c_int = 1;
+    const KERN_PROC: c_int = 14;
+    const KERN_PROC_NFDS: c_int = 43;
+    let mib = [CTL_KERN, KERN_PROC, KERN_PROC_NFDS, 0];
+    let mut count: c_int = 0;
+    let mut len = size_of::<c_int>();
+    // SAFETY: the MIB selects the current process; count is writable for len bytes.
+    let rc = unsafe {
+        sysctl(
+            mib.as_ptr(),
+            4,
+            (&raw mut count).cast(),
+            &raw mut len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (rc == 0 && len == size_of::<c_int>()).then_some(())?;
+    u64::try_from(count).ok()
 }
 
 /// Queries the kernel TUN interface name associated with `fd` via `ioctl(TUNGIFNAME)`.
@@ -1262,7 +1287,7 @@ pub mod owner_probe {
 }
 
 mod freebsd_socket_process {
-    use super::{CString, c_char, c_int, c_uint, c_void, sysctlbyname};
+    use super::{CString, c_char, c_int, c_uint, c_void, sysctl, sysctlbyname};
     use crate::freebsd_owner::{Layout, LookupInfo, Query, resolve};
     use std::ffi::CStr;
     use std::net::SocketAddr;
@@ -1274,14 +1299,6 @@ mod freebsd_socket_process {
     }
 
     unsafe extern "C" {
-        fn sysctl(
-            name: *const c_int,
-            namelen: c_uint,
-            oldp: *mut c_void,
-            oldlenp: *mut usize,
-            newp: *const c_void,
-            newlen: usize,
-        ) -> c_int;
         fn getpwuid_r(
             uid: c_uint,
             pwd: *mut RawPasswd,

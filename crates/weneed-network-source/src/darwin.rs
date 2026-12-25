@@ -1623,8 +1623,15 @@ pub fn process_rss_bytes() -> Option<u64> {
 /// Counts open FDs via `/dev/fd` on Darwin.
 #[must_use]
 pub fn process_open_fds() -> Option<u64> {
-    let entries = std::fs::read_dir("/dev/fd").ok()?;
-    u64::try_from(entries.filter_map(Result::ok).count()).ok()
+    let mut entries = std::fs::read_dir("/dev/fd").ok()?;
+    if cfg!(target_os = "ios") {
+        return u64::try_from(entries.filter_map(Result::ok).count()).ok();
+    }
+    // The directory iterator holds one FD of its own while enumerating.
+    entries
+        .try_fold(0_u64, |n, entry| entry.and(Ok(n + 1)))
+        .ok()?
+        .checked_sub(1)
 }
 
 /// Enumerates DER-encoded system & admin/user trusted anchor certificates via macOS Security.framework.
