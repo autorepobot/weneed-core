@@ -15,6 +15,7 @@ pub use session::{
     HttpBodyFraming, HttpExchangeOutcome, PreparedForwardHttpRequest,
     execute_http_exchange_on_upstream, serve_http_inbound_io, serve_mixed_inbound_session,
 };
+pub(crate) use tls_accept::accept_proxy_reality_with_nodelay;
 pub use tls_accept::{
     HttpView, InboundClientIo, accept_proxy_reality_with_context, accept_proxy_tls,
     accept_proxy_tls_with_context, accept_proxy_tls_with_prefix,

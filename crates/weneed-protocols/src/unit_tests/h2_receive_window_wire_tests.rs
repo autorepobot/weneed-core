@@ -329,7 +329,7 @@ mod server_wire_helpers {
     };
     use weneed_platform_net::NtpClock;
     use weneed_platform_net::connection_budget::{CoreResourceBudgets, StreamBudget};
-    use weneed_platform_net::listener_socket::InboundStreamIo;
+    use weneed_platform_net::listener_socket::{InboundStreamIo, apply_accepted_tcp_options};
     use weneed_reality_server_flight::CancellationToken;
     use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
     use weneed_stream_transport::proxy_protocol::InboundEndpointContext;
@@ -418,6 +418,31 @@ mod server_wire_helpers {
     }
 
     pub(super) async fn verify_inbound_server_first_flight(inbound_json: serde_json::Value) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        verify_first_flight_on(inbound_json, client, InboundStreamIo::Duplex(server)).await;
+    }
+
+    #[cfg(feature = "transport-grpc")]
+    pub(super) async fn verify_tcp_first_flight(inbound_json: serde_json::Value, nodelay: bool) {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let server = accepted.unwrap().0.into_std().unwrap();
+        let probe = server.try_clone().unwrap(); // Same accepted socket, not the client.
+        let server = TcpStream::from_std(server).unwrap();
+        verify_first_flight_on(inbound_json, client.unwrap(), InboundStreamIo::Tcp(server)).await;
+        assert_eq!(probe.nodelay().unwrap(), nodelay);
+    }
+
+    async fn verify_first_flight_on(
+        inbound_json: serde_json::Value,
+        mut wire_client: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+        server_io: InboundStreamIo,
+    ) {
         let config_json = serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [inbound_json],
@@ -503,16 +528,22 @@ mod server_wire_helpers {
             resource_budgets: budgets,
         });
 
-        let (mut wire_client, server_io) = tokio::io::duplex(64 * 1024);
         let cancel = CancellationToken::new();
         let stream_budget = StreamBudget::bounded(64);
-        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18443);
-        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
+        let (local_addr, peer_addr) = if let InboundStreamIo::Tcp(socket) = &server_io {
+            apply_accepted_tcp_options(socket, handler.socket_options());
+            (socket.local_addr().unwrap(), socket.peer_addr().unwrap())
+        } else {
+            (
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 18443)),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
+            )
+        };
         let endpoint = InboundEndpointContext::direct_tcp(local_addr, peer_addr);
 
         let serve_future = Box::pin(async {
             let inbound_stream = InboundStream {
-                socket: InboundStreamIo::Duplex(server_io),
+                socket: server_io,
                 endpoint,
                 admitted_at: Instant::now(),
                 policy: session_policy,
@@ -826,23 +857,29 @@ async fn trojan_legacy_h2_only_server_handshake_first_flight_advertises_receive_
 
 #[cfg(feature = "transport-grpc")]
 #[tokio::test]
-async fn trojan_grpc_server_handshake_first_flight_advertises_receive_windows() {
-    tokio::time::timeout(
-        WIRE_TIMEOUT,
-        server_wire_helpers::verify_inbound_server_first_flight(serde_json::json!({
-            "tag": "trojan-grpc",
-            "protocol": "trojan",
-            "listen": {"address": "127.0.0.1", "port": 18088},
-            "settings": {"users": [{"password": "trojan-wire-test-password"}]},
-            "security": {"type": "none"},
-            "transport": {
-                "type": "grpc",
-                "settings": {"serviceName": "TrojanTun"}
-            }
-        })),
-    )
-    .await
-    .expect("Trojan gRPC server wire-frame test must complete within timeout");
+async fn trojan_grpc_first_flight_preserves_listener_nodelay_and_receive_windows() {
+    let mut inbound = serde_json::json!({
+        "tag": "trojan-grpc",
+        "protocol": "trojan",
+        "listen": {"address": "127.0.0.1", "port": 18088},
+        "settings": {"users": [{"password": "trojan-wire-test-password"}]},
+        "security": {"type": "none"},
+        "transport": {"type": "grpc", "settings": {"serviceName": "TrojanTun"}}
+    });
+    for configured in [None, Some(false), Some(true)] {
+        if let Some(value) = configured {
+            inbound["listen"]["tcpNoDelay"] = serde_json::json!(value);
+        }
+        tokio::time::timeout(
+            WIRE_TIMEOUT,
+            server_wire_helpers::verify_tcp_first_flight(
+                inbound.clone(),
+                configured.unwrap_or(true),
+            ),
+        )
+        .await
+        .expect("Trojan gRPC server wire-frame test must complete within timeout");
+    }
 }
 
 #[cfg(feature = "transport-legacy-http")]

@@ -4,8 +4,8 @@
 use super::stream::internal;
 use super::{InboundSecurity, InboundServices, InboundStream, PendingStream, observe_cancellation};
 use crate::http_proxy_inbound::{
-    HttpView, InboundClientIo, accept_proxy_reality_with_context, accept_proxy_tls_with_context,
-    serve_http_inbound_io, serve_mixed_inbound_session,
+    HttpView, InboundClientIo, accept_proxy_reality_with_nodelay,
+    accept_proxy_tls_with_context, serve_http_inbound_io, serve_mixed_inbound_session,
 };
 use crate::native_socks_relay::{SocksSessionContext, serve_native_socks_io};
 use crate::native_socks_transport::NativeFrontendReport;
@@ -62,13 +62,14 @@ pub(super) async fn serve(
             socket, prefix, endpoint,
         ))),
         InboundSecurity::Reality(slot) => {
-            Box::pin(accept_proxy_reality_with_context(
+            Box::pin(accept_proxy_reality_with_nodelay(
                 socket,
                 prefix,
                 endpoint,
                 slot,
                 admitted_at,
                 cancellation,
+                true,
             ))
             .await
         }

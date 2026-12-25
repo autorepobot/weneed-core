@@ -60,6 +60,79 @@ fn final_gauges(observer: &RawServerAsyncObserver) {
 }
 
 #[test]
+fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
+    use crate::reality_server_async_handshake::{
+        RealityAsyncHandshakeContext, handshake, handshake_with_nodelay,
+    };
+    use weneed_config_adapter::InboundSocketOptions;
+    use weneed_platform_net::listener_socket::apply_accepted_tcp_options;
+
+    let (protocol, network) = inputs();
+    let owner_cancellation = CancellationToken::new();
+    let cpu = RealityCpuOwner::start(1, owner_cancellation.clone()).unwrap();
+    runtime().block_on(async {
+        for (preserve, configured) in [
+            (true, None),
+            (true, Some(false)),
+            (true, Some(true)),
+            (false, None),
+        ] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let (peer, accepted) = tokio::join!(
+                tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            );
+            let _peer = peer.unwrap();
+            let socket = accepted.unwrap().0.into_std().unwrap();
+            let probe = socket.try_clone().unwrap();
+            let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+            if preserve {
+                apply_accepted_tcp_options(
+                    &socket,
+                    &InboundSocketOptions {
+                        tcp_no_delay: configured,
+                        ..InboundSocketOptions::default()
+                    },
+                );
+                assert_eq!(probe.nodelay().unwrap(), configured.unwrap_or(true));
+            } else {
+                // The standalone entry still applies its historical default.
+                socket.set_nodelay(false).unwrap();
+            }
+
+            // Cancellation ends the real handshake without dialing any target.
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+            let context = RealityAsyncHandshakeContext::new(
+                Arc::clone(&protocol),
+                Arc::clone(&network),
+                cpu.handle(),
+                cancellation,
+                RawServerAsyncObserver::new(1, 1),
+                RealityServerAsyncObserver::default().buffers(),
+            );
+            let outcome = tokio::time::timeout(FIXTURE_BOUND, async {
+                if preserve {
+                    Box::pin(handshake_with_nodelay(
+                        socket, &[], Instant::now(), context, true,
+                    ))
+                    .await
+                } else {
+                    Box::pin(handshake(socket, Instant::now(), context)).await
+                }
+            })
+            .await
+            .expect("cancelled REALITY handshake must terminate");
+            assert!(outcome.is_err());
+            assert_eq!(probe.nodelay().unwrap(), configured.unwrap_or(true));
+        }
+    });
+    cpu.shutdown().unwrap();
+}
+
+#[test]
 fn reality_unpolled_abort_releases_task_and_protocol_owners() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

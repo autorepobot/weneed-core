@@ -887,13 +887,7 @@ impl RealityClientConnector {
         )?;
         let dial_phase = lifetime.phase_at(RealityClientPhase::TcpDial, started_at)?;
         let (mut socket, mut connection) = dial_then_prepare(
-            || {
-                let socket = connect_tcp(&self.platform, address, source, &dial_phase)?;
-                socket.set_nodelay(true).map_err(|error| {
-                    RealityClientRuntimeError::io("enabling TCP_NODELAY", error)
-                })?;
-                Ok(socket)
-            },
+            || connect_tcp(&self.platform, address, source, &dial_phase),
             || {
                 self.factory
                     .lease()?

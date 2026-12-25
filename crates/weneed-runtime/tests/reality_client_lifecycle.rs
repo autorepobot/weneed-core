@@ -261,6 +261,18 @@ fn connector(
     public_key: [u8; 32],
     deadlines: RealityClientDeadlinePolicy,
 ) -> RealityClientConnector {
+    connector_with_platform(
+        public_key,
+        deadlines,
+        weneed_runtime::PlatformNetwork::default(),
+    )
+}
+
+fn connector_with_platform(
+    public_key: [u8; 32],
+    deadlines: RealityClientDeadlinePolicy,
+    platform: weneed_runtime::PlatformNetwork,
+) -> RealityClientConnector {
     let provider = provider();
     let factory = RealityClientConnectionFactory::new(
         [26, 6, 27],
@@ -271,12 +283,13 @@ fn connector(
         Some(rustls::client::ClientHelloProfile::Chrome133),
     )
     .unwrap();
-    RealityClientConnector::new(
+    RealityClientConnector::new_with_platform(
         factory,
         ServerName::try_from("www.microsoft.com")
             .unwrap()
             .to_owned(),
         deadlines,
+        platform,
     )
 }
 
@@ -1914,6 +1927,14 @@ fn server_cancellation_interrupts_a_blocked_authenticated_handler() {
 
 #[test]
 fn authenticated_connection_hands_off_without_temporary_deadlines() {
+    for configured in [None, Some(false), Some(true)] {
+        verify_authenticated_connection_handoff(configured);
+    }
+}
+
+fn verify_authenticated_connection_handoff(configured: Option<bool>) {
+    use weneed_platform_net::platform_network::OutboundDialConfig;
+
     let (target_listener, target_address) = listener();
     let target = spawn_observation_target(target_listener);
     let (runtime, public_key) = reality_runtime(target_address);
@@ -1933,8 +1954,14 @@ fn authenticated_connection_hands_off_without_temporary_deadlines() {
         session.flush().unwrap();
     });
 
+    let platform = weneed_runtime::PlatformNetwork::default().with_outbound_dial(
+        OutboundDialConfig {
+            tcp_no_delay: configured,
+            ..OutboundDialConfig::default()
+        },
+    );
     let EstablishedRealityClient::RealityAuthenticated(mut client) =
-        connector(public_key, test_deadlines())
+        connector_with_platform(public_key, test_deadlines(), platform)
             .connect(server_address, CancellationToken::new())
             .unwrap()
     else {
@@ -1942,7 +1969,10 @@ fn authenticated_connection_hands_off_without_temporary_deadlines() {
     };
     assert_eq!(client.tcp_stream().read_timeout().unwrap(), None);
     assert_eq!(client.tcp_stream().write_timeout().unwrap(), None);
-    assert!(client.tcp_stream().nodelay().unwrap());
+    assert_eq!(
+        client.tcp_stream().nodelay().unwrap(),
+        configured.unwrap_or(true)
+    );
     client.write_all(b"ping").unwrap();
     client.flush().unwrap();
     let mut response = [0u8; 4];

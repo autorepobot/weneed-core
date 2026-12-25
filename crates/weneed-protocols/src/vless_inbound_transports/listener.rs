@@ -23,7 +23,7 @@ use crate::raw_server_async_session::select_establishment;
 use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
 use crate::reality_server_async_cpu::RealityCpuOwner;
 use crate::reality_server_async_handshake::{
-    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
+    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_nodelay,
 };
 use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
@@ -414,7 +414,7 @@ pub(crate) async fn serve_vless_direct_listener(
             .with_vision_flow_override(has_vision_users);
             // The parent deadline starts at accept. It must not continue into a
             // successfully established fallback or business stream.
-            let capture = handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx);
+            let capture = handshake_with_nodelay(tcp, &wire_buf, admitted_at, hs_ctx, true);
             #[cfg(feature = "transport-grpc")]
             let handshake = if matches!(prepared.transport, InboundTransport::Grpc { .. }) {
                 let Ok(result) = tokio::time::timeout_at(deadline.into(), capture).await else {

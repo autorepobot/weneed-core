@@ -13,7 +13,9 @@ use weneed_platform_net::connection_budget::StreamBudget;
 use crate::native_socks_transport::{NativeFrontendReport, NativeTcpDispatcher};
 use crate::raw_server_async_session::select_establishment;
 use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
-use crate::reality_server_async_handshake::{RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix};
+use crate::reality_server_async_handshake::{
+    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_nodelay,
+};
 use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
@@ -267,7 +269,7 @@ pub(crate) async fn serve_shadowsocks_direct_listener(
                     drop(handshake_guard);
                     return Err(handshake_read_err(io::ErrorKind::TimedOut));
                 }
-                res = Box::pin(handshake_with_prefix(tcp, &prebuf, admitted_at, ctx)) => match res {
+                res = Box::pin(handshake_with_nodelay(tcp, &prebuf, admitted_at, ctx, true)) => match res {
                     Ok(outcome) => outcome,
                     Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. }))
                         if cancellation.is_cancelled() =>

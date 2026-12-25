@@ -53,7 +53,7 @@ use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async};
 use weneed_tls_certs::raw_tls_config::prepared_server_with_admission;
 use crate::inbound_reality::InboundRealitySlot;
 use crate::reality_server_async_handshake::{
-    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_prefix,
+    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_nodelay,
 };
 use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::inbound::{HandshakeDropGuard, InboundSecurity, InboundServices, InboundStream, PendingStream};
@@ -409,7 +409,7 @@ pub(crate) async fn serve_anytls_direct_listener(
             )
             .with_target_endpoint(live.target_endpoint.clone())
             .with_proxy_endpoints(Some((verified_client, route_local)));
-            let outcome = match handshake_with_prefix(tcp, &wire_buf, admitted_at, hs_ctx).await
+            let outcome = match handshake_with_nodelay(tcp, &wire_buf, admitted_at, hs_ctx, true).await
             {
                 Ok(outcome) => outcome,
                 Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. }))

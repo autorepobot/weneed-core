@@ -362,9 +362,25 @@ pub async fn handshake(client: TokioTcpStream, accepted_at: Instant,
 /// # Errors
 /// Returns [`RuntimeError`] on TCP configuration, deadline/cancellation, target dial/observation, or TLS error.
 pub async fn handshake_with_prefix(client: TokioTcpStream, initial_wire: &[u8],
-    accepted_at: Instant, mut context: RealityAsyncHandshakeContext)
+    accepted_at: Instant, context: RealityAsyncHandshakeContext)
     -> Result<RealityAsyncHandshakeOutcome<TokioTcpStream>, RuntimeError> {
-    client.set_nodelay(true).map_err(|source| io_error("enabling Reality TCP_NODELAY", source))?;
+    handshake_with_nodelay(client, initial_wire, accepted_at, context, false).await
+}
+
+/// Preserves the caller's `TCP_NODELAY` when `preserve_nodelay` is true; otherwise enables it.
+///
+/// # Errors
+/// Returns [`RuntimeError`] on TCP configuration, deadline/cancellation, target dial/observation, or TLS error.
+pub(crate) async fn handshake_with_nodelay(
+    client: TokioTcpStream,
+    initial_wire: &[u8],
+    accepted_at: Instant,
+    mut context: RealityAsyncHandshakeContext,
+    preserve_nodelay: bool,
+) -> Result<RealityAsyncHandshakeOutcome<TokioTcpStream>, RuntimeError> {
+    if !preserve_nodelay {
+        client.set_nodelay(true).map_err(|source| io_error("enabling Reality TCP_NODELAY", source))?;
+    }
     if context.proxy_endpoints.is_none() {
         let verified_client = client.peer_addr().ok();
         let route_local = client
