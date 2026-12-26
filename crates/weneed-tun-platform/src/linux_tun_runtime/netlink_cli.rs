@@ -551,11 +551,46 @@ pub(super) fn run_ip_in_netns(netns: Option<&LinuxNetnsHandle>, args: &[&str]) -
 }
 
 #[cfg(not(target_os = "android"))]
+pub(super) fn delete_linux_route(
+    netns: Option<&LinuxNetnsHandle>,
+    family: &str,
+    cidr: &str,
+    ifname: &str,
+    table: &str,
+) -> io::Result<()> {
+    run_cmd_in_netns_inner(
+        netns,
+        "ip",
+        &[family, "route", "del", cidr, "dev", ifname, "table", table],
+        None,
+        true,
+    )
+}
+
+#[cfg(not(target_os = "android"))]
+fn route_delete_reports_missing(status: Option<i32>, stderr: &str) -> bool {
+    // iproute2 reports the kernel's ESRCH for a missing route in the C locale.
+    // Do not interpret a missing executable or an unrelated failure as success.
+    status == Some(2) && stderr.trim() == "RTNETLINK answers: No such process"
+}
+
+#[cfg(not(target_os = "android"))]
 pub(super) fn run_cmd_in_netns(
     netns: Option<&LinuxNetnsHandle>,
     program: &'static str,
     args: &[&str],
     stdin_data: Option<&str>,
+) -> io::Result<()> {
+    run_cmd_in_netns_inner(netns, program, args, stdin_data, false)
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_cmd_in_netns_inner(
+    netns: Option<&LinuxNetnsHandle>,
+    program: &'static str,
+    args: &[&str],
+    stdin_data: Option<&str>,
+    accept_missing_route: bool,
 ) -> io::Result<()> {
     let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let owned_stdin = stdin_data.map(str::to_owned);
@@ -563,6 +598,9 @@ pub(super) fn run_cmd_in_netns(
     in_tun_netns(netns, move || {
         let mut cmd = Command::new(program);
         cmd.args(&owned_args);
+        if accept_missing_route {
+            cmd.env("LC_ALL", "C");
+        }
         if owned_stdin.is_some() {
             cmd.stdin(Stdio::piped());
         }
@@ -573,14 +611,39 @@ pub(super) fn run_cmd_in_netns(
             pipe.write_all(data.as_bytes())?;
         }
         let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(io::Error::other(format!(
-                "{program} {desc} failed ({:?}): {}",
-                out.status.code(),
-                err.trim()
-            )));
+        if out.status.success() {
+            return Ok(());
         }
-        Ok(())
+        let err = String::from_utf8_lossy(&out.stderr);
+        if accept_missing_route && route_delete_reports_missing(out.status.code(), &err) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{program} {desc} failed ({:?}): {}",
+            out.status.code(),
+            err.trim()
+        )))
     })
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod route_delete_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_missing_route_is_accepted() {
+        assert!(route_delete_reports_missing(
+            Some(2),
+            "RTNETLINK answers: No such process\n"
+        ));
+        assert!(!route_delete_reports_missing(
+            Some(2),
+            "RTNETLINK answers: Operation not permitted"
+        ));
+        assert!(!route_delete_reports_missing(
+            Some(1),
+            "RTNETLINK answers: No such process"
+        ));
+        assert!(!route_delete_reports_missing(None, ""));
+    }
 }

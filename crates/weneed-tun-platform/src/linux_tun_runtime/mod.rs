@@ -128,7 +128,8 @@ struct LiveRouteState {
     netns: Option<Arc<LinuxNetnsHandle>>,
     ifname: String,
     table_str: String,
-    routes: ComputedUnixRoutes,
+    v4: BTreeSet<String>,
+    v6: BTreeSet<String>,
 }
 
 #[cfg(not(target_os = "android"))]

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #[cfg(not(target_os = "android"))]
+use std::time::Instant;
+
+#[cfg(not(target_os = "android"))]
 use super::netlink_cli::{
     LinuxPolicyRouteCtx, apply_linux_auto_redirect, apply_linux_policy_rules,
-    effective_linux_rule_index_at, effective_linux_table_index_at, in_tun_netns,
+    delete_linux_route, effective_linux_rule_index_at, effective_linux_table_index_at, in_tun_netns,
     inspect_existing_tun_interface, install_linux_strict_default_reject_routes, run_cmd_in_netns,
     run_ip_in_netns,
 };
@@ -373,11 +376,16 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                         })?;
                     let table_str =
                         effective_linux_table_index_at(&tun, item.dev_idx).to_string();
-                    install_linux_routes(
-                        tun_netns.as_deref(),
-                        &actual_ifname,
-                        &table_str,
-                        &routes,
+                    let state = register_live_routes(
+                        &mut owner.live_routes,
+                        LiveRouteState {
+                            netns: tun_netns.clone(),
+                            ifname: actual_ifname.clone(),
+                            table_str: table_str.clone(),
+                            v4: BTreeSet::new(),
+                            v6: BTreeSet::new(),
+                        },
+                        |state| state.apply_routes(routes),
                     )?;
                     let has_v4 = !actual_v4.is_empty();
                     let has_v6 = !actual_v6.is_empty();
@@ -392,13 +400,6 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                             &mut owner.rollback_cmds,
                         )?;
                     }
-                    let state = Arc::new(Mutex::new(LiveRouteState {
-                        netns: tun_netns.clone(),
-                        ifname: actual_ifname.clone(),
-                        table_str: table_str.clone(),
-                        routes,
-                    }));
-                    owner.live_routes.push(Arc::clone(&state));
 
                     let rule_idx = effective_linux_rule_index_at(&tun, item.dev_idx);
                     let policy_ctx = LinuxPolicyRouteCtx {
@@ -494,25 +495,79 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn install_linux_routes(
-    netns: Option<&LinuxNetnsHandle>,
-    ifname: &str,
-    table_str: &str,
-    routes: &ComputedUnixRoutes,
-) -> io::Result<()> {
-    for cidr in &routes.v4 {
-        run_ip_in_netns(
-            netns,
-            &["-4", "route", "replace", cidr, "dev", ifname, "table", table_str],
-        )?;
+fn register_live_routes(
+    registry: &mut Vec<Arc<Mutex<LiveRouteState>>>,
+    state: LiveRouteState,
+    apply: impl FnOnce(&mut LiveRouteState) -> io::Result<()>,
+) -> io::Result<Arc<Mutex<LiveRouteState>>> {
+    let state = Arc::new(Mutex::new(state));
+    registry.push(Arc::clone(&state));
+    apply(
+        &mut state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )?;
+    Ok(state)
+}
+
+#[cfg(not(target_os = "android"))]
+impl LiveRouteState {
+    fn apply_routes(&mut self, routes: ComputedUnixRoutes) -> io::Result<()> {
+        self.apply_routes_with(routes, apply_route_diff)
     }
-    for cidr in &routes.v6 {
-        run_ip_in_netns(
-            netns,
-            &["-6", "route", "replace", cidr, "dev", ifname, "table", table_str],
-        )?;
+
+    fn apply_routes_with(
+        &mut self,
+        routes: ComputedUnixRoutes,
+        mut apply: impl FnMut(
+            Option<&LinuxNetnsHandle>,
+            &str,
+            &str,
+            &str,
+            &mut BTreeSet<String>,
+            Vec<String>,
+        ) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for (family, current, desired) in [
+            ("-4", &mut self.v4, routes.v4),
+            ("-6", &mut self.v6, routes.v6),
+        ] {
+            apply(
+                self.netns.as_deref(),
+                &self.ifname,
+                &self.table_str,
+                family,
+                current,
+                desired,
+            )?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn cleanup_routes(&self) -> bool {
+        self.cleanup_routes_with(|family, cidr| {
+            delete_linux_route(
+                self.netns.as_deref(),
+                family,
+                cidr,
+                &self.ifname,
+                &self.table_str,
+            )
+        })
+    }
+
+    fn cleanup_routes_with(&self, mut delete: impl FnMut(&str, &str) -> io::Result<()>) -> bool {
+        let mut clean = true;
+        for (family, label, routes) in [("-4", "IPv4", &self.v4), ("-6", "IPv6", &self.v6)] {
+            for cidr in routes {
+                if let Err(err) = delete(family, cidr) {
+                    eprintln!("WARN [linux-tun] {label} route delete `{cidr}` failed: {err}");
+                    clean = false;
+                }
+            }
+        }
+        clean
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -521,24 +576,278 @@ fn apply_route_diff(
     ifname: &str,
     table_str: &str,
     family_flag: &str,
-    old: &[String],
-    new: &[String],
+    current: &mut BTreeSet<String>,
+    desired: Vec<String>,
 ) -> io::Result<()> {
-    let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
-    let new_set: BTreeSet<&str> = new.iter().map(String::as_str).collect();
-    for cidr in new_set.difference(&old_set) {
-        run_ip_in_netns(
-            netns,
-            &[family_flag, "route", "replace", cidr, "dev", ifname, "table", table_str],
-        )?;
+    reconcile_route_family(
+        current,
+        desired,
+        |cidr| {
+            run_ip_in_netns(
+                netns,
+                &[family_flag, "route", "replace", cidr, "dev", ifname, "table", table_str],
+            )
+        },
+        |cidr| delete_linux_route(netns, family_flag, cidr, ifname, table_str),
+    )
+}
+
+/// Keep ownership records aligned with each completed kernel operation, including
+/// partial progress on an error. The caller may retry the remaining difference.
+#[cfg(not(target_os = "android"))]
+fn reconcile_route_family(
+    current: &mut BTreeSet<String>,
+    desired: Vec<String>,
+    mut add: impl FnMut(&str) -> io::Result<()>,
+    mut delete: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let desired: BTreeSet<String> = desired.into_iter().collect();
+    let stale: Vec<String> = current.difference(&desired).cloned().collect();
+    for cidr in desired {
+        if !current.contains(&cidr) {
+            add(&cidr)?;
+            current.insert(cidr);
+        }
     }
-    for cidr in old_set.difference(&new_set) {
-        let _ = run_ip_in_netns(
-            netns,
-            &[family_flag, "route", "del", cidr, "dev", ifname, "table", table_str],
-        );
+    for cidr in stale {
+        delete(&cidr)?;
+        current.remove(&cidr);
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod route_state_tests {
+    use super::*;
+
+    #[test]
+    fn route_family_retains_completed_additions_on_error() {
+        let first = "192.0.2.0/25".to_owned();
+        let second = "192.0.2.128/25".to_owned();
+        let desired = vec![first.clone(), second.clone()];
+        let mut current = BTreeSet::new();
+
+        let result = reconcile_route_family(
+            &mut current,
+            desired.clone(),
+            |cidr| {
+                if cidr == second.as_str() {
+                    return Err(io::Error::other("test addition failed"));
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(current, BTreeSet::from([first.clone()]));
+
+        let mut added = Vec::new();
+        reconcile_route_family(
+            &mut current,
+            desired,
+            |cidr| {
+                added.push(cidr.to_owned());
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("retry remaining additions");
+        assert_eq!(added, vec![second.clone()]);
+        assert_eq!(current, BTreeSet::from([first, second]));
+    }
+
+    #[test]
+    fn route_family_retains_only_unfinished_deletions_on_error() {
+        let first = "192.0.2.0/25".to_owned();
+        let second = "192.0.2.128/25".to_owned();
+        let replacement = "198.51.100.0/24".to_owned();
+        let desired = vec![replacement.clone()];
+        let mut current = BTreeSet::from([first, second.clone()]);
+
+        let result = reconcile_route_family(
+            &mut current,
+            desired.clone(),
+            |_| Ok(()),
+            |cidr| {
+                if cidr == second.as_str() {
+                    return Err(io::Error::other("test deletion failed"));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            current,
+            BTreeSet::from([second.clone(), replacement.clone()])
+        );
+
+        let mut deleted = Vec::new();
+        let mut added = Vec::new();
+        reconcile_route_family(
+            &mut current,
+            desired,
+            |cidr| {
+                added.push(cidr.to_owned());
+                Ok(())
+            },
+            |cidr| {
+                deleted.push(cidr.to_owned());
+                Ok(())
+            },
+        )
+        .expect("retry remaining deletions");
+        assert!(added.is_empty());
+        assert_eq!(deleted, vec![second]);
+        assert_eq!(current, BTreeSet::from([replacement]));
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod route_lifecycle_tests {
+    use super::*;
+
+    fn empty_state() -> LiveRouteState {
+        LiveRouteState {
+            netns: None,
+            ifname: "test-tun".to_owned(),
+            table_str: "2022".to_owned(),
+            v4: BTreeSet::new(),
+            v6: BTreeSet::new(),
+        }
+    }
+
+    fn desired_routes() -> ComputedUnixRoutes {
+        ComputedUnixRoutes {
+            v4: vec!["192.0.2.0/24".to_owned()],
+            v6: vec!["2001:db8::/64".to_owned()],
+        }
+    }
+
+    #[test]
+    fn startup_update_and_cleanup_share_registered_state() {
+        let mut registry = Vec::new();
+        let state = register_live_routes(&mut registry, empty_state(), |state| {
+            state.apply_routes_with(desired_routes(), |_, _, _, _, current, desired| {
+                reconcile_route_family(current, desired, |_| Ok(()), |_| Ok(()))
+            })
+        })
+        .expect("register and apply both families");
+        assert_eq!(registry.len(), 1);
+        assert!(Arc::ptr_eq(&state, &registry[0]));
+
+        let now = Instant::now();
+        let mut progress = LinuxRouteSyncProgress::new(vec![1], now);
+        let updated = ComputedUnixRoutes {
+            v4: vec!["198.51.100.0/24".to_owned()],
+            v6: vec!["2001:db8:1::/64".to_owned()],
+        };
+        let result = state
+            .lock()
+            .expect("shared route state")
+            .apply_routes_with(updated, |_, _, _, _, current, desired| {
+                reconcile_route_family(current, desired, |_| Ok(()), |_| Ok(()))
+            });
+        progress
+            .finish_application(vec![2], result, now)
+            .expect("commit updated route state");
+        assert!(!progress.needs_sync(&[2]));
+
+        let guard = registry[0].lock().expect("registered route state");
+        let mut visited = Vec::new();
+        assert!(guard.cleanup_routes_with(|family, cidr| {
+            visited.push((family.to_owned(), cidr.to_owned()));
+            Ok(())
+        }));
+        assert_eq!(
+            visited,
+            vec![
+                ("-4".to_owned(), "198.51.100.0/24".to_owned()),
+                ("-6".to_owned(), "2001:db8:1::/64".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_failure_keeps_registered_state_for_cleanup() {
+        let mut registry = Vec::new();
+        let result = register_live_routes(&mut registry, empty_state(), |state| {
+            state.apply_routes_with(desired_routes(), |_, _, _, family, current, desired| {
+                if family == "-6" {
+                    return Err(io::Error::other("test operation failed"));
+                }
+                reconcile_route_family(current, desired, |_| Ok(()), |_| Ok(()))
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(registry.len(), 1);
+
+        let guard = registry[0].lock().expect("registered partial state");
+        let mut visited = Vec::new();
+        assert!(guard.cleanup_routes_with(|family, cidr| {
+            visited.push((family.to_owned(), cidr.to_owned()));
+            Ok(())
+        }));
+        assert_eq!(visited, vec![("-4".to_owned(), "192.0.2.0/24".to_owned())]);
+    }
+
+    #[test]
+    fn route_cleanup_visits_both_families_after_error() {
+        let mut state = empty_state();
+        state
+            .apply_routes_with(desired_routes(), |_, _, _, _, current, desired| {
+                reconcile_route_family(current, desired, |_| Ok(()), |_| Ok(()))
+            })
+            .expect("record routes");
+
+        let mut visited = Vec::new();
+        assert!(!state.cleanup_routes_with(|family, cidr| {
+            visited.push((family.to_owned(), cidr.to_owned()));
+            if family == "-4" {
+                Err(io::Error::other("test cleanup failed"))
+            } else {
+                Ok(())
+            }
+        }));
+        assert_eq!(visited.len(), 2);
+        assert_eq!(visited[1].0, "-6");
+    }
+
+    #[test]
+    fn route_sync_progress_commits_only_completed_updates() {
+        let now = Instant::now();
+        let mut progress = LinuxRouteSyncProgress::new(vec![1], now);
+        assert!(progress.ready(now));
+        assert!(!progress.needs_sync(&[1]));
+        assert!(progress.needs_sync(&[2]));
+
+        assert!(
+            progress
+                .finish_application(vec![2], Err(io::Error::other("test update failed")), now)
+                .is_err()
+        );
+        assert!(progress.needs_sync(&[1]));
+        assert!(progress.needs_sync(&[2]));
+        assert!(!progress.ready(now + Duration::from_millis(999)));
+
+        let retry_time = now + Duration::from_secs(1);
+        assert!(progress.ready(retry_time));
+        progress
+            .finish_application(vec![2], Ok(()), retry_time)
+            .expect("successful update");
+        assert!(!progress.needs_sync(&[2]));
+        assert!(progress.needs_sync(&[3]));
+    }
+
+    #[test]
+    fn deferred_calculation_does_not_advance_applied_version() {
+        let now = Instant::now();
+        let mut progress = LinuxRouteSyncProgress::new(vec![1], now);
+        progress.defer(now);
+        assert!(!progress.ready(now + Duration::from_millis(999)));
+        assert!(progress.ready(now + Duration::from_secs(1)));
+        assert!(!progress.needs_sync(&[1]));
+        assert!(progress.needs_sync(&[2]));
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -554,6 +863,48 @@ struct LinuxLiveRouteSyncArgs {
 }
 
 #[cfg(not(target_os = "android"))]
+struct LinuxRouteSyncProgress {
+    last_versions: Option<Vec<u64>>,
+    retry_after: Instant,
+}
+
+#[cfg(not(target_os = "android"))]
+impl LinuxRouteSyncProgress {
+    fn new(last_versions: Vec<u64>, now: Instant) -> Self {
+        Self {
+            last_versions: Some(last_versions),
+            retry_after: now,
+        }
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        now >= self.retry_after
+    }
+
+    fn needs_sync(&self, next: &[u64]) -> bool {
+        self.last_versions.as_deref() != Some(next)
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.retry_after = now + Duration::from_secs(1);
+    }
+
+    fn finish_application(
+        &mut self,
+        next: Vec<u64>,
+        result: io::Result<()>,
+        now: Instant,
+    ) -> io::Result<()> {
+        // Partial progress may invalidate even the last successful version.
+        self.last_versions = result.is_ok().then_some(next);
+        if result.is_err() {
+            self.defer(now);
+        }
+        result
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn run_linux_live_route_sync_loop(args: LinuxLiveRouteSyncArgs) {
     let LinuxLiveRouteSyncArgs {
         tun,
@@ -562,23 +913,27 @@ fn run_linux_live_route_sync_loop(args: LinuxLiveRouteSyncArgs) {
         live_state,
         log_runtime,
         event_bus,
-        mut last_versions,
+        last_versions,
         stop_flag,
     } = args;
+    let mut progress = LinuxRouteSyncProgress::new(last_versions, Instant::now());
     while !stop_flag.load(Ordering::Acquire) {
         std::thread::sleep(ROUTE_SYNC_POLL_SLICE);
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let next_versions = route_rule_set_versions(&tun);
-        if next_versions == last_versions {
+        if !progress.ready(Instant::now()) {
             continue;
         }
-        last_versions = next_versions;
+        let next_versions = route_rule_set_versions(&tun);
+        if !progress.needs_sync(&next_versions) {
+            continue;
+        }
 
         let new_routes = match compute_unix_tun_routes(&tun, actual_v4, actual_v6, false) {
             Ok(routes) => routes,
             Err(err) => {
+                progress.defer(Instant::now());
                 let msg = err.to_string();
                 log_runtime.emit_runtime(NativeLogLevel::Error, "network.tun", &msg);
                 let _ = event_bus.publish(
@@ -592,32 +947,13 @@ fn run_linux_live_route_sync_loop(args: LinuxLiveRouteSyncArgs) {
         let mut guard = live_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.routes == new_routes {
-            continue;
-        }
-        if let Err(err) = apply_route_diff(
-            guard.netns.as_deref(),
-            &guard.ifname,
-            &guard.table_str,
-            "-4",
-            &guard.routes.v4,
-            &new_routes.v4,
+        if let Err(err) = progress.finish_application(
+            next_versions,
+            guard.apply_routes(new_routes),
+            Instant::now(),
         ) {
-            eprintln!("WARN [linux-tun] failed to update IPv4 routes: {err}");
-            continue;
+            eprintln!("WARN [linux-tun] failed to update routes: {err}");
         }
-        if let Err(err) = apply_route_diff(
-            guard.netns.as_deref(),
-            &guard.ifname,
-            &guard.table_str,
-            "-6",
-            &guard.routes.v6,
-            &new_routes.v6,
-        ) {
-            eprintln!("WARN [linux-tun] failed to update IPv6 routes: {err}");
-            continue;
-        }
-        guard.routes = new_routes;
     }
 }
 
@@ -656,24 +992,7 @@ impl LinuxSystemTunOwner {
                 let guard = live
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for cidr in &guard.routes.v4 {
-                    if let Err(err) = run_ip_in_netns(
-                        guard.netns.as_deref(),
-                        &["-4", "route", "del", cidr, "dev", &guard.ifname, "table", &guard.table_str],
-                    ) {
-                        eprintln!("WARN [linux-tun] IPv4 route delete `{cidr}` failed: {err}");
-                        clean = false;
-                    }
-                }
-                for cidr in &guard.routes.v6 {
-                    if let Err(err) = run_ip_in_netns(
-                        guard.netns.as_deref(),
-                        &["-6", "route", "del", cidr, "dev", &guard.ifname, "table", &guard.table_str],
-                    ) {
-                        eprintln!("WARN [linux-tun] IPv6 route delete `{cidr}` failed: {err}");
-                        clean = false;
-                    }
-                }
+                clean &= guard.cleanup_routes();
             }
         }
         clean
