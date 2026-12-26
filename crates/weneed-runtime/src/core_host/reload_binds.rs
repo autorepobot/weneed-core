@@ -460,10 +460,10 @@ mod tests {
 
         view.clear_released_api_bindings();
 
-        assert!(view.api_tcp.is_empty());
-        assert!(view.api_tcp_keys.is_empty());
-        assert!(view.api_unix.is_empty());
-        assert!(view.api_unix_modes.is_empty());
+        assert_eq!(view.api_tcp, [] as [SocketAddr; 0]);
+        assert_eq!(view.api_tcp_keys, [] as [(SocketAddr, u32, Option<i32>); 0]);
+        assert_eq!(view.api_unix, [] as [(Box<str>, bool); 0]);
+        assert_eq!(view.api_unix_modes, [] as [(Box<str>, u32); 0]);
         assert_eq!(view.tcp_stoppable, unchanged.tcp_stoppable);
         assert_eq!(view.udp_shared_fd, unchanged.udp_shared_fd);
         assert!(view.has_tun);
