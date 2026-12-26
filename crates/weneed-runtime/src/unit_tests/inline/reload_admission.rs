@@ -152,6 +152,7 @@ fn candidate_bind_failure_resumes_original_listener_and_preserves_live_session()
     let fixture = UdpReloadFixture::new("resume-listener");
     let mut config = stream_config(&fixture, 0);
     let mut host = start(&fixture, &config);
+    let before = host.snapshot();
     let mut tunnel = fixture.live_tunnel(b"original");
     let blocker = crate::test_ports::reserve_v4_tcp().expect("block candidate API");
     config["general"]["api"] = json!({
@@ -167,10 +168,15 @@ fn candidate_bind_failure_resumes_original_listener_and_preserves_live_session()
         Some(CoreReloadRecovery::ListenersResumed)
     );
     assert_eq!(state.draining_generations, 0);
+    assert_eq!(state.listener_addrs, before.listener_addrs);
+    assert_eq!(state.api_listener_addrs, before.api_listener_addrs);
     check(&mut tunnel);
     drop(fixture.live_tunnel(b"resumed"));
     drop(blocker);
-    apply(&fixture, &mut host, &config, false).expect("retry as a new request");
+    let changed = apply(&fixture, &mut host, &config, false).expect("retry as a new request");
+    assert_eq!(changed.last_recovery, None);
+    assert_eq!(changed.listener_addrs, before.listener_addrs);
+    assert!(!changed.api_listener_addrs.is_empty());
     check(&mut tunnel);
     drop(tunnel);
     await_drains(&mut host, 0);

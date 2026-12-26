@@ -559,6 +559,16 @@ pub struct ApiHandoffHandle {
 }
 
 impl ApiHandoffHandle {
+    /// Confirm that every remaining physical listener has released its accept
+    /// binding. A cancelled listener still owns its binding until acknowledged.
+    #[must_use]
+    pub fn listeners_released(&self) -> bool {
+        self.listeners
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|listener| listener.wait_accept_released(Duration::ZERO))
+    }
+
     /// A replaced listener may still owe an already admitted request its reply.
     #[must_use]
     pub fn retiring_with_active_sessions(&self) -> bool {

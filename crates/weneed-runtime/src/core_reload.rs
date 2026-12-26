@@ -14,6 +14,7 @@ use std::sync::Arc;
 use weneed_config_adapter::NativeLifecyclePlan;
 
 use crate::api_runtime::RuntimeGenerationState;
+use crate::core_host::ReloadBindInventory;
 use crate::{
     CoreControl, CoreInstance, CorePrepareError, CoreRunReport, CoreStartError, CoreWaitError,
     PreparedCorePlan, ResourceReloadSnapshot,
@@ -45,7 +46,9 @@ pub enum CoreRetirementFailure {
     UncleanReport(Arc<CoreRunReport>),
 }
 
-/// A rejected reload has not changed the active configuration.
+/// A rejected reload does not commit a new active configuration. If listener
+/// release has begun, some old listeners may already have stopped accepting.
+/// Consult the reload snapshot and its recovery outcome for service continuity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreReloadBlock {
     DrainingLimit { limit: usize, draining: usize },
@@ -83,6 +86,7 @@ pub enum CoreReloadRecovery {
     ChangesNotReproducible,
     PreparationFailed,
     RestartFailed,
+    /// Release or rollback was not fully confirmed; affected old listeners may be unavailable.
     UncleanRollback,
     BindingsChanged,
     TimedOut,
@@ -171,11 +175,81 @@ impl Error for CoreReloadError {
     }
 }
 
+/// Cancellation of a listener group is distinct from confirmation that its
+/// bindings have been released. Keep the two service groups independent.
+#[derive(Clone, Copy)]
+struct ListenerAvailability {
+    traffic: bool,
+    api: bool,
+}
+
+impl ListenerAvailability {
+    const ACCEPTING: Self = Self {
+        traffic: true,
+        api: true,
+    };
+
+    fn intact(self) -> bool {
+        self.traffic && self.api
+    }
+
+    fn has_pending_release(
+        self,
+        traffic_released: impl FnOnce() -> bool,
+        api_released: impl FnOnce() -> bool,
+    ) -> bool {
+        (!self.traffic && !traffic_released()) || (!self.api && !api_released())
+    }
+
+    fn confirmed_bindings(
+        self,
+        inventory: &ReloadBindInventory,
+        traffic_released: impl FnOnce() -> bool,
+        api_released: impl FnOnce() -> bool,
+    ) -> Option<ReloadBindInventory> {
+        if self.has_pending_release(traffic_released, api_released) {
+            return None;
+        }
+        let mut bindings = if self.traffic {
+            inventory.clone()
+        } else {
+            inventory.with_stoppable_listeners_released()
+        };
+        if !self.api {
+            bindings.clear_released_api_bindings();
+        }
+        Some(bindings)
+    }
+
+    fn begin_request(self, last_recovery: &mut Option<CoreReloadRecovery>) {
+        // A new request must not erase evidence that old listeners are degraded.
+        if self.intact() {
+            *last_recovery = None;
+        }
+    }
+
+    fn installed(&mut self, last_recovery: &mut Option<CoreReloadRecovery>) {
+        *self = Self::ACCEPTING;
+        *last_recovery = None;
+    }
+
+    fn advertised(
+        self,
+        traffic: &[SocketAddr],
+        api: &[SocketAddr],
+    ) -> (Box<[SocketAddr]>, Box<[SocketAddr]>) {
+        let present = |accepting: bool, addrs: &[SocketAddr]| {
+            Box::<[SocketAddr]>::from(if accepting { addrs } else { &[] })
+        };
+        (present(self.traffic, traffic), present(self.api, api))
+    }
+}
+
 /// Owns the active `CoreInstance`, shared generation state (`configGen` / `hasRuntimeMutations`),
 /// and retired draining generations across atomic configuration reloads.
 pub struct CoreReloadHost {
     active: Option<CoreInstance>,
-    accepting: bool,
+    listeners: ListenerAvailability,
     active_lifecycle: NativeLifecyclePlan,
     gen_state: Arc<RuntimeGenerationState>,
     draining: Vec<DrainingGeneration>,
@@ -205,7 +279,7 @@ impl CoreReloadHost {
         Self {
             active: Some(active),
             active_lifecycle: lifecycle,
-            accepting: true,
+            listeners: ListenerAvailability::ACCEPTING,
             gen_state,
             draining: Vec::new(),
             retired_api: Vec::new(),
@@ -288,13 +362,13 @@ impl CoreReloadHost {
                 if !active.status().shutdown_requested()
                     && !active.status().terminal_report_available() =>
             {
+                let (listener_addrs, api_listener_addrs) = self.listeners.advertised(
+                    active.listener_addrs(),
+                    active.api_listener_addrs(),
+                );
                 (
-                    if self.accepting {
-                        Box::<[SocketAddr]>::from(active.listener_addrs())
-                    } else {
-                        Box::default()
-                    },
-                    active.api_listener_addrs().to_vec().into_boxed_slice(),
+                    listener_addrs,
+                    api_listener_addrs,
                     active.control().resource_reload_snapshot(),
                 )
             }
@@ -342,6 +416,10 @@ impl CoreReloadHost {
     /// # Errors
     /// Returns a typed rejection before cutover if the transition would require
     /// interrupting a protected generation or exceeding its resource limit.
+    /// A release failure during cutover may also return a rejection: the old
+    /// configuration generation remains unchanged, but affected listener groups
+    /// may no longer accept connections. A subsequent request can proceed only
+    /// after their binding release is confirmed.
     #[allow(
         clippy::too_many_lines,
         reason = "keeps transactional reload handoff scopes and overlap vs disjoint cutover in one linear auditable flow"
@@ -356,7 +434,7 @@ impl CoreReloadHost {
         F: FnOnce() -> Result<(PreparedCorePlan, NativeLifecyclePlan), CorePrepareError>,
     {
         self.reap_finished_drains();
-        self.last_recovery = None;
+        self.listeners.begin_request(&mut self.last_recovery);
         if self.stopping.is_cancelled() {
             return Err(CoreReloadError::ActiveStopped);
         }
@@ -467,6 +545,46 @@ impl Drop for CoreReloadHost {
         self.drain_all_retired();
         if let Some(active) = self.active.take() {
             self.retirement.record(active.shutdown());
+        }
+    }
+}
+
+#[cfg(test)]
+mod listener_availability_tests {
+    use super::*;
+
+    #[test]
+    fn advertisement_distinguishes_traffic_and_management() {
+        let traffic = [SocketAddr::from(([127, 0, 0, 1], 10001))];
+        let api = [SocketAddr::from(([127, 0, 0, 1], 10002))];
+        for (intact, traffic_up, api_up, expected_traffic, expected_api) in [
+            (true, true, true, traffic.as_slice(), api.as_slice()),
+            (false, false, true, &[], api.as_slice()),
+            (false, true, false, traffic.as_slice(), &[]),
+            (false, false, false, &[], &[]),
+        ] {
+            let listeners = ListenerAvailability { traffic: traffic_up, api: api_up };
+            let (reported_traffic, reported_api) = listeners.advertised(&traffic, &api);
+            assert_eq!(reported_traffic.as_ref(), expected_traffic);
+            assert_eq!(reported_api.as_ref(), expected_api);
+            assert_eq!(listeners.intact(), intact);
+        }
+    }
+
+    #[test]
+    fn only_cancelled_groups_require_release_confirmation() {
+        for (traffic, api, expected) in [
+            (true, true, [false; 4]),
+            (false, true, [true, true, false, false]),
+            (true, false, [true, false, true, false]),
+            (false, false, [true, true, true, false]),
+        ] {
+            let listeners = ListenerAvailability { traffic, api };
+            let actual = [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(traffic_released, api_released)| {
+                    listeners.has_pending_release(|| traffic_released, || api_released)
+                });
+            assert_eq!(actual, expected, "traffic={traffic}, api={api}");
         }
     }
 }

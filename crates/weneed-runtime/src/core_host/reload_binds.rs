@@ -190,6 +190,33 @@ impl ReloadBindInventory {
         }
     }
 
+    /// Remove the API entries from a temporary inventory after the physical
+    /// API listeners have acknowledged release. The original configuration
+    /// inventory must be retained for recovery.
+    pub(crate) fn clear_released_api_bindings(&mut self) {
+        self.api_tcp.clear();
+        self.api_tcp_keys.clear();
+        self.api_unix.clear();
+        self.api_unix_modes.clear();
+    }
+
+    /// A draining generation may retain an old inventory after its API
+    /// listeners have released their bindings. Do not discard the remaining
+    /// traffic bindings, or discard API entries without release confirmation.
+    pub(crate) fn assess_overlap_with_api_release(
+        &self,
+        candidate: &Self,
+        api_released: impl FnOnce() -> bool,
+    ) -> ReloadOverlapAssessment {
+        let overlap = self.assess_overlap(candidate);
+        if !overlap.api_handoff_incompatible || !api_released() {
+            return overlap;
+        }
+        let mut bindings = self.clone();
+        bindings.clear_released_api_bindings();
+        bindings.assess_overlap(candidate)
+    }
+
     /// Whether the configured datagram binds would collide with live ones.
     pub(crate) fn shared_datagrams_overlap(&self, next: &Self) -> bool {
         tcp_sets_overlap(
@@ -416,6 +443,49 @@ mod tests {
         let reverse = candidate.assess_overlap(&active);
         assert_eq!(reverse.kind, ReloadOverlapKind::StoppableOnly);
         assert!(!reverse.api_handoff_incompatible);
+    }
+
+    #[test]
+    fn cleared_api_view_preserves_original_inventory_and_traffic_bindings() {
+        let mut original = ReloadBindInventory::default();
+        original.extend_tcp_stoppable(&[v4(1080)]);
+        original.extend_udp_shared_fd(&[v4(5353)]);
+        original.api_tcp.push(v4(9090));
+        original.api_tcp_keys.push((v4(9090), 3, Some(10)));
+        original.api_unix.push((Box::from("test-api.sock"), false));
+        original.api_unix_modes.push((Box::from("test-api.sock"), 0o600));
+        original.has_tun = true;
+        let unchanged = original.clone();
+        let mut view = original.clone();
+
+        view.clear_released_api_bindings();
+
+        assert!(view.api_tcp.is_empty());
+        assert!(view.api_tcp_keys.is_empty());
+        assert!(view.api_unix.is_empty());
+        assert!(view.api_unix_modes.is_empty());
+        assert_eq!(view.tcp_stoppable, unchanged.tcp_stoppable);
+        assert_eq!(view.udp_shared_fd, unchanged.udp_shared_fd);
+        assert!(view.has_tun);
+        assert_eq!(original, unchanged);
+    }
+
+    #[test]
+    fn confirmed_api_release_does_not_remove_other_overlap() {
+        let mut old = ReloadBindInventory::default();
+        old.api_tcp.push(v4(9090));
+        old.extend_tcp_stoppable(&[v4(1080)]);
+        let mut next = ReloadBindInventory::default();
+        next.extend_tcp_stoppable(&[v4(1080), v4(9090)]);
+
+        let pending = old.assess_overlap_with_api_release(&next, || false);
+        assert!(pending.api_handoff_incompatible);
+        assert_eq!(pending.kind, ReloadOverlapKind::RequiresFullCutover);
+
+        let confirmed = old.assess_overlap_with_api_release(&next, || true);
+        assert!(!confirmed.api_handoff_incompatible);
+        assert_eq!(confirmed.kind, ReloadOverlapKind::StoppableOnly);
+        assert_eq!(old.api_tcp, vec![v4(9090)]);
     }
 
     #[test]

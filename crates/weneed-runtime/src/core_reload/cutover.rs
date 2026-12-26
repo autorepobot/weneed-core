@@ -4,6 +4,8 @@
 //! One attempt to switch active services and, if necessary, recover the
 //! previous service. The admission lease covers the entire startup interval.
 
+use std::io::ErrorKind;
+
 use crate::api_runtime::ReloadReservation;
 use crate::{CoreControl, CoreInstance, CoreRunReport, PreparedCorePlan};
 use weneed_config_adapter::NativeLifecyclePlan;
@@ -11,14 +13,43 @@ use weneed_config_adapter::NativeLifecyclePlan;
 use super::admission::{ADMISSION_TIMEOUT, Admission};
 use super::handoff::{Handoff, Preparation};
 use super::recovery::{self, Recovery};
-use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadRecovery as Outcome};
+use super::{
+    CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadRecovery as Outcome,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseState {
+    NotRequired,
+    Releasing,
+    Confirmed,
+    Unconfirmed,
+}
+
+impl ReleaseState {
+    fn permits_recovery(self) -> bool {
+        matches!(self, Self::NotRequired | Self::Confirmed)
+    }
+
+    fn failure_outcome(self) -> Option<Outcome> {
+        (!self.permits_recovery()).then_some(Outcome::UncleanRollback)
+    }
+
+    fn finish(&mut self, released: bool, kind: ErrorKind) -> Result<(), CoreReloadError> {
+        if released {
+            *self = Self::Confirmed;
+            return Ok(());
+        }
+        *self = Self::Unconfirmed;
+        Err(CoreReloadError::Blocked(CoreReloadBlock::Admission(kind)))
+    }
+}
 
 pub(super) struct Cutover {
     previous: CoreControl,
     admission: Admission,
     recovery: Result<Recovery, Outcome>,
     handoff: Handoff,
-    released: bool,
+    release_state: ReleaseState,
     allow_interruption: bool,
 }
 
@@ -37,67 +68,70 @@ impl Cutover {
             .rule_updates()
             .map(|lease| lease.suspend())
             .transpose()
-            .map_err(|_| CoreReloadError::Blocked(super::CoreReloadBlock::RuleSetPublication))?;
+            .map_err(|_| CoreReloadError::Blocked(CoreReloadBlock::RuleSetPublication))?;
         let (admission, recovery) = host.admit(candidate, allow_interruption, untracked)?;
         if host.stopping.is_cancelled() || previous.status().shutdown_requested() {
             previous.request_shutdown();
             return Err(CoreReloadError::ActiveStopped);
         }
         host.release_conflicts(candidate.bind_inventory());
-        let handoff = preparation.begin(
-            &previous,
-            grace_secs,
-            updates,
-        );
+        let handoff = preparation.begin(&previous, grace_secs, updates);
         Ok(Self {
             previous,
             admission,
             recovery,
             handoff,
-            released: true,
+            release_state: ReleaseState::NotRequired,
             allow_interruption,
         })
     }
 
     fn release(&mut self, host: &mut CoreReloadHost) -> Result<(), CoreReloadError> {
-        if self.admission.full() {
-            if self.previous.has_active_sessions() {
-                self.previous.emit_runtime_warning(
-                    "hot-reload detected overlapping shared-FD UDP/QUIC/WireGuard, TUN, or incompatible API endpoints, stopping active generation before binding candidate instead of parallel session drain",
-                );
-            }
-            if self.admission.overlap.api_handoff_incompatible {
-                let (retiring, released) = self.handoff.release_api_for_rebind(ADMISSION_TIMEOUT);
-                host.retired_api.push(retiring);
-                if !released {
-                    return Err(CoreReloadError::Blocked(super::CoreReloadBlock::Admission(
-                        std::io::ErrorKind::TimedOut,
-                    )));
-                }
-            }
-            self.handoff.stop_old();
-            let old = host.active.take().ok_or(CoreReloadError::ActiveStopped)?;
-            host.accepting = false;
-            old.control().skip_shutdown_drain();
-            let stopped = old.shutdown();
-            self.released = stopped
-                .as_ref()
-                .is_ok_and(|report| recovery::released(report));
-            host.retirement.record(stopped);
-        } else if self.admission.stop_listeners() {
-            host.accepting = false;
-            if !self.previous.release_listeners(ADMISSION_TIMEOUT) {
-                return Err(CoreReloadError::Blocked(super::CoreReloadBlock::Admission(
-                    std::io::ErrorKind::TimedOut,
-                )));
+        let full = self.admission.full();
+        if !full && !self.admission.stop_listeners() {
+            return Ok(());
+        }
+        self.release_state = ReleaseState::Releasing;
+        if !full {
+            host.listeners.traffic = false;
+            let released = self.previous.release_listeners(ADMISSION_TIMEOUT);
+            return self.release_state.finish(released, ErrorKind::TimedOut);
+        }
+        if self.previous.has_active_sessions() {
+            self.previous.emit_runtime_warning(
+                "hot-reload detected overlapping shared-FD UDP/QUIC/WireGuard, TUN, or incompatible API endpoints, stopping active generation before binding candidate instead of parallel session drain",
+            );
+        }
+        if self.admission.overlap.api_handoff_incompatible {
+            host.listeners.api = false;
+            let (retiring, released) = self.handoff.release_api_for_rebind(ADMISSION_TIMEOUT);
+            host.retired_api.push(retiring);
+            if !released {
+                return self.release_state.finish(false, ErrorKind::TimedOut);
             }
         }
-        Ok(())
+        self.handoff.stop_old();
+        let old = host.active.take().ok_or(CoreReloadError::ActiveStopped)?;
+        host.listeners.traffic = false;
+        host.listeners.api = false;
+        old.control().skip_shutdown_drain();
+        let stopped = old.shutdown();
+        let released = stopped.as_ref().is_ok_and(|report| recovery::released(report));
+        let error_kind = if stopped.as_ref().is_ok_and(|report| report.shutdown_bound_exceeded()) {
+            ErrorKind::TimedOut
+        } else {
+            ErrorKind::Other
+        };
+        host.retirement.record(stopped);
+        // A cleanup error need not be a binding error, but this report
+        // cannot prove release. Fail closed rather than start a replacement
+        // or recovery generation with potentially outstanding ownership.
+        self.release_state.finish(released, error_kind)
     }
 
     fn stopping(&self, host: &mut CoreReloadHost) -> bool {
         if host.stopping.is_cancelled()
-            || (!self.admission.full() && self.previous.status().shutdown_requested())
+            || (host.active.is_some() && self.previous.status().shutdown_requested())
         {
             self.previous.request_shutdown();
             host.last_recovery = Some(Outcome::Stopping);
@@ -118,7 +152,24 @@ impl Cutover {
             self.previous.request_shutdown();
             return Err(CoreReloadError::ActiveStopped);
         }
-        self.release(host)?;
+        if let Err(error) = self.release(host) {
+            self.handoff.discard_candidate();
+            self.defer_recovery_api(host);
+            if self.stopping(host) {
+                return Err(CoreReloadError::ActiveStopped);
+            }
+            let Some(outcome) = self.release_state.failure_outcome() else {
+                return Err(error);
+            };
+            // No candidate has started, but cancellation is irreversible.
+            // Do not attempt to bind a recovery generation without proof
+            // that the predecessor has released its conflicting resources.
+            host.last_recovery = Some(outcome);
+            self.previous.emit_runtime_warning(
+                "hot-reload listener release was not confirmed; recovery skipped and affected listeners are no longer advertised",
+            );
+            return Err(error);
+        }
         if self.stopping(host) {
             self.defer_recovery_api(host);
             return Err(CoreReloadError::ActiveStopped);
@@ -167,11 +218,11 @@ impl Cutover {
             self.defer_recovery_api(host);
             return Outcome::Stopping;
         }
-        if !self.released || !recovery::released(failed) {
+        if !self.release_state.permits_recovery() || !recovery::released(failed) {
             self.defer_recovery_api(host);
             if self.admission.pause.is_some() {
                 self.previous.stop_accepting_listeners();
-                host.accepting = false;
+                host.listeners.traffic = false;
             }
             return Outcome::UncleanRollback;
         }
@@ -183,13 +234,21 @@ impl Cutover {
             }
             if let Err(error) = resumed {
                 self.previous.stop_accepting_listeners();
-                host.accepting = false;
+                host.listeners.traffic = false;
                 return Outcome::RebindFailed(error.kind());
             }
-            return Outcome::ListenersResumed;
+            return if host.listeners.intact() {
+                Outcome::ListenersResumed
+            } else {
+                Outcome::UncleanRollback
+            };
         }
         if !self.admission.full() && !self.admission.stop_listeners() {
-            return Outcome::Unchanged;
+            return if host.listeners.intact() {
+                Outcome::Unchanged
+            } else {
+                Outcome::UncleanRollback
+            };
         }
         let recovery = std::mem::replace(&mut self.recovery, Err(Outcome::Unavailable));
         let restored = match host.recover_once(recovery, failed) {
@@ -221,4 +280,78 @@ impl Cutover {
 pub(super) fn retire_candidate(host: &mut CoreReloadHost, instance: CoreInstance) {
     instance.control().skip_shutdown_drain();
     host.retirement.record(instance.shutdown());
+}
+
+#[cfg(test)]
+mod release_state_tests {
+    use std::net::SocketAddr;
+
+    use crate::core_host::ReloadBindInventory;
+
+    use super::super::ListenerAvailability;
+    use super::*;
+
+    #[test]
+    fn only_confirmed_or_unneeded_release_allows_recovery() {
+        assert!(ReleaseState::NotRequired.permits_recovery());
+        for (released, expected) in [
+            (true, ReleaseState::Confirmed),
+            (false, ReleaseState::Unconfirmed),
+        ] {
+            let mut release = ReleaseState::Releasing;
+            assert!(!release.permits_recovery());
+            assert_eq!(release.finish(released, ErrorKind::TimedOut).is_ok(), released);
+            assert_eq!(release, expected);
+            assert_eq!(release.permits_recovery(), released);
+        }
+    }
+
+    #[test]
+    fn release_retry_preserves_other_listener_and_failure_receipt() {
+        let traffic = [SocketAddr::from(([127, 0, 0, 1], 10001))];
+        let api = [SocketAddr::from(([127, 0, 0, 1], 10002))];
+        let mut original = ReloadBindInventory::default();
+        original.extend_tcp_stoppable(&traffic);
+        original.api_tcp.extend_from_slice(&api);
+
+        for (traffic_up, api_up, expected_traffic, expected_api) in [
+            (true, false, traffic.as_slice(), &[] as &[SocketAddr]),
+            (false, true, &[] as &[SocketAddr], api.as_slice()),
+        ] {
+            let mut listeners = ListenerAvailability::ACCEPTING;
+            let mut last_recovery = Some(Outcome::Rebuilt);
+            listeners.begin_request(&mut last_recovery);
+            assert_eq!(last_recovery, None);
+            listeners.traffic = traffic_up;
+            listeners.api = api_up;
+
+            let mut release = ReleaseState::Releasing;
+            assert!(release.finish(false, ErrorKind::TimedOut).is_err());
+            last_recovery = release.failure_outcome();
+            assert_eq!(last_recovery, Some(Outcome::UncleanRollback));
+            assert!(listeners
+                .confirmed_bindings(&original, || traffic_up, || api_up)
+                .is_none());
+            let (reported_traffic, reported_api) = listeners.advertised(&traffic, &api);
+            assert_eq!(reported_traffic.as_ref(), expected_traffic);
+            assert_eq!(reported_api.as_ref(), expected_api);
+
+            listeners.begin_request(&mut last_recovery);
+            assert_eq!(last_recovery, Some(Outcome::UncleanRollback));
+            let view = listeners
+                .confirmed_bindings(&original, || !traffic_up, || !api_up)
+                .expect("confirmed listener release");
+            assert_eq!(view.tcp_stoppable.as_slice(), expected_traffic);
+            assert_eq!(view.api_tcp.as_slice(), expected_api);
+            assert_eq!(original.tcp_stoppable.as_slice(), traffic.as_slice());
+            assert_eq!(original.api_tcp.as_slice(), api.as_slice());
+
+            listeners.installed(&mut last_recovery);
+            assert!(listeners.intact());
+            assert_eq!(last_recovery, None);
+            let (reported_traffic, reported_api) = listeners.advertised(&traffic, &api);
+            assert_eq!(reported_traffic.as_ref(), traffic.as_slice());
+            assert_eq!(reported_api.as_ref(), api.as_slice());
+        }
+    }
 }

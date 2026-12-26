@@ -40,15 +40,16 @@ impl CoreReloadHost {
         if self.stopping.is_cancelled() || control.status().shutdown_requested() {
             return Err(CoreReloadError::ActiveStopped);
         }
-        let mut bindings = current.bind_inventory().clone();
-        if !self.accepting {
-            if !control.listeners_released() {
-                return Err(CoreReloadError::Blocked(CoreReloadBlock::Admission(
-                    std::io::ErrorKind::TimedOut,
-                )));
-            }
-            bindings = bindings.with_stoppable_listeners_released();
-        }
+        let Some(mut bindings) = self.listeners.confirmed_bindings(
+            current.bind_inventory(),
+            || control.listeners_released(),
+            || control.api_handoff_handle().is_some_and(|api| api.listeners_released()),
+        ) else {
+            self.last_recovery = Some(CoreReloadRecovery::UncleanRollback);
+            return Err(CoreReloadError::Blocked(CoreReloadBlock::Admission(
+                std::io::ErrorKind::TimedOut,
+            )));
+        };
         let next = candidate.bind_inventory();
         let mut overlap = bindings.assess_overlap(next);
         if self
@@ -60,7 +61,7 @@ impl CoreReloadHost {
                 CoreReloadBlock::ProtectedGeneration,
             ));
         }
-        let ingress = control.tcp_admission().filter(|_| self.accepting);
+        let ingress = control.tcp_admission().filter(|_| self.listeners.traffic);
         if let Some(handle) = &ingress {
             bindings
                 .tcp_stoppable
@@ -112,7 +113,7 @@ impl CoreReloadHost {
             if let Some(guard) = pause
                 && let Err(error) = guard.resume(ADMISSION_TIMEOUT)
             {
-                self.accepting = false;
+                self.listeners.traffic = false;
                 control.stop_accepting_listeners();
                 self.last_recovery = Some(super::CoreReloadRecovery::RebindFailed(error.kind()));
                 return Err(CoreReloadError::Blocked(CoreReloadBlock::Admission(

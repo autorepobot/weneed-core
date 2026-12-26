@@ -31,7 +31,11 @@ impl DrainingGeneration {
         } else {
             self.instance.bind_inventory()
         };
-        bindings.assess_overlap(candidate).kind != ReloadOverlapKind::None
+        bindings
+            .assess_overlap_with_api_release(candidate, || {
+                control.api_handoff_handle().is_some_and(|api| api.listeners_released())
+            })
+            .kind != ReloadOverlapKind::None
     }
 
     pub(super) fn blocks(&self, candidate: &ReloadBindInventory, allow_interruption: bool) -> bool {
@@ -89,7 +93,7 @@ impl CoreReloadHost {
         lifecycle: NativeLifecyclePlan,
         allow_interruption: bool,
     ) {
-        self.accepting = true;
+        self.listeners.installed(&mut self.last_recovery);
         let previous = std::mem::replace(&mut self.active_lifecycle, lifecycle);
         let Some(mut old) = self.active.replace(instance) else {
             return;

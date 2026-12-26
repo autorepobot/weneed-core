@@ -227,7 +227,13 @@ fn apply(
             config_gen: current_config_gen,
             has_runtime_mutations,
         }),
-        Err(CoreReloadError::Blocked(reason)) => Err(ApiReloadFailure::Blocked(reason.to_string())),
+        Err(CoreReloadError::Blocked(reason)) => {
+            let message = host.snapshot().last_recovery.map_or_else(
+                || reason.to_string(),
+                |outcome| format!("{reason} (recovery={})", outcome.as_str()),
+            );
+            Err(ApiReloadFailure::Blocked(message))
+        }
         Err(CoreReloadError::ActiveStopped) => Err(ApiReloadFailure::Unavailable),
         Err(CoreReloadError::StatePromotion(error)) => Err(ApiReloadFailure::Start(error.to_string())),
         Err(CoreReloadError::Start(error)) => {
