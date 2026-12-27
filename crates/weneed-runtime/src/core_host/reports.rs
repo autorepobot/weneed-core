@@ -447,14 +447,20 @@ impl CoreRunReport {
         self.shutdown_bound_exceeded
     }
 
+    /// A failed start may be retried only if its owners were released.
+    /// The primary cause and the result of cleanup are independent.
+    pub(crate) fn cleanup_confirmed(&self) -> bool {
+        self.cleanup_failures.is_empty()
+            && !self.cleanup_failures_truncated
+            && !self.shutdown_bound_exceeded
+    }
+
     /// Return whether no primary/runtime/cleanup failure was observed.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.start_failure.is_none()
             && self.runtime_failure.is_none()
-            && self.cleanup_failures.is_empty()
-            && !self.cleanup_failures_truncated
-            && !self.shutdown_bound_exceeded
+            && self.cleanup_confirmed()
     }
 }
 

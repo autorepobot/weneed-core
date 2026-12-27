@@ -49,20 +49,22 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
     ///
     /// # Errors
     ///
-    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
+    /// Returns the cancellation or I/O cause and, if ownership was acquired,
+    /// the outcome of the synchronous rollback attempt.
     pub fn start(
         self,
         cancellation: &CancellationToken,
-    ) -> Result<StartedLinuxSystemTun<M>, SystemTunStartError> {
+    ) -> Result<StartedLinuxSystemTun<M>, crate::tun_hooks::SystemTunStartFailure> {
         if cancellation.is_cancelled() {
-            return Err(SystemTunStartError::Cancelled);
+            return Err(SystemTunStartError::Cancelled.into());
         }
         #[cfg(target_os = "android")]
         {
             let _ = self;
             return Err(SystemTunStartError::Io {
                 kind: io::ErrorKind::Unsupported,
-            });
+            }
+            .into());
         }
         #[cfg(not(target_os = "android"))]
         self.start_linux(cancellation)
@@ -76,7 +78,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
     fn start_linux(
         self,
         cancellation: &CancellationToken,
-    ) -> Result<StartedLinuxSystemTun<M>, SystemTunStartError> {
+    ) -> Result<StartedLinuxSystemTun<M>, crate::tun_hooks::SystemTunStartFailure> {
         let Self {
             devices,
             platform,
@@ -90,7 +92,8 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
         if let Err(error) = netns_map.materialize_all() {
             return Err(SystemTunStartError::Io {
                 kind: error.kind(),
-            });
+            }
+            .into());
         }
 
         let route_sync_stop = Arc::new(AtomicBool::new(false));
@@ -481,15 +484,11 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     log_runtime,
                 })
             }
-            Err(error) => {
-                if error.kind() == io::ErrorKind::Interrupted && cancellation.is_cancelled() {
-                    let _ = owner.shutdown();
-                    return Err(SystemTunStartError::Cancelled);
-                }
-                let kind = error.kind();
-                let _ = owner.shutdown();
-                Err(SystemTunStartError::Io { kind })
-            }
+            Err(error) => Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
+                error.kind(),
+                cancellation.is_cancelled(),
+                || owner.shutdown(),
+            )),
         }
     }
 }
@@ -696,7 +695,7 @@ mod route_state_tests {
             },
         )
         .expect("retry remaining deletions");
-        assert!(added.is_empty());
+        assert_eq!(added, [] as [String; 0]);
         assert_eq!(deleted, vec![second]);
         assert_eq!(current, BTreeSet::from([replacement]));
     }
@@ -788,6 +787,45 @@ mod route_lifecycle_tests {
             Ok(())
         }));
         assert_eq!(visited, vec![("-4".to_owned(), "192.0.2.0/24".to_owned())]);
+    }
+
+    #[test]
+    fn failed_second_family_and_failed_first_cleanup_retain_both_causes() {
+        use crate::tun_hooks::{SystemTunRollbackOutcome, SystemTunShutdownError, SystemTunStartFailure};
+
+        let mut registry = Vec::new();
+        let failed = register_live_routes(&mut registry, empty_state(), |state| {
+            state.apply_routes_with(desired_routes(), |_, _, _, family, current, desired| {
+                if family == "-6" {
+                    return Err(io::ErrorKind::AddrNotAvailable.into());
+                }
+                reconcile_route_family(current, desired, |_| Ok(()), |_| Ok(()))
+            })
+        });
+        let cause = failed.err().expect("second family must fail");
+        let mut deletions = Vec::new();
+        let error = SystemTunStartFailure::roll_back(cause.kind(), false, || {
+            let state = registry[0].lock().expect("partially applied state");
+            if state.cleanup_routes_with(|family, cidr| {
+                deletions.push((family.to_owned(), cidr.to_owned()));
+                Err(io::ErrorKind::PermissionDenied.into())
+            }) {
+                Ok(())
+            } else {
+                Err(SystemTunShutdownError)
+            }
+        });
+        assert_eq!(deletions, vec![("-4".to_owned(), "192.0.2.0/24".to_owned())]);
+        assert_eq!(
+            error.cause,
+            SystemTunStartError::Io {
+                kind: io::ErrorKind::AddrNotAvailable,
+            }
+        );
+        assert_eq!(
+            error.rollback.expect("rollback receipt").outcome,
+            SystemTunRollbackOutcome::Incomplete
+        );
     }
 
     #[test]

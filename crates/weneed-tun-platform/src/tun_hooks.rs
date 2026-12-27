@@ -7,6 +7,13 @@
 //! Device adapters, the packet engine and bounded UDP sessions use these
 //! object-safe traits to call the host without depending on its runtime.
 
+#[cfg(feature = "tun-tcp")]
+mod startup;
+#[cfg(feature = "tun-tcp")]
+pub use startup::{
+    StartedSystemTun, SystemTunRollback, SystemTunRollbackOutcome, SystemTunStartFailure,
+};
+
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;

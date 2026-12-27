@@ -9,9 +9,6 @@ use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::thread::JoinHandle;
 
-#[cfg(all(unix, feature = "tun-tcp"))]
-use weneed_reality_server_flight::CancellationToken;
-
 use crate::core_host_raw_native::PreparedNativeRawCore;
 use crate::host_workers::Worker;
 use crate::TcpDispatchError;
@@ -47,46 +44,11 @@ pub struct PreparedCorePlan {
     pub(super) dns_slot: Option<Arc<OnceLock<ConfiguredDnsResolver>>>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
     pub(super) native_raw: Option<PreparedNativeRawCore>,
-    #[cfg(all(windows, feature = "tun-tcp"))]
-    pub(super) windows_tun: Option<
-        Box<
-            crate::windows_wintun_runtime::PreparedWindowsSystemTun<
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-            >,
-        >,
-    >,
-    #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-    pub(super) linux_tun: Option<
-        Box<
-            crate::linux_tun_runtime::PreparedLinuxSystemTun<
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-            >,
-        >,
-    >,
-    #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-    pub(super) android_tun: Option<
-        Box<
-            crate::android_tun_runtime::PreparedAndroidSystemTun<
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-            >,
-        >,
-    >,
-    #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-    pub(super) darwin_tun: Option<
-        Box<
-            crate::darwin_tun_runtime::PreparedDarwinSystemTun<
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-            >,
-        >,
-    >,
-    #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-    pub(super) freebsd_tun: Option<
-        Box<
-            crate::freebsd_tun_runtime::PreparedFreeBsdSystemTun<
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-            >,
-        >,
-    >,
+    #[cfg(all(
+        feature = "tun-tcp",
+        any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+    ))]
+    pub(super) system_tun: Option<Box<super::system_tun::Prepared>>,
     pub(super) state_plan: Option<weneed_config_adapter::NativeStatePlan>,
     pub(super) outbound_groups: Option<Arc<crate::OutboundGroupRegistry>>,
     pub(super) health_check: Option<crate::outbound_group::PreparedHealthCheck>,
@@ -135,16 +97,11 @@ impl PreparedCorePlan {
             dns_slot: None,
             acme_addrs: Box::new([]),
             native_raw: None,
-            #[cfg(all(windows, feature = "tun-tcp"))]
-            windows_tun: None,
-            #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-            linux_tun: None,
-            #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-            android_tun: None,
-            #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-            darwin_tun: None,
-            #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-            freebsd_tun: None,
+            #[cfg(all(
+                feature = "tun-tcp",
+                any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+            ))]
+            system_tun: None,
             state_plan: None,
             outbound_groups: None,
             health_check: None,
@@ -540,25 +497,12 @@ impl PreparedCorePlan {
     where
         SP: CoreSupervisorSpawner,
     {
-        #[cfg(all(windows, feature = "tun-tcp"))]
-        if let Some(windows_tun) = self.windows_tun.take() {
-            return self.start_windows_tun_with(*windows_tun, spawner, watchdog);
-        }
-        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-        if let Some(linux_tun) = self.linux_tun.take() {
-            return self.start_linux_tun_with(*linux_tun, spawner, watchdog);
-        }
-        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-        if let Some(android_tun) = self.android_tun.take() {
-            return self.start_android_tun_with(*android_tun, spawner, watchdog);
-        }
-        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-        if let Some(darwin_tun) = self.darwin_tun.take() {
-            return self.start_darwin_tun_with(*darwin_tun, spawner, watchdog);
-        }
-        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-        if let Some(freebsd_tun) = self.freebsd_tun.take() {
-            return self.start_freebsd_tun_with(*freebsd_tun, spawner, watchdog);
+        #[cfg(all(
+            feature = "tun-tcp",
+            any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+        ))]
+        if let Some(tun) = self.system_tun.take() {
+            return self.start_system_tun_with(*tun, spawner, watchdog);
         }
         self.start_native_with(spawner, watchdog)
     }
@@ -697,12 +641,13 @@ impl PreparedCorePlan {
         self.shared.install_route_mode(Some(meta.route_mode));
     }
 
-    #[cfg(all(windows, feature = "tun-tcp"))]
-    pub(super) fn start_windows_tun_with<SP>(
+    #[cfg(all(
+        feature = "tun-tcp",
+        any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+    ))]
+    fn start_system_tun_with<SP>(
         &mut self,
-        windows_tun: crate::windows_wintun_runtime::PreparedWindowsSystemTun<
-            crate::tun_runtime_bridge::RuntimeTunHostMeta,
-        >,
+        tun: super::system_tun::Prepared,
         spawner: &SP,
         watchdog: &mut StartupTimeoutWatchdog,
     ) -> Result<CoreInstance, CoreStartError>
@@ -745,249 +690,23 @@ impl PreparedCorePlan {
                 }
             }
         }
-        let started = match windows_tun.start(&self.shared.cancellation) {
+        let started = match tun.start(&self.shared.cancellation) {
             Ok(started) => started,
-            Err(err) => {
-                let failure = match err {
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Cancelled => {
-                        CoreStartFailure::Cancelled
-                    }
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Io { kind } => {
-                        CoreStartFailure::WindowsTun { kind }
-                    }
-                };
+            Err(error) => {
+                let failure = owned.system_tun.record_start_failure(error);
                 return Err(fail_start(&self.shared, &mut owned, failure));
             }
         };
+        owned.system_tun = super::system_tun::Service::Running(Box::new(started.owner));
         self.local_addrs = started.bound_listener_addrs;
         self.api_addrs = started.bound_api_addrs;
         self.finalize_tun_bind_inventory();
         self.shared.set_api_addrs(&self.api_addrs);
         self.adopt_tun_services(&mut owned, started.host_meta, started.log_runtime);
-        owned.windows_tun = Some(Box::new(started.owner));
         if let Err(failure) = self.start_system_proxy(&mut owned) {
             return Err(fail_start(&self.shared, &mut owned, failure));
         }
         self.publish_started_instance(owned, spawner, watchdog)
-    }
-
-    #[cfg(all(unix, feature = "tun-tcp"))]
-    pub(super) fn start_unix_tun_core_with<SP, O>(
-        &mut self,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-        start_fn: impl FnOnce(
-            &CancellationToken,
-        ) -> Result<
-            (
-                O,
-                Box<[SocketAddr]>,
-                Box<[SocketAddr]>,
-                crate::tun_runtime_bridge::RuntimeTunHostMeta,
-                Arc<crate::LogRuntime>,
-            ),
-            CoreStartFailure,
-        >,
-        install_owner: impl FnOnce(&mut CoreOwned, O),
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        let mut owned = CoreOwned::new(
-            Arc::new(EmptyCoreDispatcherReportSource),
-            self.platform.clone(),
-            self.policy.shutdown_timeout(),
-            self.policy.listener().accept_poll_interval(),
-        )
-        .with_shutdown_drain(self.policy.shutdown_drain());
-        if self.shared.cancellation.is_cancelled() {
-            return Err(fail_start(
-                &self.shared,
-                &mut owned,
-                CoreStartFailure::Cancelled,
-            ));
-        }
-        if let Some(source) = self.network_notifications.take() {
-            let mut observer = None;
-            let monitor = crate::NetworkMonitor::start_into_observed(
-                source,
-                owned.platform.network_authority().clone(),
-                &mut observer,
-            );
-            lock_recover(&self.shared.state)
-                .network_monitor
-                .clone_from(&observer);
-            owned.network_monitor_observer = observer;
-            match monitor {
-                Ok(monitor) => owned.network_monitor = Some(monitor),
-                Err(source) => {
-                    return Err(fail_start(
-                        &self.shared,
-                        &mut owned,
-                        CoreStartFailure::NetworkNotifications { source },
-                    ));
-                }
-            }
-        }
-        let (tun_owner, bound_listener_addrs, bound_api_addrs, meta, log_runtime) =
-            match start_fn(&self.shared.cancellation) {
-                Ok(started) => started,
-                Err(failure) => return Err(fail_start(&self.shared, &mut owned, failure)),
-            };
-        self.local_addrs = bound_listener_addrs;
-        self.api_addrs = bound_api_addrs;
-        self.finalize_tun_bind_inventory();
-        self.shared.set_api_addrs(&self.api_addrs);
-        self.adopt_tun_services(&mut owned, meta, log_runtime);
-        install_owner(&mut owned, tun_owner);
-        if let Err(failure) = self.start_system_proxy(&mut owned) {
-            return Err(fail_start(&self.shared, &mut owned, failure));
-        }
-        self.publish_started_instance(owned, spawner, watchdog)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-    pub(super) fn start_linux_tun_with<SP>(
-        &mut self,
-        linux_tun: crate::linux_tun_runtime::PreparedLinuxSystemTun<
-            crate::tun_runtime_bridge::RuntimeTunHostMeta,
-        >,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        self.start_unix_tun_core_with(
-            spawner,
-            watchdog,
-            move |cancel| {
-                let s = linux_tun.start(cancel).map_err(|err| match err {
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Cancelled => {
-                        CoreStartFailure::Cancelled
-                    }
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Io { kind } => {
-                        CoreStartFailure::LinuxTun { kind }
-                    }
-                })?;
-                Ok((
-                    s.owner,
-                    s.bound_listener_addrs,
-                    s.bound_api_addrs,
-                    s.host_meta,
-                    s.log_runtime,
-                ))
-            },
-            |owned, owner| owned.linux_tun = Some(Box::new(owner)),
-        )
-    }
-
-    #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-    pub(super) fn start_android_tun_with<SP>(
-        &mut self,
-        android_tun: crate::android_tun_runtime::PreparedAndroidSystemTun<
-            crate::tun_runtime_bridge::RuntimeTunHostMeta,
-        >,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        self.start_unix_tun_core_with(
-            spawner,
-            watchdog,
-            move |cancel| {
-                let s = android_tun.start(cancel).map_err(|err| match err {
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Cancelled => {
-                        CoreStartFailure::Cancelled
-                    }
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Io { kind } => {
-                        CoreStartFailure::AndroidTun { kind }
-                    }
-                })?;
-                Ok((
-                    s.owner,
-                    s.bound_listener_addrs,
-                    s.bound_api_addrs,
-                    s.host_meta,
-                    s.log_runtime,
-                ))
-            },
-            |owned, owner| owned.android_tun = Some(Box::new(owner)),
-        )
-    }
-
-    #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-    pub(super) fn start_darwin_tun_with<SP>(
-        &mut self,
-        darwin_tun: crate::darwin_tun_runtime::PreparedDarwinSystemTun<
-            crate::tun_runtime_bridge::RuntimeTunHostMeta,
-        >,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        self.start_unix_tun_core_with(
-            spawner,
-            watchdog,
-            move |cancel| {
-                let s = darwin_tun.start(cancel).map_err(|err| match err {
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Cancelled => {
-                        CoreStartFailure::Cancelled
-                    }
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Io { kind } => {
-                        CoreStartFailure::DarwinTun { kind }
-                    }
-                })?;
-                Ok((
-                    s.owner,
-                    s.bound_listener_addrs,
-                    s.bound_api_addrs,
-                    s.host_meta,
-                    s.log_runtime,
-                ))
-            },
-            |owned, owner| owned.darwin_tun = Some(Box::new(owner)),
-        )
-    }
-
-    #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-    pub(super) fn start_freebsd_tun_with<SP>(
-        &mut self,
-        freebsd_tun: crate::freebsd_tun_runtime::PreparedFreeBsdSystemTun<
-            crate::tun_runtime_bridge::RuntimeTunHostMeta,
-        >,
-        spawner: &SP,
-        watchdog: &mut StartupTimeoutWatchdog,
-    ) -> Result<CoreInstance, CoreStartError>
-    where
-        SP: CoreSupervisorSpawner,
-    {
-        self.start_unix_tun_core_with(
-            spawner,
-            watchdog,
-            move |cancel| {
-                let s = freebsd_tun.start(cancel).map_err(|err| match err {
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Cancelled => {
-                        CoreStartFailure::Cancelled
-                    }
-                    weneed_tun_platform::tun_hooks::SystemTunStartError::Io { kind } => {
-                        CoreStartFailure::FreeBsdTun { kind }
-                    }
-                })?;
-                Ok((
-                    s.owner,
-                    s.bound_listener_addrs,
-                    s.bound_api_addrs,
-                    s.host_meta,
-                    s.log_runtime,
-                ))
-            },
-            |owned, owner| owned.freebsd_tun = Some(Box::new(owner)),
-        )
     }
 }
 

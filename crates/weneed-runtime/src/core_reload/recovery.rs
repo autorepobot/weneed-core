@@ -28,12 +28,6 @@ impl Recovery {
 
 const LIMIT: Duration = Duration::from_secs(30);
 
-pub(super) fn released(report: &CoreRunReport) -> bool {
-    report.cleanup_failures().is_empty()
-        && !report.cleanup_failures_truncated()
-        && !report.shutdown_bound_exceeded()
-}
-
 impl CoreReloadHost {
     pub(super) fn prepare_recovery(&self, untracked: bool) -> Result<Recovery, CoreReloadRecovery> {
         use CoreReloadRecovery as Status;
@@ -84,7 +78,7 @@ impl CoreReloadHost {
         if self.stopping.is_cancelled() || staged.generation != self.current_config_gen() {
             return Err(Status::Stopping);
         }
-        if !released(candidate) {
+        if !candidate.cleanup_confirmed() {
             return Err(Status::UncleanRollback);
         }
         let started = Instant::now();

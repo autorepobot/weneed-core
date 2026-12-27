@@ -106,13 +106,7 @@ pub struct PreparedDarwinSystemTun<M> {
     builder: LazyDarwinTunBuilder<M>,
 }
 
-pub struct StartedDarwinSystemTun<M> {
-    pub owner: DarwinSystemTunOwner,
-    pub bound_listener_addrs: Box<[SocketAddr]>,
-    pub bound_api_addrs: Box<[SocketAddr]>,
-    pub host_meta: M,
-    pub log_runtime: Arc<crate::LogRuntime>,
-}
+pub type StartedDarwinSystemTun<M> = crate::tun_hooks::StartedSystemTun<M, DarwinSystemTunOwner>;
 
 struct DarwinRollbackCmd {
     program: &'static str,
@@ -558,7 +552,8 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
     ///
     /// # Errors
     ///
-    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
+    /// Returns the cancellation or I/O cause and, if ownership was acquired,
+    /// the outcome of the synchronous rollback attempt.
     #[allow(
         clippy::too_many_lines,
         reason = "transacted Darwin utun startup keeps rollback commands paired with every OS mutation"
@@ -566,9 +561,9 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
     pub fn start(
         self,
         cancellation: &CancellationToken,
-    ) -> Result<StartedDarwinSystemTun<M>, SystemTunStartError> {
+    ) -> Result<StartedDarwinSystemTun<M>, crate::tun_hooks::SystemTunStartFailure> {
         if cancellation.is_cancelled() {
-            return Err(SystemTunStartError::Cancelled);
+            return Err(SystemTunStartError::Cancelled.into());
         }
         let Self {
             devices,
@@ -988,18 +983,11 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
                     log_runtime,
                 })
             }
-            Err(error) => {
-                let kind = if error.kind() == io::ErrorKind::Interrupted
-                    && cancellation.is_cancelled()
-                {
-                    let _ = owner.shutdown();
-                    return Err(SystemTunStartError::Cancelled);
-                } else {
-                    error.kind()
-                };
-                let _ = owner.shutdown();
-                Err(SystemTunStartError::Io { kind })
-            }
+            Err(error) => Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
+                error.kind(),
+                cancellation.is_cancelled(),
+                || owner.shutdown(),
+            )),
         }
     }
 }

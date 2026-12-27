@@ -110,7 +110,7 @@ where
     plan.api_addrs = out.api_addrs;
     plan.acme_addrs = out.acme_addrs;
     plan.bind_inventory = out.host_meta.bind_inventory;
-    plan.windows_tun = Some(Box::new(out.prepared));
+    plan.system_tun = Some(Box::new(out.prepared));
     plan.state_plan = out.state_plan;
     plan.route_mode = Some(out.host_meta.route_mode);
     plan.log_runtime = Some(out.log_runtime);
@@ -248,7 +248,7 @@ where
             system_proxy: out.system_proxy,
             state_plan: out.state_plan,
         },
-        move |plan| plan.linux_tun = Some(Box::new(prepared)),
+        move |plan| plan.system_tun = Some(Box::new(prepared)),
     ))
 }
 
@@ -314,7 +314,7 @@ where
             system_proxy: out.system_proxy,
             state_plan: out.state_plan,
         },
-        move |plan| plan.android_tun = Some(Box::new(prepared)),
+        move |plan| plan.system_tun = Some(Box::new(prepared)),
     ))
 }
 
@@ -380,7 +380,7 @@ where
             system_proxy: out.system_proxy,
             state_plan: out.state_plan,
         },
-        move |plan| plan.darwin_tun = Some(Box::new(prepared)),
+        move |plan| plan.system_tun = Some(Box::new(prepared)),
     ))
 }
 
@@ -446,7 +446,7 @@ where
             system_proxy: out.system_proxy,
             state_plan: out.state_plan,
         },
-        move |plan| plan.freebsd_tun = Some(Box::new(prepared)),
+        move |plan| plan.system_tun = Some(Box::new(prepared)),
     ))
 }
 

@@ -101,13 +101,7 @@ pub struct PreparedFreeBsdSystemTun<M> {
     builder: LazyFreeBsdTunBuilder<M>,
 }
 
-pub struct StartedFreeBsdSystemTun<M> {
-    pub owner: FreeBsdSystemTunOwner,
-    pub bound_listener_addrs: Box<[SocketAddr]>,
-    pub bound_api_addrs: Box<[SocketAddr]>,
-    pub host_meta: M,
-    pub log_runtime: Arc<crate::LogRuntime>,
-}
+pub type StartedFreeBsdSystemTun<M> = crate::tun_hooks::StartedSystemTun<M, FreeBsdSystemTunOwner>;
 
 pub struct FreeBsdSystemTunOwner {
     runtime: Option<tokio::runtime::Runtime>,
@@ -592,7 +586,8 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
     ///
     /// # Errors
     ///
-    /// Returns [`SystemTunStartError`] if startup is cancelled or any OS/runtime mutation fails.
+    /// Returns the cancellation or I/O cause and, if ownership was acquired,
+    /// the outcome of the synchronous rollback attempt.
     #[allow(
         clippy::too_many_lines,
         reason = "transacted FreeBSD TUN startup keeps rollback steps paired with every OS mutation"
@@ -600,9 +595,9 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
     pub fn start(
         self,
         cancellation: &CancellationToken,
-    ) -> Result<StartedFreeBsdSystemTun<M>, SystemTunStartError> {
+    ) -> Result<StartedFreeBsdSystemTun<M>, crate::tun_hooks::SystemTunStartFailure> {
         if cancellation.is_cancelled() {
-            return Err(SystemTunStartError::Cancelled);
+            return Err(SystemTunStartError::Cancelled.into());
         }
         let Self {
             devices,
@@ -955,17 +950,15 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
                 })
             }
             Err(error) => {
-                let kind = if error.kind() == io::ErrorKind::Interrupted
-                    && cancellation.is_cancelled()
-                {
-                    let _ = owner.shutdown();
-                    return Err(SystemTunStartError::Cancelled);
-                } else {
+                let cancelled = cancellation.is_cancelled();
+                if error.kind() != io::ErrorKind::Interrupted || !cancelled {
                     eprintln!("ERROR [freebsd-tun] startup failed: {error}");
-                    error.kind()
-                };
-                let _ = owner.shutdown();
-                Err(SystemTunStartError::Io { kind })
+                }
+                Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
+                    error.kind(),
+                    cancelled,
+                    || owner.shutdown(),
+                ))
             }
         }
     }

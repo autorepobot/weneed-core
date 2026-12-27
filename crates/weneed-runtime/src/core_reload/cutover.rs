@@ -12,7 +12,7 @@ use weneed_config_adapter::NativeLifecyclePlan;
 
 use super::admission::{ADMISSION_TIMEOUT, Admission};
 use super::handoff::{Handoff, Preparation};
-use super::recovery::{self, Recovery};
+use super::recovery::Recovery;
 use super::{
     CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadRecovery as Outcome,
 };
@@ -116,7 +116,7 @@ impl Cutover {
         host.listeners.api = false;
         old.control().skip_shutdown_drain();
         let stopped = old.shutdown();
-        let released = stopped.as_ref().is_ok_and(|report| recovery::released(report));
+        let released = stopped.as_ref().is_ok_and(|report| report.cleanup_confirmed());
         let error_kind = if stopped.as_ref().is_ok_and(|report| report.shutdown_bound_exceeded()) {
             ErrorKind::TimedOut
         } else {
@@ -219,7 +219,7 @@ impl Cutover {
             self.defer_recovery_api(host);
             return Outcome::Stopping;
         }
-        if !self.release_state.permits_recovery() || !recovery::released(failed) {
+        if !self.release_state.permits_recovery() || !failed.cleanup_confirmed() {
             self.defer_recovery_api(host);
             if self.admission.pause.is_some() {
                 self.previous.stop_accepting_listeners();

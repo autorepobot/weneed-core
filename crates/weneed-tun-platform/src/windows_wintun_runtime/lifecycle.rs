@@ -16,8 +16,8 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
     ///
     /// # Errors
     ///
-    /// Returns [`SystemTunStartError::Cancelled`] if `cancellation` fires during startup, or
-    /// [`SystemTunStartError::Io`] if any adapter, routing, DNS, WFP, or runtime step fails.
+    /// Returns the cancellation or I/O cause and, if ownership was acquired,
+    /// the outcome of the synchronous rollback attempt.
     #[allow(
         clippy::too_many_lines,
         reason = "transacted Wintun startup keeps rollback state next to every mutation"
@@ -25,9 +25,9 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
     pub fn start(
         self,
         cancellation: &CancellationToken,
-    ) -> Result<StartedWindowsSystemTun<M>, SystemTunStartError> {
+    ) -> Result<StartedWindowsSystemTun<M>, crate::tun_hooks::SystemTunStartFailure> {
         if cancellation.is_cancelled() {
-            return Err(SystemTunStartError::Cancelled);
+            return Err(SystemTunStartError::Cancelled.into());
         }
         let Self {
             devices,
@@ -56,8 +56,15 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
         } else {
             let target = txn_dir.join("windows-tun-network.ps1");
             if let Err(error) = fs::write(&target, EMBEDDED_HELPER_PS1) {
-                let _ = fs::remove_dir_all(&txn_dir);
-                return Err(SystemTunStartError::Io { kind: error.kind() });
+                return Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
+                    error.kind(),
+                    cancellation.is_cancelled(),
+                    || match fs::remove_dir_all(&txn_dir) {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(_) => Err(crate::tun_hooks::SystemTunShutdownError),
+                    },
+                ));
             }
             target
         };
@@ -363,16 +370,11 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
             }
             Err(error) => {
                 eprintln!("error: windows TUN start failed: {error}");
-                let kind = if error.kind() == io::ErrorKind::Interrupted
-                    && cancellation.is_cancelled()
-                {
-                    let _ = owner.shutdown();
-                    return Err(SystemTunStartError::Cancelled);
-                } else {
-                    error.kind()
-                };
-                let _ = owner.shutdown();
-                Err(SystemTunStartError::Io { kind })
+                Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
+                    error.kind(),
+                    cancellation.is_cancelled(),
+                    || owner.shutdown(),
+                ))
             }
         }
     }

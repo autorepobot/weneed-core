@@ -143,13 +143,7 @@ pub struct PreparedWindowsSystemTun<M> {
     builder: LazyTunBuilder<M>,
 }
 
-pub struct StartedWindowsSystemTun<M> {
-    pub owner: WindowsSystemTunOwner,
-    pub bound_listener_addrs: Box<[SocketAddr]>,
-    pub bound_api_addrs: Box<[SocketAddr]>,
-    pub host_meta: M,
-    pub log_runtime: Arc<crate::LogRuntime>,
-}
+pub type StartedWindowsSystemTun<M> = crate::tun_hooks::StartedSystemTun<M, WindowsSystemTunOwner>;
 
 struct OwnedAdapter {
     hold: AdapterHold,

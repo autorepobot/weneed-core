@@ -56,7 +56,7 @@ pub enum CoreLifecycleState {
     Stopping,
     /// Normal startup completed and the owner tree reached a terminal state.
     Stopped,
-    /// Startup failed and every acquired owner was synchronously rolled back.
+    /// Startup failed and rollback ran. See the report for incomplete cleanup.
     StartFailedRolledBack,
 }
 
@@ -341,6 +341,11 @@ fn pending_network_authority() -> crate::NetworkAuthority {
 mod builders;
 mod reload_binds;
 mod tun_plans;
+#[cfg(all(
+    feature = "tun-tcp",
+    any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+))]
+mod system_tun;
 mod plan_prepare;
 mod plan_raw_and_dispatch;
 mod reports;

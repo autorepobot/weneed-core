@@ -109,13 +109,7 @@ pub struct PreparedLinuxSystemTun<M> {
     builder: LazyLinuxTunBuilder<M>,
 }
 
-pub struct StartedLinuxSystemTun<M> {
-    pub owner: LinuxSystemTunOwner,
-    pub bound_listener_addrs: Box<[SocketAddr]>,
-    pub bound_api_addrs: Box<[SocketAddr]>,
-    pub host_meta: M,
-    pub log_runtime: Arc<crate::LogRuntime>,
-}
+pub type StartedLinuxSystemTun<M> = crate::tun_hooks::StartedSystemTun<M, LinuxSystemTunOwner>;
 
 #[derive(Clone)]
 struct RollbackCommand {

@@ -30,6 +30,11 @@ pub(super) fn fail_start(
     let failure = lock_recover(&shared.startup_timed_out)
         .map_or(failure, |timeout| CoreStartFailure::StartupTimeout { timeout });
     let shutdown_started_at = shared.begin_stopping();
+    #[cfg(all(
+        feature = "tun-tcp",
+        any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+    ))]
+    let shutdown_started_at = owned.system_tun.shutdown_start(shutdown_started_at);
     let report = Arc::new(owned.finish_with_shared(
         Some(shared),
         CoreLifecycleState::StartFailedRolledBack,
@@ -111,60 +116,6 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
     shared.publish_stopped(Arc::new(report));
 }
 
-#[cfg(all(
-    any(
-        windows,
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "freebsd"
-    ),
-    feature = "tun-tcp"
-))]
-fn poll_tun_failure(owned: &CoreOwned) -> Option<CoreRuntimeFailure> {
-    #[cfg(windows)]
-    if owned
-        .windows_tun
-        .as_deref()
-        .is_some_and(crate::windows_wintun_runtime::WindowsSystemTunOwner::is_finished)
-    {
-        return Some(CoreRuntimeFailure::WindowsTunExited);
-    }
-    #[cfg(target_os = "linux")]
-    if owned
-        .linux_tun
-        .as_deref()
-        .is_some_and(crate::linux_tun_runtime::LinuxSystemTunOwner::is_finished)
-    {
-        return Some(CoreRuntimeFailure::LinuxTunExited);
-    }
-    #[cfg(target_os = "android")]
-    if owned
-        .android_tun
-        .as_deref()
-        .is_some_and(crate::android_tun_runtime::AndroidSystemTunOwner::is_finished)
-    {
-        return Some(CoreRuntimeFailure::AndroidTunExited);
-    }
-    #[cfg(target_os = "macos")]
-    if owned
-        .darwin_tun
-        .as_deref()
-        .is_some_and(crate::darwin_tun_runtime::DarwinSystemTunOwner::is_finished)
-    {
-        return Some(CoreRuntimeFailure::DarwinTunExited);
-    }
-    #[cfg(target_os = "freebsd")]
-    if owned
-        .freebsd_tun
-        .as_deref()
-        .is_some_and(crate::freebsd_tun_runtime::FreeBsdSystemTunOwner::is_finished)
-    {
-        return Some(CoreRuntimeFailure::FreeBsdTunExited);
-    }
-    None
-}
-
 pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> CoreRunReport {
     let runtime_failure = loop {
         if shared.status().shutdown_requested() || shared.cancellation.is_cancelled() {
@@ -194,7 +145,7 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
             ),
             feature = "tun-tcp"
         ))]
-        if let Some(failure) = poll_tun_failure(owned) {
+        if let Some(failure) = owned.system_tun.poll_failure() {
             break Some(failure);
         }
         if shared.retirement_due() {

@@ -208,16 +208,11 @@ pub(crate) struct CoreOwned {
     pub(super) system_proxy: Option<crate::system_proxy::SystemProxyGuard>,
     pub(super) startup_io: Option<crate::core_host_raw_native::StartupIo>,
     pub(super) native_raw_socks: Option<NativeRawCoreService>,
-    #[cfg(all(windows, feature = "tun-tcp"))]
-    pub(super) windows_tun: Option<Box<crate::windows_wintun_runtime::WindowsSystemTunOwner>>,
-    #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-    pub(super) linux_tun: Option<Box<crate::linux_tun_runtime::LinuxSystemTunOwner>>,
-    #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-    pub(super) android_tun: Option<Box<crate::android_tun_runtime::AndroidSystemTunOwner>>,
-    #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-    pub(super) darwin_tun: Option<Box<crate::darwin_tun_runtime::DarwinSystemTunOwner>>,
-    #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-    pub(super) freebsd_tun: Option<Box<crate::freebsd_tun_runtime::FreeBsdSystemTunOwner>>,
+    #[cfg(all(
+        feature = "tun-tcp",
+        any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+    ))]
+    pub(super) system_tun: super::system_tun::Service,
     pub(super) native_raw_report: Option<CoreNativeRawSocksReport>,
     pub(super) report_source: Arc<dyn DispatcherReportSource>,
     pub(super) platform: PlatformNetwork,
@@ -259,16 +254,11 @@ impl CoreOwned {
             system_proxy: None,
             startup_io: None,
             native_raw_socks: None,
-            #[cfg(all(windows, feature = "tun-tcp"))]
-            windows_tun: None,
-            #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-            linux_tun: None,
-            #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-            android_tun: None,
-            #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-            darwin_tun: None,
-            #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-            freebsd_tun: None,
+            #[cfg(all(
+                feature = "tun-tcp",
+                any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+            ))]
+            system_tun: super::system_tun::Service::default(),
             native_raw_report: None,
             report_source,
             platform,
@@ -414,44 +404,13 @@ impl CoreOwned {
         if let Some(mut sp) = self.system_proxy.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));
         }
-        #[cfg(all(windows, feature = "tun-tcp"))]
-        self.finish_windows_tun(&mut cleanup_failures, &mut cleanup_failures_truncated);
-        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-        Self::finish_tun_owner(
-            &mut self.linux_tun,
-            crate::linux_tun_runtime::LinuxSystemTunOwner::shutdown,
-            CoreCleanupFailure::LinuxTunCleanup,
-            CoreCleanupFailure::LinuxTunShutdownPanicked,
-            &mut cleanup_failures,
-            &mut cleanup_failures_truncated,
-        );
-        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-        Self::finish_tun_owner(
-            &mut self.android_tun,
-            crate::android_tun_runtime::AndroidSystemTunOwner::shutdown,
-            CoreCleanupFailure::AndroidTunCleanup,
-            CoreCleanupFailure::AndroidTunShutdownPanicked,
-            &mut cleanup_failures,
-            &mut cleanup_failures_truncated,
-        );
-        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-        Self::finish_tun_owner(
-            &mut self.darwin_tun,
-            crate::darwin_tun_runtime::DarwinSystemTunOwner::shutdown,
-            CoreCleanupFailure::DarwinTunCleanup,
-            CoreCleanupFailure::DarwinTunShutdownPanicked,
-            &mut cleanup_failures,
-            &mut cleanup_failures_truncated,
-        );
-        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-        Self::finish_tun_owner(
-            &mut self.freebsd_tun,
-            crate::freebsd_tun_runtime::FreeBsdSystemTunOwner::shutdown,
-            CoreCleanupFailure::FreeBsdTunCleanup,
-            CoreCleanupFailure::FreeBsdTunShutdownPanicked,
-            &mut cleanup_failures,
-            &mut cleanup_failures_truncated,
-        );
+        #[cfg(all(
+            feature = "tun-tcp",
+            any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+        ))]
+        if let Some(failure) = self.system_tun.finish() {
+            push_cleanup_failure(&mut cleanup_failures, &mut cleanup_failures_truncated, failure);
+        }
         self.state_store = None;
         let configured_network = self.configured_network.take().and_then(|network| {
             match catch_unwind(AssertUnwindSafe(|| network.finish())) {
@@ -555,43 +514,6 @@ impl CoreOwned {
         }
     }
 
-    #[cfg(all(windows, feature = "tun-tcp"))]
-    pub(super) fn finish_windows_tun(&mut self, failures: &mut Vec<CoreCleanupFailure>, truncated: &mut bool) {
-        if let Some(owner) = self.windows_tun.take() {
-            match catch_unwind(AssertUnwindSafe(|| (*owner).shutdown())) {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => push_cleanup_failure(
-                    failures,
-                    truncated,
-                    CoreCleanupFailure::WindowsTunCleanup,
-                ),
-                Err(_panic_payload) => push_cleanup_failure(
-                    failures,
-                    truncated,
-                    CoreCleanupFailure::WindowsTunShutdownPanicked,
-                ),
-            }
-        }
-    }
-
-    #[cfg(all(unix, feature = "tun-tcp"))]
-    pub(super) fn finish_tun_owner<O>(
-        slot: &mut Option<Box<O>>,
-        shutdown: fn(O) -> Result<(), weneed_tun_platform::tun_hooks::SystemTunShutdownError>,
-        cleanup_failure: CoreCleanupFailure,
-        panic_failure: CoreCleanupFailure,
-        failures: &mut Vec<CoreCleanupFailure>,
-        truncated: &mut bool,
-    ) {
-        if let Some(owner) = slot.take() {
-            match catch_unwind(AssertUnwindSafe(|| shutdown(*owner))) {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => push_cleanup_failure(failures, truncated, cleanup_failure),
-                Err(_panic_payload) => push_cleanup_failure(failures, truncated, panic_failure),
-            }
-        }
-    }
-
     fn stop_background_consumers(&mut self) -> Vec<CoreCleanupFailure> {
         if let Some(api) = &self.api_server {
             api.cancel_sessions();
@@ -607,70 +529,12 @@ impl CoreOwned {
 
     fn signal_primary_owners(&self) {
         self.request_native_shutdown();
-        #[cfg(all(windows, feature = "tun-tcp"))]
-        if let Some(tun) = &self.windows_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-        if let Some(tun) = &self.linux_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-        if let Some(tun) = &self.android_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-        if let Some(tun) = &self.darwin_tun {
-            tun.request_stop();
-        }
-        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-        if let Some(tun) = &self.freebsd_tun {
-            tun.request_stop();
-        }
+        #[cfg(all(
+            feature = "tun-tcp",
+            any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
+        ))]
+        self.system_tun.request_stop();
         self.platform.network_authority().stop();
-    }
-
-    #[cfg(all(
-        any(
-            windows,
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "freebsd"
-        ),
-        feature = "tun-tcp"
-    ))]
-    fn shutdown_tun_owners_without_report(&mut self) {
-        #[cfg(all(windows, feature = "tun-tcp"))]
-        if let Some(owner) = self.windows_tun.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _ = (*owner).shutdown();
-            }));
-        }
-        #[cfg(all(target_os = "linux", feature = "tun-tcp"))]
-        if let Some(owner) = self.linux_tun.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _ = (*owner).shutdown();
-            }));
-        }
-        #[cfg(all(target_os = "android", feature = "tun-tcp"))]
-        if let Some(owner) = self.android_tun.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _ = (*owner).shutdown();
-            }));
-        }
-        #[cfg(all(target_os = "macos", feature = "tun-tcp"))]
-        if let Some(owner) = self.darwin_tun.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _ = (*owner).shutdown();
-            }));
-        }
-        #[cfg(all(target_os = "freebsd", feature = "tun-tcp"))]
-        if let Some(owner) = self.freebsd_tun.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _ = (*owner).shutdown();
-            }));
-        }
     }
 
     pub(super) fn cleanup_without_report(&mut self) {
@@ -698,16 +562,12 @@ impl CoreOwned {
             let _ = catch_unwind(AssertUnwindSafe(|| sp.restore()));
         }
         #[cfg(all(
-            any(
-                windows,
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "freebsd"
-            ),
-            feature = "tun-tcp"
+            feature = "tun-tcp",
+            any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
         ))]
-        self.shutdown_tun_owners_without_report();
+        if let Some(failure) = self.system_tun.finish() {
+            eprintln!("Core system TUN cleanup failed during rollback: {failure:?}");
+        }
         self.state_store = None;
         if let Some(network) = self.configured_network.take() {
             let _ignored = catch_unwind(AssertUnwindSafe(|| network.finish()));
