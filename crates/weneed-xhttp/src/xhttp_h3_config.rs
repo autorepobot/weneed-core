@@ -139,12 +139,10 @@ pub fn native_h3_transport_config(
         return (t, cost);
     };
     let keep_alive_interval = match xhttp.native() {
-        Some(weneed_config_adapter::NativeXhttpPlan::Outbound { xmux, .. })
-            if xmux.keep_alive_secs > 0 =>
-        {
-            Some(Duration::from_secs(u64::from(xmux.keep_alive_secs)))
-        }
-        Some(weneed_config_adapter::NativeXhttpPlan::Outbound { .. }) => None,
+        Some(weneed_config_adapter::NativeXhttpPlan::Outbound { xmux, .. }) => xmux
+            .configured_keep_alive_secs
+            .filter(|&seconds| seconds != 0)
+            .map(|seconds| Duration::from_secs(u64::from(seconds))),
         _ => Some(H3_KEEP_ALIVE_INTERVAL),
     };
     weneed_quic_transport::build_transport_config(&weneed_quic_transport::QuicTransportSpec {

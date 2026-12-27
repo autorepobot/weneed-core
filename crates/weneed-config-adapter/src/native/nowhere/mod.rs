@@ -201,7 +201,7 @@ impl NowhereInboundQuicPlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NowhereOutboundQuicPlan {
     pub max_idle_timeout_secs: NonZeroU32,
-    pub keep_alive_secs: u32,
+    pub configured_keep_alive_secs: Option<u32>,
     pub max_open_streams: u32,
     pub windows: NativeQuicWindowPlan,
     pub initial_packet_size_bytes: u16,
@@ -211,10 +211,17 @@ pub struct NowhereOutboundQuicPlan {
 }
 
 impl NowhereOutboundQuicPlan {
+    #[must_use]
+    pub fn keep_alive_secs(self) -> u32 {
+        self.configured_keep_alive_secs.unwrap_or_else(|| {
+            DEFAULT_NOWHERE_QUIC_KEEP_ALIVE_SECS.min((self.max_idle_timeout_secs.get() / 3).max(1))
+        })
+    }
+
     pub(super) const fn default_for(gso: bool, udp_relay: bool) -> Self {
         Self {
             max_idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_NZ,
-            keep_alive_secs: DEFAULT_NOWHERE_QUIC_KEEP_ALIVE_SECS,
+            configured_keep_alive_secs: None,
             max_open_streams: 0,
             windows: NativeQuicWindowPlan {
                 init_stream_receive_window_bytes: 0,

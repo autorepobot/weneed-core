@@ -4986,7 +4986,7 @@ fn xhttp_quic_and_general_quic_limits_validation() {
     assert_eq!(in_quic.initial_packet_size_bytes, 1350);
 
     let outbound = &plan.outbounds()[0];
-    assert_eq!(outbound.stream().unwrap().xhttp().unwrap().native().unwrap().xmux_for(crate::XhttpHttpVersion::H3).unwrap().keep_alive_secs, 12);
+    assert_eq!(outbound.stream().unwrap().xhttp().unwrap().native().unwrap().xmux_for(crate::XhttpHttpVersion::H3).unwrap().configured_keep_alive_secs, Some(12));
     let out_quic = outbound.stream().unwrap().xhttp().unwrap().native_quic().unwrap();
     assert_eq!(
         out_quic.congestion,
@@ -5085,8 +5085,8 @@ fn xhttp_quic_and_general_quic_limits_validation() {
             .unwrap()
             .xmux_for(crate::XhttpHttpVersion::H2)
             .unwrap()
-            .keep_alive_secs,
-        5
+            .configured_keep_alive_secs,
+        Some(5)
     );
     let mut h1_ka = valid_cfg.clone();
     h1_ka["outbound"][0]["server"] = json!({"address": "127.0.0.1", "port": 20001});
@@ -5103,8 +5103,8 @@ fn xhttp_quic_and_general_quic_limits_validation() {
             .unwrap()
             .xmux_for(crate::XhttpHttpVersion::H1)
             .unwrap()
-            .keep_alive_secs,
-        10
+            .configured_keep_alive_secs,
+        Some(10)
     );
 
     // 8) download with own server rejects download.quic.hopping conflicting with download.server

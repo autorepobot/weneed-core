@@ -55,6 +55,41 @@ fn datagram_budget_counts_both_queues_and_enforces_the_exact_limit() {
 }
 
 #[tokio::test]
+async fn a_reused_session_and_its_grant_have_one_return_path() {
+    use std::sync::atomic::AtomicUsize;
+    struct Permit(Arc<AtomicUsize>);
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            assert_eq!(self.0.fetch_sub(1, Relaxed), 1);
+        }
+    }
+    let pool = SessionPool::<AtomicUsize>::new();
+    let slots = Arc::new(AtomicUsize::new(0));
+    pool.lock().push(Arc::clone(&slots));
+    let borrow = async || {
+        pool.acquire_reserved(
+            Instant::now() + Duration::from_secs(30),
+            &CancellationToken::new(),
+            |sessions| {
+                let session = sessions.first()?;
+                session.compare_exchange(0, 1, Relaxed, Relaxed).ok()?;
+                Some((Arc::clone(session), Permit(Arc::clone(session))))
+            },
+            |_, _| std::future::ready(Err(DialError::Protocol)),
+        ).await
+    };
+    let (_, first) = borrow().await.expect("reserve available session");
+    assert_eq!(slots.load(Relaxed), 1);
+    assert!(matches!(borrow().await, Err(DialError::Protocol)));
+    drop(first);
+    assert_eq!(slots.load(Relaxed), 0);
+    drop(borrow().await.expect("reclaimed admission"));
+    assert_eq!(slots.load(Relaxed), 0);
+    pool.shutdown(Instant::now() + STOP_BUDGET).await;
+    assert!(pool.snapshot().clean());
+}
+
+#[tokio::test]
 async fn auxiliary_children_finish_before_driver_and_failure_reply() {
     struct Completion(Arc<AtomicUsize>, usize);
     impl Drop for Completion {

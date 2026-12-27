@@ -129,7 +129,7 @@ fn xhttp_directionality_multivalue_headers_dual_header_limits_and_host_array() {
     match out_xhttp.native().unwrap() {
         NativeXhttpPlan::Outbound { version, xmux } => {
             assert_eq!(version, XhttpHttpVersion::H2);
-            assert_eq!(xmux.keep_alive_secs, 25);
+            assert_eq!(xmux.configured_keep_alive_secs, Some(25));
             assert!(matches!(xmux.capacity, NativeXmuxCapacity::Multiplexed { .. }));
         }
         other => panic!("unexpected outbound xhttp plan: {other:?}"),
@@ -171,9 +171,20 @@ fn xhttp_directionality_multivalue_headers_dual_header_limits_and_host_array() {
     match h3_plan.outbounds()[0].stream().unwrap().xhttp().unwrap().native().unwrap() {
         NativeXhttpPlan::Outbound { version, xmux } => {
             assert_eq!(version, XhttpHttpVersion::H3);
-            assert_eq!(xmux.keep_alive_secs, 15);
+            assert_eq!(xmux.configured_keep_alive_secs, Some(15));
         }
         other => panic!("unexpected H3 outbound xhttp plan: {other:?}"),
+    }
+    for configured in [None, Some(0), Some(7)] {
+        let mut options = ok_h3_ka.clone();
+        let xmux = &mut options["outbound"][0]["transport"]["settings"]["xmux"];
+        *xmux = configured.map_or_else(|| json!({}), |interval| json!({"keepAliveSecs": interval}));
+        let plan = parse_native_config_json(&options.to_string()).expect("valid HTTP/3 keepalive");
+        let value = plan.outbounds()[0].stream().and_then(|stream| stream.xhttp())
+            .and_then(weneed_config_adapter::XhttpPlan::native)
+            .and_then(|native| native.xmux_for(XhttpHttpVersion::H3))
+            .expect("HTTP/3 policy");
+        assert_eq!(value.configured_keep_alive_secs, configured);
     }
     let mut bad_h3_quic_ka = ok_h3_ka;
     bad_h3_quic_ka["outbound"][0]["transport"]["settings"]["quic"] = json!({"keepAliveSecs": 15});

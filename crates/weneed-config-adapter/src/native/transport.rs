@@ -770,14 +770,13 @@ fn quic(
         .map(|obj| super::quic::parse_congestion(obj, true))
         .transpose()?
         .unwrap_or_default();
-    let keep_alive_secs = optional_u32_range(
-        &mut settings,
-        "keepAliveSecs",
-        15,
-        0,
-        u32::MAX,
-        "QUIC keepAliveSecs must be a non-negative integer",
-    )?;
+    let keep_alive_secs = settings.take_exact("keepAliveSecs")
+        .map(|value| {
+            let path = settings.field_path("keepAliveSecs");
+            u32::try_from(super::integer(&path, &value)?)
+                .map_err(|_| invalid(path, "QUIC keepAliveSecs must be a non-negative integer"))
+        })
+        .transpose()?;
     let max_idle_timeout_secs = optional_u32_range(
         &mut settings,
         "maxIdleTimeoutSecs",

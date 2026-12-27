@@ -22,12 +22,25 @@ pub trait RawNetworkCancellationProbe: Send + Sync {
 #[derive(Default)]
 pub struct CarrierReuse {
     checks: Vec<Box<dyn Fn() -> bool + Send + Sync>>,
+    usage: Vec<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl CarrierReuse {
     #[must_use]
     pub fn allows_new_child(&self) -> bool {
         self.checks.iter().all(|check| check())
+    }
+
+    #[must_use]
+    pub fn observes_load(&self) -> bool {
+        !self.usage.is_empty()
+    }
+
+    /// Called under the child admission gate, never from a per-packet path.
+    pub fn set_idle(&self, idle: bool) {
+        for observe in &self.usage {
+            observe(idle);
+        }
     }
 }
 
@@ -94,6 +107,15 @@ impl RawSessionFacts {
         self.reuse.as_ref().map_or_else(CarrierReuse::default, |checks| {
             std::mem::take(&mut *checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         })
+    }
+
+    #[cfg(feature = "transport-xhttp-h3")]
+    pub(crate) fn observe_mux_load<F: Fn(bool) + Send + Sync + 'static>(&self, build: impl FnOnce() -> F) {
+        if let Some(checks) = &self.reuse {
+            let callback = build();
+            checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .usage.push(Box::new(callback));
+        }
     }
 
     #[cfg(feature = "experimental-vision-observation")]

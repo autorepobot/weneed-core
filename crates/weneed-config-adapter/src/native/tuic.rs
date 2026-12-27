@@ -395,7 +395,7 @@ pub struct NativeTuicInboundPlan {
     congestion: NativeQuicCongestion,
     auth_timeout_secs: u64,
     zero_rtt_handshake: bool,
-    heartbeat_secs: u64,
+    heartbeat_secs: Option<u64>,
     udp_relay: bool,
     udp_idle_timeout_secs: u64,
     explicit_udp_idle_timeout_secs: Option<u64>,
@@ -429,7 +429,15 @@ impl NativeTuicInboundPlan {
 
     #[must_use]
     pub const fn heartbeat_secs(&self) -> u64 {
-        self.heartbeat_secs
+        match self.heartbeat_secs {
+            Some(secs) => secs,
+            None => DEFAULT_HEARTBEAT_SECS,
+        }
+    }
+
+    #[must_use]
+    pub const fn heartbeat_explicit(&self) -> bool {
+        self.heartbeat_secs.is_some()
     }
 
     #[must_use]
@@ -504,7 +512,7 @@ struct NativeTuicOutboundInner {
     flags: TuicOutboundFlags,
     udp_encoding: TuicUdpEncoding,
     congestion: NativeQuicCongestion,
-    heartbeat_secs: u64,
+    heartbeat_secs: Option<u64>,
     max_udp_payload_bytes: Option<u16>,
     hopping: Option<NativeQuicHoppingPlan>,
     quic: TuicOutboundQuicPlan,
@@ -604,7 +612,12 @@ impl NativeTuicOutboundPlan {
 
     #[must_use]
     pub fn heartbeat_secs(&self) -> u64 {
-        self.inner.heartbeat_secs
+        self.inner.heartbeat_secs.unwrap_or(DEFAULT_HEARTBEAT_SECS)
+    }
+
+    #[must_use]
+    pub fn heartbeat_explicit(&self) -> bool {
+        self.inner.heartbeat_secs.is_some()
     }
 
     #[must_use]
@@ -957,12 +970,12 @@ fn parse_outbound_quic(
 fn parse_heartbeat_secs(
     settings: &mut JsonObject,
     max_idle_timeout_secs: u32,
-) -> Result<u64, ConfigError> {
+) -> Result<Option<u64>, ConfigError> {
     let path = settings.field_path("heartbeatSecs");
-    let secs = match settings.take_exact("heartbeatSecs") {
-        None => DEFAULT_HEARTBEAT_SECS,
-        Some(val) => integer(&path, &val)?,
+    let Some(value) = settings.take_exact("heartbeatSecs") else {
+        return Ok(None);
     };
+    let secs = integer(&path, &value)?;
     if secs > MAX_HEARTBEAT_SECS {
         return Err(invalid(&path, "heartbeatSecs must be 0 or in 1..=60"));
     }
@@ -972,7 +985,7 @@ fn parse_heartbeat_secs(
             "non-zero heartbeatSecs must be strictly less than quic.maxIdleTimeoutSecs",
         ));
     }
-    Ok(secs)
+    Ok(Some(secs))
 }
 
 /// Parses one native JSON `protocol: "tuic"` inbound.
@@ -1475,6 +1488,7 @@ mod tests {
         assert_eq!(in0.users()[1].password(), "");
         assert_eq!(in0.auth_timeout_secs(), 3);
         assert_eq!(in0.heartbeat_secs(), 10);
+        assert!(!in0.heartbeat_explicit());
         assert_eq!(in0.udp_idle_timeout_secs(), 60);
 
         let InboundProtocolPlan::Tuic(in1) = plan.inbounds()[1].protocol() else { panic!() };
@@ -1486,6 +1500,17 @@ mod tests {
         assert_eq!(out0.udp_encoding(), TuicUdpEncoding::SingUotV2);
         assert_eq!(out0.quic().max_open_streams, 64);
         assert_eq!(out0.quic().keep_alive_secs, 5);
+        assert!(!out0.heartbeat_explicit(), "QUIC PING does not set TUIC heartbeat timing");
+        for seconds in [0, 4] {
+            let mut configured = cfg.clone();
+            configured["outbound"][0]["settings"]["heartbeatSecs"] = serde_json::json!(seconds);
+            let parsed = parse_native_config_json(&configured.to_string()).expect("heartbeat override");
+            let OutboundProtocolPlan::Tuic(value) = parsed.outbounds()[0].protocol() else {
+                panic!("TUIC outbound expected")
+            };
+            assert!(value.heartbeat_explicit());
+            assert_eq!(value.heartbeat_secs(), seconds);
+        }
         assert!(out0.tls().alpn.as_ref().is_some_and(|a| a.is_empty()));
         assert!(plan.warnings().iter().any(|w| w.message.contains("RFC 9001")));
     }

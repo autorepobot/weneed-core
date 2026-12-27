@@ -1080,14 +1080,16 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     let hb_conn = conn.clone();
     let hb_ctx = Arc::clone(&ctx);
     let hb_ops = Arc::clone(&active_ops);
-    let hb_secs = prepared.plan.heartbeat_secs();
+    let heartbeat = super::heartbeat_interval(
+        &hb_conn, prepared.plan.heartbeat_secs(), prepared.plan.heartbeat_explicit(),
+    );
     let hb_cancel = session_cancel.clone();
     let hb_admission = client_admission;
     let hb_fut = run_server_heartbeat_and_migration_loop(
         hb_conn,
         hb_ctx,
         hb_ops,
-        hb_secs,
+        heartbeat,
         hb_admission,
         hb_cancel,
     );
@@ -1121,20 +1123,13 @@ async fn run_server_heartbeat_and_migration_loop(
     conn: quinn::Connection,
     ctx: Arc<TuicSessionContext>,
     active_ops: Arc<AtomicUsize>,
-    heartbeat_secs: u64,
+    heartbeat: Duration,
     client_admission: ClientCertificateAdmission,
     cancel: CancellationToken,
 ) {
-    let hb_enabled = heartbeat_secs > 0;
-    let tick_dur = if hb_enabled {
-        Duration::from_secs(heartbeat_secs).min(Duration::from_secs(2))
-    } else {
-        Duration::from_secs(2)
-    };
-    let mut last_hb = Instant::now();
-    let mut dgram_supported = true;
-    let mut interval = tokio::time::interval(tick_dur);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_heartbeat = (!heartbeat.is_zero())
+        .then(|| tokio::time::Instant::now() + heartbeat);
+    let mut next_check = tokio::time::Instant::now();
     let mtls_monitoring = client_admission.needs_monitoring();
     let mtls_wait_adm = client_admission.clone();
     let mtls_wait = async move {
@@ -1147,6 +1142,9 @@ async fn run_server_heartbeat_and_migration_loop(
     tokio::pin!(mtls_wait);
 
     loop {
+        // The migration cadence must not round an odd heartbeat up to
+        // the next two-second tick. Recheck the current peer before either.
+        let wake = next_heartbeat.map_or(next_check, |at| at.min(next_check));
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -1155,7 +1153,11 @@ async fn run_server_heartbeat_and_migration_loop(
                 cancel.cancel();
                 break;
             }
-            _ = interval.tick() => {
+            () = tokio::time::sleep_until(wake) => {
+                let now = tokio::time::Instant::now();
+                if now >= next_check {
+                    next_check = now + Duration::from_secs(2);
+                }
                 if !client_admission.allows_request() {
                     conn.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"client cert expired or revoked");
                     cancel.cancel();
@@ -1166,23 +1168,23 @@ async fn run_server_heartbeat_and_migration_loop(
                     cancel.cancel();
                     break;
                 }
-                if hb_enabled
-                    && dgram_supported
-                    && active_ops.load(Ordering::Acquire) > 0
-                    && last_hb.elapsed() >= Duration::from_secs(heartbeat_secs)
-                {
+                if next_heartbeat.is_some_and(|at| now >= at) {
+                    next_heartbeat = Some(now + heartbeat);
+                    if active_ops.load(Ordering::Acquire) == 0 {
+                        continue;
+                    }
                     if conn.max_datagram_size().is_none() {
-                        dgram_supported = false;
+                        next_heartbeat = None;
                         continue;
                     }
                     match conn.send_datagram(Bytes::copy_from_slice(&encode_heartbeat())) {
-                        Ok(()) => last_hb = Instant::now(),
+                        Ok(()) => {}
                         Err(
                             quinn::SendDatagramError::Disabled
                             | quinn::SendDatagramError::UnsupportedByPeer
                             | quinn::SendDatagramError::TooLarge,
                         ) => {
-                            dgram_supported = false;
+                            next_heartbeat = None;
                         }
                         Err(quinn::SendDatagramError::ConnectionLost(_)) => break,
                     }

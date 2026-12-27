@@ -912,14 +912,11 @@ impl StreamsState {
         for dir in Dir::iter() {
             let index = dir as usize;
             let diff = self.max_remote[index] - self.sent_max_remote[index];
-            // Batch updates unless the peer has used its last advertised
-            // unidirectional stream. A protocol control stream may need
-            // the sole returned credit before the others can finish.
-            let uni_exhausted =
-                dir == Dir::Uni && self.next_remote[index] >= self.sent_max_remote[index];
-            if diff > self.max_concurrent_remote_count[index] / 8 || (diff > 0 && uni_exhausted)
-            {
-                pending.max_stream_id[dir as usize] = true;
+            // With no advertised credit left, even one returned slot can
+            // unblock a peer while all its other streams remain open.
+            let exhausted = self.next_remote[index] >= self.sent_max_remote[index];
+            if diff > self.max_concurrent_remote_count[index] / 8 || (diff > 0 && exhausted) {
+                pending.max_stream_id[index] = true;
                 queued = true;
             }
         }
@@ -2055,6 +2052,24 @@ mod tests {
 
         assert_eq!(pending.reset_stream, &[(id, 0u32.into())]);
         assert!(!server.can_send_stream_data());
+    }
+
+    #[test]
+    fn one_released_stream_unblocks_an_exhausted_peer_in_either_direction() {
+        for dir in Dir::iter() {
+            let mut state = make(Side::Server);
+            let index = dir as usize;
+            let limit = state.sent_max_remote[index];
+            let mut pending = Retransmits::default();
+            state.next_remote[index] = limit - 1;
+            state.max_remote[index] += 1;
+            assert!(!state.queue_max_stream_id(&mut pending));
+            state.next_remote[index] = limit;
+            assert!(state.queue_max_stream_id(&mut pending));
+            assert!(pending.max_stream_id[index]);
+            state.sent_max_remote[index] = state.max_remote[index];
+            assert!(!state.queue_max_stream_id(&mut Retransmits::default()));
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ use super::super::{
     take_object,
 };
 use super::{
-    DEFAULT_NOWHERE_QUIC_KEEP_ALIVE_SECS, NowhereCarrier, NowhereMorphCipher, NowhereMorphGrade,
+    NowhereCarrier, NowhereMorphCipher, NowhereMorphGrade,
     NowhereMorphPrelude, NowhereOutboundMorphPlan, NowhereOutboundQuicPlan, NowhereServerEndpoint,
     emit_morph_disabled_warning, parse_morph_cipher, parse_morph_grade, parse_nowhere_alpn,
     parse_nowhere_idle_timeout, parse_nowhere_key, parse_nowhere_tls13_versions,
@@ -470,12 +470,11 @@ fn parse_outbound_quic(
 ) -> Result<NowhereOutboundQuicPlan, ConfigError> {
     let max_idle_timeout_secs = parse_nowhere_idle_timeout(&mut quic)?;
     let ka_path = quic.field_path("keepAliveSecs");
-    let keep_alive_secs = match quic.take_exact("keepAliveSecs") {
-        None => DEFAULT_NOWHERE_QUIC_KEEP_ALIVE_SECS,
-        Some(val) => u32::try_from(integer(&ka_path, &val)?)
-            .map_err(|_| invalid(&ka_path, "keepAliveSecs must be a non-negative integer"))?,
-    };
-    if keep_alive_secs > 0 && keep_alive_secs >= max_idle_timeout_secs.get() {
+    let configured_keep_alive_secs = quic.take_exact("keepAliveSecs").map(|value| {
+        u32::try_from(integer(&ka_path, &value)?)
+            .map_err(|_| invalid(&ka_path, "keepAliveSecs must be a non-negative integer"))
+    }).transpose()?;
+    if configured_keep_alive_secs.is_some_and(|secs| secs >= max_idle_timeout_secs.get()) {
         return Err(invalid(
             &ka_path,
             "keepAliveSecs must be strictly less than quic.maxIdleTimeoutSecs",
@@ -496,7 +495,7 @@ fn parse_outbound_quic(
     quic.finish()?;
     Ok(NowhereOutboundQuicPlan {
         max_idle_timeout_secs,
-        keep_alive_secs,
+        configured_keep_alive_secs,
         max_open_streams,
         windows,
         initial_packet_size_bytes,

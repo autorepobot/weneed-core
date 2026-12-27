@@ -158,8 +158,8 @@ pub(in crate::nowhere) fn build_client_transport_config(
     } else {
         q.initial_packet_size_bytes.max(QUIC_MIN_INITIAL_MTU)
     };
-    let keep_alive = (q.keep_alive_secs > 0)
-        .then(|| Duration::from_secs(u64::from(q.keep_alive_secs)));
+    let seconds = q.keep_alive_secs();
+    let keep_alive = (seconds > 0).then(|| Duration::from_secs(u64::from(seconds)));
 
     let (mut transport, windows) = build_transport_windows(&QuicTransportSpec {
         congestion: &congestion,

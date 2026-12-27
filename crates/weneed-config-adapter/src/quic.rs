@@ -111,7 +111,7 @@ pub struct QuicPlan {
     security: QuicPacketSecurity,
     key: Option<Zeroizing<String>>,
     header: UdpFakeHeaderPlan,
-    keep_alive_secs: u32,
+    keep_alive_secs: Option<u32>,
     max_idle_timeout_secs: u32,
     max_incoming_streams: u32,
     disable_path_mtu_discovery: bool,
@@ -129,7 +129,7 @@ impl Default for QuicPlan {
             security: QuicPacketSecurity::None,
             key: None,
             header: UdpFakeHeaderPlan::None,
-            keep_alive_secs: 15,
+            keep_alive_secs: None,
             max_idle_timeout_secs: 30,
             max_incoming_streams: 100,
             disable_path_mtu_discovery: false,
@@ -173,7 +173,7 @@ pub(crate) struct NativeQuicParams {
     pub(crate) security: QuicPacketSecurity,
     pub(crate) key: Option<Zeroizing<String>>,
     pub(crate) header: UdpFakeHeaderPlan,
-    pub(crate) keep_alive_secs: u32,
+    pub(crate) keep_alive_secs: Option<u32>,
     pub(crate) max_idle_timeout_secs: u32,
     pub(crate) max_incoming_streams: u32,
     pub(crate) disable_path_mtu_discovery: bool,
@@ -221,7 +221,17 @@ impl QuicPlan {
 
     #[must_use]
     pub const fn keep_alive_secs(&self) -> u32 {
-        self.keep_alive_secs
+        match self.keep_alive_secs {
+            Some(secs) => secs,
+            None => Self::DEFAULT_KEEP_ALIVE_SECS,
+        }
+    }
+
+    pub const DEFAULT_KEEP_ALIVE_SECS: u32 = 15;
+
+    #[must_use]
+    pub const fn automatic_keep_alive(&self) -> bool {
+        self.keep_alive_secs.is_none()
     }
 
     #[must_use]

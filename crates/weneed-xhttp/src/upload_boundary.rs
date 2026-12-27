@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::time::Instant;
 
+/// A request with no remaining application bytes may still owe its HTTP
+/// delimiter. Waiting for that delimiter never renews a business deadline.
+pub const UPLOAD_SUFFIX_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(test)]
 #[path = "unit_tests/xhttp_response_end.rs"]
 mod xhttp_response_end;
@@ -124,6 +128,12 @@ impl UploadBoundary {
     #[must_use]
     pub fn packet_upload_idle(&self) -> Option<std::time::Duration> {
         self.0.packet_idle.get().copied()
+    }
+
+    /// Only a continuous request can prove its end with a final HTTP read.
+    #[must_use]
+    pub fn expects_stream_end(&self) -> bool {
+        self.0.packets.get().is_none() && !self.no_more_submissions() && !self.response_failed()
     }
 
     pub(crate) fn no_more_submissions(&self) -> bool {

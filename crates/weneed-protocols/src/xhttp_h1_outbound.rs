@@ -86,7 +86,7 @@ impl Client {
         let keep_alive_secs = xhttp
             .native()
             .and_then(|plan| plan.xmux_for(XhttpHttpVersion::H1))
-            .map_or(0, |xmux| xmux.keep_alive_secs);
+            .and_then(|xmux| xmux.configured_keep_alive_secs).unwrap_or(0);
         Ok(Self {
             upload,
             download,
@@ -262,7 +262,7 @@ impl DownloadPlan {
         let keep_alive_secs = xhttp
             .native()
             .and_then(|plan| plan.xmux_for(XhttpHttpVersion::H1))
-            .map_or(0, |xmux| xmux.keep_alive_secs);
+            .and_then(|xmux| xmux.configured_keep_alive_secs).unwrap_or(0);
         Ok(Self {
             template,
             pool: prepare_pool(xhttp)?,

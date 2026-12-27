@@ -570,8 +570,9 @@ fn assert_clean_shutdown(inst: crate::CoreInstance, label: &str) {
     let report = inst.shutdown().unwrap();
     assert!(
         report.cleanup_failures().is_empty(),
-        "{label} cleanup failures: {:?}",
-        report.cleanup_failures()
+        "{label} cleanup failures: {:?}, lifecycle: {:?}",
+        report.cleanup_failures(),
+        crate::h2_diag_observe::report_lines()
     );
 }
 
@@ -878,7 +879,12 @@ fn multiplex_udp_xudp_and_vision() {
             assert!(replies.iter().any(|r| r.destination == std::net::SocketAddr::V4(src2) && r.payload == b"sing-mux-udp-2"));
             assert_eq!(fwd.accepted(), 1, "h2mux packetAddr UDP shares 1 carrier");
 
-            assert!(core.stop().await.unwrap().cleanup_clean);
+            let report = core.stop().await.expect("stop packet-address carrier");
+            assert!(
+                report.cleanup_clean,
+                "{report:#?}, lifecycle: {:?}",
+                crate::h2_diag_observe::report_lines()
+            );
             assert_clean_shutdown(srv, "srv");
         }
 

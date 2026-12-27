@@ -10,6 +10,20 @@
 #[cfg(feature = "transport-tuic")]
 const STREAM_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(feature = "transport-tuic")]
+fn heartbeat_interval(
+    connection: &quinn::Connection,
+    seconds: u64,
+    explicit: bool,
+) -> std::time::Duration {
+    let interval = std::time::Duration::from_secs(seconds);
+    if explicit {
+        interval
+    } else {
+        weneed_quic_transport::runtime::automatic_interval(interval, connection.idle_timeout())
+    }
+}
+
 pub mod accounts;
 #[cfg(feature = "transport-tuic")]
 pub mod client;

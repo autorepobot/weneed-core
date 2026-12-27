@@ -6,6 +6,7 @@
 //! owns the I/O runtime and the shutdown deadline.
 
 mod drivers;
+mod keep_alive;
 mod owners;
 mod pool;
 mod retirement;
@@ -16,6 +17,7 @@ pub use drivers::{
     SocketTracker, StreamGuard, Tasks,
 };
 pub use owners::{Monitor, SessionOwners};
+pub use keep_alive::{ActivityLease, OnDemandKeepAlive, automatic_interval};
 pub use pool::{
     STOP_BUDGET, SessionError, SessionIo, SessionPool, SessionResources, StreamLease,
     receive_packet,

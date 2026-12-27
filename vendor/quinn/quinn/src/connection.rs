@@ -614,6 +614,20 @@ impl Connection {
         self.0.state.lock("min_rtt").inner.min_rtt()
     }
 
+    /// Effective idle timeout, including the peer's transport parameters when known.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.0.state.lock("idle_timeout").inner.idle_timeout()
+    }
+
+    /// Set this connection's keep-alive interval without changing other
+    /// connections using the same configuration. Zero and `None` disarm it.
+    pub fn set_keep_alive_interval(&self, interval: Option<Duration>) {
+        let mut conn = self.0.state.lock("set_keep_alive_interval");
+        let now = conn.runtime.now();
+        conn.inner.set_keep_alive_interval(now, interval);
+        conn.wake();
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.state.lock("stats").inner.stats()

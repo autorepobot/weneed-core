@@ -195,7 +195,8 @@ pub enum Hysteria2MasqueradeProxyTarget {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Hysteria2QuicPlan {
     pub max_idle_timeout_secs: NonZeroU32,
-    pub keep_alive_secs: u32,
+    /// Omission enables demand-based protection. An explicit zero disables it.
+    pub configured_keep_alive_secs: Option<u32>,
     pub max_incoming_streams: u32,
     pub windows: NativeQuicWindowPlan,
     pub initial_packet_size_bytes: u16,
@@ -206,11 +207,18 @@ pub struct Hysteria2QuicPlan {
 
 const DEFAULT_HY2_IDLE_TIMEOUT_SECS: NonZeroU32 = NonZeroU32::MIN.saturating_add(29);
 
+impl Hysteria2QuicPlan {
+    #[must_use]
+    pub fn keep_alive_secs(self) -> u32 {
+        self.configured_keep_alive_secs.unwrap_or(DEFAULT_KEEP_ALIVE_SECS)
+    }
+}
+
 impl Default for Hysteria2QuicPlan {
     fn default() -> Self {
         Self {
             max_idle_timeout_secs: DEFAULT_HY2_IDLE_TIMEOUT_SECS,
-            keep_alive_secs: DEFAULT_KEEP_ALIVE_SECS,
+            configured_keep_alive_secs: None,
             max_incoming_streams: DEFAULT_MAX_INCOMING_STREAMS,
             windows: NativeQuicWindowPlan::default(),
             initial_packet_size_bytes: 1200,
@@ -1128,19 +1136,14 @@ fn parse_node_quic(
     } else {
         DEFAULT_MAX_INCOMING_STREAMS
     };
-    let keep_alive_secs = if inbound {
-        0
+    let configured_keep_alive_secs = if inbound {
+        Some(0)
     } else {
         let path = quic.field_path("keepAliveSecs");
-        match quic.take_exact("keepAliveSecs") {
-            None => DEFAULT_KEEP_ALIVE_SECS,
-            Some(val) => {
-                let raw = integer(&path, &val)?;
-                u32::try_from(raw).map_err(|_| {
-                    invalid(path, "keepAliveSecs exceeds supported u32 range")
-                })?
-            }
-        }
+        quic.take_exact("keepAliveSecs").map(|value| {
+            let raw = integer(&path, &value)?;
+            u32::try_from(raw).map_err(|_| invalid(path, "keepAliveSecs exceeds supported u32 range"))
+        }).transpose()?
     };
     let windows = parse_windows(&mut quic, limits.quic)?;
     let initial_packet_size_bytes = parse_initial_packet_size(&mut quic)?;
@@ -1152,7 +1155,7 @@ fn parse_node_quic(
     quic.finish()?;
     Ok(Hysteria2QuicPlan {
         max_idle_timeout_secs,
-        keep_alive_secs,
+        configured_keep_alive_secs,
         max_incoming_streams,
         windows,
         initial_packet_size_bytes,
@@ -1388,6 +1391,7 @@ pub(super) fn parse_inbound(
         .map(|obj| parse_node_quic(obj, true, limits, general_quic))
         .transpose()?
         .unwrap_or(Hysteria2QuicPlan {
+            configured_keep_alive_secs: Some(0),
             gso: general_quic.gso,
             ..Hysteria2QuicPlan::default()
         });

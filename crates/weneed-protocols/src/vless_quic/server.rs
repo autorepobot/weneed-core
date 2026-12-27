@@ -65,6 +65,7 @@ impl QuicServerTlsSource {
 
 pub struct Config {
     tls: quinn::ServerConfig,
+    automatic_keep_alive: bool,
     tls_source: QuicServerTlsSource,
     base_transport: Arc<quinn::TransportConfig>,
     migration: bool,
@@ -324,6 +325,7 @@ impl Config {
             .map(|budgets| budgets.new_inbound_listener_budget());
         Ok(Self {
             tls,
+            automatic_keep_alive: plan.automatic_keep_alive(),
             tls_source,
             base_transport,
             migration,
@@ -508,6 +510,7 @@ where
     let parents = Tasks::new(Arc::clone(&counters));
     let acceptor = Arc::new(Acceptor {
         local_addr,
+        automatic_keep_alive: config.automatic_keep_alive,
         parents: Arc::new(Semaphore::new(limits.max_active_connections())),
         tls: Arc::new(Semaphore::new(limits.max_pending_handshakes())),
         active: Arc::new(Semaphore::new(limits.max_active_connections())),
@@ -725,6 +728,7 @@ struct Accepted {
 
 struct Acceptor {
     local_addr: Option<SocketAddr>,
+    automatic_keep_alive: bool,
     parents: Arc<Semaphore>,
     tls: Arc<Semaphore>,
     active: Arc<Semaphore>,
@@ -885,6 +889,9 @@ impl Acceptor {
             }
         };
         drop(tls_permit);
+        if self.automatic_keep_alive {
+            super::adapt_keep_alive(&connection);
+        }
         let _memory_guard = match &self.resource_budgets {
             Some(budgets) => {
                 let Some(guard) = budgets.quic_memory.admit_inbound(

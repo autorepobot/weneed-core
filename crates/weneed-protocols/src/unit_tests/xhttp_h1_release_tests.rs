@@ -117,7 +117,7 @@ async fn an_unconfirmed_post_and_a_bad_status_still_fail() {
         let (io, mut peer) = tokio::io::duplex(512);
         let mut post = slot
             .entry
-            .checkout(pool.pool.xmux, async { Ok(RawIo::TestStream(io)) })
+            .checkout(async { Ok(RawIo::TestStream(io)) })
             .await
             .expect("socket");
         post.state = PostState::Submitted;

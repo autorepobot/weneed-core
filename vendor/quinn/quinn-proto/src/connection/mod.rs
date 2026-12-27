@@ -203,6 +203,8 @@ pub struct Connection {
     permit_idle_reset: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
+    /// Per-connection value, initially inherited from the transport.
+    keep_alive_interval: Option<Duration>,
     /// The time we send next bundled ACK
     ///
     /// The goal is to wait long enough for the peer to acknowledge our previous
@@ -345,6 +347,7 @@ impl Connection {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
             },
+            keep_alive_interval: config.keep_alive_interval,
             timers: TimerTable::default(),
             authentication_failures: 0,
             error: None,
@@ -2127,12 +2130,31 @@ impl Connection {
         self.timers.set(Timer::Idle, now + dt);
     }
 
+    /// Effective idle timeout, including the peer's transport parameters when known.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+
+    /// Change only this connection's keep-alive timer. This never moves
+    /// the idle deadline and does not create any synthetic packet activity.
+    pub fn set_keep_alive_interval(&mut self, now: Instant, interval: Option<Duration>) {
+        let interval = interval.filter(|d| !d.is_zero());
+        if self.keep_alive_interval == interval {
+            return;
+        }
+        self.keep_alive_interval = interval;
+        self.timers.stop(Timer::KeepAlive);
+        self.reset_keep_alive(now);
+    }
+
     fn reset_keep_alive(&mut self, now: Instant) {
-        let interval = match self.config.keep_alive_interval {
+        let interval = match self.keep_alive_interval {
             Some(x) if self.state.is_established() => x,
             _ => return,
         };
-        self.timers.set(Timer::KeepAlive, now + interval);
+        if let Some(deadline) = now.checked_add(interval) {
+            self.timers.set(Timer::KeepAlive, deadline);
+        }
     }
 
     fn reset_cid_retirement(&mut self) {

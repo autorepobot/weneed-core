@@ -118,7 +118,7 @@ fn pair_with_alpn(alpn: &[u8]) -> (Client, quinn::Endpoint, Arc<Tasks>) {
         parents: Mutex::new(Vec::new()),
         dns_pool: DnsPoolState::default(),
         windows: Arc::default(),
-        protocol: Protocol::Vless,
+        protocol: Protocol::Vless { automatic_keep_alive: true },
         #[cfg(feature = "transport-xhttp-h3")]
         native_xmux: None,
         #[cfg(feature = "transport-xhttp-h3")]
@@ -1381,7 +1381,7 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
             parents: Mutex::new(Vec::new()),
             dns_pool: DnsPoolState::default(),
             windows: Arc::default(),
-            protocol: Protocol::Vless,
+            protocol: Protocol::Vless { automatic_keep_alive: true },
             #[cfg(feature = "transport-xhttp-h3")]
             native_xmux: None,
             #[cfg(feature = "transport-xhttp-h3")]
@@ -1780,7 +1780,7 @@ fn build_shared_cert_client_and_two_servers(cost: u64) -> SharedCertPairFixture 
         parents: Mutex::new(Vec::new()),
         dns_pool: DnsPoolState::default(),
         windows: Arc::default(),
-        protocol: Protocol::Vless,
+        protocol: Protocol::Vless { automatic_keep_alive: true },
         #[cfg(feature = "transport-xhttp-h3")]
         native_xmux: None,
         #[cfg(feature = "transport-xhttp-h3")]

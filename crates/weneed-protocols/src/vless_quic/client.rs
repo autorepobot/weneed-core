@@ -55,6 +55,8 @@ use crate::{
 #[cfg(feature = "transport-xhttp-h3")]
 mod native_h3_xmux;
 #[cfg(feature = "transport-xhttp-h3")]
+mod parked_carriers;
+#[cfg(feature = "transport-xhttp-h3")]
 pub use native_h3_xmux::H3PacketWriter;
 
 #[cfg(feature = "transport-xhttp-h3")]
@@ -72,7 +74,7 @@ struct Handshake {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Protocol {
     #[cfg(feature = "transport-quic")]
-    Vless,
+    Vless { automatic_keep_alive: bool },
     #[cfg(feature = "transport-xhttp-h3")]
     Http3,
     Doq,
@@ -84,7 +86,7 @@ impl Protocol {
     const fn label(self) -> &'static str {
         match self {
             #[cfg(feature = "transport-quic")]
-            Self::Vless => "quic",
+            Self::Vless { .. } => "quic",
             #[cfg(feature = "transport-xhttp-h3")]
             Self::Http3 => "xhttp-h3",
             Self::Doq => "doq",
@@ -1749,6 +1751,11 @@ async fn supervise_established_parent(
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(mut driver) = driver {
             let end = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            if matches!(end, weneed_h3_transport::h3::error::ConnectionError::Timeout { .. })
+                && parent.idle_timeout_confirmed()
+            {
+                return false;
+            }
             return is_unexpected_h3_driver_close(&end);
         }
         std::future::pending::<bool>().await
@@ -1786,6 +1793,7 @@ async fn supervise_established_parent(
             Some(quinn::ConnectionError::TransportError(error))
                 if error.code == quinn::TransportErrorCode::INTERNAL_ERROR && revoked => false,
             Some(quinn::ConnectionError::LocallyClosed) | None => driver_failed,
+            Some(quinn::ConnectionError::TimedOut) => driver_failed || !parent.idle_timeout_confirmed(),
             Some(_) => true,
         };
         if failed {
@@ -1873,6 +1881,10 @@ fn build_established_parent(
     #[cfg(feature = "transport-xhttp-h3")] pool_limits: Option<native_h3_xmux::ParentLimits>,
 ) -> EstablishedParent {
     let connection_id = ctx.counters.connection_established();
+    #[cfg(feature = "transport-quic")]
+    if matches!(ctx.protocol, Protocol::Vless { automatic_keep_alive: true }) {
+        super::adapt_keep_alive(&connection.conn);
+    }
     #[cfg(not(feature = "transport-xhttp-h3"))]
     let _ = (connection_id, ctx.port);
     #[cfg(feature = "transport-xhttp-h3")]
@@ -1928,6 +1940,8 @@ fn build_established_parent(
             h3_packet_writers: 0,
             #[cfg(feature = "transport-xhttp-h3")]
             h3_posts: 0,
+            #[cfg(feature = "transport-xhttp-h3")]
+            parked: parked_carriers::Parked::default(),
         }),
     });
     #[cfg(all(feature = "transport-xhttp-h3", feature = "test-support"))]
@@ -2359,7 +2373,7 @@ impl Client {
             parents: Mutex::new(Vec::new()),
             dns_pool: DnsPoolState::default(),
             windows: Arc::default(),
-            protocol: Protocol::Vless,
+            protocol: Protocol::Vless { automatic_keep_alive: plan.automatic_keep_alive() },
             #[cfg(feature = "transport-xhttp-h3")]
             native_xmux: None,
             #[cfg(feature = "transport-xhttp-h3")]
@@ -3414,6 +3428,8 @@ struct Activity {
     h3_packet_writers: usize,
     #[cfg(feature = "transport-xhttp-h3")]
     h3_posts: usize,
+    #[cfg(feature = "transport-xhttp-h3")]
+    parked: parked_carriers::Parked,
 }
 
 impl Activity {
@@ -3441,6 +3457,13 @@ impl Admission {
 }
 
 impl Parent {
+    fn idle_deadline(&self) -> Instant {
+        let grace = self.conn.idle_timeout().map_or(IDLE_GRACE, |timeout| {
+            IDLE_GRACE.min(timeout / 2)
+        });
+        Instant::now() + grace
+    }
+
     async fn abort_unpublished(self: Arc<Self>, close_code: u32) {
         self.aborted.cancel();
         if self.conn.close_reason().is_none() {
@@ -3514,7 +3537,12 @@ impl Parent {
         let _ = admission;
         self.activity
             .send_if_modified(|activity| {
-                if activity.retired {
+                // A failed concurrency check must not consume a request
+                // reservation that only a published stream could release.
+                if activity.retired
+                    || (self.max_streams_per_connection > 0
+                        && activity.streams >= self.max_streams_per_connection as usize)
+                {
                     return false;
                 }
                 #[cfg(feature = "transport-xhttp-h3")]
@@ -3526,11 +3554,8 @@ impl Parent {
                 {
                     return false;
                 }
-                if self.max_streams_per_connection > 0
-                    && activity.streams >= self.max_streams_per_connection as usize
-                {
-                    return false;
-                }
+                #[cfg(feature = "transport-xhttp-h3")]
+                activity.parked.busy();
                 activity.streams += 1;
                 true
             })
@@ -3544,8 +3569,29 @@ impl Parent {
 
     async fn retire_idle(&self) {
         let mut changes = self.activity.subscribe();
+        #[cfg(feature = "transport-xhttp-h3")]
+        let automatic = self.native_xmux.as_ref()
+            .filter(|limits| limits.automatic_keep_alive)
+            .map(|_| weneed_quic_transport::runtime::automatic_interval(
+                weneed_xhttp::xhttp_h3_config::H3_KEEP_ALIVE_INTERVAL,
+                self.conn.idle_timeout(),
+            ));
+        #[cfg(feature = "transport-xhttp-h3")]
+        let mut protecting = false;
         loop {
             let state = *changes.borrow_and_update();
+            #[cfg(feature = "transport-xhttp-h3")]
+            if self.native_xmux.is_some() && state.only_empty_carriers() {
+                self.witness_idle();
+            }
+            #[cfg(feature = "transport-xhttp-h3")]
+            if let Some(interval) = automatic {
+                let active = !state.only_empty_carriers();
+                if protecting != active {
+                    self.conn.set_keep_alive_interval(active.then_some(interval));
+                    protecting = active;
+                }
+            }
             #[cfg(feature = "transport-xhttp-h3")]
             if state.h3_requests == 0
                 && self.activity.send_if_modified(|current| {
@@ -3595,6 +3641,9 @@ pub struct StreamReservation {
 impl StreamReservation {
     #[cfg(feature = "transport-xhttp-h3")]
     pub(crate) fn observe_h3_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        if let Some(slots) = &self.h3 {
+            slots.track_mux(facts, &self.parent);
+        }
         facts.observe_parent(|| {
             let parent = Arc::downgrade(&self.parent);
             move || {
@@ -3731,12 +3780,12 @@ impl Drop for StreamReservation {
         drop(self.opened.take());
         self.parent.activity.send_modify(|activity| {
             #[cfg(feature = "transport-xhttp-h3")]
-            if let (Some(h3), Some(limits)) = (&self.h3, &self.parent.native_xmux) {
+            if let (Some(h3), Some(limits)) = (&mut self.h3, &self.parent.native_xmux) {
                 h3.release(limits, activity);
             }
             activity.streams -= 1;
             if activity.streams == 0 {
-                activity.idle_until = Instant::now() + IDLE_GRACE;
+                activity.idle_until = self.parent.idle_deadline();
             }
         });
     }

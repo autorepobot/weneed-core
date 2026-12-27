@@ -147,6 +147,8 @@ struct TuicHandshakeCtx<'a> {
     cancel: &'a CancellationToken,
 }
 
+mod opening;
+
 pub struct ActiveOpGuard {
     flow: weneed_quic_transport::runtime::StreamLease<PooledSession>,
 }
@@ -878,12 +880,12 @@ impl TuicOutboundEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
         scope: Option<crate::ResolverScope>,
-    ) -> Result<Arc<PooledSession>, VlessRawFailure> {
+    ) -> Result<(Arc<PooledSession>, Arc<ActiveOpGuard>), VlessRawFailure> {
         let ep = self.clone();
         let dial_cancel = cancel.clone();
         self.inner
             .pool
-            .acquire(
+            .acquire_reserved(
                 deadline,
                 cancel,
                 |sessions| {
@@ -892,13 +894,20 @@ impl TuicOutboundEndpoint {
                     let limit = self.inner.plan.quic().max_open_streams;
                     sessions
                         .iter()
-                        .filter(|s| limit == 0 || s.active_ops.load(Ordering::Acquire) < limit)
+                        .filter(|s| {
+                            let used = s.active_ops.load(Ordering::Acquire);
+                            used < u32::MAX && (limit == 0 || used < limit)
+                        })
                         .min_by_key(|s| s.active_ops.load(Ordering::Acquire))
-                        .cloned()
+                        .map(|session| {
+                            let held = self.inner.pool.retain_stream(Arc::clone(session));
+                            (Arc::clone(session), ActiveOpGuard::acquire(held))
+                        })
                 },
                 move |drivers, resources| async move {
-                    ep.establish_session(deadline, &dial_cancel, scope, drivers, resources)
-                        .await
+                    let (session, io) = ep.establish_session(deadline, &dial_cancel, scope, drivers, resources).await?;
+                    let held = ep.inner.pool.retain_stream(Arc::clone(&session));
+                    Ok::<_, VlessRawFailure>((session, io, ActiveOpGuard::acquire(held)))
                 },
             )
             .await
@@ -1085,10 +1094,11 @@ impl TuicOutboundEndpoint {
 
         let hb_conn = conn.clone();
         let hb_ops = Arc::clone(&active_ops);
-        let hb_secs = self.inner.plan.heartbeat_secs();
-        if hb_secs > 0 {
+        let interval_dur = super::heartbeat_interval(
+            &hb_conn, self.inner.plan.heartbeat_secs(), self.inner.plan.heartbeat_explicit(),
+        );
+        if !interval_dur.is_zero() {
             aux_tasks.spawn(async move {
-                let interval_dur = Duration::from_secs(hb_secs);
                 let mut ticker = tokio::time::interval(interval_dur);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;
@@ -2021,26 +2031,11 @@ impl TuicOutboundEndpoint {
             if !self.inner.plan.tcp_relay() {
                 return Err(failure(Phase::Connect, Kind::Internal));
             }
-            let session = self.get_or_connect(false, deadline, cancel, scope).await?;
-            let (session, (mut send, recv)) = if let Ok(pair) = session.conn.open_bi().await {
-                (session, pair)
-            } else {
-                session.retired.store(true, Ordering::Release);
-                let retry = self.get_or_connect(false, deadline, cancel, scope).await?;
-                let pair = retry.conn.open_bi().await.map_err(|e| {
-                    VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string()))
-                })?;
-                (retry, pair)
-            };
             let addr = TuicAddress::from_destination(target)
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
             let header =
                 encode_connect(&addr).map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-            send.write_all(&header)
-                .await
-                .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
-
-            let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
+            let (send, recv, op_guard) = self.open_request(&header, deadline, cancel, scope).await?;
             let sid = send.id().index();
             Ok(TuicUploadReady {
                 reader: TuicClientReader {
@@ -2107,20 +2102,22 @@ impl TuicOutboundEndpoint {
             TuicUdpEncoding::Native | TuicUdpEncoding::Quic => {
                 let target_addr =
                     TuicAddress::from_destination(&target_dest).map_err(|_| UdpDispatchError::Wire)?;
-                let session = self
+                let (session, op_guard) = self
                     .get_or_connect(true, deadline, cancel, scope)
                     .await
                     .map_err(UdpDispatchError::from_carrier_failure)?;
-                let (session, assoc_id) = if let Some(id) = session.alloc_assoc_id() {
-                    (session, id)
+                let (session, assoc_id, op_guard) = if let Some(id) = session.alloc_assoc_id() {
+                    (session, id, op_guard)
                 } else {
                     session.retired.store(true, Ordering::Release);
-                    let fresh = self
+                    drop(op_guard);
+                    drop(session);
+                    let (fresh, guard) = self
                         .get_or_connect(true, deadline, cancel, scope)
                         .await
                         .map_err(UdpDispatchError::from_carrier_failure)?;
                     let aid = fresh.alloc_assoc_id().ok_or(UdpDispatchError::Wire)?;
-                    (fresh, aid)
+                    (fresh, aid, guard)
                 };
                 if mode == TuicUdpEncoding::Native && session.conn.max_datagram_size().is_none() {
                     return Err(UdpDispatchError::Unsupported);
@@ -2131,7 +2128,6 @@ impl TuicOutboundEndpoint {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(assoc_id, tx);
-                let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
                 let dissociated = Arc::new(AtomicBool::new(false));
                 let reader = TuicUdpReader::Packet {
                     assoc_id,
@@ -2152,15 +2148,6 @@ impl TuicOutboundEndpoint {
                 Ok(tuic_udp_connection(reader, writer, allow_multi_target))
             }
             TuicUdpEncoding::SingUotV2 | TuicUdpEncoding::SingUotV1 => {
-                let session = self
-                    .get_or_connect(false, deadline, cancel, scope)
-                    .await
-                    .map_err(UdpDispatchError::from_carrier_failure)?;
-                let (mut send, recv) = session
-                    .conn
-                    .open_bi()
-                    .await
-                    .map_err(|_| UdpDispatchError::Wire)?;
                 let use_multi = mode == TuicUdpEncoding::SingUotV1 || allow_multi_target;
                 let magic_dom = if mode == TuicUdpEncoding::SingUotV2 {
                     UOT_V2_MAGIC_DOMAIN
@@ -2192,8 +2179,8 @@ impl TuicOutboundEndpoint {
                     encode_addr_parser_dest(&mut fixed_addr, &target_dest)
                         .map_err(|_| UdpDispatchError::Wire)?;
                 }
-                send.write_all(&init).await.map_err(|_| UdpDispatchError::Wire)?;
-                let op_guard = ActiveOpGuard::acquire(self.inner.pool.retain_stream(Arc::clone(&session)));
+                let (send, recv, op_guard) = self.open_request(&init, deadline, cancel, scope)
+                    .await.map_err(UdpDispatchError::from_carrier_failure)?;
                 let (rd_half, wr_half) = tokio::io::split(QuicBiIo { recv, send });
                 let (reader, writer) = if use_multi {
                     (

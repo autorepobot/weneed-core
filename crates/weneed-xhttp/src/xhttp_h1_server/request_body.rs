@@ -8,11 +8,9 @@ use super::{H1BodyFraming, H1ChunkDecoder, H1CodecError, H1DuplexIo, H1ServerCon
 use H1ServerConnectionEnd::IncompleteUpload;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use crate::upload_boundary::UPLOAD_SUFFIX_LIMIT as SUFFIX_LIMIT;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Instant, sleep_until};
-
-const SUFFIX_LIMIT: Duration = Duration::from_secs(1);
 
 fn upload_read_error(end: H1ServerConnectionEnd) -> H1ServerConnectionEnd {
     match end {

@@ -27,6 +27,7 @@ struct Topology {
 }
 
 pub(super) struct ParentLimits {
+    pub(super) automatic_keep_alive: bool,
     max_requests_in_flight: usize,
     max_uses: u32,
     reusable_until: Option<Instant>,
@@ -112,6 +113,7 @@ impl ParentLimits {
         let submitted = Arc::new(AtomicBool::new(false));
         StreamSlots {
             fixed: requests,
+            parked: OnceLock::new(),
             unsubmitted: requests,
             writer: packet.then(|| H3PacketWriter {
                 parent: Arc::clone(parent),
@@ -127,19 +129,45 @@ impl ParentLimits {
 
 pub(super) struct StreamSlots {
     fixed: u32,
+    parked: OnceLock<Arc<AtomicBool>>,
     unsubmitted: u32,
     submitted: Arc<AtomicBool>,
     pub(super) writer: Option<H3PacketWriter>,
 }
 
 impl StreamSlots {
+    pub(super) fn track_mux(&self, facts: &crate::vless_raw_state::RawSessionFacts, parent: &Arc<Parent>) {
+        facts.observe_mux_load(|| {
+            let parked = Arc::downgrade(self.parked.get_or_init(Arc::default));
+            let fixed = self.fixed as usize;
+            let owner = Arc::downgrade(parent);
+            move |empty| {
+                if let Some(parent) = owner.upgrade() {
+                    // Upgrading the weak reference and releasing the reservation
+                    // share the activity gate, including packet parent rotation.
+                    parent.activity.send_if_modified(|activity| {
+                        let Some(marker) = parked.upgrade() else { return false };
+                        if marker.swap(empty, Ordering::Relaxed) == empty {
+                            return false;
+                        }
+                        activity.parked.transition(empty, fixed);
+                        true
+                    });
+                }
+            }
+        });
+    }
+
     pub(super) fn submit(&mut self) {
         debug_assert!(self.unsubmitted != 0);
         self.unsubmitted -= 1;
         self.submitted.store(true, Ordering::Release);
     }
 
-    pub(super) fn release(&self, limits: &ParentLimits, state: &mut Activity) {
+    pub(super) fn release(&mut self, limits: &ParentLimits, state: &mut Activity) {
+        if self.parked.take().is_some_and(|marker| marker.load(Ordering::Relaxed)) {
+            state.parked.release(self.fixed as usize);
+        }
         limits.request_budget.give_back(self.unsubmitted);
         state.h3_requests -= self.fixed as usize;
         if !self.submitted.load(Ordering::Acquire) {
@@ -213,6 +241,7 @@ impl H3PacketWriter {
                 {
                     return false;
                 }
+                activity.parked.busy();
                 activity.h3_requests += 1;
                 activity.h3_posts += 1;
                 true
@@ -252,7 +281,7 @@ impl Drop for H3PacketWriter {
                     limits.request_budget.give_back(1);
                 }
                 if state.streams == 0 && state.h3_requests == 0 {
-                    state.idle_until = Instant::now() + super::IDLE_GRACE;
+                    state.idle_until = self.parent.idle_deadline();
                 }
             }
         });
@@ -336,6 +365,7 @@ impl NativeXmux {
         Ok((
             permit,
             ParentLimits {
+                automatic_keep_alive: self.config.configured_keep_alive_secs.is_none(),
                 max_requests_in_flight: topology.max_requests_in_flight,
                 max_uses,
                 reusable_until,

@@ -299,8 +299,8 @@ impl ParentPool {
         let max_header_list_size = settings
             .outbound_header_limits()
             .map_or(16 * 1024, |limits| limits.protocol);
-        let keep_alive = (xmux.keep_alive_secs > 0)
-            .then(|| Duration::from_secs(u64::from(xmux.keep_alive_secs)));
+        let keep_alive = xmux.configured_keep_alive_secs.filter(|&secs| secs != 0)
+            .map(|secs| Duration::from_secs(u64::from(secs)));
         Ok(Self {
             security,
             xmux,

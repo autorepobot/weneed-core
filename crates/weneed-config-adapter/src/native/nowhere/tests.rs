@@ -151,7 +151,8 @@ fn portal_inbound_and_vector_outbound_defaults_and_debug_redaction() {
     assert_eq!(out.morph().prelude, NowhereMorphPrelude::Fade);
     let quic = out.quic().expect("quic settings on quic carrier");
     assert_eq!(quic.max_idle_timeout_secs.get(), 120);
-    assert_eq!(quic.keep_alive_secs, 15);
+    assert_eq!(quic.configured_keep_alive_secs, None);
+    assert_eq!(quic.keep_alive_secs(), 15);
     assert_eq!(quic.udp_queue_bytes, 1_048_576);
     assert_eq!(out.tls().fingerprint(), None);
     assert_eq!(out.handshake_timeout(), Duration::from_secs(10));

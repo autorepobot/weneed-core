@@ -93,6 +93,7 @@ fn native_quic_settings_headers_empty_key_and_directionality() {
 
     let in0 = plan.inbounds()[0].stream().unwrap().quic().unwrap();
     assert_eq!(in0.keep_alive_secs(), 15);
+    assert!(in0.automatic_keep_alive());
     assert_eq!(in0.max_idle_timeout_secs(), 30);
     assert_eq!(in0.max_incoming_streams(), 100);
     assert_eq!(in0.effective_max_incoming_streams(), 64);
@@ -102,6 +103,7 @@ fn native_quic_settings_headers_empty_key_and_directionality() {
 
     let in1 = plan.inbounds()[1].stream().unwrap().quic().unwrap();
     assert_eq!(in1.keep_alive_secs(), 0);
+    assert!(!in1.automatic_keep_alive());
     assert_eq!(in1.max_idle_timeout_secs(), 45);
     assert_eq!(in1.max_incoming_streams(), 120);
     assert_eq!(in1.effective_max_incoming_streams(), 64);
@@ -119,6 +121,7 @@ fn native_quic_settings_headers_empty_key_and_directionality() {
 
     let out0 = plan.outbounds()[0].stream().unwrap().quic().unwrap();
     assert_eq!(out0.keep_alive_secs(), 20);
+    assert!(!out0.automatic_keep_alive());
     assert_eq!(out0.max_idle_timeout_secs(), 60);
     assert!(out0.disable_path_mtu_discovery());
     assert_eq!(out0.security(), QuicPacketSecurity::ChaCha20Poly1305);

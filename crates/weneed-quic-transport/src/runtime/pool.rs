@@ -69,9 +69,16 @@ struct Drain {
 pub struct StreamLease<S> {
     session: Arc<S>,
     _stream: StreamGuard,
+    activity: Option<super::ActivityLease>,
 }
 
 impl<S> StreamLease<S> {
+    #[must_use]
+    pub fn with_activity(mut self, activity: super::ActivityLease) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
     #[must_use]
     pub fn session(&self) -> &S {
         &self.session
@@ -318,6 +325,7 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
         StreamLease {
             session,
             _stream: StreamGuard::new(Arc::clone(self.supervisors.counters())),
+            activity: None,
         }
     }
 
@@ -367,6 +375,38 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
     ) -> Result<Arc<S>, E>
     where
         F: Future<Output = Result<(Arc<S>, SessionIo), E>> + Send + 'static,
+        E: From<SessionError> + Send + 'static,
+    {
+        self.acquire_reserved(
+            deadline,
+            cancel,
+            |sessions| select(sessions).map(|session| (session, ())),
+            move |drivers, resources| async move {
+                let (session, io) = connect(drivers, resources).await?;
+                Ok::<_, E>((session, io, ()))
+            },
+        )
+        .await
+        .map(|(session, ())| session)
+    }
+
+    /// Transfer the caller's first reservation with the selected session.
+    /// Acquire it either under the reuse gate or before a new session is
+    /// published. Dropping an unclaimed reply releases its reservation.
+    ///
+    /// # Errors
+    /// Returns the same deadline, cancellation and connection errors as
+    /// [`Self::acquire`].
+    pub async fn acquire_reserved<F, E, R>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        select: impl Fn(&mut Vec<Arc<S>>) -> Option<(Arc<S>, R)>,
+        connect: impl FnOnce(Arc<Tasks>, Arc<SessionResources>) -> F + Send + 'static,
+    ) -> Result<(Arc<S>, R), E>
+    where
+        F: Future<Output = Result<(Arc<S>, SessionIo, R), E>> + Send + 'static,
+        R: Send + 'static,
         E: From<SessionError> + Send + 'static,
     {
         {
@@ -473,10 +513,10 @@ struct Attempt<S> {
 }
 
 impl<S: Send + Sync + 'static> Attempt<S> {
-    async fn publish<E: From<SessionError>>(
+    async fn publish<E: From<SessionError>, R>(
         self,
-        connect: impl Future<Output = Result<(Arc<S>, SessionIo), E>>,
-        mut reply: oneshot::Sender<Result<Arc<S>, E>>,
+        connect: impl Future<Output = Result<(Arc<S>, SessionIo, R), E>>,
+        mut reply: oneshot::Sender<Result<(Arc<S>, R), E>>,
     ) -> Option<(Self, SessionIo, Weak<S>)> {
         let result = tokio::select! {
             biased;
@@ -488,7 +528,8 @@ impl<S: Send + Sync + 'static> Attempt<S> {
         };
         let mut reply = Some(reply);
         let error = match result {
-            Ok((session, io)) => {
+            Ok((session, io, reservation)) => {
+                let mut handoff = Some(Ok((Arc::clone(&session), reservation)));
                 let rejected = if let Some(pool) = self.pool.upgrade() {
                     let mut sessions = pool.lock();
                     if let Err(error) = pool.check(&self.cancel, self.deadline) {
@@ -496,11 +537,16 @@ impl<S: Send + Sync + 'static> Attempt<S> {
                     } else {
                         if !io.lease.is_revoked()
                             && let Some(tx) = reply.take()
-                            && tx.send(Ok(Arc::clone(&session))).is_ok()
+                            && let Some(grant) = handoff.take()
                         {
-                            let published = Arc::downgrade(&session);
-                            sessions.push(session);
-                            return Some((self, io, published));
+                            match tx.send(grant) {
+                                Ok(()) => {
+                                    let published = Arc::downgrade(&session);
+                                    sessions.push(session);
+                                    return Some((self, io, published));
+                                }
+                                Err(unclaimed) => handoff = Some(unclaimed),
+                            }
                         }
                         SessionError::Cancelled.into()
                     }
@@ -509,6 +555,8 @@ impl<S: Send + Sync + 'static> Attempt<S> {
                 };
                 // The session never became visible. Close it outside the
                 // pool lock and join its children before reporting failure.
+                // Refund the unused grant outside the session registry lock.
+                drop(handoff);
                 io.resources.stop_hopping();
                 io.conn.close(io.code.into(), b"");
                 io.endpoint.close(io.code.into(), b"");

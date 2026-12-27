@@ -29,6 +29,8 @@ use crate::SocksSessionError;
 
 mod bind_handshake;
 mod directions;
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+mod idle_end;
 mod policy_session;
 mod streaming;
 mod udp_associate;

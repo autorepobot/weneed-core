@@ -7,7 +7,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeNowhereOutboundPlan, NowhereCarrier, OutboundHandlerPlan};
@@ -47,6 +47,12 @@ pub(in crate::nowhere) struct QuicEgressClient {
     peer: Arc<Peer>,
 }
 
+pub(super) struct SessionLifetime {
+    pub(super) release: CancellationToken,
+    pub(super) tasks: Arc<SessionTasks>,
+    pub(super) keep_alive: weneed_quic_transport::runtime::OnDemandKeepAlive,
+}
+
 pub(in crate::nowhere) struct Session {
     conn: quinn::Connection,
     lease: PathLease,
@@ -54,10 +60,9 @@ pub(in crate::nowhere) struct Session {
     tls: ClientTlsSessionGuard,
     active_flows: AtomicU32,
     retired: AtomicBool,
-    release: CancellationToken,
+    lifetime: SessionLifetime,
     #[cfg(feature = "udp-relay")]
     routes: Option<Arc<Table>>,
-    tasks: Arc<SessionTasks>,
 }
 
 impl Session {
@@ -66,9 +71,8 @@ impl Session {
         lease: PathLease,
         scope: Option<ResolverScope>,
         tls: ClientTlsSessionGuard,
-        release: CancellationToken,
+        lifetime: SessionLifetime,
         #[cfg(feature = "udp-relay")] routes: Option<Arc<Table>>,
-        tasks: Arc<SessionTasks>,
     ) -> Arc<Self> {
         Arc::new(Self {
             conn,
@@ -77,10 +81,9 @@ impl Session {
             tls,
             active_flows: AtomicU32::new(0),
             retired: AtomicBool::new(false),
-            release,
+            lifetime,
             #[cfg(feature = "udp-relay")]
             routes,
-            tasks,
         })
     }
 
@@ -107,7 +110,7 @@ impl Session {
             table.close();
         }
         self.conn.close(close_code.into(), b"");
-        self.release.cancel();
+        self.lifetime.release.cancel();
     }
 
     fn available(&self) -> bool {
@@ -137,7 +140,7 @@ impl Session {
 
     fn exhaust(&self, tasks: &Arc<SessionTasks>) {
         if !self.retired.swap(true, Ordering::AcqRel) {
-            let release = self.release.clone();
+            let release = self.lifetime.release.clone();
             tasks.spawn(async move {
                 tokio::time::sleep(FLOW_EXHAUSTION_DRAIN_GRACE).await;
                 release.cancel();
@@ -148,7 +151,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.release.cancel();
+        self.lifetime.release.cancel();
     }
 }
 
@@ -290,18 +293,9 @@ impl Client {
         let peer = Arc::clone(&self.peer);
         let max_open = self.peer.max_open_streams();
 
-        // Pre-reserve the per-connection `maxOpenStreams` slot atomically while holding
-        // the pool lock (for reused sessions) or before publishing a newly established
-        // session, so concurrent pending requests cannot over-subscribe a connection.
-        // If `pool.acquire` fails or is cancelled mid-flight, dropping `reservation_slot`
-        // automatically refunds `active_flows`.
-        let reservation_slot: Arc<Mutex<Option<FlowSlotGuard>>> = Arc::new(Mutex::new(None));
-        let slot_for_select = Arc::clone(&reservation_slot);
-        let slot_for_connect = Arc::clone(&reservation_slot);
-
-        let session = self
+        let (session, slot_guard) = self
             .pool
-            .acquire(
+            .acquire_reserved(
                 deadline,
                 attempt.cancel,
                 |sessions| {
@@ -325,10 +319,7 @@ impl Client {
                     candidates.sort_by_key(|s| s.active_flows.load(Ordering::Acquire));
                     for candidate in candidates {
                         if let Some(guard) = candidate.try_reserve_flow(max_open) {
-                            *slot_for_select
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
-                            return Some(candidate);
+                            return Some((candidate, guard));
                         }
                     }
                     None
@@ -338,21 +329,16 @@ impl Client {
                         .establish(deadline, &cancel, scope, drivers, resources)
                         .await?;
                     let guard = FlowSlotGuard::new_for_fresh_session(Arc::clone(&session));
-                    *slot_for_connect
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
-                    Ok::<_, Failure>((session, io))
+                    Ok::<_, Failure>((session, io, guard))
                 },
             )
             .await?;
 
-        let slot_guard = reservation_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| Failure::new(Phase::Connect, Kind::Internal))?;
-        let flow_guard =
-            ActiveFlowGuard::new(slot_guard, self.pool.retain_stream(Arc::clone(&session)));
+        let flow_guard = ActiveFlowGuard::new(
+            slot_guard,
+            self.pool.retain_stream(Arc::clone(&session))
+                .with_activity(session.lifetime.keep_alive.acquire()),
+        );
         Ok((session, flow_guard))
     }
 
@@ -398,12 +384,12 @@ impl Client {
             FlowId::from_quic_stream_id(u64::from(writer.id()), QuicStreamInitiator::Client);
         #[cfg(not(feature = "udp-relay"))]
         if raw_flow_id.is_err() {
-            session.exhaust(&session.tasks);
+            session.exhaust(&session.lifetime.tasks);
             return Err(Failure::new(Phase::Connect, Kind::ProtocolVersion));
         }
         #[cfg(feature = "udp-relay")]
         let Ok(flow_id) = raw_flow_id else {
-            session.exhaust(&session.tasks);
+            session.exhaust(&session.lifetime.tasks);
             return Err(Failure::new(Phase::Connect, Kind::ProtocolVersion));
         };
 
@@ -445,7 +431,7 @@ impl Client {
                 &session.conn,
                 reader,
                 writer,
-                &session.tasks,
+                &session.lifetime.tasks,
                 flow_guard,
             )
             .map_err(|e| Failure::io(Phase::ResponseHeader, &e))?;

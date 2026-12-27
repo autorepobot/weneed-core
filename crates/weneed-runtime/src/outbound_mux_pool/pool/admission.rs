@@ -70,7 +70,9 @@ impl OutboundMuxPool {
             .iter()
             .filter(|entry| entry.accepts(self.is_mux_cool(), limit))
             .min_by_key(|entry| entry.effective_load())?;
-        entry.reserved_opening.fetch_add(1, Ordering::AcqRel);
+        if entry.reserved_opening.fetch_add(1, Ordering::AcqRel) == 0 {
+            entry.reuse.set_idle(false);
+        }
         // Invalidate an armed idle timer under the same admission gate as
         // removal. Even an open cancelled before it runs counts as activity.
         entry.activity.notify_waiters();

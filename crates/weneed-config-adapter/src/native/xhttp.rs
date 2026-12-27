@@ -104,7 +104,8 @@ pub struct NativeXmuxPlan {
     pub max_reuse_times: NativeXmuxRange,
     pub max_requests: NativeXmuxRange,
     pub max_reusable_secs: NativeXmuxRange,
-    pub keep_alive_secs: u32,
+    /// Only HTTP/3 uses on-demand keepalive when this is absent.
+    pub configured_keep_alive_secs: Option<u32>,
 }
 
 /// Native XHTTP inbound pending-session and buffering budgets.
@@ -1066,7 +1067,7 @@ fn parse_xmux(
         min: 1800,
         max: 3000,
     });
-    let keep_alive_secs = scalar(&mut xmux, "keepAliveSecs")?.unwrap_or(0);
+    let keep_alive = scalar(&mut xmux, "keepAliveSecs")?;
     xmux.finish()?;
     Ok(XmuxProjection {
         plan: NativeXmuxPlan {
@@ -1076,7 +1077,7 @@ fn parse_xmux(
             max_reuse_times,
             max_requests,
             max_reusable_secs,
-            keep_alive_secs,
+            configured_keep_alive_secs: keep_alive,
         },
         infeasible,
     })

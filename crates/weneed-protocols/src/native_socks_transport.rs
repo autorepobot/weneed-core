@@ -736,6 +736,12 @@ pub trait NativeStreamingWrite: NativeSocksWrite {
     fn split_upload_idle_fallback(&self, _explicit_unbounded: bool) -> Option<std::time::Duration> {
         None
     }
+
+    /// Limit for ending an otherwise idle request after the response has
+    /// completed. Revocation and interrupted application writes never use it.
+    fn idle_request_end_budget(&self) -> Option<Duration> {
+        None
+    }
     /// A final RPC response may stop new upload reads while request EOF alone
     /// still allows reverse data. This is separate from WS connection Close.
     fn response_end_stops_upload(&self) -> bool {

@@ -62,7 +62,7 @@ async fn queued_eof_before_handoff_discards_only_the_unused_post_socket() {
     let entry = Arc::clone(&flow.entry);
     drop(idle_post(&entry));
     let (next, mut alive) = tokio::io::duplex(4096);
-    let mut checkout = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(next)) })
+    let mut checkout = entry.checkout(async { Ok(RawIo::TestStream(next)) })
         .await.expect("new connection");
     let socket = checkout.socket.as_mut().expect("live POST");
     socket.io.write_all(b"x").await.expect("new socket");
@@ -92,7 +92,7 @@ async fn an_idle_post_socket_cannot_end_an_active_packet_download() {
         CancellationToken::new(),
         H1ServerPolicy::default().with_application_lifetime().without_total_request_limit(),
     ));
-    let first = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(wire)) })
+    let first = entry.checkout(async { Ok(RawIo::TestStream(wire)) })
         .await.expect("initial upload");
     finite_request(first, b'a').await;
     assert_eq!(locked(&entry.state).idle_uploads.len(), 1);
@@ -101,7 +101,7 @@ async fn an_idle_post_socket_cannot_end_an_active_packet_download() {
     assert_eq!(report.end(), H1ServerConnectionEnd::IdleTimeout);
     assert_eq!(locked(&entry.state).flows, 1);
     let (next, mut peer) = tokio::io::duplex(4096);
-    let mut checkout = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(next)) })
+    let mut checkout = entry.checkout(async { Ok(RawIo::TestStream(next)) })
         .await.expect("checkout after peer idle timeout");
     checkout.socket.as_mut().expect("new post").io.write_all(b"next").await.expect("write");
     let mut data = [0; 4];
@@ -122,7 +122,7 @@ async fn renewal_shares_capacity_but_retires_previous_post_sockets() {
     assert!(client.reserve(address(), None, true, &tasks).is_err(), "tentative budget");
     first.commit();
     let (io, mut in_flight) = tokio::io::duplex(64);
-    let busy = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(io)) })
+    let busy = entry.checkout(async { Ok(RawIo::TestStream(io)) })
         .await.expect("existing request");
     let mut idle = idle_post(&entry);
     assert!(client.reserve(address(), None, false, &tasks).is_err(), "no new admissions");
@@ -361,19 +361,18 @@ async fn timed_out_h1_checkout_preserves_fifo_and_reuses_one_real_post_socket() 
             .reserve(address, None, true, &tasks)
             .expect("reserve H1 packet slot");
         let entry = Arc::clone(&slot.entry);
-        let xmux = client.pool.xmux;
         let holder = entry
-            .checkout(xmux, async {
+            .checkout(async {
                 Ok(RawIo::Plain(TcpStream::connect(address).await.unwrap()))
             })
             .await
             .unwrap();
         let no_dial = || async { panic!("queued POST opened a second physical socket") };
-        let mut first = Box::pin(entry.checkout(xmux, no_dial()));
+        let mut first = Box::pin(entry.checkout(no_dial()));
         pending_once(first.as_mut()).await;
-        let mut expires = Box::pin(entry.checkout(xmux, no_dial()));
+        let mut expires = Box::pin(entry.checkout(no_dial()));
         pending_once(expires.as_mut()).await;
-        let mut last = Box::pin(entry.checkout(xmux, no_dial()));
+        let mut last = Box::pin(entry.checkout(no_dial()));
         pending_once(last.as_mut()).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(20), expires)

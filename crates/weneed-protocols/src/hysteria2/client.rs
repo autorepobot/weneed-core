@@ -177,6 +177,7 @@ struct Hy2HandshakeCtx<'a> {
 type ActiveFlow = weneed_quic_transport::runtime::StreamLease<PooledSession>;
 
 struct PooledSession {
+    keep_alive: weneed_quic_transport::runtime::OnDemandKeepAlive,
     conn: quinn::Connection,
     released: CancellationToken,
     _h3_send_hold: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -541,8 +542,8 @@ impl Hysteria2OutboundEndpoint {
             congestion: &self.inner.plan.congestion(),
             windows: q.windows,
             max_idle_timeout: Duration::from_secs(u64::from(q.max_idle_timeout_secs.get())),
-            keep_alive_interval: (q.keep_alive_secs > 0)
-                .then(|| Duration::from_secs(u64::from(q.keep_alive_secs))),
+            keep_alive_interval: (q.keep_alive_secs() > 0)
+                .then(|| Duration::from_secs(u64::from(q.keep_alive_secs()))),
             initial_packet_size_bytes: q.initial_packet_size_bytes,
             disable_path_mtu_discovery: q.disable_path_mtu_discovery,
             node_gso: q.gso,
@@ -889,6 +890,10 @@ impl Hysteria2OutboundEndpoint {
             drivers: winning_drivers,
         };
         let session = Arc::new(PooledSession {
+            keep_alive: weneed_quic_transport::runtime::OnDemandKeepAlive::new(
+                &conn,
+                q.configured_keep_alive_secs.is_none().then(|| Duration::from_secs(u64::from(q.keep_alive_secs()))),
+            ),
             conn,
             released,
             _h3_send_hold: send_request,
@@ -1759,17 +1764,20 @@ impl Hysteria2OutboundEndpoint {
                 caller: cancel,
                 stopping: self.inner.pool.stop_signal(),
             };
+            let pending = session.keep_alive.acquire();
             let opened = budget.wait(Phase::Connect, session.conn.open_bi()).await?;
-            let (session, (mut send, mut recv)) = if let Ok(pair) = opened {
-                (session, pair)
+            let (session, activity, (mut send, mut recv)) = if let Ok(pair) = opened {
+                (session, pending, pair)
             } else {
                 session.retired.store(true, Ordering::Release);
+                drop(pending);
                 let retry_session = self.get_or_connect(deadline, cancel, scope).await?;
+                let retry = retry_session.keep_alive.acquire();
                 let pair = budget
                     .wait(Phase::Connect, retry_session.conn.open_bi())
                     .await?
                     .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
-                (retry_session, pair)
+                (retry_session, retry, pair)
             };
             let request = tcp_establishment::PendingRequest::new(&mut send);
             let established = request
@@ -1777,7 +1785,7 @@ impl Hysteria2OutboundEndpoint {
                 .await?;
 
             let sid = send.id().index();
-            let flow = Arc::new(self.inner.pool.retain_stream(session));
+            let flow = Arc::new(self.inner.pool.retain_stream(session).with_activity(activity));
             Ok(Hysteria2UploadReady {
                 reader: Hysteria2ClientReader {
                     _flow: Arc::clone(&flow),
@@ -1842,7 +1850,8 @@ impl Hysteria2OutboundEndpoint {
             .max_udp_payload_bytes()
             .map_or(DEFAULT_MAX_DATAGRAM_FRAME_SIZE, usize::from);
         let effective_max_dgram = max_dgram.min(configured_cap);
-        let flow = Arc::new(self.inner.pool.retain_stream(session));
+        let activity = session.keep_alive.acquire();
+        let flow = Arc::new(self.inner.pool.retain_stream(session).with_activity(activity));
         Ok(UdpConnection::from_boxed(Box::new(Hy2UdpConnection {
             reader: Hysteria2UdpReader {
                 flow: Arc::clone(&flow),

@@ -127,6 +127,13 @@ impl AsyncSocksSessionObserver for ChildSession {
             .and_then(|wait| wait.boundary.packet_upload_idle())
     }
 
+    #[cfg(feature = "transport-xhttp")]
+    fn pending_request_end_budget(&self) -> Option<std::time::Duration> {
+        self.upload.as_ref()
+            .filter(|wait| wait.reading.load(Ordering::Acquire) && wait.boundary.expects_stream_end())
+            .map(|_| weneed_xhttp::upload_boundary::UPLOAD_SUFFIX_LIMIT)
+    }
+
     #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
     fn independent_datagram_reply(&self) -> bool {
         self.upload.is_some()

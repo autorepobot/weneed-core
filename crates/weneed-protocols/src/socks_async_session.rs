@@ -70,6 +70,11 @@ pub trait AsyncSocksSessionObserver: AsDynSocksSessionObserver + Send + Sync {
     fn pending_upload_idle(&self) -> Option<std::time::Duration> {
         None
     }
+    /// A pending read of the final transport delimiter can finish without
+    /// admitting another application byte.
+    fn pending_request_end_budget(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// No partial datagram remains at the end of the request body.
     #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
     fn transport_datagrams_drained(&self) {}

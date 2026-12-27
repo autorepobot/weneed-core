@@ -22,10 +22,22 @@ pub(super) enum EndFailure {
     Write(io::ErrorKind),
     Shutdown(io::ErrorKind),
     Panicked,
+    Revoked,
     Aborted,
 }
 
 impl EndFailure {
+    fn classify(error: &io::Error, operation: fn(io::ErrorKind) -> Self) -> Self {
+        use crate::vless_raw_state::{VlessRawFailure, VlessRawFailureKind, VlessRawPhase};
+        if VlessRawFailure::io(VlessRawPhase::Shutdown, error).kind
+            == VlessRawFailureKind::Cancelled
+        {
+            Self::Revoked
+        } else {
+            operation(error.kind())
+        }
+    }
+
     pub(super) fn inbound(self) -> AsyncSocksSessionError {
         let (direction, operation, kind) = match self {
             Self::Read(kind) => (SocksRelayDirection::Uplink, SocksRelayOperation::Read, kind),
@@ -45,7 +57,7 @@ impl EndFailure {
                 }
                 .into();
             }
-            Self::Aborted => return SocksSessionError::RelayAborted.into(),
+            Self::Revoked | Self::Aborted => return SocksSessionError::RelayAborted.into(),
         };
         SocksSessionError::RelayIo {
             direction,
@@ -59,6 +71,7 @@ impl EndFailure {
 pub(super) struct Returned<T = RawMuxCarrierIo> {
     io: Mutex<Option<Box<T>>>,
     end: CancellationToken,
+    driver_error: std::sync::OnceLock<EndFailure>,
     packet_without_fin: bool,
 }
 
@@ -72,6 +85,7 @@ impl<T> Returned<T> {
         let returned = Arc::new(Self {
             io: Mutex::new(None),
             end: CancellationToken::new(),
+            driver_error: std::sync::OnceLock::new(),
             packet_without_fin,
         });
         (
@@ -85,6 +99,23 @@ impl<T> Returned<T> {
 
     pub(super) fn ended(&self) -> bool {
         self.end.is_cancelled()
+    }
+
+    pub(super) fn driver_error(&self) -> Option<EndFailure> {
+        self.driver_error.get().copied()
+    }
+
+    fn observe<V>(&self, result: &Poll<io::Result<V>>, operation: fn(io::ErrorKind) -> EndFailure) {
+        if let Poll::Ready(Err(error)) = result {
+            self.driver_error.get_or_init(|| {
+                let failure = EndFailure::classify(error, operation);
+                crate::h2_diag_observe::note_lifecycle_event("mux:driver_io", || {
+                    format!("{failure:?}")
+                });
+                failure
+            });
+            self.end.cancel();
+        }
     }
 
     pub(super) async fn wait_end(&self) {
@@ -110,7 +141,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Returned<T> {
             match timeout_at(deadline, reader.read(&mut [0])).await {
                 Ok(Ok(0)) => Ok(()),
                 Ok(Ok(_)) => Err(EndFailure::Read(io::ErrorKind::InvalidData)),
-                Ok(Err(error)) => Err(EndFailure::Read(error.kind())),
+                Ok(Err(error)) => Err(EndFailure::classify(&error, EndFailure::Read)),
                 Err(_) => Err(EndFailure::Read(io::ErrorKind::TimedOut)),
             }
         };
@@ -118,7 +149,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Returned<T> {
             timeout_at(deadline, writer.shutdown())
                 .await
                 .map_err(|_| EndFailure::Shutdown(io::ErrorKind::TimedOut))?
-                .map_err(|error| EndFailure::Shutdown(error.kind()))
+                .map_err(|error| EndFailure::classify(&error, EndFailure::Shutdown))
         };
         tokio::try_join!(biased; uplink, downlink)?;
         Ok(())
@@ -152,6 +183,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Borrowed<T> {
     ) -> Poll<io::Result<()>> {
         let before = output.remaining();
         let result = Pin::new(self.io()?).poll_read(cx, output);
+        self.returned.observe(&result, EndFailure::Read);
         if before != 0 && output.remaining() == before && result.is_ready() {
             self.returned.end.cancel();
         }
@@ -165,23 +197,31 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Borrowed<T> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.io()?).poll_write(cx, bytes)
+        let result = Pin::new(self.io()?).poll_write(cx, bytes);
+        self.returned.observe(&result, EndFailure::Write);
+        result
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         iov: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.io()?).poll_write_vectored(cx, iov)
+        let result = Pin::new(self.io()?).poll_write_vectored(cx, iov);
+        self.returned.observe(&result, EndFailure::Write);
+        result
     }
     fn is_write_vectored(&self) -> bool {
         self.io.as_ref().is_some_and(AsyncWrite::is_write_vectored)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.io()?).poll_flush(cx)
+        let result = Pin::new(self.io()?).poll_flush(cx);
+        self.returned.observe(&result, EndFailure::Write);
+        result
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.io()?).poll_shutdown(cx)
+        let result = Pin::new(self.io()?).poll_shutdown(cx);
+        self.returned.observe(&result, EndFailure::Shutdown);
+        result
     }
 }
 

@@ -50,6 +50,19 @@ impl CarrierEntry {
                 if self.effective_load() != 0 {
                     continue;
                 }
+                if self.reuse.observes_load() {
+                    let Some(owner) = registry.upgrade() else {
+                        return;
+                    };
+                    let state = owner.lock().await;
+                    if state.closed || !state.carriers.iter().any(|item| Arc::ptr_eq(item, self)) {
+                        return;
+                    }
+                    if opened.as_mut().enable() || self.effective_load() != 0 {
+                        continue;
+                    }
+                    self.reuse.set_idle(true);
+                }
                 tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => {}

@@ -382,6 +382,13 @@ impl NativeStreamingWrite for RawWriter {
         }
     }
 
+    #[cfg(feature = "transport-xhttp")]
+    fn idle_request_end_budget(&self) -> Option<Duration> {
+        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+        matches!(self.xhttp.as_ref()?.mode, XhttpClientMode::StreamOne | XhttpClientMode::StreamUp)
+            .then_some(weneed_xhttp::upload_boundary::UPLOAD_SUFFIX_LIMIT)
+    }
+
     fn response_end_stops_upload(&self) -> bool {
         #[cfg(feature = "transport-mkcp")]
         if self.mkcp_peer_close.is_some() {

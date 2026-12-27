@@ -37,7 +37,7 @@ use weneed_tls_certs::raw_tls_config::{
 
 use super::super::address::{map_morph_cipher, map_morph_grade, map_morph_prelude};
 use super::super::morph_udp::MorphUdpSocket;
-use super::client::Session;
+use super::client::{Session, SessionLifetime};
 #[cfg(feature = "udp-relay")]
 use super::routes::Table;
 use super::transport;
@@ -89,6 +89,7 @@ pub(super) struct Peer {
     morph: Option<QuicMorphPlan>,
     handshake_timeout: Duration,
     max_open_streams: u32,
+    automatic_keep_alive: Option<Duration>,
     #[cfg(feature = "udp-relay")]
     udp_queue_bytes: u64,
     #[cfg(feature = "udp-relay")]
@@ -263,6 +264,8 @@ impl Peer {
             morph,
             handshake_timeout: plan.handshake_timeout(),
             max_open_streams: q.max_open_streams,
+            automatic_keep_alive: q.configured_keep_alive_secs.is_none()
+                .then(|| Duration::from_secs(u64::from(q.keep_alive_secs()))),
             #[cfg(feature = "udp-relay")]
             udp_queue_bytes: plan.effective_udp_queue_bytes(),
             #[cfg(feature = "udp-relay")]
@@ -282,6 +285,22 @@ impl Peer {
     #[must_use]
     pub(super) const fn max_open_streams(&self) -> u32 {
         self.max_open_streams
+    }
+
+    fn connection_liveness(&self, connection: &quinn::Connection) -> weneed_quic_transport::runtime::OnDemandKeepAlive {
+        use weneed_quic_transport::runtime::{OnDemandKeepAlive, automatic_interval};
+
+        if self.role == AuthRole::Egress {
+            // Registration itself is a live operation, even before the first
+            // portal request. Keep the negotiated connection reachable.
+            if let Some(ceiling) = self.automatic_keep_alive {
+                let interval = automatic_interval(ceiling, connection.idle_timeout());
+                connection.set_keep_alive_interval(Some(interval));
+            }
+            OnDemandKeepAlive::default()
+        } else {
+            OnDemandKeepAlive::new(connection, self.automatic_keep_alive)
+        }
     }
 
     #[must_use]
@@ -984,10 +1003,13 @@ impl Peer {
             winner.initial_lease.clone(),
             effective_scope,
             winner.tls_guard,
-            release.clone(),
+            SessionLifetime {
+                release: release.clone(),
+                tasks: Arc::clone(resources.auxiliary()),
+                keep_alive: self.connection_liveness(&winner.conn),
+            },
             #[cfg(feature = "udp-relay")]
             routes,
-            Arc::clone(resources.auxiliary()),
         );
         let io = SessionIo {
             endpoint: winner.endpoint,

@@ -37,6 +37,12 @@ use crate::{
     SocksSessionPolicy, TcpDispatchError,
 };
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PolicyStop {
+    Withdrawn,
+    Idle,
+}
+
 pub struct AsyncPolicyMonitor {
     pub(super) admitted: Option<crate::AdmittedPolicySession>,
     pub(super) rate_limiter: Option<Arc<PolicyRateLimiter>>,
@@ -156,7 +162,7 @@ impl AsyncPolicyMonitor {
         self.wait_with_reader(&()).await;
     }
 
-    pub(super) async fn wait_with_reader(&self, reader: &dyn AsyncSocksSessionObserver) {
+    pub(super) async fn wait_with_reader(&self, reader: &dyn AsyncSocksSessionObserver) -> PolicyStop {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -164,7 +170,7 @@ impl AsyncPolicyMonitor {
             if let Some(admitted) = &self.admitted
                 && admitted.is_expired_or_cancelled()
             {
-                return;
+                return PolicyStop::Withdrawn;
             }
             let mut next_sleep: Option<Duration> = None;
             if let Some(timeouts) = self.timeouts.as_ref() {
@@ -203,7 +209,7 @@ impl AsyncPolicyMonitor {
                 }
             }
             if next_sleep.is_some_and(|d| d.is_zero()) {
-                return;
+                return PolicyStop::Idle;
             }
             // Cap wait when half-close timers are configured without idle timeout
             // so EOF state transitions are observed promptly even without missed notifies.
@@ -223,7 +229,7 @@ impl AsyncPolicyMonitor {
             };
             tokio::select! {
                 biased;
-                () = admitted_wait => return,
+                () = admitted_wait => return PolicyStop::Withdrawn,
                 () = &mut notified => {}
                 () = tokio::time::sleep(timer_wait) => {}
             }

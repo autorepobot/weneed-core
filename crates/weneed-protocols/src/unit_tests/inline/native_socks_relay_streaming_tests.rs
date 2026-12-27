@@ -136,6 +136,52 @@ struct Fixture {
 
 struct TestWriter(Arc<Fixture>);
 
+#[tokio::test(start_paused = true)]
+async fn idle_request_end_requires_an_actual_empty_suffix_and_preserves_revocation() {
+    use super::idle_end::IdleEnd;
+    use crate::{SocksRelayDirection, SocksRelayOperation};
+    let limit = Duration::from_secs(1);
+    for case in ["eof", "data", "pending", "cancelled", "outbound"] {
+        let fixture = Arc::new(Fixture::default());
+        let mut writer = TestWriter(Arc::clone(&fixture));
+        let cancellation = CancellationToken::new();
+        let ctx = SocksRelayContext {
+            admitted_at: Instant::now(),
+            cancellation: &cancellation,
+            observer: &(),
+            policy: None,
+        };
+        let (mut source, mut reader) = tokio::io::duplex(32);
+        if case == "data" {
+            source.write_all(b"x").await.expect("one byte after deadline");
+        }
+        if matches!(case, "eof" | "cancelled") {
+            source.shutdown().await.expect("actual upload EOF");
+        }
+        if case == "cancelled" {
+            cancellation.cancel();
+        }
+        let end = IdleEnd::new((case != "outbound").then_some(limit), Some(limit))
+            .expect("late boundary enabled");
+        let result = tokio::time::timeout(
+            Duration::from_secs(60), end.finish(ctx, &mut reader, &mut writer)
+        ).await.expect("finite wire deadline");
+        match case {
+            "data" => assert!(matches!(result, Err(SocksSessionError::RelayIo {
+                direction: SocksRelayDirection::Uplink,
+                operation: SocksRelayOperation::Read,
+                kind: io::ErrorKind::InvalidData,
+            }))),
+            "eof" => assert!(matches!(result, Ok(Some((_, Some(_)))))),
+            "outbound" => assert!(matches!(result, Ok(Some((_, None))))),
+            _ => assert!(matches!(result, Ok(None))),
+        }
+        let state = fixture.data.lock().expect("observations");
+        assert_eq!(state.upload_ends, usize::from(matches!(case, "eof" | "outbound")));
+        assert_eq!(state.uploaded, [] as [u8; 0]);
+    }
+}
+
 impl NativeSocksWrite for TestWriter {
     fn session_id(&self) -> Option<&str> {
         None

@@ -42,6 +42,19 @@ fn transport_config(server: bool) -> quinn::TransportConfig {
 }
 
 #[cfg(feature = "transport-quic")]
+fn adapt_keep_alive(connection: &quinn::Connection) {
+    let usual = Duration::from_secs(u64::from(weneed_config_adapter::QuicPlan::DEFAULT_KEEP_ALIVE_SECS));
+    // Preserve the ordinary 15 s cadence whenever the negotiated window
+    // can accommodate it. Never override an explicit value on either end.
+    if let Some(idle) = connection.idle_timeout()
+        && idle < usual * 2
+    {
+        let interval = weneed_quic_transport::runtime::automatic_interval(usual, Some(idle));
+        connection.set_keep_alive_interval(Some(interval));
+    }
+}
+
+#[cfg(feature = "transport-quic")]
 #[must_use]
 pub fn transport_config_with_quic_plan(
     server: bool,

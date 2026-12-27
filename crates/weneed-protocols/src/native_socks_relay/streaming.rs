@@ -352,6 +352,9 @@ where
     let mut upload_eof_at = None;
     let mut upload_end = None;
     let mut downlink_eof_at = None;
+    let mut upload_finishing = false;
+    let mut idle_end = None;
+    let request_end_budget = writer.idle_request_end_budget();
     #[cfg(feature = "transport-ws")]
     let whole_close = writer.whole_connection_close();
     let response_terminal = writer.response_end_stops_upload();
@@ -369,7 +372,7 @@ where
     } else {
         None
     };
-    let result = {
+    let mut result = {
         let counters = report.counters_mut();
         // A final response/WS peer Close stops new frontend reads. It never cancels the
         // current upload future or discards bytes already owned by that future.
@@ -397,6 +400,7 @@ where
                 },
             )
             .await?;
+            upload_finishing = true;
             if end == UploadReadEnd::FrontendEof {
                 upload_eof_at = Some(Instant::now());
                 #[cfg(feature = "transport-ws")]
@@ -479,9 +483,9 @@ where
         };
         let policy_expired = async {
             if let Some(p) = policy {
-                p.wait_with_reader(observer).await;
+                p.wait_with_reader(observer).await
             } else {
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }
         };
         let close_expired = async {
@@ -512,7 +516,7 @@ where
                 Ok(P::cancelled())
             }
             () = &mut close_expired => Err(close_error()),
-            () = &mut policy_expired => {
+            _ = &mut policy_expired => {
                 cancelled_at = Some(Instant::now());
                 Ok(P::cancelled())
             }
@@ -529,7 +533,7 @@ where
                         Ok(P::cancelled())
                     }
                     () = &mut close_expired => Err(close_error()),
-                    () = &mut policy_expired => {
+                    _ = &mut policy_expired => {
                         cancelled_at = Some(Instant::now());
                         Ok(P::cancelled())
                     }
@@ -556,7 +560,12 @@ where
                         Ok(P::cancelled())
                     }
                     () = &mut close_expired => Err(close_error()),
-                    () = &mut policy_expired => {
+                    cause = &mut policy_expired => {
+                        if cause == super::policy_session::PolicyStop::Idle {
+                            idle_end = super::idle_end::IdleEnd::new(
+                                observer.pending_request_end_budget(), request_end_budget,
+                            );
+                        }
                         cancelled_at = Some(Instant::now());
                         Ok(P::cancelled())
                     }
@@ -573,6 +582,28 @@ where
         }
     };
     // Both borrowed futures are gone before report capture or final close.
+    if let Some(ending) = idle_end
+        && downlink_eof_at.is_some()
+        && !upload_finishing
+    {
+        let counters = report.counters_mut();
+        if counters.pipeline_committed == initial_payload.len()
+            && counters.uplink.read_bytes == counters.uplink.committed_bytes
+        {
+            match ending.finish(ctx, client_reader, writer).await {
+                Ok(Some((submitted, confirmed_eof))) => {
+                    upload_end = Some(submitted);
+                    if let Some(at) = confirmed_eof {
+                        upload_eof_at = Some(at);
+                        cancelled_at = None;
+                        result = Ok(P::streaming_closed());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => result = Err(error),
+            }
+        }
+    }
     // Preserve an observed EOF even when upload-end submission later failed.
     if let Some(at) = upload_eof_at {
         report.upload_eof(at, admitted_at);

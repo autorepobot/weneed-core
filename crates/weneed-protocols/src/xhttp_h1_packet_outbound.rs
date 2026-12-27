@@ -188,7 +188,7 @@ impl Client {
                 if let Some(excess) = slot.evicted.take() {
                     excess.finish().await;
                 }
-                slot.entry.checkout(self.pool.xmux, connect).await
+                slot.entry.checkout(connect).await
             } => result?,
         };
         let path = post.socket().and_then(|socket| socket.io.network_lease().cloned());
@@ -251,7 +251,6 @@ impl Client {
         }
         let mut sender = Sender {
             entry: Arc::clone(&slot.entry),
-            xmux: self.pool.xmux,
             template: Arc::clone(&self.packet),
             session,
             sequence: 0,
@@ -368,6 +367,7 @@ impl Pool {
 
 struct Entry {
     peer: Peer,
+    xmux: NativeXmuxPlan,
     owner: Weak<XhttpTcpTasks>,
     state: Mutex<EntryState>,
     max_connections: u32,
@@ -388,6 +388,7 @@ impl Entry {
     fn new(peer: Peer, now: Instant, xmux: NativeXmuxPlan, max_connections: u32, independent: bool, owner: Weak<XhttpTcpTasks>) -> Result<Self, VlessRawFailure> {
         Ok(Self {
             peer,
+            xmux,
             owner,
             state: Mutex::new(EntryState {
                 flows: 0,
@@ -423,7 +424,6 @@ impl Entry {
 
     async fn checkout(
         self: &Arc<Self>,
-        xmux: NativeXmuxPlan,
         connect: impl Future<Output = Result<RawIo, VlessRawFailure>>,
     ) -> Result<CheckedPost, VlessRawFailure> {
         let mut connect = Some(connect);
@@ -474,7 +474,7 @@ impl Entry {
             let Some(dial) = connect.take() else {
                 return Err(failure(Kind::Internal));
             };
-            match PostSocket::connect(xmux, dial).await {
+            match PostSocket::connect(self.xmux, dial).await {
                 Ok(socket) => {
                     checkout.socket = Some(socket);
                     return Ok(checkout);
@@ -559,7 +559,7 @@ impl PostSocket {
     ) -> Result<Self, VlessRawFailure> {
         let io = connect.await?;
         validate_alpn(&io)?;
-        io.set_tcp_keepalive(xmux.keep_alive_secs);
+        io.set_tcp_keepalive(xmux.configured_keep_alive_secs.unwrap_or(0));
         Ok(Self {
             io,
             requests: sample(xmux.max_requests)?,
@@ -817,7 +817,6 @@ impl Drop for PacketIo {
 struct Sender {
     first_post: Option<Box<CheckedPost>>,
     entry: Arc<Entry>,
-    xmux: NativeXmuxPlan,
     template: Arc<PacketRequestTemplate>,
     session: String,
     sequence: u64,
@@ -881,7 +880,7 @@ impl Sender {
             let mut attempt = 1;
             loop {
                 let connect = (self.redial.connect)(deadline.into_std());
-                let error = match self.entry.checkout(self.xmux, connect).await {
+                let error = match self.entry.checkout(connect).await {
                     Ok(post) => return Ok(post),
                     Err(error) => error,
                 };

@@ -46,6 +46,14 @@ impl Pending {
             () = self.entry.cancel.cancelled() => false,
             () = self.entry.wait_for_streams() => true,
         };
+        // An earlier transport failure has already reached the stream driver.
+        // Do not re-poll that failed operation as if it were an idle close.
+        let graceful = graceful
+            && self
+                .entry
+                .returned
+                .as_ref()
+                .is_none_or(|io| io.driver_error().is_none());
         let deadline = (tokio::time::Instant::now() + MUX_DRAIN_LIMIT).into_std();
         let mut outcome = Ok(());
         if graceful {
@@ -65,13 +73,16 @@ impl Pending {
                 && outcome.is_ok()
                 && let Some(transport) = &self.entry.returned
             {
-                outcome = transport.finish(deadline.into()).await;
+                outcome = match transport.driver_error() {
+                    Some(error) => Err(error),
+                    None => transport.finish(deadline.into()).await,
+                };
             }
             if let Some(owner) = registry.upgrade() {
                 let mut ledger = Ledger::lock(&owner);
                 ledger.release(&self);
                 if let Err(error) = outcome {
-                    ledger.failed = true;
+                    ledger.failed |= error != EndFailure::Revoked;
                     drop(ledger);
                     crate::h2_diag_observe::note_lifecycle_event("mux:carrier_end", || {
                         format!("{error:?}")
