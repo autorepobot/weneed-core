@@ -224,6 +224,10 @@ impl RuntimeUdpWriter {
             Self::Shadowsocks(writer) => writer.close().await.map_err(Into::into),
             #[cfg(feature = "transport-ws")]
             Self::NativeVmess { writer, .. } if writer.websocket.is_some() => writer.finish().await,
+            #[cfg(feature = "transport-xhttp")]
+            Self::NativeVmess { writer, .. } if writer.request_shutdown.is_some() => {
+                writer.close().await
+            }
             Self::Direct(_) | Self::NativeVmess { .. } | Self::SocksUdp(_) => Ok(()),
             Self::NativeVless { io, .. } => {
                 let _ = io.shutdown().await;
@@ -255,6 +259,8 @@ pub(crate) struct VmessWriter<W> {
     pub(super) finish_offset: usize,
     pub(super) finished: bool,
     sending: bool,
+    #[cfg(feature = "transport-xhttp")]
+    request_shutdown: Option<weneed_reality_server_flight::CancellationToken>,
     #[cfg(feature = "transport-ws")]
     websocket: Option<Arc<super::vmess_ws::VmessWebSocket>>,
 }
@@ -267,6 +273,8 @@ impl<W> VmessWriter<W> {
             finish_offset: 0,
             finished: false,
             sending: false,
+            #[cfg(feature = "transport-xhttp")]
+            request_shutdown: None,
             #[cfg(feature = "transport-ws")]
             websocket: None,
         }
@@ -278,6 +286,15 @@ impl<W> VmessWriter<W> {
         owner: Option<Arc<super::vmess_ws::VmessWebSocket>>,
     ) -> Self {
         self.websocket = owner;
+        self
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(super) fn with_request_shutdown(
+        mut self,
+        end: Option<weneed_reality_server_flight::CancellationToken>,
+    ) -> Self {
+        self.request_shutdown = end;
         self
     }
 }
@@ -304,6 +321,19 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
             self.sending = false;
         }
         Ok(())
+    }
+
+    // A directional finish still permits late datagrams. Only a full
+    // association close can give up the independent download.
+    pub(super) async fn close(&mut self) -> Result<(), UdpDispatchError> {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(end) = &self.request_shutdown {
+            end.cancel();
+            if self.finished {
+                return self.io.shutdown().await.map_err(Into::into);
+            }
+        }
+        self.finish().await
     }
 
     pub(super) async fn finish(&mut self) -> Result<(), UdpDispatchError> {
@@ -346,6 +376,10 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
             self.finish_offset = self.finish_offset.saturating_add(count);
+        }
+        #[cfg(feature = "transport-xhttp")]
+        if self.request_shutdown.is_some() {
+            return self.io.shutdown().await.map_err(Into::into);
         }
         self.io.flush().await?;
         Ok(())

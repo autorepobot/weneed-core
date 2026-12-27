@@ -33,13 +33,27 @@ enum End {
 pub(super) struct Dedicated {
     primary: H1ConnectionIo,
     download: Option<XhttpDownloadStream>,
+    // The POST response remains outstanding even after relinquishing a GET.
+    split_post: bool,
+    #[cfg(feature = "udp-relay")]
+    datagram: Option<Box<DatagramRetirement>>,
     end: End,
+}
+
+#[cfg(feature = "udp-relay")]
+#[derive(Default)]
+struct DatagramRetirement {
+    reader: Option<std::task::Waker>,
+    wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Dedicated {
     pub(super) fn exchange(primary: H1ConnectionIo, download: Option<XhttpDownloadStream>) -> Self {
         Self {
             primary,
+            split_post: download.is_some(),
+            #[cfg(feature = "udp-relay")]
+            datagram: None,
             download,
             end: End::Open,
         }
@@ -49,6 +63,9 @@ impl Dedicated {
         // The GET request was fully flushed by open_leg.
         Self {
             primary,
+            split_post: false,
+            #[cfg(feature = "udp-relay")]
+            datagram: None,
             download: None,
             end: End::Returned(Half::Upload),
         }
@@ -97,8 +114,20 @@ impl Dedicated {
         let End::Retiring(_, close) = &mut self.end else {
             return Poll::Ready(Err(io::Error::other("missing H1 retirement owner")));
         };
-        if self.download.is_some() && close.sending() {
+        if self.split_post && close.sending() {
             close.check_deadline(cx)?;
+            // A server may hold the POST response for late datagrams until
+            // it sees the GET close. Allow an in-flight response first.
+            // Expiring this grace never acknowledges the POST: it only
+            // abandons the GET, under the original retirement deadline.
+            #[cfg(feature = "udp-relay")]
+            if let Some(datagram) = &mut self.datagram
+                && let Some(wait) = &mut datagram.wait
+                && wait.as_mut().poll(cx).is_ready()
+            {
+                datagram.wait = None;
+                drop(self.download.take());
+            }
             ready!(Self::poll_post_response(&mut self.primary, cx))?;
         }
         if !self.primary.incoming.is_empty() {
@@ -114,6 +143,50 @@ impl Dedicated {
         } else {
             "client_upload"
         });
+        Poll::Ready(Ok(()))
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(super) fn poll_datagram_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        target: &mut ReadBuf<'_>,
+        closed: bool,
+    ) -> Poll<io::Result<()>> {
+        if target.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if closed && !matches!(self.end, End::Retiring(Half::Download, _)) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        let result = Pin::new(&mut *self).poll_read(cx, target);
+        if self.split_post {
+            let state = self.datagram.get_or_insert_with(Box::default);
+            if result.is_ready() {
+                state.reader = None;
+            } else if state.reader.as_ref().is_none_or(|old| !old.will_wake(cx.waker())) {
+                state.reader = Some(cx.waker().clone());
+            }
+        }
+        result
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(super) fn wake_datagram_reader(&mut self) {
+        if let Some(reader) = self.datagram.as_mut().and_then(|state| state.reader.take()) {
+            reader.wake();
+        }
+    }
+
+    /// Full UDP association close owns any remaining POST acknowledgement.
+    /// A one-way request finish never reaches this transition.
+    #[cfg(feature = "udp-relay")]
+    pub(super) fn poll_datagram_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.split_post && matches!(self.end, End::Returned(Half::Upload)) {
+            let state = self.datagram.get_or_insert_with(Box::default);
+            state.wait = Some(Box::pin(tokio::time::sleep(crate::xhttp_h1_close::PEER_GRACE)));
+            return self.poll_end(cx, Half::Upload);
+        }
         Poll::Ready(Ok(()))
     }
 

@@ -108,6 +108,71 @@ async fn delayed_post_terminator_is_consumed_after_the_download_completes() {
     carrier_finished(&mut post).await;
 }
 
+#[cfg(feature = "udp-relay")]
+#[tokio::test(start_paused = true)]
+async fn datagram_request_finish_permits_replies_until_the_association_closes() {
+    struct Watch(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Watch {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    let (mut client, mut post, get) = connected(true).await;
+    let mut get = get.expect("GET");
+    let close = CancellationToken::new();
+    client.session.datagram_close = Some(close.clone());
+    client.shutdown().await.expect("request end");
+    terminal(&mut post).await;
+    post.write_all(HEAD).await.expect("POST opened");
+    get.write_all(HEAD).await.expect("GET opened");
+    get.write_all(b"4\r\nlate\r\n").await.expect("reply");
+    let mut buf = [0; 4];
+    client.read_exact(&mut buf).await.expect("late reply");
+    assert_eq!(&buf, b"late");
+
+    let fired = std::sync::Arc::new(Watch(std::sync::atomic::AtomicBool::new(false)));
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&fired));
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut client).poll_read(&mut cx, &mut ReadBuf::new(&mut buf)).is_pending());
+    close.cancel();
+    poll_fn(|cx| {
+        assert!(Pin::new(&mut client).poll_shutdown(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    assert!(fired.0.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(client.read(&mut buf).await.expect_err("withdrawn").kind(), io::ErrorKind::ConnectionAborted);
+    advance(crate::xhttp_h1_close::PEER_GRACE).await;
+    poll_fn(|cx| {
+        assert!(Pin::new(&mut client).poll_shutdown(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    carrier_finished(&mut get).await;
+    post.write_all(END).await.expect("POST acknowledgement");
+    client.shutdown().await.expect("POST shutdown");
+    client.shutdown().await.expect("idempotent close");
+    carrier_finished(&mut post).await;
+}
+
+#[cfg(feature = "udp-relay")]
+#[tokio::test(start_paused = true)]
+async fn abandoning_a_datagram_get_never_confirms_a_missing_post_response() {
+    let (mut client, mut post, _get) = connected(true).await;
+    let close = CancellationToken::new();
+    close.cancel();
+    client.session.datagram_close = Some(close);
+    poll_fn(|cx| {
+        assert!(Pin::new(&mut client).poll_shutdown(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    terminal(&mut post).await;
+    advance(WATCHDOG).await;
+    for _ in 0..2 {
+        let error = client.shutdown().await.expect_err("missing POST ACK");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_completed_response_never_prevents_a_late_request_body() {
     for split in [false, true] {

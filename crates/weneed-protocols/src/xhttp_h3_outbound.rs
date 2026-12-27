@@ -42,6 +42,7 @@ use weneed_xhttp::xhttp_packet_request::{
     SystemPacketRequestRandom, XhttpStreamRequestKind, XhttpStreamRequestTemplate,
 };
 use crate::{CoreVlessClientConfig, PathLease};
+use crate::xhttp_post_response::{FinalResponse, Half};
 
 pub type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type RequestStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -676,6 +677,8 @@ impl ClientPlan {
         Ok(ClientIo {
             session,
             download,
+            download_finished: false,
+            response_close: FinalResponse::default(),
             upload: WriteState::Ready(upload),
             post,
             flights,
@@ -1541,6 +1544,8 @@ impl Wake for PostWaiters {
 pub struct ClientIo {
     pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
     download: Reader,
+    download_finished: bool,
+    response_close: FinalResponse,
     upload: WriteState,
     post: PostResponse,
     flights: Option<Arc<PacketFlights>>,
@@ -1561,16 +1566,34 @@ impl ClientIo {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_post(&mut self, cx: &mut Context<'_>, direction: Direction) -> Poll<io::Result<()>> {
+    fn poll_post(&mut self, cx: &mut Context<'_>, half: Half) -> Poll<io::Result<()>> {
+        let both_done = self.download_finished && matches!(self.upload, WriteState::Closed);
         let result = match &mut self.post {
             PostResponse::Inactive => return Poll::Ready(Ok(())),
             PostResponse::Failed(error) => {
                 return Poll::Ready(Err(io::Error::new(error.kind(), Arc::clone(error))));
             }
             PostResponse::Pending(operation, waiters) => {
-                waiters.register(direction, cx.waker());
-                let waker = Waker::from(Arc::clone(waiters));
-                let result = ready!(operation.as_mut().poll(&mut Context::from_waker(&waker)));
+                if both_done && self.response_close.waiting_on_other(half) {
+                    return Poll::Ready(Ok(()));
+                }
+                let mut poll = |cx: &mut Context<'_>| {
+                    let side = match half {
+                        Half::Upload => Direction::Write,
+                        Half::Download => Direction::Read,
+                    };
+                    waiters.register(side, cx.waker());
+                    let waker = Waker::from(Arc::clone(waiters));
+                    operation.as_mut().poll(&mut Context::from_waker(&waker))
+                };
+                let result = if both_done {
+                    ready!(self.response_close.poll(cx, half, poll))
+                } else {
+                    match poll(cx) {
+                        Poll::Pending => return Poll::Ready(Ok(())),
+                        Poll::Ready(value) => value,
+                    }
+                };
                 waiters.wake_by_ref();
                 result
             }
@@ -1609,10 +1632,17 @@ impl AsyncRead for ClientIo {
         if let Some(flights) = &self.flights {
             flights.observe(Direction::Read, cx)?;
         }
-        if let Poll::Ready(result) = self.poll_post(cx, Direction::Read) {
-            result?;
+        ready!(self.poll_post(cx, Half::Download))?;
+        if self.download_finished {
+            return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut self.download).poll_read(cx, output)
+        let before = output.remaining();
+        ready!(Pin::new(&mut self.download).poll_read(cx, output))?;
+        if output.remaining() == before {
+            self.download_finished = true;
+            return self.poll_post(cx, Half::Download);
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -1700,9 +1730,7 @@ impl AsyncWrite for ClientIo {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // A POST response must never hold up the open upload. A server may
         // send its final status only after receiving the request FIN.
-        if let Poll::Ready(result) = self.poll_post(cx, Direction::Write) {
-            result?;
-        }
+        ready!(self.poll_post(cx, Half::Upload))?;
         if let Some(flights) = &self.flights {
             flights.observe(Direction::Write, cx)?;
         }
@@ -1723,7 +1751,7 @@ impl AsyncWrite for ClientIo {
             self.upload = WriteState::Busy(Box::pin(upload.finish()));
             ready!(self.poll_upload(cx))?;
         }
-        self.poll_post(cx, Direction::Write)
+        self.poll_post(cx, Half::Upload)
     }
 }
 
@@ -1734,6 +1762,10 @@ mod early_response_tests;
 #[cfg(test)]
 #[path = "unit_tests/xhttp_h3_request_end_tests.rs"]
 mod request_end_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/xhttp_h3_post_reply.rs"]
+mod post_reply_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/native_xhttp_h3_pool_tests.rs"]

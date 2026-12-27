@@ -222,6 +222,15 @@ pub(super) async fn write_duplex_body(
             .read(&mut payload)
             .await
             .map_err(|_| H1ServerConnectionEnd::StreamingAborted)?;
+        if bytes == 0 {
+            if context.upload_finished.is_some() {
+                return Ok(());
+            }
+            context.boundary.before_download_end().await;
+            if context.boundary.response_failed() {
+                return Err(H1ServerConnectionEnd::StreamingAborted);
+            }
+        }
         wire.clear();
         let len_prefix = format!("{bytes:X}\r\n");
         wire.extend_from_slice(len_prefix.as_bytes());

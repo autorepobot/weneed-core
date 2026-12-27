@@ -29,8 +29,8 @@ async fn read_more(
     bytes_read: &mut u64,
     context: &H1DuplexIo<'_>,
 ) -> Result<(), H1ServerConnectionEnd> {
-    // The original read stays pinned. A consumer leaving while it is pending
-    // changes the deadline, without losing readiness or restarting the read.
+    // Keep the read pinned. Only a genuine protocol EOF permits a pending
+    // HTTP suffix. An abandoned reader has no more payload to acknowledge.
     let read = read_server_bytes(
         source,
         buffer,
@@ -47,14 +47,16 @@ async fn read_more(
     tokio::pin!(read);
     let suffix = async {
         context.boundary.ended().await;
-        if let Some(ended) = context.boundary.ended_at() {
-            sleep_until((ended + SUFFIX_LIMIT).min(Instant::from_std(context.deadline))).await;
-        }
+        let Some(ended) = context.boundary.protocol_end() else {
+            return ErrorKind::ConnectionAborted;
+        };
+        sleep_until((ended + SUFFIX_LIMIT).min(Instant::from_std(context.deadline))).await;
+        ErrorKind::TimedOut
     };
     let count = tokio::select! {
         biased;
         () = context.forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
-        () = suffix => return Err(IncompleteUpload(ErrorKind::TimedOut)),
+        kind = suffix => return Err(IncompleteUpload(kind)),
         next = &mut read => next.map_err(upload_read_error)?,
     };
     if count == 0 {
@@ -87,7 +89,7 @@ pub(in crate::xhttp_h1_server) async fn read_duplex_request(
         if context.forced.is_cancelled() {
             return Err(H1ServerConnectionEnd::Cancelled);
         }
-        if context.boundary.ended_at().is_some_and(|at| Instant::now() >= at + SUFFIX_LIMIT) {
+        if context.boundary.protocol_end().is_some_and(|at| Instant::now() >= at + SUFFIX_LIMIT) {
             return Err(IncompleteUpload(ErrorKind::TimedOut));
         }
         decoded.clear();

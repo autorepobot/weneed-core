@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+use super::UploadBoundary;
+use std::future::poll_fn;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::time::timeout;
+
+#[tokio::test]
+async fn explicit_half_close_does_not_require_a_request_end() {
+    let marker = UploadBoundary::default();
+    marker.track_application();
+    let _request = marker.duplex_request(std::future::pending::<Result<u64, ()>>());
+    marker.release_download();
+    timeout(Duration::from_secs(10), marker.before_download_end())
+        .await
+        .expect("explicit half-close while upload is live");
+    assert!(!marker.response_failed());
+    assert!(marker.ended_at().is_none());
+}
+
+#[tokio::test]
+async fn application_failure_releases_an_abandoned_writer_as_failed() {
+    let marker = UploadBoundary::default();
+    marker.track_application();
+    marker.finish();
+    let finish = marker.before_download_end();
+    tokio::pin!(finish);
+    poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    marker.reject_response();
+    timeout(Duration::from_secs(10), finish)
+        .await
+        .expect("handler exit");
+    assert!(marker.response_failed());
+}
+
+#[tokio::test]
+async fn framed_request_checks_surplus_in_both_completion_orders() {
+    for queued_first in [false, true] {
+        for count in [3, 4] {
+            let marker = UploadBoundary::default();
+            marker.track_application();
+            let request = marker.duplex_request(async { Ok::<_, ()>(count) });
+            tokio::pin!(request);
+            if queued_first {
+                request.as_mut().await.expect("request body");
+            }
+            marker.consumed(3);
+            marker.protocol_finished();
+            marker.release_download();
+            let finish = marker.before_download_end();
+            tokio::pin!(finish);
+            if !queued_first {
+                poll_fn(|cx| {
+                    assert!(finish.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                request.await.expect("request body");
+            }
+            timeout(Duration::from_secs(10), finish)
+                .await
+                .expect("request validated");
+            assert_eq!(marker.response_failed(), count != 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_body_releases_both_waiters_and_cannot_be_reclassified() {
+    let marker = UploadBoundary::default();
+    marker.track_application();
+    marker.protocol_finished();
+    assert!(marker.duplex_request(async { Err(()) }).await.is_err());
+    timeout(Duration::from_secs(10), marker.before_download_end())
+        .await
+        .expect("bad body releases writer");
+    marker.release_download();
+    assert!(marker.response_failed());
+}

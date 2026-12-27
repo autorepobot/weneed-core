@@ -47,7 +47,7 @@ async fn after_consumer(
         consumer.read_exact(&mut delivered).await.expect("initial request data");
         assert_eq!(&delivered, b"end");
         boundary.consumed(delivered.len());
-        boundary.finish();
+        boundary.protocol_finished();
         drop(consumer);
         for part in parts {
             poll_fn(|cx| {
@@ -145,7 +145,7 @@ async fn released_reader(
         consumer.read_exact(&mut payload).await.expect("accepted terminal");
         assert_eq!(&payload, b"end");
         boundary.consumed(payload.len());
-        boundary.finish();
+        boundary.protocol_finished();
         drop(consumer);
         if !suffix.is_empty() {
             peer.write_all(suffix).await.expect("send HTTP suffix");
@@ -232,4 +232,57 @@ async fn an_unaccepted_first_payload_is_not_a_completed_message() {
         assert_eq!(result, Err(H1ServerConnectionEnd::IncompleteUpload(io::ErrorKind::BrokenPipe)));
         assert!(!finished.load(Ordering::Acquire));
     }
+}
+
+#[tokio::test]
+async fn split_post_defers_its_last_chunk_until_request_validation() {
+    let boundary = crate::upload_boundary::UploadBoundary::default();
+    let finished = AtomicBool::new(false);
+    let stop = CancellationToken::new();
+    let mut response = Vec::new();
+    let mut written = 0;
+    let ctx = H1DuplexIo {
+        deadline: Instant::now() + Duration::from_secs(60),
+        forced: &stop,
+        limits: H1CodecLimits::default(),
+        upload_finished: Some(&finished),
+        boundary: &boundary,
+        max_chunk_body: 16_384,
+    };
+    write_duplex_body(&mut b"pad".as_slice(), &mut response, &mut written, ctx)
+        .await
+        .expect("padding");
+    assert_eq!(response, b"3\r\npad\r\n");
+    assert_eq!(written, response.len() as u64);
+}
+
+#[tokio::test]
+async fn reader_release_without_a_protocol_end_does_not_start_a_suffix_timer() {
+    let boundary = crate::upload_boundary::UploadBoundary::default();
+    let stop = CancellationToken::new();
+    let ctx = H1DuplexIo {
+        deadline: Instant::now() + Duration::from_secs(60),
+        forced: &stop,
+        limits: H1CodecLimits::default(),
+        upload_finished: None,
+        boundary: &boundary,
+        max_chunk_body: 16_384,
+    };
+    let (mut socket, _peer) = duplex(8);
+    let mut output = Vec::new();
+    let mut pending = Vec::new();
+    let mut count = 0;
+    let read = read_duplex_request(
+        &mut socket, &mut output, &mut pending, H1BodyFraming::Chunked, &mut count, &ctx, None,
+    );
+    tokio::pin!(read);
+    poll_fn(|cx| {
+        assert!(read.as_mut().poll(cx).is_pending());
+        boundary.finish();
+        assert!(matches!(
+            read.as_mut().poll(cx),
+            Poll::Ready(Err(H1ServerConnectionEnd::IncompleteUpload(io::ErrorKind::ConnectionAborted)))
+        ));
+        Poll::Ready(())
+    }).await;
 }

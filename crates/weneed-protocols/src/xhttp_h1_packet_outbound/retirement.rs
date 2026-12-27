@@ -4,12 +4,34 @@
 //! The last reusable flow owns the remaining idle POST sockets. A pending
 //! close keeps the physical reservation and is polled outside the pool lock.
 
-use super::{Entry, EntryState, PostSocket, RawIo, Slot, XhttpTcpTasks, locked};
+use super::{Entry, EntryState, Half, PostSocket, RawIo, Slot, locked};
 use crate::xhttp_h1_close::{PEER_GRACE, Shutdown};
-use std::future::poll_fn;
-use std::io;
-use std::sync::{Arc, Weak};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+
+pub(super) struct PendingClose {
+    owner: Half,
+    work: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl PendingClose {
+    pub(super) fn new(owner: Half, future: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            owner,
+            work: Box::pin(future),
+        }
+    }
+
+    pub(super) fn owned_by(&self, half: Half) -> bool {
+        self.owner == half
+    }
+
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.work.as_mut().poll(cx)
+    }
+}
 
 struct Closing {
     io: RawIo,
@@ -25,27 +47,29 @@ impl Closing {
         }
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self.shutdown.poll(cx, &mut self.io) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(peer)) => {
                 peer.observe("client_post");
-                Poll::Ready(Ok(()))
+                Poll::Ready(())
             }
             Poll::Ready(Err(error)) => {
                 weneed_transport_core::diag_observe::note_lifecycle_event(
                     "h1:post_shutdown_failure",
                     || format!("local={} kind={:?}", self.shutdown.sending(), error.kind()),
                 );
-                Poll::Ready(Err(error))
+                // This socket no longer carries an outstanding request. A
+                // failed physical close cannot invalidate a confirmed POST.
+                Poll::Ready(())
             }
         }
     }
 }
 
-pub(super) async fn finish_post(io: RawIo) -> io::Result<()> {
+pub(super) async fn finish_post(io: RawIo) {
     let mut closing = Closing::new(io);
-    poll_fn(|cx| closing.poll(cx)).await
+    poll_fn(|cx| closing.poll(cx)).await;
 }
 
 /// An idle socket counts against physical capacity until its close is
@@ -57,6 +81,14 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    /// Transfer a reservation already counted by checkout.
+    pub(super) fn checked_out(entry: &Arc<Entry>, socket: PostSocket) -> Self {
+        Self {
+            entry: Arc::clone(entry),
+            count: 1,
+            sockets: vec![socket],
+        }
+    }
     pub(super) fn detach(entry: &Arc<Entry>, state: &mut EntryState, keep: usize) -> Option<Self> {
         if state.idle_uploads.len() <= keep {
             return None;
@@ -68,51 +100,56 @@ impl Batch {
         };
         let count = sockets.len();
         state.busy_uploads += count;
-        Some(Self { entry: Arc::clone(entry), sockets, count })
+        Some(Self {
+            entry: Arc::clone(entry),
+            sockets,
+            count,
+        })
     }
 
-    pub(super) async fn finish(mut self) -> io::Result<()> {
+    pub(super) async fn finish(mut self) {
         // Poll the complete set in parallel. Never pay one timeout per
         // physical connection and never hold a blocking lock over I/O.
-        let mut closing: Vec<_> = self.sockets.drain(..)
+        let mut closing: Vec<_> = self
+            .sockets
+            .drain(..)
             .filter(|s| !s.revoked())
             .map(|s| Closing::new(s.io))
             .collect();
-        let mut failure = None;
         poll_fn(|cx| {
-            closing.retain_mut(|post| match post.poll(cx) {
-                Poll::Pending => true,
-                Poll::Ready(result) => {
-                    if let Err(error) = result {
-                        failure.get_or_insert(error);
-                    }
-                    false
-                }
-            });
+            closing.retain_mut(|post| post.poll(cx).is_pending());
             if closing.is_empty() {
-                Poll::Ready(failure.take().map_or(Ok(()), Err))
+                Poll::Ready(())
             } else {
                 Poll::Pending
             }
-        }).await
+        })
+        .await;
     }
 
-    pub(super) fn release_after_cancel(self, owner: &Weak<XhttpTcpTasks>) {
+    pub(super) fn release_after_cancel(self) {
         // An abandoned GET or an unsubmitted flow may leave idle sockets.
         // Transfer them only to a live, managed task set.
-        let Some(tasks) = owner.upgrade() else { return };
+        let Some(tasks) = self.entry.owner.upgrade() else {
+            return;
+        };
         if tasks.stop().is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        if tasks.launch(async move {
-            if let Err(error) = self.finish().await {
-                weneed_transport_core::diag_observe::note_lifecycle_event(
-                    "h1:cancelled_post_retirement", || format!("{:?}", error.kind()),
-                );
-            }
-        }).is_err() {
+        let stop = tasks.stop().clone();
+        if tasks
+            .launch(async move {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {}
+                    () = self.finish() => {}
+                }
+            })
+            .is_err()
+        {
             weneed_transport_core::diag_observe::note_lifecycle_event(
-                "h1:retirement_owner_closed", || "cancelled POST".to_owned(),
+                "h1:retirement_owner_closed",
+                || "cancelled POST".to_owned(),
             );
         }
     }

@@ -76,6 +76,17 @@ impl RegistryInner {
     }
 }
 
+#[cfg(feature = "transport-xhttp")]
+impl crate::upload_boundary::PacketReceipt for super::policy_types::RegistryTransition {
+    fn admitted_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upload
+            .packet_bytes
+    }
+}
+
 impl RegistrySession {
     pub(super) fn current_observed_auth_gen(&self, registry_latest_gen: u64) -> u64 {
         let handle_gen = self
@@ -208,7 +219,11 @@ impl RegistrySession {
     }
 
     fn arm_packet_idle(&self) {
-        self.packet_upload.arm_idle(self.packet_idle);
+        if !self.packet_upload.arm_idle(self.packet_idle) {
+            return;
+        }
+        #[cfg(feature = "transport-xhttp")]
+        self.legacy_control.upload_boundary().arm_packet_idle(self.packet_idle);
         // One monitor per logical session. notify_one retains a permit
         // even before the monitor first polls the download signal.
         self.packet_drain.notify_one();
@@ -253,10 +268,21 @@ impl RegistrySession {
                 return Err(XhttpSessionRegistryError::ApplicationClosed);
             }
         }
+        #[cfg(feature = "transport-xhttp")]
+        let bytes = payload.as_ref().map_or(0, |data| data.len() as u64);
         let accepted = self
             .packet_upload
             .admit_with_authority(sequence, payload, lifetime, peer)?;
+        #[cfg(feature = "transport-xhttp")]
+        if accepted == Some(PacketUpAccept::New) {
+            state.upload.packet_bytes = state.upload.packet_bytes.saturating_add(bytes);
+        }
         if accepted.is_some() && state.upload.source == RegistryUploadSource::Unresolved {
+            #[cfg(feature = "transport-xhttp")]
+            {
+                let receipt: Arc<dyn crate::upload_boundary::PacketReceipt> = self.transition.clone();
+                self.legacy_control.upload_boundary().track_packets(Arc::downgrade(&receipt));
+            }
             state.upload.source = RegistryUploadSource::Packet;
             if state.download_finished {
                 self.arm_packet_idle();

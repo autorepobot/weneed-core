@@ -101,6 +101,63 @@ async fn finishing_the_download_keeps_one_application_until_the_owner_exits() {
     assert_eq!(registry.inner.lock_registry().pending_sessions, 0);
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn packet_receipt_counts_only_new_bytes_and_detects_queued_surplus() {
+    for extra in [None, Some(1), Some(3)] {
+        let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");
+        let mut binding = registry.claim_legacy_application("u").expect("download");
+        registry.admit_packet_up("u", 0, b"end".to_vec()).await.expect("first packet");
+        registry.admit_packet_up("u", 0, b"end".to_vec()).await.expect("duplicate");
+        if let Some(seq) = extra {
+            registry.admit_packet_up("u", seq, vec![7]).await.expect("pre-admitted bytes");
+        }
+        let mut buf = [0; 3];
+        assert_eq!(binding.upload.read_async(&mut buf, true).await.expect("read"), 3);
+        assert_eq!(&buf, b"end");
+        let boundary = binding.control.upload_boundary();
+        boundary.consumed(buf.len());
+        boundary.protocol_finished();
+        assert_eq!(binding.control.error_termination(), extra.is_some());
+        assert!(registry.admit_packet_up("u", 8, vec![1]).await.is_err());
+        binding.lease.cancel();
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_racing_the_protocol_end_is_either_counted_or_rejected() {
+    let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");
+    for n in 0..32 {
+        let session = format!("request-{n}");
+        let mut app = registry.claim_legacy_application(&session).expect("GET");
+        registry.admit_packet_up(&session, 0, vec![1]).await.expect("first");
+        assert_eq!(app.upload.read_async(&mut [0], true).await.expect("read"), 1);
+        let marker = app.control.upload_boundary();
+        marker.consumed(1);
+        let ready = Arc::new(tokio::sync::Barrier::new(2));
+        let gate = Arc::clone(&ready);
+        let other = registry.clone();
+        let post = tokio::spawn(async move {
+            gate.wait().await;
+            other.admit_packet_up(&session, 1, vec![2]).await
+        });
+        let admitted = tokio::time::timeout(Duration::from_secs(15), async {
+            ready.wait().await;
+            marker.protocol_finished();
+            post.await.expect("second POST")
+        }).await.expect("POST and terminal did not settle");
+        match admitted {
+            Ok(_) => assert!(marker.has_trailing_data() && app.control.error_termination()),
+            Err(error) => {
+                assert!(matches!(error, XhttpSessionRegistryError::ApplicationClosed));
+                assert!(!marker.has_trailing_data());
+            }
+        }
+        app.lease.cancel();
+    }
+}
+
 #[tokio::test]
 async fn closing_the_listener_does_not_require_a_client_terminal() {
     let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");

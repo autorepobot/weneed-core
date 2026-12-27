@@ -65,6 +65,11 @@ pub trait AsyncSocksSessionObserver: AsDynSocksSessionObserver + Send + Sync {
     fn socks_peer_addr(&self) -> Option<std::net::SocketAddr> {
         None
     }
+    /// An active inbound transport timer that can end the pending read
+    /// with distinct clean and undelivered outcomes.
+    fn pending_upload_idle(&self) -> Option<std::time::Duration> {
+        None
+    }
     #[cfg(feature = "transport-ws")]
     fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
     #[cfg(feature = "transport-anytls")]

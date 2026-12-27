@@ -355,11 +355,9 @@ where
     #[cfg(feature = "transport-ws")]
     let whole_close = writer.whole_connection_close();
     let response_terminal = writer.response_end_stops_upload();
-    let idle_after_response = if policy.and_then(|p| p.timeouts.as_ref())
-        .is_some_and(|t| t.uplink_only.is_some()) {
-        None
-    } else {
-        writer.split_upload_idle_fallback()
+    let idle_after_response = match policy.and_then(|p| p.timeouts.as_ref()) {
+        Some(limits) if limits.uplink_only.is_some() => None,
+        limits => writer.split_upload_idle_fallback(limits.is_some()),
     };
     let post_drain = writer.packet_upload_without_fin()
         .then(|| super::directions::PostDrain::new(policy));
@@ -481,7 +479,7 @@ where
         };
         let policy_expired = async {
             if let Some(p) = policy {
-                p.wait_cancelled_or_timed_out().await;
+                p.wait_with_reader(observer).await;
             } else {
                 std::future::pending::<()>().await;
             }

@@ -208,11 +208,19 @@ impl VmessUdpSession {
         VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>,
     ) {
         let facts = self.io.facts();
-        let (read, write) = tokio::io::split(self.io);
-        (
-            VmessReader::new(read, self.response, facts),
-            VmessWriter::new(write, self.encoder),
-        )
+        #[cfg(feature = "transport-xhttp")]
+        let (io, http) = {
+            let mut io = self.io;
+            let http = io.xhttp_datagram_close();
+            (io, http)
+        };
+        #[cfg(not(feature = "transport-xhttp"))]
+        let io = self.io;
+        let (read, write) = tokio::io::split(io);
+        let writer = VmessWriter::new(write, self.encoder);
+        #[cfg(feature = "transport-xhttp")]
+        let writer = writer.with_request_shutdown(http);
+        (VmessReader::new(read, self.response, facts), writer)
     }
 }
 
@@ -918,7 +926,7 @@ impl MultiTargetProxyWriter {
                 let _ = io.shutdown().await;
                 Ok(())
             }
-            Self::NativeVmessPacketAddr { writer, .. } => writer.finish().await,
+            Self::NativeVmessPacketAddr { writer, .. } => writer.close().await,
         }
     }
 }

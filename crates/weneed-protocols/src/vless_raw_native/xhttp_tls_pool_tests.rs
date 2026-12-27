@@ -256,7 +256,9 @@ async fn run(version: &str, fingerprint: &str, tfo: bool) {
             let super::xhttp_plan::Upload::Http1(super::xhttp_plan::H1::Packet(client)) = &plan.upload else {
                 panic!("expected an HTTP/1 packet plan");
             };
-            let slot = client.reserve(address, None, true).unwrap();
+            let slot = client
+                .reserve(address, None, true, &tasks)
+                .expect("reserve H1 packet slot");
             let post = client
                 .prepare_upload(
                     slot,

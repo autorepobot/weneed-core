@@ -57,6 +57,8 @@ enum Tail {
     Data,
     Buffered,
     Missing,
+    FailedApplication,
+    BufferedWithoutFin,
 }
 
 async fn exchange(tail: Tail) {
@@ -98,11 +100,13 @@ async fn exchange(tail: Tail) {
     post.send_data(Bytes::from_static(b"end"))
         .await
         .expect("terminal");
-    if tail == Tail::Buffered {
+    if matches!(tail, Tail::Buffered | Tail::BufferedWithoutFin) {
         post.send_data(Bytes::from_static(b"xx"))
             .await
             .expect("buffered");
-        post.finish().await.expect("early FIN");
+        if tail == Tail::Buffered {
+            post.finish().await.expect("early FIN");
+        }
     }
     let mut request = server.recv_request(&counts).await.expect("request");
     let observer = XhttpH3PacketEndpointObserver::new(Arc::clone(&counts), Arc::default());
@@ -134,7 +138,7 @@ async fn exchange(tail: Tail) {
         assert_eq!(&buf, b"end");
         let marker = application.control.upload_boundary();
         marker.consumed(buf.len());
-        if tail == Tail::Buffered {
+        if matches!(tail, Tail::Buffered | Tail::BufferedWithoutFin) {
             // The carrier has fully drained before the application parser
             // declares its terminal. Keep the response uncommitted.
             let mut pending = Vec::new();
@@ -148,11 +152,18 @@ async fn exchange(tail: Tail) {
                     break;
                 }
                 pending.extend_from_slice(trailer.get(..n).expect("receive bounds"));
+                if pending.len() == 2 && tail == Tail::BufferedWithoutFin {
+                    break;
+                }
             }
             assert_eq!(pending, b"xx");
         }
         marker.protocol_finished();
-        application.control.cancel();
+        if tail == Tail::FailedApplication {
+            application.control.cancel_with_error();
+        } else {
+            application.control.cancel();
+        }
         if tail == Tail::Data {
             post.send_data(Bytes::from_static(b"extra"))
                 .await
@@ -165,6 +176,16 @@ async fn exchange(tail: Tail) {
     };
     match tail {
         Tail::Fin => result.expect("normal FIN"),
+        Tail::FailedApplication => {
+            result.expect("application error must not invent additional request data");
+            assert!(application.control.error_termination());
+        }
+        Tail::BufferedWithoutFin => {
+            assert!(
+                matches!(&result,Err(H3Error::Protocol(reason)) if reason.contains("data") || reason.contains("payload")),
+                "expected surplus rather than timeout: {result:?}"
+            );
+        }
         Tail::Missing | Tail::Data | Tail::Buffered => {
             assert!(
                 matches!(result, Err(H3Error::Protocol(_))),
@@ -177,6 +198,26 @@ async fn exchange(tail: Tail) {
     server.shutdown().await.expect("server shutdown");
     owner.close_and_drain().await.expect("endpoint drained");
     assert_eq!(counts.snapshot(), Snapshot::ZERO);
+}
+
+#[tokio::test]
+async fn application_failure_keeps_count_after_request_terminal() {
+    tokio::time::timeout(
+        STEP_TIMEOUT * 3,
+        Box::pin(exchange(Tail::FailedApplication)),
+    )
+    .await
+    .expect("cancelled application");
+}
+
+#[tokio::test]
+async fn buffered_surplus_is_detected_before_the_fin_deadline() {
+    tokio::time::timeout(
+        STEP_TIMEOUT * 3,
+        Box::pin(exchange(Tail::BufferedWithoutFin)),
+    )
+    .await
+    .expect("additional data");
 }
 
 #[tokio::test]

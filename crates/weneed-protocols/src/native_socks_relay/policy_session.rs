@@ -153,6 +153,10 @@ impl AsyncPolicyMonitor {
     }
 
     pub async fn wait_cancelled_or_timed_out(&self) {
+        self.wait_with_reader(&()).await;
+    }
+
+    pub(super) async fn wait_with_reader(&self, reader: &dyn AsyncSocksSessionObserver) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -180,7 +184,16 @@ impl AsyncPolicyMonitor {
                 if dl_eof != Self::EOF_NONE {
                     // Refreshing post-EOF idle budget: continuing uplink activity extends the
                     // deadline while keeping the full window from the observed downlink EOF.
-                    check(dl_eof.max(last_activity), timeouts.uplink_only);
+                    // The GET may finish after the relay noticed target EOF.
+                    // Recheck ownership on wake. Only an active pending read
+                    // can defer to the inbox. Stalled writes, overall idle
+                    // and tighter account or route limits remain bounded.
+                    let owner = reader.pending_upload_idle();
+                    let since = match (owner, timeouts.uplink_only) {
+                        (Some(bound), Some(limit)) if bound <= limit => now,
+                        _ => dl_eof.max(last_activity),
+                    };
+                    check(since, timeouts.uplink_only);
                 }
                 let ul_eof = self.uplink_eof_ns.load(Ordering::Acquire);
                 if ul_eof != Self::EOF_NONE {

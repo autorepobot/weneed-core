@@ -396,7 +396,7 @@ async fn dropped_pending_response_read_retains_prefix_without_replay() {
 
 #[cfg(feature = "transport-xhttp")]
 #[test]
-fn framed_response_owners_are_dedicated_h1_legs_and_split_h2_uploads() {
+fn framed_response_owners_are_dedicated_h1_legs_and_all_split_stream_uploads() {
     use weneed_xhttp::xhttp_client_request::XhttpClientMode;
     for mode in [
         XhttpClientMode::StreamOne,
@@ -405,17 +405,15 @@ fn framed_response_owners_are_dedicated_h1_legs_and_split_h2_uploads() {
     ] {
         for terminal in [false, true] {
             for dedicated in [false, true] {
-                for h2 in [true, false] {
-                    let mut metadata = XhttpSessionMetadata::new(mode, "", None);
-                    metadata.dedicated_h1 = dedicated;
-                    metadata.prepare_framed_response(terminal, h2);
-                    assert_eq!(
-                        metadata.framed_response.is_some(),
-                        terminal && (dedicated || h2 && mode == XhttpClientMode::StreamUp),
-                        "unexpected response owner for {mode:?}"
-                    );
-                    assert!(metadata.retirement_deadline().is_none());
-                }
+                let mut metadata = XhttpSessionMetadata::new(mode, "", None);
+                metadata.dedicated_h1 = dedicated;
+                metadata.prepare_framed_response(terminal);
+                assert_eq!(
+                    metadata.framed_response.is_some(),
+                    terminal && (dedicated || mode == XhttpClientMode::StreamUp),
+                    "unexpected response owner for {mode:?}"
+                );
+                assert!(metadata.retirement_deadline().is_none());
             }
         }
     }

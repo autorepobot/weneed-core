@@ -91,6 +91,7 @@ impl XhttpH2LegacyExecutor {
                 let application =
                     XhttpH2LegacyApplication::new_unified(binding.upload, writer, control.clone());
                 if self.applications.try_dispatch(application).is_err() {
+                    control.cancel_with_error();
                     return reject(request, headers, StatusCode::SERVICE_UNAVAILABLE, observer)
                         .await;
                 }
@@ -115,8 +116,9 @@ impl XhttpH2LegacyExecutor {
                 let (upload, response) = request.split_io();
                 start_response(response, headers, self.response.include_sse_content_type).await?;
                 admitted();
+                let boundary = control.upload_boundary();
                 let (submitted, ()) = tokio::try_join!(
-                    pump_upload(upload, sender, &control, None),
+                    boundary.duplex_request(pump_upload(upload, sender, &control, None)),
                     pump_downlink(response, receiver, &control),
                 )?;
                 check_consumption(&control, submitted)
@@ -131,7 +133,7 @@ impl XhttpH2LegacyExecutor {
                         return reject(request, headers, admission_status(&error), observer).await;
                     }
                 };
-                let _guard = LegacyRequestGuard::new(lease.clone());
+                let guard = LegacyRequestGuard::post(lease.clone(), &self.process_cancellation);
                 let (upload, response) = request.split_io();
                 start_response(response, headers, false).await?;
                 admitted();
@@ -143,7 +145,11 @@ impl XhttpH2LegacyExecutor {
                 // download on the independent GET may finish earlier.
                 check_consumption(lease.control(), submitted)?;
                 match end {
-                    PostEnd::Ready => finish_response(response, lease.control()).await,
+                    PostEnd::Ready => {
+                        finish_response(response, lease.control()).await?;
+                        guard.post_sent();
+                        Ok(())
+                    }
                     PostEnd::PeerStopped => Ok(()),
                 }
             }
@@ -192,7 +198,7 @@ impl XhttpH2LegacyExecutor {
             biased;
             () = control.cancelled() => {},
             result = &mut stopped => {
-                control.cancel();
+                control.cancel_with_error();
                 stopped_response(result)?;
                 return Ok(PostEnd::PeerStopped);
             }
@@ -244,74 +250,116 @@ fn check_consumption(
     Ok(())
 }
 
+// One task alternates QUIC reads and application sends. Keep the same
+// subscription across receives and sends, including when backpressure
+// cancels just one turn of a select. Never poll a completed future again.
+struct RequestStop<'a, F>(Option<std::pin::Pin<&'a mut F>>);
+
+impl<F: Future<Output = ()>> RequestStop<'_, F> {
+    async fn wait(&mut self) {
+        if let Some(wait) = &mut self.0 {
+            wait.as_mut().await;
+            self.0 = None;
+        }
+    }
+}
+
+// Keep the current QUIC receive future pinned when a protocol terminal
+// arrives. The deadline is attached to that terminal, not to each empty
+// DATA frame. A generic cancellation has no HTTP suffix to await.
+async fn receive_step<T>(
+    control: &LegacySessionControl,
+    stop: &mut RequestStop<'_, impl Future<Output = ()>>,
+    submitted: u64,
+    receive: impl Future<Output = Result<T, H3Error>>,
+) -> Result<Option<T>, H3Error> {
+    tokio::pin!(receive);
+    tokio::select! {
+        biased;
+        () = stop.wait() => {}
+        result = &mut receive => return result.map(Some),
+    }
+    let Some(at) = control.upload_boundary().protocol_end() else {
+        return Ok(None);
+    };
+    if control.error_termination() {
+        return Ok(None);
+    }
+    if control.surplus_after_terminal(submitted) {
+        return Err(surplus());
+    }
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(at + std::time::Duration::from_secs(1)) => {
+            Err(H3Error::Protocol("missing request FIN after terminal".into()))
+        }
+        result = &mut receive => result.map(Some),
+    }
+}
+
+fn surplus() -> H3Error {
+    H3Error::Protocol("unexpected request data after terminal".into())
+}
+
 async fn pump_upload(
     upload: &mut H3RequestBody,
     sender: LegacyUploadSender,
     control: &LegacySessionControl,
     mut first_payload_lease: Option<&crate::xhttp_h2_legacy::XhttpH2LegacySessionLease>,
 ) -> Result<u64, RequestOperationError> {
-    let boundary = control.upload_boundary();
-    let terminal = async {
-        control.upload_stopped().await;
-        if !control.error_termination()
-            && let Some(at) = boundary.protocol_end()
-        {
-            // The application terminal can precede the request FIN. Do
-            // not send STOP_SENDING while the peer is finishing normally.
-            tokio::time::sleep_until(at + std::time::Duration::from_secs(1)).await;
-            return Err(H3Error::Protocol("missing request FIN after terminal".into()));
-        }
-        Ok(0)
-    };
-    let pump = async {
-        let mut submitted = 0_u64;
-        let surplus = || H3Error::Protocol("unexpected request data after terminal".into());
-        while let Some(chunk) = upload.recv_chunk().await? {
+    let mut submitted = 0_u64;
+    let stopped = control.upload_stopped();
+    tokio::pin!(stopped);
+    let mut stop = RequestStop(Some(stopped));
+    let result = async {
+        loop {
+            let Some(next) = receive_step(control, &mut stop, submitted, upload.recv_chunk()).await? else {
+                upload.stop();
+                return Ok(());
+            };
+            let Some(chunk) = next else { break };
             tokio::task::consume_budget().await;
-            if !chunk.is_empty() {
-                if let Some(lease) = first_payload_lease.take() {
-                    lease.mark_stream_up_payload();
-                }
-                let size = chunk.len() as u64;
-                let sent = tokio::select! {
-                    biased;
-                    () = control.upload_stopped() => false,
-                    result = sender.send(LegacyUploadMessage::Data(chunk)) => result.is_ok(),
-                };
-                if !sent {
-                    if boundary.protocol_end().is_some() {
-                        return Err(surplus());
-                    }
-                    control.cancel();
-                    return Ok(submitted);
-                }
-                submitted = submitted.saturating_add(size);
+            if chunk.is_empty() {
+                continue;
             }
+            if let Some(lease) = first_payload_lease.take() {
+                lease.mark_stream_up_payload();
+            }
+            let size = chunk.len() as u64;
+            let sent = tokio::select! {
+                biased;
+                () = stop.wait() => false,
+                result = sender.send(LegacyUploadMessage::Data(chunk)) => result.is_ok(),
+            };
+            if !sent {
+                if !control.error_termination() && control.upload_boundary().protocol_end().is_some() {
+                    return Err(surplus());
+                }
+                control.cancel();
+                upload.stop();
+                return Ok(());
+            }
+            submitted = submitted.saturating_add(size);
         }
-        upload.end().await?;
-        if boundary.protocol_end().is_some() && boundary.discarded(submitted) {
+        if receive_step(control, &mut stop, submitted, upload.end()).await?.is_none() {
+            upload.stop();
+            return Ok(());
+        }
+        if control.surplus_after_terminal(submitted) {
             return Err(surplus());
         }
         tokio::select! {
             biased;
-            () = control.upload_stopped() => {}
+            () = stop.wait() => {}
             end = sender.send(LegacyUploadMessage::End) => {
                 if end.is_err() {
                     control.cancel();
                 }
             }
         }
-        Ok(submitted)
-    };
-    let result = tokio::select! {
-        biased;
-        end = terminal => {
-            upload.stop();
-            end
-        }
-        result = pump => result,
-    };
-    result.map_err(|error| {
+        Ok(())
+    }.await;
+    result.map(|()| submitted).map_err(|error| {
         control.cancel_with_error();
         request_operation_error(H3RequestOperation::RequestBody, error)
     })
@@ -323,22 +371,22 @@ async fn pump_downlink(
     control: &LegacySessionControl,
 ) -> Result<(), RequestOperationError> {
     let mut stopped = response.stopped();
-    loop {
+    let cancelled = loop {
         let command = tokio::select! {
             biased;
-            () = control.cancelled() => break,
+            () = control.cancelled() => break true,
             result = &mut stopped => {
                 control.cancel();
                 return stopped_response(result);
             }
             command = receiver.recv() => command,
         };
-        let Some(command) = command else { break };
+        let Some(command) = command else { break false };
         let result = tokio::select! {
             biased;
             () = control.cancelled() => {
                 let _ = command.completed.send(Err(LegacyWriteFailure::Cancelled));
-                break;
+                break true;
             }
             result = send_data(response, command.bytes) => result,
         };
@@ -348,6 +396,12 @@ async fn pump_downlink(
             Err(LegacyWriteFailure::Reset)
         });
         result?;
+    };
+    drop(receiver);
+    if cancelled {
+        control.upload_boundary().cancelled_download(false).await;
+    } else {
+        control.before_download_end().await;
     }
     finish_response(response, control).await
 }
@@ -385,4 +439,60 @@ fn stopped_response(
             H3Error::H3SendCompletion(error),
         )
     })
+}
+
+#[cfg(test)]
+mod upload_stop_tests {
+    use super::{LegacySessionControl, RequestStop, receive_step};
+    use std::future::{poll_fn, ready};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn ready_data_and_a_cancelled_send_share_the_same_terminal_wait() {
+        let control = LegacySessionControl::new();
+        let (end, done) = tokio::sync::oneshot::channel();
+        let once = async { done.await.expect("signal"); };
+        tokio::pin!(once);
+        let mut marker = RequestStop(Some(once));
+        for i in 0..16 {
+            assert_eq!(
+                receive_step(&control, &mut marker, i, ready(Ok(i))).await.expect("data"),
+                Some(i)
+            );
+        }
+        {
+            let wait = marker.wait();
+            tokio::pin!(wait);
+            poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+        }
+        end.send(()).expect("still subscribed");
+        for _ in 0..3 {
+            assert_eq!(
+                receive_step(&control, &mut marker, 16, ready(Ok(17))).await.expect("cancel"),
+                None
+            );
+            marker.wait().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_signal_still_checks_the_original_byte_count() {
+        let control = LegacySessionControl::new();
+        let boundary = control.upload_boundary();
+        boundary.consumed(7);
+        boundary.protocol_finished();
+        let once = control.upload_stopped();
+        tokio::pin!(once);
+        let mut stop = RequestStop(Some(once));
+        for _ in 0..3 {
+            let result = receive_step(&control, &mut stop, 8, ready(Ok(()))).await;
+            assert!(matches!(
+                result,
+                Err(super::H3Error::Protocol(reason)) if reason.contains("unexpected request data")
+            ));
+        }
+    }
 }

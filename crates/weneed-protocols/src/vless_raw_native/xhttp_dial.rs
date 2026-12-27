@@ -227,7 +227,7 @@ impl XhttpDial<'_> {
             .as_ref()
             .ok_or_else(|| VlessRawFailure::new(Phase::Connect, Kind::Internal))?;
         let prepare = |allow_new, mut first_socket: Option<RawIo>| async move {
-            let slot = upload.reserve(server, scope, allow_new)?;
+            let slot = upload.reserve(server, scope, allow_new, tasks)?;
             let tcp = async {
                 match first_socket.take() {
                     Some(socket) => Ok(socket),

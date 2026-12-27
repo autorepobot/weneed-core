@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use weneed_reality_server_flight::CancellationToken;
 use weneed_xhttp::upload_boundary::UploadBoundary;
 
 use weneed_xhttp::xhttp_h2_legacy::{
@@ -23,9 +24,40 @@ const CHUNK_BYTES: usize = 16 * 1024;
 #[cfg(test)]
 #[path = "unit_tests/xhttp_packet_lifetime.rs"]
 mod packet_lifetime;
+#[cfg(test)]
+#[path = "unit_tests/xhttp_application_end.rs"]
+mod application_end;
 type Operation<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type UploadResult = (Upload, Vec<u8>, io::Result<usize>);
 type DownlinkResult = (Option<Downlink>, io::Result<()>);
+
+/// The handler owns the session outcome. A pending write future can lose
+/// its sender during unwinding, before the handler returns its error.
+pub(crate) struct ApplicationEnd {
+    boundary: UploadBoundary,
+    control: Option<LegacySessionControl>,
+    stop: CancellationToken,
+    succeeded: bool,
+}
+
+impl ApplicationEnd {
+    pub(crate) fn complete(mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for ApplicationEnd {
+    fn drop(&mut self) {
+        if self.succeeded || self.stop.is_cancelled() {
+            self.boundary.release_download();
+        } else {
+            self.boundary.reject_response();
+        }
+        if let Some(control) = &self.control {
+            control.cancel();
+        }
+    }
+}
 
 enum Upload {
     Legacy(Box<XhttpH2LegacyApplicationUpload>),
@@ -164,6 +196,17 @@ impl XhttpStreamIo {
     }
 
     #[must_use]
+    pub(crate) fn begin_application(&mut self, stop: &CancellationToken) -> ApplicationEnd {
+        self.boundary.track_application();
+        ApplicationEnd {
+            boundary: self.boundary.clone(),
+            control: self.legacy.take(),
+            stop: stop.clone(),
+            succeeded: false,
+        }
+    }
+
+    #[must_use]
     pub const fn preferred_write_chunk(&self) -> Option<usize> {
         self.preferred_write_chunk
     }
@@ -277,12 +320,16 @@ impl AsyncWrite for XhttpStreamIo {
         if let Some(downlink) = self.downlink.take() {
             self.writing = Some(Box::pin(async move { (None, downlink.finish().await) }));
         }
-        self.poll_flush(cx)
+        ready!(self.as_mut().poll_flush(cx))?;
+        self.boundary.release_download();
+        Poll::Ready(Ok(()))
     }
 }
 
 impl Drop for XhttpStreamIo {
     fn drop(&mut self) {
+        // This also covers a dequeued task cancelled before its first poll.
+        self.boundary.reject_queued();
         self.boundary.finish();
         if let Some(control) = &self.legacy {
             control.cancel();

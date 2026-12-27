@@ -13,17 +13,15 @@
 //! `packetAddr`), `Command::Mux` (`Mux.Cool`/`XUDP`), and `sing-mux` without
 //! nested muxing.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::{
     InboundAccessControl, InboundHandlerPlan, NativeVmessInboundPlan, VmessInboundCipherPolicy,
 };
@@ -32,7 +30,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{DeadlineError, RuntimeError};
 use weneed_routing_core::{InboundIdentity, InboundProtocol};
 use weneed_vmess_wire::{
-    BodyDecoder, BodyEncoder, Command, Destination as WireDestination, ParsedServerRequest,
+    BodyEncoder, Command, Destination as WireDestination, ParsedServerRequest,
     ServerSession, VmessError, open_header_length, open_request_header,
 };
 
@@ -77,7 +75,9 @@ use crate::TcpDispatchError;
 
 #[cfg(feature = "udp-relay")]
 mod association;
+mod request;
 mod response;
+use request::{RequestDecoder, VmessServerReadHalf};
 pub(crate) use response::ResponseEnd;
 use response::VmessServerWriteHalf;
 
@@ -214,6 +214,10 @@ impl PreparedVmessInbound {
     }
 
     fn outer_encrypted(&self) -> bool {
+        #[cfg(feature = "transport-quic")]
+        if matches!(self.transport, InboundTransport::Quic(_)) {
+            return true;
+        }
         // An H3-only listener has no TCP security wrapper. Its prepared
         // QUIC endpoint can exist only after TLS has been configured.
         #[cfg(feature = "transport-xhttp-h3")]
@@ -270,7 +274,7 @@ pub(crate) struct VmessDynSessionContext<'a> {
 struct VmessDecodedStream {
     io: Box<dyn crate::hooks::BoxedAsyncIo>,
     response_header: Vec<u8>,
-    decoder: BodyDecoder,
+    decoder: RequestDecoder,
     encoder: BodyEncoder,
     auth_user: VmessAuthenticatedUser,
     admitted_policy: Option<AdmittedPolicySession>,
@@ -858,7 +862,11 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
     let stream = VmessDecodedStream {
         io,
         response_header,
-        decoder,
+        decoder: RequestDecoder {
+            codec: decoder,
+            #[cfg(feature = "transport-xhttp")]
+            boundary: ctx.upload_boundary.clone(),
+        },
         encoder,
         auth_user,
         admitted_policy,
@@ -1022,10 +1030,6 @@ async fn dispatch_vmess_tcp(
     let carrier_chunk = crate::relay_read::payload_goal(&io);
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
-    #[cfg(feature = "transport-xhttp")]
-    {
-        cr.upload_boundary.clone_from(&ctx.upload_boundary);
-    }
     let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone())
         .with_carrier_chunk(carrier_chunk);
     let response_budget = cw.downlink_budget();
@@ -1147,7 +1151,7 @@ async fn dispatch_vmess_tcp(
     let session = session.with_policy_guard(admitted_policy, stream_timeouts);
     #[cfg(feature = "transport-ws")]
     {
-        cr.frame_order = cw.enable_stream_half_close();
+        cr.track_close(cw.enable_stream_half_close());
     }
     #[cfg(feature = "transport-mkcp")]
     if matches!(prepared.transport, InboundTransport::Mkcp(_)) {
@@ -1429,160 +1433,15 @@ async fn dispatch_vmess_sing_mux(
     Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
 }
 
-/// Chunk-boundary-preserving server reader over decrypted `VMess` body chunks.
-struct VmessServerReadHalf<R> {
-    #[cfg(feature = "transport-xhttp")]
-    upload_boundary: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
-    inner: R,
-    decoder: BodyDecoder,
-    chunks: VecDeque<Vec<u8>>,
-    front_offset: usize,
-    raw_buf: Vec<u8>,
-    eof: bool,
-    #[cfg(feature = "transport-ws")]
-    frame_order: Option<crate::ws_transport::WsDeadlineHandle>,
-}
-
-impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
-    fn new(inner: R, decoder: BodyDecoder) -> Self {
-        Self {
-            #[cfg(feature = "transport-xhttp")]
-            upload_boundary: None,
-            inner,
-            decoder,
-            chunks: VecDeque::new(),
-            front_offset: 0,
-            raw_buf: vec![0u8; 8192],
-            eof: false,
-            #[cfg(feature = "transport-ws")]
-            frame_order: None,
-        }
-    }
-
-    /// A `VMess` terminal only ends the upload. Keep accepting late datagrams
-    /// until the whole carrier actually closes or the association times out.
-    #[cfg(feature = "udp-relay")]
-    async fn read_datagram_or_close(&mut self, up_done: bool) -> io::Result<Option<Vec<u8>>> {
-        if !up_done {
-            return self.read_packet().await;
-        }
-        if self.inner.read(&mut [0; 1]).await? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "data after VMess terminal",
-            ));
-        }
-        Ok(None)
-    }
-
-    #[cfg(feature = "udp-relay")]
-    async fn read_packet(&mut self) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            if let Some(mut front) = self.chunks.pop_front() {
-                if self.front_offset > 0 {
-                    front.drain(..self.front_offset);
-                    self.front_offset = 0;
-                }
-                return Ok(Some(front));
-            }
-            if self.eof || self.decoder.is_terminated() {
-                return Ok(None);
-            }
-            let n = self.inner.read(&mut self.raw_buf).await?;
-            if n == 0 {
-                self.decoder
-                    .finish()
-                    .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
-                self.eof = true;
-                return Ok(None);
-            }
-            let slice = self
-                .raw_buf
-                .get(..n)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short raw buffer"))?;
-            let frames = self
-                .decoder
-                .decode(slice)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            self.chunks.extend(frames);
-            if self.decoder.is_terminated() {
-                self.eof = true;
-            }
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for VmessServerReadHalf<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        loop {
-            if let Some(front) = this.chunks.front() {
-                let avail = front.get(this.front_offset..).unwrap_or(&[]);
-                let to_copy = avail.len().min(out.remaining());
-                if let Some(chunk) = avail.get(..to_copy) {
-                    out.put_slice(chunk);
-                }
-                this.front_offset += to_copy;
-                if this.front_offset >= front.len() {
-                    this.chunks.pop_front();
-                    this.front_offset = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            if this.eof || this.decoder.is_terminated() {
-                #[cfg(feature = "transport-ws")]
-                if this.decoder.is_terminated() && let Some(order) = this.frame_order.take() {
-                    order.received_terminal();
-                }
-                return Poll::Ready(Ok(()));
-            }
-            let mut rb = ReadBuf::new(&mut this.raw_buf);
-            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-            let n = rb.filled().len();
-            if n == 0 {
-                this.decoder
-                    .finish()
-                    .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e))?;
-                this.eof = true;
-                return Poll::Ready(Ok(()));
-            }
-            let slice = this
-                .raw_buf
-                .get(..n)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short raw buffer"))?;
-            let frames = this
-                .decoder
-                .decode(slice)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            this.chunks.extend(frames);
-            if this.decoder.is_terminated() {
-                #[cfg(feature = "transport-xhttp")]
-                if let Some(boundary) = this.upload_boundary.take() {
-                    if this.decoder.saw_trailing_bytes() {
-                        boundary.reject_trailing();
-                    } else {
-                        boundary.protocol_finished();
-                    }
-                }
-                this.eof = true;
-            }
-        }
-    }
-}
-
 #[cfg(all(test, feature = "transport-ws"))]
 #[path = "unit_tests/inline/vmess_ws_response_tests.rs"]
 mod ws_response_tests;
 
 #[cfg(test)]
 mod vmess_inbound_edge_tests {
-    #[cfg(feature = "transport-xhttp-h3")]
+    #[cfg(any(feature = "transport-xhttp-h3", feature = "transport-quic"))]
     #[tokio::test]
-    async fn h3_only_tls_is_transport_owned_and_does_not_override_an_explicit_cipher_policy() {
+    async fn transport_owned_tls_does_not_override_an_explicit_cipher_policy() {
         use base64ct::{Base64, Encoding};
         use weneed_vmess_wire::Security;
         let pair = rcgen::generate_simple_self_signed(vec!["http.test".to_owned()])
@@ -1597,18 +1456,33 @@ mod vmess_inbound_edge_tests {
         }]}});
         let plain = serde_json::json!({"type":"none"});
         let clock = std::sync::Arc::new(super::NtpClock::new(false));
-        for (versions, security, policy, plain_body) in [
-            (vec!["h1"], &plain, "auto", false),
-            (vec!["h2"], &plain, "auto", false),
-            (vec!["h2", "h3"], &tls, "auto", true),
-            (vec!["h3"], &tls, "aeadOnly", false),
-            (vec!["h3"], &tls, "auto", true),
+        for (kind, versions, security, policy, plain_body) in [
+            ("tcp", vec![], &plain, "auto", false),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ("xhttp", vec!["h1"], &plain, "auto", false),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ("xhttp", vec!["h2"], &plain, "auto", false),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ("xhttp", vec!["h2", "h3"], &tls, "auto", true),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ("xhttp", vec!["h3"], &tls, "aeadOnly", false),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ("xhttp", vec!["h3"], &tls, "auto", true),
+            #[cfg(feature = "transport-quic")]
+            ("quic", Vec::<&str>::new(), &tls, "aeadOnly", false),
+            #[cfg(feature = "transport-quic")]
+            ("quic", vec![], &tls, "auto", true),
         ] {
+            let transport = if kind == "xhttp" {
+                serde_json::json!({"type":kind,"settings":{"httpVersions":versions,"path":"/test"}})
+            } else {
+                serde_json::json!({"type":kind})
+            };
             let json = serde_json::json!({
                 "general":{"schema":{"major":1,"minor":0}},
                 "inbound":[{"protocol":"vmess","tag":"in","listen":{"address":"127.0.0.1","port":12935},
                     "settings":{"users":[{"uuid":"00112233-4455-6677-8899-aabbccddeeff"}],"cipherPolicy":policy},
-                    "transport":{"type":"xhttp","settings":{"httpVersions":versions,"path":"/test"}},
+                    "transport":transport,
                     "security":security}],
                 "outbound":[{"tag":"direct","protocol":"direct"}],"route":{"final":"direct"}
             });
@@ -1618,7 +1492,7 @@ mod vmess_inbound_edge_tests {
                 .expect("prepare listener without binding");
             assert!(ready.cipher_allowed(Security::Aes128Gcm));
             for cipher in [Security::Zero, Security::None] {
-                assert_eq!(ready.cipher_allowed(cipher), plain_body, "{versions:?} / {policy}");
+                assert_eq!(ready.cipher_allowed(cipher), plain_body, "{kind} {versions:?} / {policy}");
             }
         }
     }

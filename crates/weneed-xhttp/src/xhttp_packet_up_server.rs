@@ -425,11 +425,13 @@ impl PacketUpServerInbox {
         })
     }
 
-    pub(crate) fn arm_idle(&self, duration: Duration) {
+    pub(crate) fn arm_idle(&self, duration: Duration) -> bool {
         let mut state = self.owner.shared.lock_state();
         if state.termination == PacketUpServerTermination::Open && state.upload_idle.is_none() {
             state.upload_idle = Some(UploadIdle { duration, deadline: tokio::time::Instant::now() + duration });
+            return true;
         }
+        false
     }
 
     /// Recheck progress under the same lock as admission. Neither a stale

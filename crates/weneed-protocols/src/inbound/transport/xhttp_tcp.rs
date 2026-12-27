@@ -16,6 +16,17 @@ use std::sync::Arc;
 use std::time::Instant;
 use weneed_platform_net::prefixed_io::PrefixedIo;
 use weneed_reality_server_flight::CancellationToken;
+use weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd;
+
+// A finite request that selected Connection: close still has a completed
+// response. Keep the read half only for the existing bounded TLS grace.
+fn observe_final_h1_response(mode: XhttpTcpMode, end: H1ServerConnectionEnd) -> bool {
+    mode == XhttpTcpMode::Tls
+        && matches!(
+            end,
+            H1ServerConnectionEnd::RequestClose | H1ServerConnectionEnd::ResponseClose
+        )
+}
 
 fn handshake_read_err(kind: io::ErrorKind) -> AsyncSocksSessionError {
     SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
@@ -56,8 +67,7 @@ async fn serve_h1(
         }
         .into()
     };
-    let observe = mode == XhttpTcpMode::Tls
-        && report.end() == weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd::ResponseClose;
+    let observe = observe_final_h1_response(mode, report.end());
     let mut close = Shutdown::new(live.drain.min(PEER_GRACE), observe);
     let closed = tokio::select! {
         biased;
@@ -71,9 +81,7 @@ async fn serve_h1(
     };
     if cancellation.is_cancelled() {
         Ok(AsyncRawSocksSessionTermination::Cancelled)
-    } else if let weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd::IncompleteUpload(kind) =
-        report.end()
-    {
+    } else if let H1ServerConnectionEnd::IncompleteUpload(kind) = report.end() {
         weneed_transport_core::diag_observe::note_lifecycle_event("h1:incomplete_upload", || {
             format!("server kind={kind:?}")
         });
@@ -84,10 +92,20 @@ async fn serve_h1(
         }
         .into())
     } else {
+        let aborted = report.end() == H1ServerConnectionEnd::StreamingAborted;
+        if aborted {
+            weneed_transport_core::diag_observe::note_lifecycle_event("h1:streaming_aborted", || {
+                "server response not completed".to_owned()
+            });
+        }
         match closed {
             Ok(peer) => {
                 peer.observe("server");
-                Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+                if aborted {
+                    Err(failed(io::ErrorKind::ConnectionAborted))
+                } else {
+                    Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+                }
             }
             Err(error) => {
                 let phase = if close.sending() {
@@ -234,5 +252,30 @@ pub(crate) async fn serve_xhttp_tcp(
             _ => Err(handshake_read_err(io::ErrorKind::InvalidData)),
         },
         XhttpTcpMode::H3Only => Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into()),
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::{H1ServerConnectionEnd as End, XhttpTcpMode as Mode, observe_final_h1_response};
+
+    #[test]
+    fn request_and_response_close_share_only_the_completed_tls_grace() {
+        for end in [End::RequestClose, End::ResponseClose] {
+            assert!(observe_final_h1_response(Mode::Tls, end));
+            assert!(!observe_final_h1_response(Mode::PlainH1, end));
+            assert!(!observe_final_h1_response(Mode::Reality, end));
+        }
+        for end in [
+            End::PeerClosed,
+            End::RequestLimit,
+            End::IdleTimeout,
+            End::MaxLifetime,
+            End::StreamingAborted,
+            End::Draining,
+            End::Cancelled,
+        ] {
+            assert!(!observe_final_h1_response(Mode::Tls, end));
+        }
     }
 }

@@ -11,6 +11,9 @@ use tokio::io::AsyncReadExt as _;
 
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[path = "xhttp_h1_release_tests.rs"]
+mod release_tests;
+
 fn client(max_entries: usize, per_entry: usize) -> Client {
     client_with(max_entries, per_entry, |_| {})
 }
@@ -53,8 +56,9 @@ fn idle_post(entry: &Entry) -> tokio::io::DuplexStream {
 async fn only_the_last_uploader_retires_idle_posts_and_cancellation_releases_their_capacity() {
     for finish in [true, false] {
         let pool = client(1, 4);
-        let mut first = pool.reserve(address(), None, true).expect("first slot");
-        let mut second = pool.reserve(address(), None, true).expect("second slot");
+        let tasks = Arc::new(XhttpTcpTasks::new());
+        let mut first = pool.reserve(address(), None, true, &tasks).expect("first slot");
+        let mut second = pool.reserve(address(), None, true, &tasks).expect("second slot");
         let entry = Arc::clone(&first.entry);
         assert!(Arc::ptr_eq(&entry, &second.entry));
         let mut first_peer = idle_post(&entry);
@@ -66,7 +70,7 @@ async fn only_the_last_uploader_retires_idle_posts_and_cancellation_releases_the
         assert_eq!(locked(&entry.state).busy_uploads, 2);
         assert!(locked(&entry.state).idle_uploads.is_empty());
         if finish {
-            retirement.finish().await.expect("close both sockets");
+            retirement.finish().await;
         } else {
             drop(retirement);
         }
@@ -86,8 +90,7 @@ async fn only_the_last_uploader_retires_idle_posts_and_cancellation_releases_the
 async fn cancelled_last_slot_hands_completed_posts_to_the_managed_task_set() {
     let pool = client(1, 4);
     let tasks = Arc::new(XhttpTcpTasks::new());
-    let mut slot = pool.reserve(address(), None, true).expect("reserve");
-    slot.tasks = Arc::downgrade(&tasks);
+    let slot = pool.reserve(address(), None, true, &tasks).expect("reserve");
     let entry = Arc::clone(&slot.entry);
     let mut peer = idle_post(&entry);
     drop(slot);
@@ -101,8 +104,13 @@ async fn cancelled_last_slot_hands_completed_posts_to_the_managed_task_set() {
 #[tokio::test]
 async fn dropping_an_unused_upload_releases_its_socket_while_a_sibling_keeps_the_entry() {
     let client = client(1, 4);
-    let sibling = client.reserve(address(), None, true).unwrap();
-    let slot = client.reserve(address(), None, true).unwrap();
+    let tasks = Arc::new(XhttpTcpTasks::new());
+    let sibling = client
+        .reserve(address(), None, true, &tasks)
+        .expect("reserve sibling flow");
+    let slot = client
+        .reserve(address(), None, true, &tasks)
+        .expect("reserve H1 packet slot");
     assert!(Arc::ptr_eq(&slot.entry, &sibling.entry));
     let (wire, mut peer) = tokio::io::duplex(8);
     let prepared = client
@@ -130,9 +138,11 @@ async fn dropping_an_unused_upload_releases_its_socket_while_a_sibling_keeps_the
 async fn dropping_or_failing_a_pending_h1_write_keeps_its_prefix_and_never_replays() {
     for abandon in [false, true] {
         let client = client(1, 2);
-        let slot = client.reserve(address(), None, true).unwrap();
         let (wire, mut peer) = tokio::io::duplex(1);
         let registry = Arc::new(XhttpTcpTasks::new());
+        let slot = client
+            .reserve(address(), None, true, &registry)
+            .expect("reserve H1 packet slot");
         let unexpected = Arc::<AtomicUsize>::default();
         let dial_count = Arc::clone(&unexpected);
         let dial = Redial::new(
@@ -255,7 +265,10 @@ async fn timed_out_h1_checkout_preserves_fifo_and_reuses_one_real_post_socket() 
             delivered
         });
         let client = client(1, 2);
-        let slot = client.reserve(address, None, true).unwrap();
+        let tasks = Arc::new(XhttpTcpTasks::new());
+        let slot = client
+            .reserve(address, None, true, &tasks)
+            .expect("reserve H1 packet slot");
         let entry = Arc::clone(&slot.entry);
         let xmux = client.pool.xmux;
         let holder = entry
@@ -298,9 +311,11 @@ async fn send_seventh_packet(address: SocketAddr) -> String {
         cfg["padding"] = serde_json::json!({"bytes":1});
         cfg["packetUp"]["maxEachPostBytes"] = 32.into();
     });
-    let slot = client.reserve(address, None, true).unwrap();
-    let entry = Arc::clone(&slot.entry);
     let tasks = Arc::new(XhttpTcpTasks::new());
+    let slot = client
+        .reserve(address, None, true, &tasks)
+        .expect("reserve H1 packet slot");
+    let entry = Arc::clone(&slot.entry);
     let deadline = Instant::now() + LOOPBACK_TIMEOUT;
     let cancel = CancellationToken::new();
     let prepared = client
@@ -469,7 +484,9 @@ async fn an_unsubmitted_h1_post_can_retry_without_resending_a_completed_sequence
             }),
         );
         let client = client(1, 2);
-        let slot = client.reserve(address, None, true).unwrap();
+        let slot = client
+            .reserve(address, None, true, &tasks)
+            .expect("reserve H1 packet slot");
         let cancel = CancellationToken::new();
         let prepared = client
             .prepare_upload(
@@ -534,7 +551,9 @@ async fn native_h1_preflight_backoff_obeys_cancel_deadline_and_attempt_limit_bef
                 Box::pin(async { Err(failure(Kind::Io(io::ErrorKind::WouldBlock))) })
             }),
         );
-        let slot = client.reserve(address(), None, true).unwrap();
+        let slot = client
+            .reserve(address(), None, true, &tasks)
+            .expect("reserve H1 packet slot");
         let entry = Arc::clone(&slot.entry);
         let (wire, mut peer) = tokio::io::duplex(16);
         let cancel = CancellationToken::new();
@@ -621,14 +640,18 @@ async fn h1_expired_first_socket_is_released_before_redial_and_unused_flow_is_re
             cfg["xmux"]["maxReuseTimes"] = 1.into();
             cfg["xmux"]["maxReusableSecs"] = 1.into();
         });
-        let unsubmitted = client.reserve(address(), None, true).unwrap();
+        let tasks = Arc::new(XhttpTcpTasks::new());
+        let unsubmitted = client
+            .reserve(address(), None, true, &tasks)
+            .expect("reserve unopened flow");
         let original = Arc::clone(&unsubmitted.entry);
-        assert!(client.reserve(address(), None, true).is_err());
+        assert!(client.reserve(address(), None, true, &tasks).is_err());
         drop(unsubmitted);
-        let slot = client.reserve(address(), None, true).unwrap();
+        let slot = client
+            .reserve(address(), None, true, &tasks)
+            .expect("reserve H1 packet slot");
         assert!(Arc::ptr_eq(&original, &slot.entry));
         let (first, mut unused) = tokio::io::duplex(128);
-        let tasks = Arc::new(XhttpTcpTasks::new());
         let cancel = CancellationToken::new();
         let ready = client
             .prepare_upload(
@@ -680,7 +703,9 @@ async fn h1_expired_first_socket_is_released_before_redial_and_unused_flow_is_re
         assert_eq!(unused.read(&mut [0; 1]).await.unwrap(), 0);
         assert_eq!(peer.await.unwrap(), *b"one");
         drop(stream);
-        let fresh = client.reserve(address(), None, true).unwrap();
+        let fresh = client
+            .reserve(address(), None, true, &tasks)
+            .expect("reserve replacement slot");
         assert!(!Arc::ptr_eq(&fresh.entry, &original));
         drop(fresh);
         assert!(tasks.shutdown(LOOPBACK_TIMEOUT).await);

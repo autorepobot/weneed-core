@@ -908,7 +908,11 @@ impl H1ConnectionExecution<'_> {
         let max_chunk_body = self
             .effective_max_plaintext
             .map(super::max_h1_chunk_body_for_record);
-        write_server_streaming_body(
+        // Subscribe once per GET. A failed POST must also interrupt an
+        // in-flight socket write, even if the application never writes again.
+        #[cfg(feature = "transport-xhttp")]
+        let aborted = body.aborted.take();
+        let transfer = write_server_streaming_body(
             self.io,
             &mut body,
             self.lifetime_deadline,
@@ -918,8 +922,16 @@ impl H1ConnectionExecution<'_> {
             max_chunk_body,
             #[cfg(any(test, feature = "test-support"))]
             self.diagnostic.as_deref_mut(),
-        )
-        .await
+        );
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(aborted) = aborted {
+            return tokio::select! {
+                biased;
+                () = aborted.cancelled() => Err(H1ServerConnectionEnd::StreamingAborted),
+                result = transfer => result,
+            };
+        }
+        transfer.await
     }
 
     #[cfg(feature = "transport-xhttp")]
@@ -963,21 +975,35 @@ impl H1ConnectionExecution<'_> {
                 }
                 Ok(())
             };
+            let request = read_duplex_request(
+                &mut read,
+                &mut upload,
+                &mut self.buffer,
+                framing,
+                &mut self.bytes_read,
+                &context,
+                on_first_payload,
+            );
             let (submitted, (), ()) = tokio::try_join!(
-                read_duplex_request(
-                    &mut read,
-                    &mut upload,
-                    &mut self.buffer,
-                    framing,
-                    &mut self.bytes_read,
-                    &context,
-                    on_first_payload,
-                ),
+                boundary.request_body(request, upload_finished.is_none()),
                 write_duplex_body(&mut download, &mut write, &mut self.bytes_written, context),
                 hold,
             )?;
             if boundary.discarded(submitted) {
                 return Err(H1ServerConnectionEnd::IncompleteUpload(std::io::ErrorKind::InvalidData));
+            }
+            if boundary.response_failed() {
+                return Err(H1ServerConnectionEnd::StreamingAborted);
+            }
+            // The split POST acknowledges a checked request. Its GET has
+            // its own response and may have ended while uploads were live.
+            if upload_finished.is_some() {
+                write_server_response(
+                    &mut write, b"0\r\n\r\n", lifetime, H1ServerConnectionEnd::MaxLifetime,
+                    stop, &mut self.bytes_written,
+                    #[cfg(any(test, feature = "test-support"))]
+                    None,
+                ).await?;
             }
             Ok(())
         };

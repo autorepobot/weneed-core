@@ -384,6 +384,8 @@ pub(super) struct RegistrySessionState {
 
 pub(super) struct RegistryUploadState {
     pub(super) source: RegistryUploadSource,
+    #[cfg(feature = "transport-xhttp")]
+    pub(super) packet_bytes: u64,
     pub(super) packet_reader: Option<PacketUpServerReader>,
     pub(super) stream_reader: Option<LegacyUploadReader>,
     pub(super) reader_taken: bool,

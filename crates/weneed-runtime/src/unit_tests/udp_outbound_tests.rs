@@ -1079,6 +1079,45 @@ async fn vmess_finish_resumes_the_same_terminal_frame_after_cancellation() {
     assert_pending_once(peer_io.read(&mut byte));
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn vmess_udp_over_xhttp_finishes_the_request_once_after_its_inner_terminal() {
+    let (outbound, mut inbound) = tokio::io::duplex(1);
+    let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
+    let mut writer = VmessWriter::new(outbound, encoder)
+        .with_request_shutdown(Some(weneed_reality_server_flight::CancellationToken::new()));
+    assert_pending_once(writer.finish());
+    let expected = writer.finish_frame.clone().expect("pending terminal");
+    assert!(writer.finish_offset > 0 && writer.finish_offset < expected.len());
+    let read = async {
+        let mut received = Vec::new();
+        inbound.read_to_end(&mut received).await.expect("request EOF");
+        received
+    };
+    let (received, result) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(read, writer.finish())
+    })
+    .await
+    .expect("terminal and outer request end");
+    result.expect("end the HTTP request");
+    assert_eq!(received, expected);
+    writer.finish().await.expect("idempotent request end");
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn vmess_udp_over_xhttp_does_not_confirm_a_cancelled_partial_datagram() {
+    let (outbound, mut inbound) = tokio::io::duplex(1);
+    let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
+    let mut writer = VmessWriter::new(outbound, encoder)
+        .with_request_shutdown(Some(weneed_reality_server_flight::CancellationToken::new()));
+    assert_pending_once(writer.send(b"packet"));
+    let mut byte = [0];
+    inbound.read_exact(&mut byte).await.expect("partial packet");
+    assert!(matches!(writer.finish().await, Err(UdpDispatchError::Wire)));
+    assert_pending_once(inbound.read(&mut byte));
+}
+
 #[tokio::test]
 async fn vmess_only_tcp_multiplex_falls_back_to_xudp_and_native_udp() {
     for encoding in ["xudp", "native", "packetAddr"] {

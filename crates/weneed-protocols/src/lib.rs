@@ -347,6 +347,8 @@ pub mod xhttp_h1_outbound;
 #[cfg(feature = "transport-xhttp")]
 pub mod xhttp_h1_packet_outbound;
 #[cfg(feature = "transport-xhttp")]
+mod xhttp_post_response;
+#[cfg(feature = "transport-xhttp")]
 pub mod xhttp_h2_outbound;
 #[cfg(feature = "transport-xhttp-h3")]
 pub mod xhttp_h3_outbound;

@@ -140,6 +140,7 @@ impl XhttpH1LegacyApplicationQueue {
             }
         };
         if let Some(application) = rejected {
+            application.control().mark_error_termination();
             application.close();
         }
     }
@@ -160,7 +161,10 @@ impl XhttpH1LegacyApplicationQueue {
             state.closed = true;
             std::mem::take(&mut state.ready)
         };
-        drop(applications);
+        for pending in applications {
+            pending.control().mark_error_termination();
+            pending.close();
+        }
     }
 
     fn len(&self) -> usize {
@@ -176,6 +180,17 @@ impl XhttpH1LegacyApplicationQueue {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closing_the_h1_queue_rejects_already_admitted_requests() {
+    let queue = XhttpH1LegacyApplicationQueue::new(1);
+    let (application, control) = XhttpH2LegacyApplication::for_test(bytes::Bytes::new());
+    queue.push_or_close(application);
+    assert!(!control.is_cancelled());
+    queue.close();
+    assert!(control.is_cancelled() && control.error_termination());
 }
 
 impl XhttpH1PacketApplicationRouter {
@@ -482,7 +497,7 @@ impl XhttpH1PacketApplicationRouter {
             effective_max_plaintext.map(crate::xhttp_h1_server::max_h1_chunk_body_for_record);
         let downlink =
             LegacyDownlinkWriter::for_h1_with_chunk_limit(events.clone(), &control, preferred_write_chunk);
-        let application = XhttpH2LegacyApplication::new_unified(binding.upload, downlink, control);
+        let application = XhttpH2LegacyApplication::new_unified(binding.upload, downlink, control.clone());
         match &self.target {
             H1ApplicationTarget::Queue(queue) => {
                 let queue = queue.clone();
@@ -497,13 +512,23 @@ impl XhttpH1PacketApplicationRouter {
             #[cfg(feature = "transport-xhttp")]
             H1ApplicationTarget::Core(target) => {
                 let legacy = target.legacy.clone();
+                let rejected = control.clone();
                 body.after_ready(move || {
-                    let _ = legacy.try_dispatch(application);
+                    if legacy.try_dispatch(application).is_err() {
+                        rejected.cancel_with_error();
+                    }
                 });
             }
         }
+        #[cfg(feature = "transport-xhttp")]
+        body.abort_on(control.upload_boundary().response_aborted().clone());
+        body.check_before_end(async move {
+            #[cfg(feature = "transport-xhttp")]
+            control.before_download_end().await;
+            !control.error_termination()
+        });
         body.set_response_end_callback(move |flushed| {
-            if flushed {
+            if flushed && !lease.control().is_cancelled() && !lease.control().error_termination() {
                 lease.finish_download();
             } else {
                 lease.cancel();

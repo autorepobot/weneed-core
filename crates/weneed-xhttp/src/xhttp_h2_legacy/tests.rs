@@ -60,6 +60,97 @@ fn explicit_upload_eof_remains_clean_after_later_cancellation() {
     assert_eq!(upload.read(&mut [0_u8; 1]).unwrap(), 0);
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn ready_uploads_stop_at_whole_chunks_and_latch_the_terminal() {
+    let (tx, mut input) = legacy_upload_channel(8, &LegacySessionControl::new());
+    for data in [b"ab".as_slice(), b"cde", b"fghi"] {
+        tx.try_send(LegacyUploadMessage::Data(bytes::Bytes::from_static(data)))
+            .expect("ready data");
+    }
+    tx.try_send(LegacyUploadMessage::End).expect("request FIN");
+    let mut out = [0; 8];
+    assert_eq!(input.read_async(&mut out).await.expect("ready chunks"), 5);
+    assert_eq!(&out[..5], b"abcde");
+    assert_eq!(input.read_async(&mut out).await.expect("retained chunk"), 4);
+    assert_eq!(&out[..4], b"fghi");
+    assert_eq!(input.read_async(&mut out).await.expect("end"), 0);
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn a_ready_upload_never_waits_for_the_next_chunk_or_hides_an_error() {
+    let (tx, mut input) = legacy_upload_channel(8, &LegacySessionControl::new());
+    tx.try_send(LegacyUploadMessage::Data(bytes::Bytes::from_static(b"a")))
+        .expect("single byte");
+    let mut out = [0; 8];
+    let n = tokio::time::timeout(Duration::from_secs(10), input.read_async(&mut out))
+        .await.expect("read waited for another message").expect("first read");
+    assert_eq!(n, 1);
+    for chunk in [b"b", b"c"] {
+        tx.try_send(LegacyUploadMessage::Data(bytes::Bytes::from_static(chunk)))
+            .expect("ready prefix");
+    }
+    tx.try_send(LegacyUploadMessage::Error {
+        kind: io::ErrorKind::ConnectionReset,
+        message: "reset".into(),
+        proof: None,
+    }).expect("reset");
+    assert_eq!(input.read_async(&mut out).await.expect("last valid data"), 2);
+    assert_eq!(&out[..2], b"bc");
+    for _ in 0..2 {
+        assert_eq!(
+            input.read_async(&mut out).await.expect_err("sticky reset").kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn queued_upload_handoff_is_bounded_even_without_an_end_frame() {
+    let cap = super::DEFAULT_CHANNEL_CAPACITY;
+    let (tx, mut input) = legacy_upload_channel(cap * 2, &LegacySessionControl::new());
+    for _ in 0..=cap {
+        tx.try_send(LegacyUploadMessage::Data(bytes::Bytes::from_static(b"d")))
+            .expect("queued data");
+    }
+    drop(tx);
+    let mut out = vec![0; cap * 4];
+    assert_eq!(input.read_async(&mut out).await.expect("bounded first turn"), cap);
+    assert_eq!(input.read_async(&mut out).await.expect("retained tail"), 1);
+    assert_eq!(
+        input.read_async(&mut out).await.expect_err("dropped channel").kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
+async fn failed_download_never_opens_the_packet_upload_window() {
+    use super::wire_and_close::LegacyRequestGuard;
+    use crate::xhttp_session_registry::XhttpSessionRegistry;
+
+    let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");
+    let app = registry.claim_legacy_application("failed").expect("get");
+    registry.admit_packet_up("failed", 0, vec![1]).await.expect("pair");
+    app.control.mark_error_termination();
+    LegacyRequestGuard::new(app.lease).download_sent();
+    assert!(app.control.is_cancelled());
+    assert_eq!(registry.session_count(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_h1_writer_cannot_emit_a_clean_finish() {
+    use super::session_io::LegacyDownlinkWriter;
+
+    let control = LegacySessionControl::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let writer = LegacyDownlinkWriter::for_h1_with_chunk_limit(tx, &control, None);
+    control.mark_error_termination();
+    drop(writer);
+    assert!(rx.recv().await.is_none());
+}
+
 #[test]
 fn upload_channel_close_without_explicit_eof_is_an_error() {
     let control = LegacySessionControl::new();

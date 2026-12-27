@@ -45,6 +45,8 @@ pub(crate) struct XhttpSessionMetadata {
     id: Option<Arc<str>>,
     packet_flights: Option<Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>>,
     pub(crate) dedicated_h1: bool,
+    #[cfg(feature = "udp-relay")]
+    pub(crate) datagram_close: Option<crate::CancellationToken>,
     framed_response: Option<Arc<termination::FramedResponse>>,
 }
 
@@ -60,14 +62,16 @@ impl XhttpSessionMetadata {
             id: (!id.is_empty()).then(|| Arc::from(id)),
             packet_flights,
             dedicated_h1: false,
+            #[cfg(feature = "udp-relay")]
+            datagram_close: None,
             framed_response: None,
         }
     }
 
-    fn prepare_framed_response(&mut self, terminal: bool, h2: bool) {
-        // A dedicated H1 leg needs carrier shutdown. A split H2 upload
-        // must also observe its POST response after both protocol ends.
-        let split_post = h2 && self.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp;
+    fn prepare_framed_response(&mut self, terminal: bool) {
+        // Use the session mode, including when a path lease wraps the H3
+        // stream. The inner EOF can precede both the GET and the POST end.
+        let split_post = self.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp;
         if terminal && (self.dedicated_h1 || split_post) {
             self.framed_response = Some(Arc::default());
         }
@@ -1109,6 +1113,14 @@ impl EstablishmentAdmission {
 }
 
 impl OwnedRawIo {
+    /// `VMess` UDP has an inner terminal even when a logical HTTP request
+    /// still needs to submit its framing end or drain finite POSTs.
+    #[cfg(all(feature = "udp-relay", feature = "transport-xhttp"))]
+    pub fn xhttp_datagram_close(&mut self) -> Option<crate::CancellationToken> {
+        let session = self.inner.as_mut()?.xhttp_session_mut()?;
+        Some(session.datagram_close.get_or_insert_default().clone())
+    }
+
     pub fn network_lease(&self) -> Option<&crate::PathLease> {
         self.inner.as_ref().and_then(RawIo::network_lease)
     }
@@ -2015,11 +2027,9 @@ pub fn split_body(
         None
     };
     #[cfg(feature = "transport-xhttp")]
-    let h2 = matches!(io.inner, Some(RawIo::XhttpH2(_)));
-    #[cfg(feature = "transport-xhttp")]
     let xhttp = io.inner.as_mut().and_then(RawIo::xhttp_session_mut).map(|session| {
         let terminal = matches!(&body_write, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame());
-        session.prepare_framed_response(terminal, h2);
+        session.prepare_framed_response(terminal);
         session.clone()
     });
     #[cfg(feature = "transport-xhttp")]

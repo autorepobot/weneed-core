@@ -122,22 +122,47 @@ impl Applications {
     }
 
     async fn dispatch(self: Arc<Self>, application: QueuedApplication) {
+        let boundary = application.io.upload_boundary();
+        if self.stop.is_cancelled() || boundary.response_aborted().is_cancelled() {
+            return;
+        }
+        // The HTTP request may outlive upload EOF indefinitely. Propagate
+        // loss to its own relay, never to a sibling on the same carrier.
+        let session = CancellationToken::new();
+        let task = self.serve_application(application, &session);
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => {}
+            () = boundary.response_aborted().cancelled() => {}
+            () = &mut task => return,
+        }
+        session.cancel();
+        task.await;
+    }
+
+    async fn serve_application(&self, application: QueuedApplication, cancel: &CancellationToken) {
+        if cancel.is_cancelled() || self.stop.is_cancelled() {
+            return;
+        }
         let QueuedApplication {
             mut io,
             admitted_at,
             _permit: _active,
             handshake,
         } = application;
+        let outcome = io.begin_application(&self.stop);
         let Some(deadline) = admitted_at.checked_add(self.handshake) else {
             self.observer
                 .handshake_failure("XHTTP application deadline overflow".to_owned());
             return;
         };
-        let observer = ChildSession::with_handshake(&self.services.registry, handshake);
+        let observer = ChildSession::with_handshake(&self.services.registry, handshake)
+            .with_upload(io.upload_boundary());
         let guard = HandshakeDropGuard::new(&observer);
         // Legacy uploads can report their real peer only after the first read.
         let mut first = [0u8; 1];
-        match select_establishment(io.read(&mut first), Some(deadline), &self.stop).await {
+        match select_establishment(io.read(&mut first), Some(deadline), cancel).await {
             Ok(0) => return,
             Ok(_) => {}
             Err(error) => {
@@ -170,19 +195,19 @@ impl Applications {
             deadline,
             services: &self.services,
             admitted_at,
-            cancellation: &self.stop,
+            cancellation: cancel,
             observer: &observer,
             report: &mut report,
             guard,
         };
-        if let Err(error) = self.handler.serve(session).await
-            && !self.stop.is_cancelled()
-        {
-            self.services.log_runtime.emit_runtime(
+        match self.handler.serve(session).await {
+            Ok(_) if report.close_error.is_none() => outcome.complete(),
+            Err(error) if !self.stop.is_cancelled() => self.services.log_runtime.emit_runtime(
                 weneed_config_adapter::NativeLogLevel::Debug,
                 "inbound.xhttp",
                 &format!("stream ended with {error}"),
-            );
+            ),
+            Ok(_) | Err(_) => {}
         }
     }
 }

@@ -286,14 +286,16 @@ impl NativeStreamingWrite for RawWriter {
         false
     }
 
-    fn split_upload_idle_fallback(&self) -> Option<Duration> {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(session) = &self.xhttp
-            && session.mode != weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamOne
-        {
-            return Some(Duration::from_secs(5));
+    #[cfg(feature = "transport-xhttp")]
+    fn split_upload_idle_fallback(&self, explicit_unbounded: bool) -> Option<Duration> {
+        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+        match self.xhttp.as_ref()?.mode {
+            XhttpClientMode::StreamOne => None,
+            XhttpClientMode::StreamUp if explicit_unbounded => None,
+            // Even an unbounded application must not orphan a packet
+            // upload without an HTTP request end.
+            XhttpClientMode::StreamUp | XhttpClientMode::PacketUp => Some(Duration::from_secs(5)),
         }
-        None
     }
 
     fn response_end_stops_upload(&self) -> bool {

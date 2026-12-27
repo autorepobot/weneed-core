@@ -52,7 +52,7 @@ impl LegacySessionControl {
 
     #[cfg(feature = "transport-xhttp")]
     pub(crate) fn upload_ended(&self) -> bool {
-        self.boundary.ended_at().is_some()
+        self.boundary.no_more_submissions()
     }
 
     /// Either the whole application has gone away or the protocol no
@@ -73,7 +73,10 @@ impl LegacySessionControl {
 
     pub fn cancel(&self) {
         #[cfg(feature = "transport-xhttp")]
-        self.boundary.finish();
+        {
+            self.boundary.reject_queued();
+            self.boundary.finish();
+        }
         #[cfg(any(test, feature = "test-support"))]
         {
             self.test_cancel_from(None);
@@ -93,6 +96,8 @@ impl LegacySessionControl {
     /// the graceful mapping.
     pub fn mark_error_termination(&self) {
         self.error_termination.store(true, Ordering::SeqCst);
+        #[cfg(feature = "transport-xhttp")]
+        self.boundary.abort_response();
     }
 
     pub fn cancel_with_error(&self) {
@@ -102,7 +107,16 @@ impl LegacySessionControl {
 
     #[must_use]
     pub fn error_termination(&self) -> bool {
+        #[cfg(feature = "transport-xhttp")]
+        if self.boundary.response_failed() {
+            return true;
+        }
         self.error_termination.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) async fn before_download_end(&self) {
+        self.boundary.before_download_end().await;
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn test_cancel_from(&self, proof: Option<PeerResetProof>) {
@@ -444,7 +458,14 @@ impl LegacyUploadReader {
                 if let Some(dst) = output.get_mut(..length) {
                     self.current.copy_to_slice(dst);
                 }
-                return Ok(length);
+                if length >= output.len().div_ceil(2) {
+                    return Ok(length);
+                }
+                // A positive read is already committed. Only take immediately
+                // available whole chunks and never wait to fill the buffer.
+                return Ok(std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(self.copy_available(cx, output, length))
+                }).await);
             }
             let message = match &mut self.source {
                 LegacyUploadSource::Channel(receiver) => receiver.recv().await,
@@ -465,6 +486,39 @@ impl LegacyUploadReader {
                 return result;
             }
         }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    fn copy_available(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        output: &mut [u8],
+        mut written: usize,
+    ) -> usize {
+        // Bound each turn even if a producer keeps replenishing the queue.
+        // A terminal following a valid prefix is latched by receive() and
+        // reported on the next read, including channel loss without FIN.
+        for _ in 1..super::DEFAULT_CHANNEL_CAPACITY {
+            let LegacyUploadSource::Channel(receiver) = &mut self.source else {
+                break;
+            };
+            let std::task::Poll::Ready(message) = receiver.poll_recv(cx) else {
+                break;
+            };
+            if self.receive(message).is_some() {
+                break;
+            }
+            let next = written.saturating_add(self.current.remaining());
+            let Some(slot) = output.get_mut(written..next) else {
+                break;
+            };
+            self.current.copy_to_slice(slot);
+            written = next;
+            if written == output.len() {
+                break;
+            }
+        }
+        written
     }
 
     pub(super) fn receive(&mut self, message: Option<LegacyUploadMessage>) -> Option<io::Result<usize>> {
@@ -645,7 +699,18 @@ impl LegacyDownlinkWriter {
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
-    pub async fn write_async(&self, mut bytes: Bytes) -> io::Result<()> {
+    pub async fn write_async(&self, bytes: Bytes) -> io::Result<()> {
+        // A committed receipt wins a concurrent cancellation. While blocked,
+        // subscribe once across queue admission, flush and acknowledgement.
+        tokio::select! {
+            biased;
+            result = self.submit(bytes) => result,
+            () = self.control.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+        }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    async fn submit(&self, mut bytes: Bytes) -> io::Result<()> {
         fn response_gone() -> io::Error {
             io::Error::new(io::ErrorKind::BrokenPipe, "XHTTP response stream closed")
         }
@@ -697,6 +762,9 @@ impl LegacyDownlinkWriter {
             }
             if bytes.is_empty() {
                 return Ok(());
+            }
+            if self.control.is_cancelled() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
         }
     }
@@ -818,8 +886,11 @@ impl Write for LegacyDownlinkWriter {
 
 impl Drop for LegacyDownlinkWriter {
     fn drop(&mut self) {
-        if let LegacyDownlinkSink::H1(events) = &self.sink {
-            let _ = events.try_send(H1ServerStreamEvent::Finish);
+        if let LegacyDownlinkSink::H1(events) = &self.sink
+            && !self.control.error_termination()
+            && events.try_send(H1ServerStreamEvent::Finish).is_err()
+        {
+            self.control.cancel_with_error();
         }
     }
 }

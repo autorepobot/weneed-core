@@ -70,3 +70,5 @@ pub use wire_and_close::XhttpH2LegacyError;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "transport-xhttp"))]
+mod cancellation_tests;

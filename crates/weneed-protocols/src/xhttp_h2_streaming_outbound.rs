@@ -4,7 +4,7 @@
 //! Native XHTTP streams over a pooled H2 connection.
 
 use weneed_xhttp::xhttp_client_request::XhttpClientMode;
-use std::future::Future;
+use crate::xhttp_post_response::{FinalResponse, Half as FinalHalf};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -220,7 +220,7 @@ impl UploadPlan {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
             download: Box::new(ResponseReader::with_path(response, path.clone())),
             download_finished: false,
-            response_close: None,
+            response_close: FinalResponse::default(),
             upload: Upload::Stream {
                 stream,
                 _slot: slot,
@@ -352,7 +352,7 @@ impl UploadPlan {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, flights),
             download,
             download_finished: false,
-            response_close: None,
+            response_close: FinalResponse::default(),
             upload,
             path,
         })
@@ -363,15 +363,9 @@ pub struct StreamingIo {
     pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
     download: XhttpDownloadStream,
     download_finished: bool,
-    response_close: Option<(FinalHalf, Pin<Box<tokio::time::Sleep>>)>,
+    response_close: FinalResponse,
     upload: Upload,
     path: Option<PathLease>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FinalHalf {
-    Upload,
-    Download,
 }
 
 impl StreamingIo {
@@ -386,29 +380,9 @@ impl StreamingIo {
         if !self.download_finished || !stream.closed || stream.duplex {
             return Poll::Ready(Ok(()));
         }
-        if let Some((owner, deadline)) = &mut self.response_close {
-            if *owner != half {
-                return Poll::Ready(Ok(()));
-            }
-            if deadline.as_mut().poll(cx).is_ready() {
-                return stream.response.fail(io::ErrorKind::TimedOut.into());
-            }
-        }
-        match stream.poll_response(cx) {
-            Poll::Ready(result) => {
-                self.response_close = None;
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                if self.response_close.is_none() {
-                    let mut deadline = Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3)));
-                    if deadline.as_mut().poll(cx).is_ready() {
-                        return stream.response.fail(io::ErrorKind::TimedOut.into());
-                    }
-                    self.response_close = Some((half, deadline));
-                }
-                Poll::Pending
-            }
+        match self.response_close.poll(cx, half, |cx| stream.poll_response(cx)) {
+            Poll::Ready(Err(error)) if stream.response.check().is_ok() => stream.response.fail(error),
+            result => result,
         }
     }
     pub(crate) fn abort_upload(&mut self) {

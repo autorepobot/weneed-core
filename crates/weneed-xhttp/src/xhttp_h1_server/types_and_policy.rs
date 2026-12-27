@@ -353,6 +353,10 @@ pub struct H1ServerResponseStream {
     pub(super) ready: bool,
     pub(super) ready_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
     pub(super) close_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+    end_check: Option<std::pin::Pin<Box<dyn Future<Output = bool> + Send>>>,
+    #[cfg(feature = "transport-xhttp")]
+    pub(super) aborted: Option<CancellationToken>,
+    finishing: bool,
 }
 
 impl H1ServerResponseStream {
@@ -368,6 +372,10 @@ impl H1ServerResponseStream {
                 ready: false,
                 ready_callback: None,
                 close_callback: None,
+                end_check: None,
+                #[cfg(feature = "transport-xhttp")]
+                aborted: None,
+                finishing: false,
             },
         )
     }
@@ -391,6 +399,15 @@ impl H1ServerResponseStream {
 
     pub fn set_close_callback(&mut self, callback: impl FnOnce() + Send + 'static) {
         self.set_response_end_callback(move |_| callback());
+    }
+
+    pub(crate) fn check_before_end(&mut self, check: impl Future<Output = bool> + Send + 'static) {
+        self.end_check = Some(Box::pin(check));
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn abort_on(&mut self, rejected: CancellationToken) {
+        self.aborted = Some(rejected);
     }
 
     pub(crate) fn set_response_end_callback(&mut self, callback: impl FnOnce(bool) + Send + 'static) {
@@ -428,6 +445,20 @@ impl H1ServerResponseStream {
         &mut self,
     ) -> Result<Option<H1ServerResponseChunk>, H1ServerResponseStreamError> {
         loop {
+            // Retain the event and its future if the peer watcher wins a poll.
+            if self.finishing {
+                let accepted = match self.end_check.as_mut() {
+                    Some(check) => check.await,
+                    None => true,
+                };
+                self.end_check = None;
+                if !accepted {
+                    self.finishing = false;
+                    self.events.close();
+                    return Err(H1ServerResponseStreamError::Aborted);
+                }
+                return Ok(None);
+            }
             match self.events.recv().await {
                 Some(H1ServerStreamEvent::Data(bytes)) => {
                     return Ok(Some(H1ServerResponseChunk::unconfirmed(bytes)));
@@ -447,7 +478,7 @@ impl H1ServerResponseStream {
                 Some(H1ServerStreamEvent::Ready) => {
                     return Err(H1ServerResponseStreamError::DuplicateReady);
                 }
-                Some(H1ServerStreamEvent::Finish) if self.ready => return Ok(None),
+                Some(H1ServerStreamEvent::Finish) if self.ready => self.finishing = true,
                 Some(H1ServerStreamEvent::Finish) | None => {
                     return Err(H1ServerResponseStreamError::Aborted);
                 }

@@ -2229,7 +2229,10 @@ async fn reality_h1_rejects_selected_h2_before_any_http_request() {
     let connector = reality_connector(public_key);
     let client =
         crate::xhttp_h1_packet_outbound::Client::prepare(outbound.stream().unwrap()).unwrap();
-    let slot = client.reserve(server_address, None, true).unwrap();
+    let tasks = Arc::new(crate::xhttp_tcp_tasks::XhttpTcpTasks::new());
+    let slot = client
+        .reserve(server_address, None, true, &tasks)
+        .expect("reserve H1 packet slot");
     let deadline = Instant::now() + Duration::from_secs(5);
     let established = connector
         .connect_native(

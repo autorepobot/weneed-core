@@ -211,6 +211,10 @@ enum TestEnd {
     StreamingClosed,
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[path = "../xhttp_upload_idle.rs"]
+mod xhttp_upload_idle;
+
 #[derive(Default)]
 struct TestReport {
     counters: AsyncSocksSessionCounters,

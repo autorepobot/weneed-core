@@ -209,6 +209,7 @@ impl XhttpSessionRegistry {
                     XhttpSessionRegistryError::PacketUp(packet_error)
                         if packet_up_error_is_terminal(packet_error)
                 ) {
+                    session.legacy_control.mark_error_termination();
                     session.close_application();
                     self.remove_if_same(session_id, &session);
                 }

@@ -731,8 +731,9 @@ pub trait NativeStreamingWrite: NativeSocksWrite {
         false
     }
     /// Split HTTP legs may outlive their response. Embedded callers are
-    /// allowed to run without an application timeout monitor.
-    fn split_upload_idle_fallback(&self) -> Option<std::time::Duration> {
+    /// allowed to run without an application timeout monitor. An explicit
+    /// unbounded policy is distinct from a missing policy.
+    fn split_upload_idle_fallback(&self, _explicit_unbounded: bool) -> Option<std::time::Duration> {
         None
     }
     /// A final RPC response may stop new upload reads while request EOF alone

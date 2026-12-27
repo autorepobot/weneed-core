@@ -198,6 +198,7 @@ impl XhttpSessionRegistry {
             }
         };
         if let Some(retired) = retired_to_close {
+            retired.legacy_control.mark_error_termination();
             retired.close_application();
         }
         if let Some(err) = auth_err {
@@ -255,6 +256,7 @@ impl XhttpSessionRegistry {
                     drop(registry);
                     candidate.close_application();
                     if let Some(rem) = retired {
+                        rem.legacy_control.mark_error_termination();
                         rem.close_application();
                     }
                     return Err(err);
@@ -386,6 +388,8 @@ impl XhttpSessionRegistry {
                     },
                     upload: RegistryUploadState {
                         source: RegistryUploadSource::Unresolved,
+                        #[cfg(feature = "transport-xhttp")]
+                        packet_bytes: 0,
                         packet_reader: Some(packet_reader),
                         stream_reader: None,
                         reader_taken: false,

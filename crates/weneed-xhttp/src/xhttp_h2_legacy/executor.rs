@@ -279,13 +279,12 @@ impl XhttpH2LegacyExecutor {
         let lease = self.registry.register_stream_up(session_id, reader)?;
         let control = lease.control().clone();
         let lease_for_payload = lease.clone();
-        let guard = LegacyRequestGuard::new(lease);
+        let guard = LegacyRequestGuard::post(lease, &self.process_cancellation);
         let boundary = control.upload_boundary();
         let response = self.response;
         let entropy = Arc::clone(&self.entropy);
         let stop = self.process_cancellation.clone();
         let response_owner = Box::pin(async move {
-            let _guard = guard;
             let padding = async {
                 if !padding_eligible || response.stream_up_server_secs.to <= 0 {
                     return std::future::pending().await;
@@ -312,7 +311,12 @@ impl XhttpH2LegacyExecutor {
                 () = stop.cancelled() => {}
                 result = padding => return result,
             }
-            write.shutdown().await
+            if control.error_termination() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            write.shutdown().await?;
+            guard.post_sent();
+            Ok(())
         });
         Ok((
             connection,
@@ -377,6 +381,10 @@ impl XhttpH2LegacyExecutor {
             #[cfg(any(test, feature = "test-support"))]
             test_trace.clone(),
         );
+        #[cfg(feature = "transport-xhttp")]
+        let boundary = control.upload_boundary();
+        #[cfg(feature = "transport-xhttp")]
+        let upload = boundary.duplex_request(upload);
         let (upload_result, downlink_result) = tokio::join!(upload, downlink);
         control.cancel();
         #[cfg(any(test, feature = "test-support"))]
@@ -413,7 +421,7 @@ impl XhttpH2LegacyExecutor {
             Ok(lease) => lease,
             Err(error) => return reject_admission(respond, &response_headers, &error),
         };
-        let _guard = LegacyRequestGuard::new(lease.clone());
+        let guard = LegacyRequestGuard::post(lease.clone(), &self.process_cancellation);
 
         let mut response_stream = start_legacy_response(respond, response_headers, false)?;
         let upload = pump_upload_body(
@@ -459,7 +467,9 @@ impl XhttpH2LegacyExecutor {
             return Err(error);
         }
         response_result?;
-        finish_legacy_response(&mut response_stream, lease.control())
+        finish_legacy_response(&mut response_stream, lease.control())?;
+        guard.post_sent();
+        Ok(())
     }
 
     pub(super) async fn handle_stream_down(
@@ -483,7 +493,7 @@ impl XhttpH2LegacyExecutor {
         let application =
             XhttpH2LegacyApplication::new_unified(binding.upload, downlink, control.clone());
         if let Err(error) = self.applications.try_dispatch(application) {
-            lease.cancel();
+            control.cancel_with_error();
             return reject_dispatch(respond, &response_headers, error);
         }
 

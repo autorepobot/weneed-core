@@ -6,6 +6,8 @@
 use crate::socks_async_session::{AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::vless_raw_state::{RawRegistry, SessionRegistration};
 use std::sync::Arc;
+#[cfg(feature = "transport-xhttp")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
     feature = "transport-xhttp",
     feature = "transport-mkcp",
@@ -14,10 +16,20 @@ use std::sync::Arc;
 ))]
 use std::sync::Mutex;
 use std::time::Instant;
+#[cfg(feature = "transport-xhttp")]
+use weneed_xhttp::upload_boundary::UploadBoundary;
 
 pub(crate) struct ChildSession {
     registration: SessionRegistration,
     admission: Admission,
+    #[cfg(feature = "transport-xhttp")]
+    upload: Option<UploadWait>,
+}
+
+#[cfg(feature = "transport-xhttp")]
+struct UploadWait {
+    boundary: UploadBoundary,
+    reading: AtomicBool,
 }
 
 enum Admission {
@@ -35,6 +47,8 @@ impl ChildSession {
         Self {
             registration: registry.register(),
             admission: Admission::Registered,
+            #[cfg(feature = "transport-xhttp")]
+            upload: None,
         }
     }
 
@@ -46,6 +60,8 @@ impl ChildSession {
         Self {
             registration: registry.register(),
             admission: Admission::Connection(Mutex::new(permits)),
+            #[cfg(feature = "transport-xhttp")]
+            upload: None,
         }
     }
 
@@ -57,7 +73,15 @@ impl ChildSession {
         Self {
             registration: registry.register(),
             admission: Admission::Pending(Mutex::new(Some(handshake))),
+            #[cfg(feature = "transport-xhttp")]
+            upload: None,
         }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn with_upload(mut self, boundary: UploadBoundary) -> Self {
+        self.upload = Some(UploadWait { boundary, reading: AtomicBool::new(false) });
+        self
     }
 
     fn release_handshake(&self) {
@@ -86,6 +110,21 @@ impl AsyncSocksSessionObserver for ChildSession {
         if matches!(event, AsyncSocksSessionEvent::HandshakeFinished) {
             self.release_handshake();
         }
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(upload) = &self.upload {
+            match event {
+                AsyncSocksSessionEvent::RelaySocketReadPendingStarted => upload.reading.store(true, Ordering::Release),
+                AsyncSocksSessionEvent::RelaySocketReadPendingFinished => upload.reading.store(false, Ordering::Release),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    fn pending_upload_idle(&self) -> Option<std::time::Duration> {
+        self.upload.as_ref()
+            .filter(|wait| wait.reading.load(Ordering::Acquire))
+            .and_then(|wait| wait.boundary.packet_upload_idle())
     }
 
     fn core_session_id(&self) -> Option<usize> {

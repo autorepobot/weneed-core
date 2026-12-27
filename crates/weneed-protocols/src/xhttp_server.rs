@@ -316,26 +316,34 @@ pub fn application_queue(
     let permits = Arc::new(Semaphore::new(capacity));
     let pending = Arc::new(Semaphore::new(limits.max_pending_handshakes()));
     let (tx, rx) = mpsc::channel(capacity);
-    let dispatch = move |io| {
+    let dispatch = move |io: XhttpStreamIo| {
+        // Publish rejection before the writer or the session control drops.
+        // Another HTTP request may already be waiting to acknowledge this upload.
+        let reject = |error| {
+            io.upload_boundary().reject_response();
+            error
+        };
         if stop.is_cancelled() {
-            return Err(XhttpH2ApplicationDispatchError::Closed);
+            return Err(reject(XhttpH2ApplicationDispatchError::Closed));
         }
         let permit = Arc::clone(&permits)
             .try_acquire_owned()
-            .map_err(|_| XhttpH2ApplicationDispatchError::Full)?;
+            .map_err(|_| reject(XhttpH2ApplicationDispatchError::Full))?;
         let handshake = Arc::clone(&pending)
             .try_acquire_owned()
-            .map_err(|_| XhttpH2ApplicationDispatchError::Full)?;
-        tx.try_send(QueuedApplication {
+            .map_err(|_| reject(XhttpH2ApplicationDispatchError::Full))?;
+        let slot = tx.try_reserve().map_err(|error| reject(match error {
+            mpsc::error::TrySendError::Full(()) => XhttpH2ApplicationDispatchError::Full,
+            mpsc::error::TrySendError::Closed(()) => XhttpH2ApplicationDispatchError::Closed,
+        }))?;
+        io.upload_boundary().enqueue_application();
+        slot.send(QueuedApplication {
             io,
             admitted_at: Instant::now(),
             _permit: permit,
             handshake,
-        })
-        .map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => XhttpH2ApplicationDispatchError::Full,
-            mpsc::error::TrySendError::Closed(_) => XhttpH2ApplicationDispatchError::Closed,
-        })
+        });
+        Ok(())
     };
     let legacy = {
         let dispatch = dispatch.clone();
@@ -599,6 +607,10 @@ where
                 tasks.spawn(async move {
                     let _task = task;
                     let QueuedApplication { io, admitted_at, _permit, handshake: pending } = application;
+                    if owner.cancel.is_cancelled() {
+                        return;
+                    }
+                    io.upload_boundary().accept_queued();
                     owner.peer = io.application_peer();
                     let Some(deadline) = admitted_at.checked_add(handshake) else {
                         owner.observer.handshake_failure("XHTTP application deadline overflow".to_owned());
