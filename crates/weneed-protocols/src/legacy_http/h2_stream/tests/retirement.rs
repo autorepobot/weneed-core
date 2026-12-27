@@ -140,6 +140,7 @@ async fn framed_eof_requires_the_http_end_and_rejects_additional_data() {
 #[tokio::test(start_paused = true)]
 async fn peer_that_never_closes_cannot_hold_retirement_or_fake_success() {
     let (client, server) = tokio::io::duplex(4096);
+    let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
     let peer = async {
         let mut conn = h2::server::handshake(server)
             .await
@@ -156,9 +157,17 @@ async fn peer_that_never_closes_cannot_hold_retirement_or_fake_success() {
             .expect("response EOF");
         let drained = poll_fn(|cx| send.poll_send_drain(cx));
         tokio::select! {
-            state = drained => assert_eq!(state.discarded_data_bytes, 0),
+            state = drained => {
+                assert!(!state.has_pending_data(), "{state:?}");
+                assert!(!state.has_discarded_data(), "{state:?}");
+            }
             stream = conn.accept() => panic!("unexpected stream or close: {stream:?}"),
         }
+        assert!(
+            send.send_error().is_none(),
+            "response drain ended with a send error"
+        );
+        drained_tx.send(()).expect("notify response drain");
         // Keep the peer alive without driving GOAWAY or transport EOF.
         std::future::pending::<()>().await;
         drop(request);
@@ -172,6 +181,8 @@ async fn peer_that_never_closes_cannot_hold_retirement_or_fake_success() {
             .await
             .expect("response before upload EOF");
         assert_eq!(response, b"complete");
+        // Retirement must not race the peer's observation of the response drain.
+        drained_rx.await.expect("server response drained");
         for _ in 0..2 {
             let err = io.shutdown().await.expect_err("peer withheld EOF");
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);

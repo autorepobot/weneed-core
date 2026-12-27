@@ -16,7 +16,9 @@ use weneed_config_adapter::{
 };
 use weneed_routing_core::{Destination, Host, Network};
 
-use file_registry::ActiveFiles;
+#[cfg(test)]
+use file_registry::Registry;
+use file_registry::{ActiveFiles, REGISTRY};
 
 static ACTIVE_LOG_RUNTIME: Mutex<Option<Weak<LogRuntime>>> = Mutex::new(None);
 
@@ -81,6 +83,8 @@ pub struct DnsQueryLogRecord<'a> {
 pub struct LogRuntime {
     plan: NativeLogPlan,
     files: Mutex<Option<Arc<ActiveFiles>>>,
+    #[cfg(test)]
+    registry: Option<Arc<Registry>>,
 }
 
 impl LogRuntime {
@@ -89,7 +93,18 @@ impl LogRuntime {
         Arc::new(Self {
             plan: plan.clone(),
             files: Mutex::new(None),
+            #[cfg(test)]
+            registry: None,
         })
+    }
+
+    #[cfg(test)]
+    fn new_prepared_in(plan: &NativeLogPlan, registry: &Arc<Registry>) -> Arc<Self> {
+        let mut runtime = Self::new_prepared(plan);
+        Arc::get_mut(&mut runtime)
+            .expect("new runtime has no other owners")
+            .registry = Some(Arc::clone(registry));
+        runtime
     }
 
     #[must_use]
@@ -104,7 +119,10 @@ impl LogRuntime {
     /// # Errors
     /// Returns an `io::Error` if parent directories cannot be created or a log file cannot be opened.
     pub fn activate(&self) -> io::Result<()> {
-        let opened = ActiveFiles::acquire(&self.plan)?;
+        let registry = &REGISTRY;
+        #[cfg(test)]
+        let registry = self.registry.as_deref().unwrap_or(registry);
+        let opened = ActiveFiles::acquire(&self.plan, registry)?;
         *self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opened;
         Ok(())
     }
@@ -112,7 +130,10 @@ impl LogRuntime {
     /// Publish each writer's format and rotation policy at generation commit.
     pub fn commit_activated(&self) {
         if let Some(files) = self.active_files() {
-            files.commit();
+            let registry = &REGISTRY;
+            #[cfg(test)]
+            let registry = self.registry.as_deref().unwrap_or(registry);
+            files.commit(registry);
         }
     }
 
@@ -1052,7 +1073,8 @@ mod tests {
             "route": {"final": "d"}
         });
         let plan = load_core_config_json_at(&cfg.to_string(), &temp_root).unwrap();
-        let rt = LogRuntime::new_prepared(plan.log());
+        let registry = Arc::<Registry>::default();
+        let rt = LogRuntime::new_prepared_in(plan.log(), &registry);
         assert!(!log_dir.exists(), "new_prepared must not create log directory");
 
         rt.activate().unwrap();
@@ -1100,8 +1122,9 @@ mod tests {
         });
         let plan1 = load_core_config_json_at(&cfg.to_string(), &temp_root).unwrap();
         let plan2 = load_core_config_json_at(&cfg.to_string(), &temp_root).unwrap();
-        let rt1 = LogRuntime::new_prepared(plan1.log());
-        let rt2 = LogRuntime::new_prepared(plan2.log());
+        let registry = Arc::<Registry>::default();
+        let rt1 = LogRuntime::new_prepared_in(plan1.log(), &registry);
+        let rt2 = LogRuntime::new_prepared_in(plan2.log(), &registry);
         rt1.activate().unwrap();
         rt2.activate().unwrap();
 
@@ -1213,7 +1236,8 @@ mod tests {
             },
             ..NativeLogPlan::default()
         };
-        let rt = LogRuntime::new_prepared(&plan);
+        let registry = Arc::<Registry>::default();
+        let rt = LogRuntime::new_prepared_in(&plan, &registry);
         rt.activate().unwrap();
 
         // Suppressed by global `warn`:
@@ -1262,7 +1286,7 @@ mod tests {
             },
             ..NativeLogPlan::default()
         };
-        let rt_one = LogRuntime::new_prepared(&one_plan);
+        let rt_one = LogRuntime::new_prepared_in(&one_plan, &registry);
         rt_one.activate().unwrap();
         rt_one.emit_runtime(NativeLogLevel::Warn, "reload", "peer [2001:db8:abcd::1]:443 reset");
         let pre_rot = fs::read_to_string(&one_path).unwrap();
@@ -1335,7 +1359,8 @@ mod tests {
             },
             ..NativeLogPlan::default()
         };
-        let rt = LogRuntime::new_prepared(&plan);
+        let registry = Arc::<Registry>::default();
+        let rt = LogRuntime::new_prepared_in(&plan, &registry);
         rt.activate().unwrap();
         rt.emit_runtime(
             NativeLogLevel::Warn,
@@ -1407,7 +1432,8 @@ mod tests {
             },
             ..NativeLogPlan::default()
         };
-        let rt = LogRuntime::new_prepared(&plan);
+        let registry = Arc::<Registry>::default();
+        let rt = LogRuntime::new_prepared_in(&plan, &registry);
         rt.activate().unwrap();
         let dest = Destination::new(Network::Udp, Host::Ip("1.1.1.1".parse().unwrap()), 53);
 
@@ -1503,7 +1529,7 @@ mod tests {
             },
             ..NativeLogPlan::default()
         };
-        let disabled_rt = LogRuntime::new_prepared(&disabled_plan);
+        let disabled_rt = LogRuntime::new_prepared_in(&disabled_plan, &registry);
         disabled_rt.activate().unwrap();
         disabled_rt.emit_access(&AccessLogRecord {
             inbound_tag: "tun-in",
@@ -1567,7 +1593,8 @@ mod tests {
             max_files: NonZeroUsize::new(4).expect("nonzero max_files"),
         };
 
-        let gen1 = LogRuntime::new_prepared(&make_plan(4096, 3));
+        let registry = Arc::<Registry>::default();
+        let gen1 = LogRuntime::new_prepared_in(&make_plan(4096, 3), &registry);
         gen1.activate().expect("activate gen1");
         gen1.commit_activated();
         set_active_log_runtime(&gen1);
@@ -1578,7 +1605,7 @@ mod tests {
         assert_eq!(inspect_rotation(), Some(rot1));
 
         // Rolled-back candidate activates with tighter rotation and drops without commit.
-        let gen2_rolled_back = LogRuntime::new_prepared(&make_plan(64, 2));
+        let gen2_rolled_back = LogRuntime::new_prepared_in(&make_plan(64, 2), &registry);
         gen2_rolled_back.activate().expect("activate gen2");
         assert_eq!(
             inspect_rotation(),
@@ -1594,7 +1621,7 @@ mod tests {
         emit_global_runtime_warn("core", "still-gen1-after-rollback");
 
         // Committed candidate stages rotation on activate() and applies it on commit_activated().
-        let gen3_committed = LogRuntime::new_prepared(&make_plan(128, 4));
+        let gen3_committed = LogRuntime::new_prepared_in(&make_plan(128, 4), &registry);
         gen3_committed.activate().expect("activate gen3");
         assert_eq!(
             inspect_rotation(),

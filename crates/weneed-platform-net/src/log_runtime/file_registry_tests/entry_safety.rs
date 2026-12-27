@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::{directory, fs, io, logger};
+use super::{directory, fs, io, logger, new_registry};
 use weneed_config_adapter::{NativeLogPlan, NativeLogRotationPlan};
 
 #[test]
 fn rotation_validates_existing_slots_before_open_and_again_before_pruning() {
     for (limit, obstacle) in [(1, 5), (4, 1), (4, 3), (4, 6), (1024, 900), (1024, 1028)] {
+        let registry = new_registry();
         let dir = directory();
-        let log = logger(&dir, "live", Some(limit));
+        let log = logger(&registry, &dir, "live", Some(limit));
         let path = dir.join("live");
         let key = NativeLogPlan::file_key(&path);
         let slot = dir.join(format!("live.{obstacle}"));
@@ -65,8 +66,9 @@ fn rotation_validates_existing_slots_before_open_and_again_before_pruning() {
 
 #[test]
 fn rotation_does_not_move_a_replacement_live_directory() {
+    let registry = new_registry();
     let dir = directory();
-    let log = logger(&dir, "live", Some(4));
+    let log = logger(&registry, &dir, "live", Some(4));
     log.activate().expect("open live target");
     let output = log.active_files().expect("live writer");
     let path = dir.join("live");
@@ -97,9 +99,10 @@ fn rotation_does_not_move_a_replacement_live_directory() {
 fn rotation_preserves_special_entries_and_symlink_targets() {
     use std::os::unix::fs::symlink;
     for slot in ["live", "live.1", "live.3", "live.7", "live.1028"] {
+        let registry = new_registry();
         let dir = directory();
         let limit = if slot == "live.1028" { 1024 } else { 3 };
-        let log = logger(&dir, "live", Some(limit));
+        let log = logger(&registry, &dir, "live", Some(limit));
         log.activate().expect("open file");
         let path = dir.join("live");
         let key = NativeLogPlan::file_key(&path);

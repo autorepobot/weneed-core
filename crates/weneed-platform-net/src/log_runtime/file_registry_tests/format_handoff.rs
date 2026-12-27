@@ -1,26 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::{directory, fs, logger};
+use super::{directory, fs, logger, new_registry};
 use crate::LogRuntime;
 use weneed_config_adapter::{NativeLogFormat, NativeLogLevel};
 
 #[test]
 fn log_format_handoff_is_staged_per_writer_and_updates_old_handles() {
+    let registry = new_registry();
     let dir = directory();
-    let old = logger(&dir, "live", None);
+    let old = logger(&registry, &dir, "live", None);
     old.activate().expect("open shared writer");
     old.commit_activated();
     let mut plan = old.plan.clone();
     plan.runtime.outputs[0].format = NativeLogFormat::Json;
-    let pending = LogRuntime::new_prepared(&plan);
+    let pending = LogRuntime::new_prepared_in(&plan, &registry);
     pending.activate().expect("stage JSON");
     let warn = NativeLogLevel::Warn;
     pending.emit_runtime(warn, "core", "uncommitted");
     old.emit_runtime(warn, "core", "old-before");
     drop(pending);
     old.emit_runtime(warn, "core", "old-after-rollback");
-    let next = LogRuntime::new_prepared(&plan);
+    let next = LogRuntime::new_prepared_in(&plan, &registry);
     next.activate().expect("stage JSON again");
     next.commit_activated();
     old.emit_runtime(warn, "core", "retained");
@@ -47,21 +48,22 @@ fn log_format_handoff_updates_every_channel_without_changing_old_masks() {
     use super::super::{AccessLogRecord, DnsQueryLogRecord};
     use weneed_config_adapter::{NativeDomainMask, NativeIpMask};
     use weneed_routing_core::{Destination, Host, Network};
+    let registry = new_registry();
     let dir = directory();
-    let mut plan = logger(&dir, "shared", None).plan.clone();
+    let mut plan = logger(&registry, &dir, "shared", None).plan.clone();
     plan.access.enabled = true;
     plan.access.ip_mask = NativeIpMask::Full;
     plan.access.outputs.clone_from(&plan.runtime.outputs);
     plan.dns_query.enabled = true;
     plan.dns_query.domain_mask = NativeDomainMask::Full;
     plan.dns_query.outputs.clone_from(&plan.runtime.outputs);
-    let retained = LogRuntime::new_prepared(&plan);
+    let retained = LogRuntime::new_prepared_in(&plan, &registry);
     retained.activate().expect("open text writer");
     retained.commit_activated();
     plan.runtime.outputs[0].format = NativeLogFormat::Json;
     plan.access.enabled = false;
     plan.dns_query.enabled = false;
-    let next = LogRuntime::new_prepared(&plan);
+    let next = LogRuntime::new_prepared_in(&plan, &registry);
     next.activate().expect("stage runtime-only JSON writer");
     next.commit_activated();
 

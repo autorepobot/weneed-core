@@ -15,7 +15,8 @@ use weneed_config_adapter::{
 
 type Rotation = Option<NativeLogRotationPlan>;
 
-static REGISTRY: Mutex<Vec<Weak<ActiveFiles>>> = Mutex::new(Vec::new());
+pub(super) type Registry = Mutex<Vec<Weak<ActiveFiles>>>;
+pub(super) static REGISTRY: Registry = Mutex::new(Vec::new());
 
 struct Request {
     path: PathBuf,
@@ -65,9 +66,12 @@ pub(super) struct ActiveFiles {
 }
 
 impl ActiveFiles {
-    pub(super) fn acquire(plan: &NativeLogPlan) -> io::Result<Option<Arc<Self>>> {
+    pub(super) fn acquire(
+        plan: &NativeLogPlan,
+        registry: &Registry,
+    ) -> io::Result<Option<Arc<Self>>> {
         // Registry -> file state. Writers never acquire the registry or a generation lock.
-        let mut registry = REGISTRY
+        let mut registry = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let claims = requests(plan);
@@ -158,8 +162,8 @@ impl ActiveFiles {
         Ok(Some(active))
     }
 
-    pub(super) fn commit(&self) {
-        let _registry = REGISTRY
+    pub(super) fn commit(&self, registry: &Registry) {
+        let _registry = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut pending = self

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! A failed move must leave newer input and previously shifted history intact.
-use super::{directory, fs, io, logger};
+use super::{directory, fs, io, logger, new_registry};
 use std::path::Path;
 use weneed_config_adapter::NativeLogPlan;
 
@@ -26,8 +26,9 @@ fn deny_delete(path: &Path) -> fs::File {
 
 #[cfg(windows)]
 fn locked_shift(limit: u32) {
+    let registry = new_registry();
     let dir = directory();
-    let runtime = logger(&dir, "live", Some(limit));
+    let runtime = logger(&registry, &dir, "live", Some(limit));
     runtime.activate().expect("open live writer");
     let output = runtime.active_files().expect("live output");
     let path = dir.join("live");
@@ -112,8 +113,9 @@ fn sparse_shift_can_retry_the_same_locked_slot() {
 
 #[test]
 fn a_directory_in_an_archive_slot_is_never_moved_or_pruned() {
+    let registry = new_registry();
     let dir = directory();
-    let runtime = logger(&dir, "live", Some(4));
+    let runtime = logger(&registry, &dir, "live", Some(4));
     runtime.activate().expect("activate directory conflict");
     let output = runtime.active_files().expect("live output");
     let key = NativeLogPlan::file_key(&dir.join("live"));
@@ -147,8 +149,9 @@ fn a_directory_in_an_archive_slot_is_never_moved_or_pruned() {
 #[cfg(windows)]
 #[test]
 fn disabling_then_widening_rotation_does_not_replay_a_partially_shifted_window() {
+    let registry = new_registry();
     let dir = directory();
-    let old = logger(&dir, "live", Some(4));
+    let old = logger(&registry, &dir, "live", Some(4));
     old.activate().expect("initial activation");
     let earlier = old.active_files().expect("initial writer");
     let key = NativeLogPlan::file_key(&dir.join("live"));
@@ -162,13 +165,13 @@ fn disabling_then_widening_rotation_does_not_replay_a_partially_shifted_window()
             .expect_err("locked first archive");
         assert_eq!(denied.raw_os_error(), Some(32));
     }
-    let paused = logger(&dir, "live", None);
+    let paused = logger(&registry, &dir, "live", None);
     paused.activate().expect("stage disabled rotation");
     paused.commit_activated();
     earlier
         .write_line(&key, b"-append")
         .expect("old owner still writes without rotating");
-    let next = logger(&dir, "live", Some(1024));
+    let next = logger(&registry, &dir, "live", Some(1024));
     next.activate().expect("stage wider window");
     next.commit_activated();
     let output = next.active_files().expect("replacement writer");
@@ -194,8 +197,9 @@ fn disabling_then_widening_rotation_does_not_replay_a_partially_shifted_window()
 #[cfg(windows)]
 #[test]
 fn a_narrower_policy_preserves_the_shifted_boundary_across_successive_locks() {
+    let registry = new_registry();
     let dir = directory();
-    let old = logger(&dir, "live", Some(1024));
+    let old = logger(&registry, &dir, "live", Some(1024));
     old.activate().expect("open sparse writer");
     let files = old.active_files().expect("active writer");
     let key = NativeLogPlan::file_key(&dir.join("live"));
@@ -231,7 +235,7 @@ fn a_narrower_policy_preserves_the_shifted_boundary_across_successive_locks() {
     blocked("live.2", "live.5", b"D");
     drop(second);
     blocked("live.1", "live.3", b"B");
-    let narrow = logger(&dir, "live", Some(4));
+    let narrow = logger(&registry, &dir, "live", Some(4));
     narrow.activate().expect("prepare smaller window");
     narrow.commit_activated();
     blocked("live.1", "live.3", b"B");

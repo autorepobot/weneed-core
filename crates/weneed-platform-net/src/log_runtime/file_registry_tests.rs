@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::LogRuntime;
+use super::{LogRuntime, Registry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fs, io};
@@ -29,7 +29,16 @@ fn directory() -> PathBuf {
     panic!("could not reserve an isolated log directory")
 }
 
-fn logger(dir: &Path, file: &str, max_files: Option<u32>) -> Arc<LogRuntime> {
+fn new_registry() -> Arc<Registry> {
+    Arc::default()
+}
+
+fn logger(
+    registry: &Arc<Registry>,
+    dir: &Path,
+    file: &str,
+    max_files: Option<u32>,
+) -> Arc<LogRuntime> {
     let mut sink = serde_json::json!({"type":"file","path":file});
     if let Some(n) = max_files {
         sink["rotation"] = serde_json::json!({"maxBytes":8,"maxFiles":n});
@@ -41,7 +50,7 @@ fn logger(dir: &Path, file: &str, max_files: Option<u32>) -> Arc<LogRuntime> {
         "route":{"final":"d"}
     });
     let plan = load_core_config_json_at(&config.to_string(), dir).expect("parse log fixture");
-    LogRuntime::new_prepared(plan.log())
+    LogRuntime::new_prepared_in(plan.log(), registry)
 }
 
 fn conflict(log: &LogRuntime) {
@@ -54,8 +63,9 @@ fn conflict(log: &LogRuntime) {
 #[test]
 fn log_registry_rechecks_writer_format_when_distinct_planned_paths_converge() {
     use weneed_config_adapter::{NativeLogFormat, NativeLogOutputTarget};
+    let registry = new_registry();
     let dir = directory();
-    let mut plan = logger(&dir, "live", None).plan.clone();
+    let mut plan = logger(&registry, &dir, "live", None).plan.clone();
     let mut alias = plan.runtime.outputs[0].clone();
     let NativeLogOutputTarget::File { canonical_key, .. } = &mut alias.target else {
         panic!("test fixture must have a file output")
@@ -64,7 +74,7 @@ fn log_registry_rechecks_writer_format_when_distinct_planned_paths_converge() {
     *canonical_key = weneed_config_adapter::NativeLogPlan::file_key(&dir.join("other"));
     alias.format = NativeLogFormat::Json;
     plan.runtime.outputs = Box::new([plan.runtime.outputs[0].clone(), alias]);
-    conflict(&LogRuntime::new_prepared(&plan));
+    conflict(&LogRuntime::new_prepared_in(&plan, &registry));
     assert!(
         !dir.join("live").exists(),
         "reject before opening the writer"
@@ -76,8 +86,9 @@ fn log_registry_rechecks_writer_format_when_distinct_planned_paths_converge() {
 #[test]
 fn log_registry_retries_rotation_after_windows_releases_a_delete_lock() {
     use std::os::windows::fs::OpenOptionsExt as _;
+    let registry = new_registry();
     let dir = directory();
-    let runtime = logger(&dir, "live", Some(3));
+    let runtime = logger(&registry, &dir, "live", Some(3));
     runtime.activate().expect("acquire log writer");
     let files = runtime.active_files().expect("active writer");
     let path = dir.join("live");
@@ -111,8 +122,9 @@ fn log_registry_retries_rotation_after_windows_releases_a_delete_lock() {
 
 #[test]
 fn log_registry_rotates_sparse_slots_without_touching_similar_names() {
+    let registry = new_registry();
     let dir = directory();
-    let runtime = logger(&dir, "live", Some(1024));
+    let runtime = logger(&registry, &dir, "live", Some(1024));
     runtime.activate().expect("acquire log writer");
     let files = runtime.active_files().expect("active writer");
     let key = weneed_config_adapter::NativeLogPlan::file_key(&dir.join("live"));
@@ -157,6 +169,7 @@ fn log_registry_rotates_sparse_slots_without_touching_similar_names() {
 #[test]
 fn log_registry_keeps_rotating_in_the_directory_opened_at_activation() {
     use std::os::unix::fs::symlink;
+    let registry = new_registry();
     let dir = directory();
     let original = dir.join("original");
     let other = dir.join("other");
@@ -165,7 +178,7 @@ fn log_registry_keeps_rotating_in_the_directory_opened_at_activation() {
     let alias = dir.join("alias");
     symlink(&original, &alias).expect("link original directory");
     let key = weneed_config_adapter::NativeLogPlan::file_key(&alias.join("live"));
-    let runtime = logger(&alias, "live", Some(2));
+    let runtime = logger(&registry, &alias, "live", Some(2));
     runtime.activate().expect("activate on original directory");
     let files = runtime.active_files().expect("active writer");
     files.write_line(&key, b"first").expect("first payload");
@@ -192,25 +205,26 @@ fn log_registry_keeps_rotating_in_the_directory_opened_at_activation() {
 
 #[test]
 fn log_registry_reserves_pending_slots_and_releases_them_on_rollback() {
+    let registry = new_registry();
     let dir = directory();
-    let original = logger(&dir, "live", None);
+    let original = logger(&registry, &dir, "live", None);
     original.activate().expect("open live writer");
-    let candidate = logger(&dir, "live", Some(2));
+    let candidate = logger(&registry, &dir, "live", Some(2));
     candidate.activate().expect("stage rotation");
-    let slot = logger(&dir, "live.6", None);
+    let slot = logger(&registry, &dir, "live.6", None);
     conflict(&slot);
     assert!(!dir.join("live.6").exists(), "conflict must precede open");
     drop(candidate);
     slot.activate().expect("rollback must release staged slots");
-    conflict(&logger(&dir, "live", Some(2)));
+    conflict(&logger(&registry, &dir, "live", Some(2)));
     drop(slot);
-    let committed = logger(&dir, "live", Some(2));
+    let committed = logger(&registry, &dir, "live", Some(2));
     committed.activate().expect("rotation after slot release");
     committed.commit_activated();
     drop(committed);
-    conflict(&logger(&dir, "live.6", None));
+    conflict(&logger(&registry, &dir, "live.6", None));
     drop(original);
-    logger(&dir, "live.6", None)
+    logger(&registry, &dir, "live.6", None)
         .activate()
         .expect("released writer");
     fs::remove_dir_all(dir).expect("remove isolated registry files");
@@ -218,16 +232,17 @@ fn log_registry_reserves_pending_slots_and_releases_them_on_rollback() {
 
 #[test]
 fn log_registry_refuses_rotation_over_another_live_generation() {
+    let registry = new_registry();
     let dir = directory();
-    let slot = logger(&dir, "live.1", None);
+    let slot = logger(&registry, &dir, "live.1", None);
     slot.activate()
         .expect("acquire archive name before rotation");
-    let rotating = logger(&dir, "live", Some(1));
+    let rotating = logger(&registry, &dir, "live", Some(1));
     conflict(&rotating);
     assert!(!dir.join("live").exists());
     drop(slot);
     rotating.activate().expect("acquire rotation after release");
-    conflict(&logger(&dir, "live.5", None));
+    conflict(&logger(&registry, &dir, "live.5", None));
     drop(rotating);
     fs::remove_dir_all(dir).expect("remove isolated registry files");
 }
@@ -236,12 +251,13 @@ fn log_registry_refuses_rotation_over_another_live_generation() {
 #[test]
 fn log_registry_checks_the_reused_writer_path_not_only_the_new_request() {
     use std::os::unix::fs::symlink;
+    let registry = new_registry();
     let dir = directory();
     fs::write(dir.join("live"), b"keep").expect("create real log");
     symlink("live", dir.join("old")).expect("create old writer alias");
-    let old = logger(&dir, "old", None);
+    let old = logger(&registry, &dir, "old", None);
     old.activate().expect("open through alias");
-    let rotating = logger(&dir, "live", Some(2));
+    let rotating = logger(&registry, &dir, "live", Some(2));
     conflict(&rotating);
     drop(old);
     rotating.activate().expect("fresh writer uses real entry");
@@ -249,4 +265,21 @@ fn log_registry_checks_the_reused_writer_path_not_only_the_new_request() {
     assert_eq!(fs::read(dir.join("live")).expect("preserved log"), b"keep");
     assert!(dir.join("old").is_symlink());
     fs::remove_dir_all(dir).expect("remove old alias");
+}
+
+#[test]
+fn separate_registries_keep_distinct_active_generations() {
+    let first_registry = new_registry();
+    let second_registry = new_registry();
+    let first_dir = directory();
+    let second_dir = directory();
+    let first = logger(&first_registry, &first_dir, "live", Some(4));
+    let second = logger(&second_registry, &second_dir, "live", Some(4));
+    first.activate().expect("activate first registry");
+    second.activate().expect("activate second registry");
+    assert_eq!(first_registry.lock().unwrap().len(), 1);
+    assert_eq!(second_registry.lock().unwrap().len(), 1);
+    drop((first, second));
+    fs::remove_dir_all(first_dir).expect("remove first registry fixture");
+    fs::remove_dir_all(second_dir).expect("remove second registry fixture");
 }
