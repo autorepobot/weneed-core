@@ -125,7 +125,7 @@ impl<'a> DialPlatformBuilder<'a> {
         base: &'a PlatformNetwork,
     ) -> Result<Self, CoreNativeRawSocksPrepareError> {
         let tun_entries = TunNetnsInheritance::from_config(config);
-        let active_tun_subnets = ActiveTunSubnets::from_config(config);
+        let active_tun_subnets = base.tun_subnets_for(config);
         #[cfg(target_os = "linux")]
         let scoped_map = current_linux_netns_map();
         #[cfg(target_os = "linux")]
@@ -238,14 +238,6 @@ impl<'a> DialPlatformBuilder<'a> {
     }
 }
 
-pub(super) fn build_wireguard_endpoint_platform(
-    config: &CoreConfigPlan,
-    dial: &weneed_config_adapter::OutboundDialOptions,
-    base: &PlatformNetwork,
-) -> Result<PreparedDialPlatform, CoreNativeRawSocksPrepareError> {
-    DialPlatformBuilder::new(config, base)?.build(dial, false)
-}
-
 pub(super) fn outbound_explicit_handshake_timeout_secs(
     outbound: &OutboundHandlerPlan,
 ) -> Option<u64> {
@@ -263,9 +255,8 @@ pub(super) fn outbound_explicit_handshake_timeout_secs(
 pub(super) fn build_outbound_platforms(
     config: &CoreConfigPlan,
     outbounds: &[OutboundHandlerPlan],
-    base: &PlatformNetwork,
+    builder: &DialPlatformBuilder<'_>,
 ) -> Result<Arc<[PlatformNetwork]>, CoreNativeRawSocksPrepareError> {
-    let builder = DialPlatformBuilder::new(config, base)?;
     let mut platforms = Vec::with_capacity(outbounds.len());
     for outbound in outbounds {
         let connect_timeout = config.connection_policy().outbound_connect_timeout(
@@ -290,9 +281,8 @@ pub(super) fn build_outbound_platforms(
 pub(super) fn build_xhttp_download_platforms(
     config: &CoreConfigPlan,
     outbounds: &[OutboundHandlerPlan],
-    base: &PlatformNetwork,
+    builder: &DialPlatformBuilder<'_>,
 ) -> Result<Vec<Option<PlatformNetwork>>, CoreNativeRawSocksPrepareError> {
-    let builder = DialPlatformBuilder::new(config, base)?;
     let mut platforms = Vec::with_capacity(outbounds.len());
     for outbound in outbounds {
         let dl_platform = if let Some(leg) = outbound
@@ -632,8 +622,26 @@ mod multi_tun_netns_tests {
 
         let plan = weneed_config_adapter::parse_native_config_json(&cfg.to_string()).unwrap();
         let base = PlatformNetwork::default();
-        let main_platforms = build_outbound_platforms(&plan, plan.outbounds(), &base).unwrap();
-        let dl_platforms = build_xhttp_download_platforms(&plan, plan.outbounds(), &base).unwrap();
+        let builder = DialPlatformBuilder::new(&plan, &base).expect("generation platform builder");
+        let main_platforms = build_outbound_platforms(&plan, plan.outbounds(), &builder)
+            .expect("main dial platforms");
+        let dl_platforms = build_xhttp_download_platforms(&plan, plan.outbounds(), &builder)
+            .expect("download dial platforms");
+        let target = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        let download = dl_platforms[0].as_ref().expect("separate download leg");
+        for platform in [&main_platforms[0], download] {
+            assert!(platform.check_tun_self_loop(target.into()).is_ok());
+        }
+        builder.active_tun_subnets.set_runtime(
+            "adopted", None, &[(std::net::Ipv4Addr::new(192, 0, 2, 1), 24)], &[],
+        );
+        for platform in [&main_platforms[0], download] {
+            assert!(matches!(
+                platform.check_tun_self_loop(target.into()),
+                Err(crate::PlatformNetworkError::PolicyDenied { .. })
+            ));
+        }
+        assert!(base.check_tun_self_loop(target.into()).is_ok(), "no cross-generation mutation");
 
         // 0: explicit download override (6s connect, 4s handshake) while main stays (15s, 12s).
         assert_eq!(main_platforms[0].connect_timeout(), Some(Duration::from_secs(15)));

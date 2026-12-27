@@ -44,7 +44,7 @@ use super::tun_plans::prepare_linux_tun_plan;
 use super::tun_plans::prepare_windows_tun_plan;
 use super::{
     CoreLifecycleState, CorePrepareError, PreparedCorePlan,
-    pending_network_authority, prepare_outbound_socket_budget,
+    pending_network_authority, prepare_generation_platform,
 };
 
 fn bind_cert_manager_network(
@@ -499,7 +499,7 @@ where
             return Err(CorePrepareError::ConfiguredDnsOwnerRequired);
         }
         validate_transports(&config, policy)?;
-        let platform = prepare_outbound_socket_budget(&config, platform);
+        let platform = prepare_generation_platform(&config, platform);
         bind_cert_manager_network(cert_manager, &config, &platform, vless_client.as_ref(), None)?;
         if needs_proxy_runtime(&config) {
             return prepare_native_raw_core_plan(
@@ -812,7 +812,7 @@ where
         } = self;
         let policy = policy.with_config_limits(&config);
         validate_transports(&config, policy)?;
-        let platform = prepare_outbound_socket_budget(&config, platform);
+        let platform = prepare_generation_platform(&config, platform);
         if needs_proxy_runtime(&config) {
             return prepare_configured_raw_core_plan(
                 config,

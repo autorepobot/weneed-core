@@ -432,7 +432,18 @@ impl PreparedCorePlan {
         self.start_with(&SystemCoreSupervisorSpawner)
     }
 
-    pub(super) fn start_with<SP>(mut self, spawner: &SP) -> Result<CoreInstance, CoreStartError>
+    pub(super) fn start_with<SP>(self, spawner: &SP) -> Result<CoreInstance, CoreStartError>
+    where
+        SP: CoreSupervisorSpawner,
+    {
+        self.start_staged(spawner).map(super::StagedCore::commit_logging)
+    }
+
+    pub(crate) fn start_for_reload(self) -> Result<super::StagedCore, CoreStartError> {
+        self.start_staged(&SystemCoreSupervisorSpawner)
+    }
+
+    fn start_staged<SP>(mut self, spawner: &SP) -> Result<super::StagedCore, CoreStartError>
     where
         SP: CoreSupervisorSpawner,
     {
@@ -445,7 +456,10 @@ impl PreparedCorePlan {
             .map(|registry| crate::live_reload::enter_prepare_scope(&registry));
         let mut watchdog =
             StartupTimeoutWatchdog::start(self.policy.startup_timeout(), &self.shared);
-        self.start_with_inner(spawner, &mut watchdog)
+        let quic_diagnostics = std::mem::take(&mut self.quic_diagnostics);
+        let nowhere_diagnostics = std::mem::take(&mut self.nowhere_diagnostics);
+        let instance = self.start_with_inner(spawner, &mut watchdog)?;
+        Ok(super::StagedCore { instance, quic_diagnostics, nowhere_diagnostics })
     }
 
     pub(super) fn publish_started_instance<SP>(
@@ -465,7 +479,6 @@ impl PreparedCorePlan {
                 CoreStartFailure::StartupTimeout { timeout },
             ));
         }
-        let logger = owned.log_runtime.clone();
         let supervisor_start = match spawn_core_supervisor(&self.shared, owned, spawner) {
             Ok(started) => started,
             Err(error) => {
@@ -476,18 +489,6 @@ impl PreparedCorePlan {
         self.shared.install_supervisor(supervisor_start.handle);
         self.shared.publish_running();
         supervisor_start.gate.release();
-        if let Some(log) = logger {
-            log.commit_activated();
-            crate::log_runtime::set_active_log_runtime(&log);
-            #[cfg(feature = "quic")]
-            self.shared.resource_budgets.quic_memory.set_logger(&log);
-            for (level, message) in &self.quic_diagnostics {
-                log.emit_runtime(*level, "quic.memory", message);
-            }
-            for (level, message) in &self.nowhere_diagnostics {
-                log.emit_runtime(*level, "nowhere", message);
-            }
-        }
         Ok(CoreInstance {
             shared: Arc::clone(&self.shared),
             local_addrs: self.local_addrs.clone(),

@@ -1391,13 +1391,11 @@ async fn serve_hy2_connection(
                     udp_cancel,
                 )
                 .await;
-            } else {
-                std::future::pending::<()>().await;
             }
         }
     };
     #[cfg(not(feature = "udp-relay"))]
-    let udp_fut = std::future::pending::<()>();
+    let udp_fut = std::future::ready(());
 
     let uni_conn = conn.clone();
     let uni_cancel = session_cancel.clone();
@@ -1441,14 +1439,10 @@ async fn serve_hy2_connection(
         conn.close(CLOSE_ERR_CODE_OK.into(), b"");
     };
 
-    tokio::select! {
-        biased;
-        () = revoke_fut => {}
-        () = async {
-            tokio::join!(tcp_fut, udp_fut, uni_fut);
-        } => {}
-    }
-    session_cancel.cancel();
+    crate::quic_endpoint::supervise_server_session(&conn, &session_cancel, revoke_fut, async {
+        tokio::join!(tcp_fut, udp_fut, uni_fut);
+    })
+    .await;
 }
 
 async fn authenticate_or_masquerade(
@@ -2185,7 +2179,6 @@ async fn run_server_udp_loop(
     cancel: CancellationToken,
 ) {
     let Some(udp_dispatcher) = ctx.services.udp_dispatcher.as_ref().map(Arc::clone) else {
-        std::future::pending::<()>().await;
         return;
     };
     let mut defrag = UdpDefragmenter::default();

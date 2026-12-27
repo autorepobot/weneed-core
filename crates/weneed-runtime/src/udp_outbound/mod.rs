@@ -249,7 +249,8 @@ impl<R, S> Dispatcher<R, S> {
             .enumerate()
             .map(|(index, outbound)| Endpoint::prepare(outbound, native.get(&index)))
             .collect();
-        let active_tun_subnets = crate::tcp_outbound::raw::ActiveTunSubnets::from_config(config);
+        let active_tun_subnets = platform.tun_subnets_for(config);
+        let platform = platform.with_active_tun_subnets(active_tun_subnets.clone());
         let egress_filters = config
             .outbounds()
             .iter()

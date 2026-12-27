@@ -4,63 +4,36 @@
 //! Active TUN subnet self-loop detection registry shared by [`crate::PlatformNetwork`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
-use weneed_config_adapter::{CoreConfigPlan, NativeTunPlan};
+use weneed_config_adapter::CoreConfigPlan;
 
-#[derive(Clone, Debug)]
-pub struct ActiveTunSubnet {
-    pub netns: Option<Box<str>>,
-    pub ipv4: Vec<(Ipv4Addr, u8, Ipv4Addr)>,
-    pub ipv6: Vec<(Ipv6Addr, u8, Ipv6Addr)>,
+#[derive(Debug)]
+struct ActiveTunSubnet {
+    tag: Box<str>,
+    netns: Option<Box<str>>,
+    ipv4: Box<[(Ipv4Addr, u8)]>,
+    ipv6: Box<[(Ipv6Addr, u8)]>,
 }
 
 impl ActiveTunSubnet {
-    #[must_use]
-    pub fn from_tun_plan(tun: &NativeTunPlan) -> Self {
-        Self {
-            netns: tun.netns().map(Box::from),
-            ipv4: tun
-                .ipv4_addresses()
-                .iter()
-                .map(|&(ip, plen)| (ip, plen, ip))
-                .collect(),
-            ipv6: tun
-                .ipv6_addresses()
-                .iter()
-                .map(|&(ip, plen)| (ip, plen, ip))
-                .collect(),
-        }
-    }
-
-    #[cfg(feature = "tun-tcp")]
-    #[must_use]
-    pub fn from_addresses(
-        netns: Option<Box<str>>,
-        addrs: weneed_tun_tcp::TunInterfaceAddresses,
-    ) -> Self {
-        Self {
-            netns,
-            ipv4: addrs
-                .ipv4
-                .into_iter()
-                .map(|(ip, plen)| (ip, plen, ip))
-                .collect(),
-            ipv6: addrs
-                .ipv6
-                .into_iter()
-                .map(|(ip, plen)| (ip, plen, ip))
-                .collect(),
-        }
-    }
-
     fn contains_self_loop_target(&self, ip: IpAddr) -> bool {
         let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
         match ip.to_canonical() {
-            IpAddr::V4(t) => (block_own_ip || !self.ipv4.iter().any(|a| a.0 == t))
-                && self.ipv4.iter().any(|&(ip, len, _)| v4_in_prefix(t, ip, len)),
-            IpAddr::V6(t) => (block_own_ip || !self.ipv6.iter().any(|a| a.0 == t))
-                && self.ipv6.iter().any(|&(ip, len, _)| v6_in_prefix(t, ip, len)),
+            IpAddr::V4(target) => {
+                (block_own_ip || !self.ipv4.iter().any(|&(local, _)| local == target))
+                    && self
+                        .ipv4
+                        .iter()
+                        .any(|&(local, len)| v4_in_prefix(target, local, len))
+            }
+            IpAddr::V6(target) => {
+                (block_own_ip || !self.ipv6.iter().any(|&(local, _)| local == target))
+                    && self
+                        .ipv6
+                        .iter()
+                        .any(|&(local, len)| v6_in_prefix(target, local, len))
+            }
         }
     }
 }
@@ -87,49 +60,69 @@ fn v6_in_prefix(ip: Ipv6Addr, net: Ipv6Addr, plen: u8) -> bool {
     (u128::from(ip) & mask) == (u128::from(net) & mask)
 }
 
+/// All physical dialers and dispatchers in a generation share one device list.
+/// A device's resolved prefixes supersede its configured geometry as one unit.
 #[derive(Clone, Default)]
 pub struct ActiveTunSubnets {
-    configured: Arc<[ActiveTunSubnet]>,
-    runtime: Arc<Mutex<Vec<ActiveTunSubnet>>>,
+    devices: Arc<RwLock<Vec<ActiveTunSubnet>>>,
 }
 
 impl ActiveTunSubnets {
     #[must_use]
     pub fn from_config(config: &CoreConfigPlan) -> Self {
-        let configured: Arc<[ActiveTunSubnet]> = config
+        let devices = config
             .tuns()
             .iter()
-            .map(ActiveTunSubnet::from_tun_plan)
+            .map(|tun| ActiveTunSubnet {
+                tag: tun.tag().into(),
+                netns: tun.netns().map(Box::from),
+                ipv4: tun.ipv4_addresses().into(),
+                ipv6: tun.ipv6_addresses().into(),
+            })
             .collect();
         Self {
-            configured,
-            runtime: Arc::new(Mutex::new(Vec::new())),
+            devices: Arc::new(RwLock::new(devices)),
         }
     }
 
-    pub fn push_runtime(&self, subnet: ActiveTunSubnet) {
-        self.runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(subnet);
+    /// Publish the effective addresses chosen for this packet device. The same
+    /// address can still be a neighbor on another device in this namespace.
+    pub fn set_runtime(
+        &self,
+        tag: &str,
+        netns: Option<&str>,
+        ipv4: &[(Ipv4Addr, u8)],
+        ipv6: &[(Ipv6Addr, u8)],
+    ) {
+        let resolved = ActiveTunSubnet {
+            tag: tag.into(),
+            netns: netns.map(Box::from),
+            ipv4: ipv4.into(),
+            ipv6: ipv6.into(),
+        };
+        let mut devices = self
+            .devices
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|device| device.tag.as_ref() == tag && device.netns.as_deref() == netns)
+        {
+            *device = resolved;
+        } else {
+            devices.push(resolved);
+        }
     }
 
     #[must_use]
     pub fn is_self_loop(&self, netns: Option<&str>, target_ip: IpAddr) -> bool {
-        if self
-            .configured
+        self.devices
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .any(|tun| tun.netns.as_deref() == netns && tun.contains_self_loop_target(target_ip))
-        {
-            return true;
-        }
-        let runtime = self
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        runtime
-            .iter()
-            .any(|tun| tun.netns.as_deref() == netns && tun.contains_self_loop_target(target_ip))
+            .any(|device| {
+                device.netns.as_deref() == netns && device.contains_self_loop_target(target_ip)
+            })
     }
 }
 
@@ -141,31 +134,29 @@ mod tests {
     fn own_address_exception_is_scoped_to_one_tun() {
         let v4 = |host| Ipv4Addr::new(192, 0, 2, host);
         let v6 = |host| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host);
-        let subnets = ActiveTunSubnets {
-            configured: Arc::from([ActiveTunSubnet {
-                netns: None,
-                ipv4: vec![(v4(1), 24, v4(1)), (v4(5), 24, v4(5))],
-                ipv6: vec![(v6(1), 64, v6(1)), (v6(5), 64, v6(5))],
-            }]),
-            ..Default::default()
-        };
+        let subnets = ActiveTunSubnets::default();
+        subnets.set_runtime("a", None, &[(v4(1), 24)], &[(v6(1), 64)]);
+        let active = subnets.clone();
+        assert!(active.is_self_loop(None, v4(5).into()));
+        subnets.set_runtime(
+            "a",
+            None,
+            &[(v4(1), 24), (v4(5), 24)],
+            &[(v6(1), 64), (v6(5), 64)],
+        );
         let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
         for target in [v4(1).into(), v4(5).into(), v6(1).into(), v6(5).into()] {
-            assert_eq!(subnets.is_self_loop(None, target), block_own_ip, "{target}");
+            assert_eq!(active.is_self_loop(None, target), block_own_ip, "{target}");
         }
         for neighbor in [v4(9).into(), v6(9).into()] {
             assert!(subnets.is_self_loop(None, neighbor), "{neighbor}");
         }
         for outside in ["198.51.100.1", "2001:db9::1"] {
-            assert!(!subnets.is_self_loop(None, outside.parse().unwrap()));
+            assert!(!subnets.is_self_loop(None, outside.parse().expect("outside address")));
         }
 
         // The first TUN's own addresses are neighbors of the second TUN.
-        subnets.push_runtime(ActiveTunSubnet {
-            netns: None,
-            ipv4: vec![(v4(9), 24, v4(9))],
-            ipv6: vec![(v6(9), 64, v6(9))],
-        });
+        subnets.set_runtime("b", None, &[(v4(9), 24)], &[(v6(9), 64)]);
         for target in [v4(1).into(), v6(1).into()] {
             assert!(subnets.is_self_loop(None, target), "{target}");
             assert!(!subnets.is_self_loop(Some("other"), target), "{target}");

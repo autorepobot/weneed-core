@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
 #[cfg(feature = "udp-relay")]
 use tokio::sync::{mpsc, watch};
@@ -40,7 +40,7 @@ use weneed_platform_net::ntp_clock::NtpClock;
 use weneed_platform_net::platform_network::LeasedUdpSocket;
 use crate::shadowsocks_replay::PingPongBloomFilter;
 use crate::shadowsocks_stream::{
-    ClientStreamReader, ClientStreamWriter, DecodedWireTarget, spawn_client_duplex_bridge,
+    ClientStreamReader, ClientStreamWriter, DecodedWireTarget, ClientMuxBridge,
 };
 #[cfg(feature = "udp-relay")]
 use crate::shadowsocks_udp::ShadowsocksUdpClientState;
@@ -534,7 +534,7 @@ pub async fn open_shadowsocks_mux_carrier(
     ntp_clock: Option<Arc<NtpClock>>,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<DuplexStream, VlessRawFailure> {
+) -> Result<ClientMuxBridge, VlessRawFailure> {
     let facts = io.facts();
     let (read_half, write_half) = tokio::io::split(io);
     let mux_dest = sing_mux_destination();
@@ -592,7 +592,7 @@ pub async fn open_shadowsocks_mux_carrier(
         response_bloom,
         ntp_clock,
     );
-    Ok(spawn_client_duplex_bridge(reader, writer))
+    Ok(ClientMuxBridge::new(reader, writer))
 }
 
 /// Target ownership filter for outbound Native UDP replies.

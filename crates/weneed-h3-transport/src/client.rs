@@ -9,6 +9,9 @@ use bytes::{Buf, Bytes};
 use http::{HeaderMap, Request, StatusCode};
 use tokio::task::JoinHandle;
 
+mod bodyless;
+pub use bodyless::{BodylessRequestEnd, finish_bodyless_request};
+
 use crate::{
     endpoint::{H3EndpointOwner, STEP_TIMEOUT, bounded, join_task_within},
     error::{H3Error, protocol_violation},

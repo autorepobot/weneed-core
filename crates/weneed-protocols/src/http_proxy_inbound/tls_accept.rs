@@ -606,22 +606,7 @@ pub async fn accept_proxy_reality_with_context(
     admitted_at: Instant,
     cancellation: &CancellationToken,
 ) -> io::Result<Option<InboundClientIo>> {
-    accept_proxy_reality_with_nodelay(
-        socket, prefix, endpoint, reality_slot,
-        admitted_at, cancellation, false,
-    )
-    .await
-}
-
-pub(crate) async fn accept_proxy_reality_with_nodelay(
-    socket: InboundStreamIo,
-    prefix: Vec<u8>,
-    endpoint: InboundEndpointContext,
-    reality_slot: &crate::inbound_reality::InboundRealitySlot,
-    admitted_at: Instant,
-    cancellation: &CancellationToken,
-    preserve_nodelay: bool,
-) -> io::Result<Option<InboundClientIo>> {
+    // The listener owns socket tuning, including an explicit TCP_NODELAY opt-out.
     let live = reality_slot.get()
         .ok_or_else(|| io::Error::other("inbound REALITY runtime not started"))?;
     let tcp = socket.into_tcp_or_loopback_bridge().await?;
@@ -635,8 +620,8 @@ pub(crate) async fn accept_proxy_reality_with_nodelay(
     )
     .with_target_endpoint(live.target_endpoint.clone())
     .with_proxy_endpoints(Some((endpoint.verified_client(), endpoint.route_local())));
-    let outcome = match crate::reality_server_async_handshake::handshake_with_nodelay(
-        tcp, &prefix, admitted_at, hs_ctx, preserve_nodelay,
+    let outcome = match crate::reality_server_async_handshake::handshake_accepted(
+        tcp, &prefix, admitted_at, hs_ctx,
     )
     .await
     {

@@ -16,7 +16,7 @@ use crate::raw_server_async_session::select_establishment;
 use crate::tls_bridge::{AcceptServerTlsOutcome, accept_server_tls_async_with_vision};
 use weneed_stream_transport::reality_direct::RealityDirectControl;
 use crate::reality_server_async_handshake::{
-    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_with_nodelay,
+    RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, handshake_accepted,
 };
 use crate::reality_server_async_session::run_observed_fallback_relay;
 use crate::inbound::{HandshakeDropGuard, InboundServices, InboundStream, PendingStream};
@@ -295,8 +295,8 @@ pub(crate) async fn serve_trojan_direct_listener(
             .with_target_endpoint(live.target_endpoint.clone())
             .with_proxy_endpoints(Some((verified_client, route_local)))
             .with_vision_flow_override(has_vision_users);
-            let outcome = match Box::pin(handshake_with_nodelay(
-                tcp, &wire_buf, admitted_at, hs_ctx, true,
+            let outcome = match Box::pin(handshake_accepted(
+                tcp, &wire_buf, admitted_at, hs_ctx,
             ))
             .await
             {

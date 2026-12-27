@@ -395,8 +395,10 @@ fn apply_freebsd_tcp_tuning_fd(
     options: &crate::SocketTuningOptions<'_>,
     warnings: &mut Vec<String>,
 ) {
-    if let Some(nodelay) = options.tcp_no_delay {
-        let _ = set_freebsd_sockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, c_int::from(nodelay));
+    if let Some(nodelay) = options.tcp_no_delay
+        && let Err(err) = set_freebsd_sockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, c_int::from(nodelay))
+    {
+        warnings.push(format!("TCP_NODELAY({nodelay}) degraded: {err}"));
     }
     if let Some((idle, interval)) = options.tcp_keep_alive {
         let idle_i = c_int::try_from(idle.max(1)).unwrap_or(c_int::MAX);

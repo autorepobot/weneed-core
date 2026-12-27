@@ -62,14 +62,14 @@ fn final_gauges(observer: &RawServerAsyncObserver) {
 #[test]
 fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
     use crate::reality_server_async_handshake::{
-        RealityAsyncHandshakeContext, handshake, handshake_with_nodelay,
+        RealityAsyncHandshakeContext, handshake, handshake_accepted,
     };
     use weneed_config_adapter::InboundSocketOptions;
     use weneed_platform_net::listener_socket::apply_accepted_tcp_options;
 
     let (protocol, network) = inputs();
     let owner_cancellation = CancellationToken::new();
-    let cpu = RealityCpuOwner::start(1, owner_cancellation.clone()).unwrap();
+    let cpu = RealityCpuOwner::start(1, owner_cancellation.clone()).expect("start handshake workers");
     runtime().block_on(async {
         for (preserve, configured) in [
             (true, None),
@@ -79,15 +79,15 @@ fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
         ] {
             let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
-                .unwrap();
+                .expect("bind loopback listener");
             let (peer, accepted) = tokio::join!(
-                tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+                tokio::net::TcpStream::connect(listener.local_addr().expect("local address")),
                 listener.accept(),
             );
-            let _peer = peer.unwrap();
-            let socket = accepted.unwrap().0.into_std().unwrap();
-            let probe = socket.try_clone().unwrap();
-            let socket = tokio::net::TcpStream::from_std(socket).unwrap();
+            let _peer = peer.expect("connect test peer");
+            let socket = accepted.expect("accept stream").0.into_std().expect("detach test stream");
+            let probe = socket.try_clone().expect("duplicate socket probe");
+            let socket = tokio::net::TcpStream::from_std(socket).expect("register test stream");
             if preserve {
                 apply_accepted_tcp_options(
                     &socket,
@@ -96,10 +96,10 @@ fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
                         ..InboundSocketOptions::default()
                     },
                 );
-                assert_eq!(probe.nodelay().unwrap(), configured.unwrap_or(true));
+                assert_eq!(probe.nodelay().expect("read configured TCP_NODELAY"), configured.unwrap_or(true));
             } else {
                 // The standalone entry still applies its historical default.
-                socket.set_nodelay(false).unwrap();
+                socket.set_nodelay(false).expect("prime standalone socket");
             }
 
             // Cancellation ends the real handshake without dialing any target.
@@ -115,8 +115,8 @@ fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
             );
             let outcome = tokio::time::timeout(FIXTURE_BOUND, async {
                 if preserve {
-                    Box::pin(handshake_with_nodelay(
-                        socket, &[], Instant::now(), context, true,
+                    Box::pin(handshake_accepted(
+                        socket, &[], Instant::now(), context,
                     ))
                     .await
                 } else {
@@ -125,11 +125,13 @@ fn reality_handshake_preserves_configured_nodelay_and_standalone_default() {
             })
             .await
             .expect("cancelled REALITY handshake must terminate");
-            assert!(outcome.is_err());
-            assert_eq!(probe.nodelay().unwrap(), configured.unwrap_or(true));
+            assert!(matches!(outcome, Err(weneed_reality_server_runtime::RuntimeError::Deadline(
+                weneed_reality_server_runtime::DeadlineError::Cancelled { .. }
+            ))), "expected a cancelled handshake");
+            assert_eq!(probe.nodelay().expect("read TCP_NODELAY after handshake"), configured.unwrap_or(true));
         }
     });
-    cpu.shutdown().unwrap();
+    cpu.shutdown().expect("join handshake workers");
 }
 
 #[test]

@@ -393,6 +393,16 @@ pub fn process_rss_bytes() -> Option<u64> {
     }
 }
 
+// A directory opened to enumerate our own file descriptors is itself in that
+// directory. A partial enumeration cannot establish a trustworthy count.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn count_descriptor_directory(path: &str) -> Option<u64> {
+    std::fs::read_dir(path).ok()?.try_fold(0_u64, |count, entry| {
+        entry.ok()?;
+        count.checked_add(1)
+    })?.checked_sub(1)
+}
+
 /// Queries open file descriptor / OS handle count for the current process.
 #[must_use]
 pub fn process_open_fds() -> Option<u64> {

@@ -302,10 +302,15 @@ impl Error for CorePrepareError {
     }
 }
 
-pub(crate) fn prepare_outbound_socket_budget(
+pub(crate) fn prepare_generation_platform(
     config: &CoreConfigPlan,
     platform: PlatformNetwork,
 ) -> PlatformNetwork {
+    // Fork once per generation, before DNS, rules or physical leaves are
+    // prepared. A clone of a draining generation must never be updated here.
+    let platform = platform.with_active_tun_subnets(
+        weneed_platform_net::ActiveTunSubnets::from_config(config),
+    );
     let platform = if platform.detour_hub().is_none() {
         platform.with_detour_hub(Some(crate::dial_detour::DetourHub::new()))
     } else {
@@ -342,6 +347,7 @@ mod reports;
 mod shared;
 mod stream_listeners;
 mod control;
+mod log_publication;
 mod prepared_plan;
 mod selection_state;
 mod instance_and_owned;
@@ -354,6 +360,7 @@ pub(crate) use weneed_platform_net::accept_stop::AcceptStopSignal;
 pub use builders::{ConfiguredCoreInstanceBuilder, CoreInstanceBuilder};
 pub use control::CoreControl;
 pub use instance_and_owned::CoreInstance;
+pub(crate) use log_publication::StagedCore;
 pub(crate) use instance_and_owned::CoreOwned;
 pub use prepared_plan::PreparedCorePlan;
 pub(crate) use selection_state::restore_selections;

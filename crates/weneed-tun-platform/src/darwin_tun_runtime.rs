@@ -92,6 +92,7 @@ type LazyDarwinTunBuilder<M> = Box<
 
 struct PreparedDarwinTunDevice {
     tun: NativeTunPlan,
+    managed_unit: Option<u16>,
     udp_config: TunUdpConfig,
     tcp_config: weneed_tun_tcp::TunTcpConfig,
     dns_config: crate::tun_dns::TunDnsConfig,
@@ -393,26 +394,13 @@ where
                 "Darwin TUN fileDescriptor cannot be reused across multiple TUN inbounds",
             ));
         }
-        if let Some(ifname) = tun.interface_name() {
-            let key = if tun.file_descriptor().is_none() && !tun.is_ios_embedded_packet_flow() {
-                let unit = parse_utun_unit(ifname).ok_or(SystemTunPrepareError::Platform(
-                    "Darwin TUN interfaceName must be utun<N>",
-                ))?;
-                // XNU limits interface units to SHRT_MAX.
-                let unit = i16::try_from(unit).map_err(|_| {
-                    SystemTunPrepareError::Platform(
-                        "Darwin TUN interfaceName unit must be in 0..=32767",
-                    )
-                })?;
-                format!("utun{unit}")
-            } else {
-                ifname.to_owned()
-            };
-            if !seen_ifnames.insert(key) {
-                return Err(SystemTunPrepareError::Platform(
-                    "Darwin TUN interfaceName must be unique across TUN inbounds",
-                ));
-            }
+        let managed_unit = tun.darwin_managed_unit().map_err(SystemTunPrepareError::Platform)?;
+        if let Some(ifname) = tun.interface_name()
+            && !seen_ifnames.insert(ifname.to_owned())
+        {
+            return Err(SystemTunPrepareError::Platform(
+                "Darwin TUN interfaceName must be unique across TUN inbounds",
+            ));
         }
 
         for &(ip4, plen4) in tun.ipv4_addresses() {
@@ -453,6 +441,7 @@ where
         }
         devices.push(PreparedDarwinTunDevice {
             tun: tun.clone(),
+            managed_unit,
             udp_config,
             tcp_config,
             dns_config,
@@ -528,10 +517,6 @@ where
         system_proxy,
         state_plan,
     })
-}
-
-fn parse_utun_unit(ifname: &str) -> Option<u32> {
-    ifname.strip_prefix("utun")?.parse::<u32>().ok()
 }
 
 fn run_darwin_cmd(program: &str, args: &[&str], stdin_data: Option<&str>) -> io::Result<()> {
@@ -701,8 +686,7 @@ impl<M: Send + 'static> PreparedDarwinSystemTun<M> {
                             ));
                         }
                     } else {
-                        let unit = tun.interface_name().and_then(parse_utun_unit);
-                        let (fd, assigned) = open_utun_device(unit)?;
+                        let (fd, assigned) = open_utun_device(dev.managed_unit.map(u32::from))?;
                         (
                             fd,
                             assigned,
@@ -1178,11 +1162,11 @@ mod tests {
 
         let mut candidate = cfg;
         let range_error = "Darwin TUN interfaceName unit must be in 0..=32767";
+        let name_error = "Darwin TUN interfaceName must be canonical utun<N>";
         for (ifname, expected) in [
-            (
-                "utun010",
-                Some("Darwin TUN interfaceName must be unique across TUN inbounds"),
-            ),
+            ("utun0", None),
+            ("utun010", Some(name_error)),
+            ("utun+10", Some(name_error)),
             ("utun32767", None),
             ("utun32768", Some(range_error)),
             ("utun4294967295", Some(range_error)),

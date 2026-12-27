@@ -261,6 +261,9 @@ pub(crate) use weneed_protocols::anytls_native;
 #[cfg(feature = "udp-relay")]
 pub(crate) use weneed_protocols::anytls_uot;
 pub use weneed_protocols::anytls_accounts;
+#[cfg(all(test, feature = "udp-relay", any(feature = "transport-hysteria2", feature = "transport-tuic")))]
+#[path = "unit_tests/quic_listener.rs"]
+mod quic_listener;
 #[cfg_attr(all(test, feature = "transport-hysteria2"), path = "unit_tests")]
 pub mod hysteria2 {
     pub use weneed_protocols::hysteria2::*;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use super::super::server_mux_cool::mux_end_msg;
+use super::super::mux_end_msg;
 use super::*;
 use tokio::sync::oneshot;
 

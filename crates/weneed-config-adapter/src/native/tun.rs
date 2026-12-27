@@ -512,6 +512,29 @@ impl NativeTunPlan {
         self.interface_name.as_deref()
     }
 
+    /// Returns the unit to request when opening a managed Darwin utun device.
+    /// Host-provided packet channels and FDs have separate naming contracts.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for non-canonical names or units beyond XNU's signed short limit.
+    pub fn darwin_managed_unit(&self) -> Result<Option<u16>, &'static str> {
+        if self.file_descriptor().is_some() || self.is_ios_embedded_packet_flow() {
+            return Ok(None);
+        }
+        let Some(name) = self.interface_name() else {
+            return Ok(None);
+        };
+        // The DNS overlay and interface binding compare the configured spelling directly.
+        let digits = name.strip_prefix("utun")
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|s| !s.starts_with('0') || *s == "0")
+            .ok_or("Darwin TUN interfaceName must be canonical utun<N>")?;
+        digits.parse::<u16>().ok()
+            .filter(|unit| i16::try_from(*unit).is_ok())
+            .map(Some)
+            .ok_or("Darwin TUN interfaceName unit must be in 0..=32767")
+    }
+
     /// Returns whether this plan requests a Linux name template, or `None` if invalid.
     #[must_use]
     pub fn linux_tun_name_template(&self) -> Option<bool> {
@@ -1540,6 +1563,41 @@ mod tests {
 
     use super::*;
     use crate::parse_native_config_json_for_platform;
+
+    #[test]
+    fn managed_utun_names_match_kernel_spelling_and_exempt_supplied_devices() {
+        let raw = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{"tag": "tun", "protocol": "tun", "settings": {
+                "address": ["172.19.0.1/30"], "dns": {"mode": "disabled"},
+                "route": {"autoRoute": false}
+            }}],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let plan = parse_native_config_json_for_platform(&raw.to_string(), None, TunHostPlatform::MacOs)
+            .expect("Darwin system TUN plan");
+        let mut tun = plan.tun().expect("native TUN").clone();
+        assert_eq!(tun.darwin_managed_unit(), Ok(None));
+        for unit in [0, 1, 10, 32767] {
+            tun.interface_name = Some(format!("utun{unit}"));
+            assert_eq!(tun.darwin_managed_unit(), Ok(Some(unit)));
+        }
+        for name in [
+            "tun1", "utun", "UTUN1", "utun00", "utun010", "utun+10", "utun-1", "utun1 ",
+            "utun\u{ff11}", "utun32768", "utun4294967295", "utun4294967296",
+        ] {
+            tun.interface_name = Some(name.to_owned());
+            assert!(tun.darwin_managed_unit().is_err(), "{name:?}");
+        }
+        tun.interface_name = Some("host-channel".to_owned());
+        tun.file_descriptor = Some(3);
+        assert_eq!(tun.darwin_managed_unit(), Ok(None));
+        tun.file_descriptor = None;
+        tun.host_platform = TunHostPlatform::Ios;
+        assert!(tun.is_ios_embedded_packet_flow());
+        assert_eq!(tun.darwin_managed_unit(), Ok(None));
+    }
 
     #[test]
     fn linux_tun_name_templates_follow_kernel_byte_rules() {

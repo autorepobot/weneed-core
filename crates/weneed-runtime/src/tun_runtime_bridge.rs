@@ -414,7 +414,7 @@ impl PreparedTunCore {
         R: Resolver + Send + Sync + 'static,
         S: AddressSelector + Send + Sync + 'static,
     {
-        let mut bundle = raw_outbound::prepare_dispatch(
+        let bundle = raw_outbound::prepare_dispatch(
             config,
             resolver,
             selector,
@@ -423,17 +423,8 @@ impl PreparedTunCore {
             client,
             context,
         )?;
-        #[cfg(feature = "tun-tcp")]
-        let platform = platform.with_active_tun_subnets(bundle.active_tun_subnets.clone());
-        #[cfg(feature = "tun-tcp")]
-        {
-            bundle.platform = platform.clone();
-        }
         let dns_escape_platform =
             crate::outbound_group::build_internal_escape_platform(config, &platform);
-        #[cfg(feature = "tun-tcp")]
-        let dns_escape_platform =
-            dns_escape_platform.with_active_tun_subnets(bundle.active_tun_subnets.clone());
         Ok((platform, bundle, dns_escape_platform))
     }
 
@@ -475,7 +466,7 @@ impl PreparedTunCore {
         let resource_budgets = crate::connection_budget::current_or_new_resource_budgets(config);
         let _budget_scope =
             crate::connection_budget::enter_resource_budget_scope(Arc::clone(&resource_budgets));
-        let platform = crate::core_host::prepare_outbound_socket_budget(config, platform);
+        let platform = crate::core_host::prepare_generation_platform(config, platform);
         let authority = platform.network_authority().clone();
         let policy = policy.with_config_limits(config);
         let native_tun = config.tun().cloned().map(Box::new);

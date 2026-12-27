@@ -419,33 +419,46 @@ mod server_wire_helpers {
 
     pub(super) async fn verify_inbound_server_first_flight(inbound_json: serde_json::Value) {
         let (client, server) = tokio::io::duplex(64 * 1024);
-        verify_first_flight_on(inbound_json, client, InboundStreamIo::Duplex(server), None).await;
+        verify_first_flight_on(
+            inbound_json, std::future::ready(client), InboundStreamIo::Duplex(server), None,
+        ).await;
     }
 
     #[cfg(feature = "transport-grpc")]
-    pub(super) async fn verify_tcp_first_flight(inbound_json: serde_json::Value, nodelay: bool) {
+    pub(super) async fn verify_tcp_first_flight(
+        inbound_json: serde_json::Value,
+        nodelay: bool,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) {
         use tokio::net::{TcpListener, TcpStream};
 
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind wire peer");
         let (client, accepted) = tokio::join!(
-            TcpStream::connect(listener.local_addr().unwrap()),
+            TcpStream::connect(listener.local_addr().expect("listener address")),
             listener.accept(),
         );
-        let server = accepted.unwrap().0.into_std().unwrap();
-        let probe = server.try_clone().unwrap(); // Same accepted socket, not the client.
-        let server = TcpStream::from_std(server).unwrap();
-        verify_first_flight_on(
-            inbound_json,
-            client.unwrap(),
-            InboundStreamIo::Tcp(server),
-            Some((&probe, nodelay)),
-        )
-        .await;
+        let server = accepted.expect("accept peer").0.into_std().expect("detach server");
+        let probe = server.try_clone().expect("duplicate accepted socket");
+        let server = InboundStreamIo::Tcp(TcpStream::from_std(server).expect("register server"));
+        let client = client.expect("connect wire peer");
+        let observation = Some((&probe, nodelay));
+        if let Some(config) = tls {
+            let handshake = async move {
+                let name = rustls::pki_types::ServerName::try_from("listener.test").expect("test name");
+                let conn = rustls::ClientConnection::new(config, name).expect("wire TLS client");
+                let mut tls = weneed_stream_transport::reality_async::RustlsAsyncStream::from_client(client, conn);
+                tls.complete_client_handshake().await.expect("TLS before gRPC");
+                tls
+            };
+            verify_first_flight_on(inbound_json, handshake, server, observation).await;
+        } else {
+            verify_first_flight_on(inbound_json, std::future::ready(client), server, observation).await;
+        }
     }
 
-    async fn verify_first_flight_on(
+    async fn verify_first_flight_on<C: AsyncRead + tokio::io::AsyncWrite + Unpin>(
         inbound_json: serde_json::Value,
-        mut wire_client: impl AsyncRead + tokio::io::AsyncWrite + Unpin,
+        wire_client: impl Future<Output = C>,
         server_io: InboundStreamIo,
         nodelay_probe: Option<(&std::net::TcpStream, bool)>,
     ) {
@@ -538,7 +551,7 @@ mod server_wire_helpers {
         let stream_budget = StreamBudget::bounded(64);
         let (local_addr, peer_addr) = if let InboundStreamIo::Tcp(socket) = &server_io {
             apply_accepted_tcp_options(socket, handler.socket_options());
-            (socket.local_addr().unwrap(), socket.peer_addr().unwrap())
+            (socket.local_addr().expect("server address"), socket.peer_addr().expect("peer address"))
         } else {
             (
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 18443)),
@@ -561,6 +574,7 @@ mod server_wire_helpers {
             let _report = inbound_stream.serve_listener(0, &services, None).await;
         });
         let client_future = async {
+            let mut wire_client = wire_client.await;
             let flight = exchange_server_first_flight(&mut wire_client)
                 .await
                 .expect("server carrier should emit valid HTTP/2 first-flight frames");
@@ -568,7 +582,7 @@ mod server_wire_helpers {
             // Read the accepted socket before closing the peer, since FreeBSD
             // rejects TCP option queries once the connection has been dropped.
             if let Some((probe, nodelay)) = nodelay_probe {
-                assert_eq!(probe.nodelay().unwrap(), nodelay);
+                assert_eq!(probe.nodelay().expect("read TCP_NODELAY on live server"), nodelay);
             }
             drop(wire_client);
         };
@@ -886,10 +900,57 @@ async fn trojan_grpc_first_flight_preserves_listener_nodelay_and_receive_windows
             server_wire_helpers::verify_tcp_first_flight(
                 inbound.clone(),
                 configured.unwrap_or(true),
+                None,
             ),
         )
         .await
         .expect("Trojan gRPC server wire-frame test must complete within timeout");
+    }
+}
+
+#[cfg(feature = "transport-grpc")]
+#[tokio::test]
+async fn trojan_tls_grpc_preserves_nodelay_through_the_server_handshake() {
+    use base64ct::{Base64, Encoding};
+    use std::sync::Arc;
+    let pem = |name: &str, der: &[u8]| {
+        format!("-----BEGIN {name}-----\n{}\n-----END {name}-----\n", Base64::encode_string(der))
+    };
+    let keys = rcgen::generate_simple_self_signed(vec!["listener.test".into()])
+        .expect("issue ephemeral listener certificate");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(keys.cert.der().clone()).expect("trust ephemeral issuer");
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
+    for configured in [None, Some(false), Some(true)] {
+        let mut inbound = serde_json::json!({
+            "tag":"trojan-grpc","protocol":"trojan",
+            "listen":{"address":"127.0.0.1","port":18088},
+            "settings":{"users":[{"password":"trojan-wire-test-password"}]},
+            "security":{"type":"tls","settings":{"alpn":["h2"],"certificates":[{
+                "cert":pem("CERTIFICATE",keys.cert.der()),
+                "key":pem("PRIVATE KEY",&keys.signing_key.serialize_der())
+            }]}},
+            "transport":{"type":"grpc","settings":{"serviceName":"TrojanTun"}}
+        });
+        if let Some(value) = configured {
+            inbound["listen"]["tcpNoDelay"] = serde_json::json!(value);
+        }
+        tokio::time::timeout(
+            WIRE_TIMEOUT,
+            server_wire_helpers::verify_tcp_first_flight(
+                inbound, configured.unwrap_or(true), Some(Arc::clone(&config)),
+            ),
+        )
+        .await
+        .expect("TLS gRPC server first flight");
     }
 }
 

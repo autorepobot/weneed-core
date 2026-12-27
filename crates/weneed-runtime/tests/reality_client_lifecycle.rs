@@ -1940,18 +1940,18 @@ fn verify_authenticated_connection_handoff(configured: Option<bool>) {
     let (runtime, public_key) = reality_runtime(target_address);
     let (server_listener, server_address) = listener();
     let server = thread::spawn(move || {
-        let (socket, _) = server_listener.accept().unwrap();
+        let (socket, _) = server_listener.accept().expect("accept client");
         set_test_timeouts(&socket);
         let AcceptedConnection::Authenticated(mut session) =
-            runtime.accept(socket, CancellationToken::new()).unwrap()
+            runtime.accept(socket, CancellationToken::new()).expect("authenticate test client")
         else {
             panic!("valid Reality client unexpectedly fell back");
         };
         let mut request = [0u8; 4];
-        session.read_exact(&mut request).unwrap();
+        session.read_exact(&mut request).expect("read ping");
         assert_eq!(&request, b"ping");
-        session.write_all(b"pong").unwrap();
-        session.flush().unwrap();
+        session.write_all(b"pong").expect("write pong");
+        session.flush().expect("flush pong");
     });
 
     let platform = weneed_runtime::PlatformNetwork::default().with_outbound_dial(
@@ -1963,25 +1963,25 @@ fn verify_authenticated_connection_handoff(configured: Option<bool>) {
     let EstablishedRealityClient::RealityAuthenticated(mut client) =
         connector_with_platform(public_key, test_deadlines(), platform)
             .connect(server_address, CancellationToken::new())
-            .unwrap()
+            .expect("connect through the configured platform")
     else {
         panic!("valid Reality client unexpectedly used WebPKI fallback");
     };
-    assert_eq!(client.tcp_stream().read_timeout().unwrap(), None);
-    assert_eq!(client.tcp_stream().write_timeout().unwrap(), None);
+    assert_eq!(client.tcp_stream().read_timeout().expect("query read deadline"), None);
+    assert_eq!(client.tcp_stream().write_timeout().expect("query write deadline"), None);
     assert_eq!(
-        client.tcp_stream().nodelay().unwrap(),
+        client.tcp_stream().nodelay().expect("query outbound TCP_NODELAY"),
         configured.unwrap_or(true)
     );
-    client.write_all(b"ping").unwrap();
-    client.flush().unwrap();
+    client.write_all(b"ping").expect("send test payload");
+    client.flush().expect("flush test payload");
     let mut response = [0u8; 4];
-    client.read_exact(&mut response).unwrap();
+    client.read_exact(&mut response).expect("read authenticated response");
     assert_eq!(&response, b"pong");
     drop(client);
 
-    server.join().unwrap();
-    target.join().unwrap();
+    server.join().expect("join server");
+    target.join().expect("join observation target");
 }
 
 #[test]

@@ -15,21 +15,15 @@
 //! Hy2/TUIC inherited vs explicit `udpIdleTimeoutSecs`, and TUN TCP inbound `policy`.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weneed_config_adapter::parse_native_config_json;
-use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, Resolver};
-use weneed_tun_platform::tun_udp::TunUdpConfig;
-use weneed_tun_tcp::test_support::{decode_udp_packet, encode_udp_packet, spawn_client};
-use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig, UdpDatagram};
-use weneed_runtime::tun_core::PreparedTunCore;
+use weneed_routing_core::FirstAddress;
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy, CoreInstance,
     PlatformNetwork, PlatformNetworkCoverage, SocksHandshakePolicy, SocksListenerPolicy,
@@ -45,13 +39,14 @@ const TEST_UUID_BYTES: [u8; 16] = [
 fn test_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(15);
     let session = SocksSessionPolicy::new(
-        SocksHandshakePolicy::new(Duration::from_secs(4), poll).unwrap(),
+        SocksHandshakePolicy::new(Duration::from_secs(4), poll).expect("handshake policy"),
         Duration::from_secs(8),
         poll,
     )
-    .unwrap();
-    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(4), session).unwrap();
-    CoreHostPolicy::new(32, listener, poll, poll, Duration::from_secs(8)).unwrap()
+    .expect("session policy");
+    let listener = SocksListenerPolicy::new(64, 64, poll, Duration::from_secs(4), session)
+        .expect("listener policy");
+    CoreHostPolicy::new(32, listener, poll, poll, Duration::from_secs(8)).expect("test core policy")
 }
 
 fn test_platform() -> PlatformNetwork {
@@ -735,240 +730,8 @@ fn hysteria2_and_tuic_explicit_vs_inherited_udp_idle_config_plan() {
     );
 }
 
-struct NoDns;
-impl Resolver for NoDns {
-    fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {
-        Err(ResolveError::failed("literal only"))
-    }
-}
-
-async fn inject_udp(link: &mut MemoryPacketIo, dgram: &UdpDatagram) {
-    let packet = encode_udp_packet(dgram, 1500).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match link.try_send(&packet) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                Err(e) => panic!("inject_udp failed: {e}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-}
-
-async fn try_recv_udp(link: &mut MemoryPacketIo, wait: Duration) -> Option<UdpDatagram> {
-    tokio::time::timeout(wait, async {
-        loop {
-            if let Some(pkt) = link.try_recv().unwrap()
-                && let Ok(d) = decode_udp_packet(&pkt, 1500)
-            {
-                return d;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .ok()
-}
-
-#[tokio::test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end TUN fixture verifies UDP default 300s, 0 unlimited, rateLimit, outbound minNonZero, and TUN TCP policy"
-)]
-async fn tun_udp_default_300s_zero_unlimited_rate_limit_outbound_min_non_zero_and_tun_tcp_policy() {
-    // 1. TunUdpConfig default MUST be 300s (spec default), and 0 (unlimited) MUST pass validate().
-    assert_eq!(TunUdpConfig::default().idle_timeout, Duration::from_secs(300));
-    let zero_cfg = TunUdpConfig {
-        idle_timeout: Duration::ZERO,
-        ..TunUdpConfig::default()
-    };
-    zero_cfg.validate().unwrap();
-
-    // 2. Native TUN with explicit udpTimeoutSecs=0 AND policy udpIdleTimeoutSecs=0 starts cleanly,
-    // enforces TUN UDP rateLimit, tightens UDP idle via outbound minNonZero (1s),
-    //    and enforces TUN TCP inbound policy connIdleTimeoutSecs=1s!
-    let echo = UdpEchoServer::start();
-    let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let tcp_echo_addr = tcp_listener.local_addr().unwrap();
-    tcp_listener.set_nonblocking(true).unwrap();
-    let tcp_thread = weneed_platform_net::test_support::SocketWorker::spawn("tun-idle", move |stop| {
-        let mut connections = Vec::new();
-        while !stop.load(Ordering::Acquire) {
-            match tcp_listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-                    stream.write_all(b"hi").unwrap();
-                    connections.push(stream);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::park_timeout(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => panic!("TUN idle TCP accept: {error:?}"),
-            }
-        }
-    });
-
-    let cfg = json!({
-        "general": {
-            "schema": {"major": 1, "minor": 0},
-            "connectionPolicy": {
-                "connIdleTimeoutSecs": 300,
-                "udpIdleTimeoutSecs": 0,
-                "profiles": {
-                    "tun_prof": {
-                        "connIdleTimeoutSecs": 1,
-                        "udpIdleTimeoutSecs": 0,
-                        "rateLimit": {
-                            "uploadBytesPerSec": 64,
-                            "uploadBurstBytes": 64
-                        }
-                    },
-                    "out_tight_1s": {
-                        "udpIdleTimeoutSecs": 1
-                    }
-                }
-            }
-        },
-        "inbound": [{
-            "tag": "tun-in",
-            "protocol": "tun",
-            "policy": "tun_prof",
-            "settings": {
-                "address": ["172.19.0.1/30"],
-                "mtu": 1500,
-                "dns": {"mode": "disabled"}
-            }
-        }],
-        "outbound": [{
-            "tag": "direct-tight",
-            "protocol": "direct",
-            "policy": "out_tight_1s"
-        }],
-        "route": {"final": "direct-tight"}
-    });
-
-    let plan = parse_native_config_json(&cfg.to_string()).unwrap();
-    let (dev, mut app) = MemoryPacketIo::pair(1500, 64).unwrap();
-    let core = PreparedTunCore::prepare(
-        &plan,
-        NoDns,
-        FirstAddress,
-        test_platform(),
-        test_policy(),
-        None,
-    )
-    .unwrap()
-    .start_with_udp(dev, TunTcpConfig::default(), TunUdpConfig::default())
-    .await
-    .unwrap();
-
-    // 2a. TUN UDP: small packet echoes; >64B burst packet is dropped immediately;
-    //     outbound minNonZero (1s) evicts idle TUN UDP session even though inbound udpIdleTimeoutSecs=0!
-    let client_src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(172, 19, 0, 1), 41001));
-    inject_udp(
-        &mut app,
-        &UdpDatagram {
-            source: client_src,
-            destination: echo.addr(),
-            payload: b"tun-udp-ok".to_vec(),
-        },
-    )
-    .await;
-    let reply = try_recv_udp(&mut app, Duration::from_secs(3))
-        .await
-        .expect("small TUN UDP datagram must echo back");
-    assert_eq!(reply.payload, b"tun-udp-ok");
-
-    // Send oversized >64B packets every 250ms; MUST be dropped and MUST NOT refresh 1s idle!
-    for _ in 0..6 {
-        inject_udp(
-            &mut app,
-            &UdpDatagram {
-                source: client_src,
-                destination: echo.addr(),
-                payload: vec![0xEF; 200],
-            },
-        )
-        .await;
-        let dropped = try_recv_udp(&mut app, Duration::from_millis(250)).await;
-        assert!(
-            dropped.is_none(),
-            "TUN UDP datagram exceeding uploadBurstBytes must be dropped"
-        );
-    }
-
-    // Verify the NAT session expired with TunUdpEnd::Idle (active_sessions == 0)
-    let mut expired = false;
-    for _ in 0..20 {
-        let snap = core.udp_snapshot();
-        if snap.active_sessions == 0 && snap.idle_expirations >= 1 {
-            expired = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        expired,
-        "TUN UDP session must expire via outbound minNonZero 1s without rate-dropped refresh: {:?}",
-        core.udp_snapshot()
-    );
-
-    // 2b. TUN TCP: inbound policy sets connIdleTimeoutSecs=1 (while global=300s).
-    //     Spawn a TUN TCP client flow to tcp_echo_addr, read initial "hi", stay idle 1.6s,
-    //     and confirm the flow closes (EOF/reset) via inbound TUN policy!
-    let (dev_tcp, app_tcp) = MemoryPacketIo::pair(1500, 64).unwrap();
-    let core_tcp = PreparedTunCore::prepare(
-        &plan,
-        NoDns,
-        FirstAddress,
-        test_platform(),
-        test_policy(),
-        None,
-    )
-    .unwrap()
-    .start_with_udp(dev_tcp, TunTcpConfig::default(), TunUdpConfig::default())
-    .await
-    .unwrap();
-
-    let (client_handle, mut client_stream, _abort) = spawn_client(
-        app_tcp,
-        TunTcpConfig::default(),
-        SocketAddrV4::new(Ipv4Addr::new(172, 19, 0, 1), 42001),
-        match tcp_echo_addr {
-            SocketAddr::V4(v4) => v4,
-            SocketAddr::V6(_) => panic!("expected v4"),
-        },
-    )
-    .unwrap();
-    let mut hi = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(3), client_stream.read_exact(&mut hi))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(&hi, b"hi");
-
-    // Remain idle: TUN inbound policy connIdleTimeoutSecs=1s must close the flow well before global 300s!
-    let mut eof_buf = [0u8; 8];
-    let closed_res =
-        tokio::time::timeout(Duration::from_secs(4), client_stream.read(&mut eof_buf)).await;
-    let is_closed = matches!(closed_res, Ok(Ok(0) | Err(_)));
-    assert!(
-        is_closed,
-        "TUN TCP flow must inherit tun.policy connIdleTimeoutSecs=1s (got {closed_res:?})"
-    );
-    let _ = client_stream.shutdown().await;
-    let _ = client_handle.stop().await;
-
-    let _ = core_tcp.stop().await;
-    let _ = core.stop().await;
-    tcp_thread.finish().unwrap();
-}
+#[path = "udp_policy_rate_and_timeouts_e2e/tun_policy.rs"]
+mod tun_policy;
 
 fn encode_mux_cool_udp_new(
     sid: u16,

@@ -174,7 +174,7 @@ impl Cutover {
             self.defer_recovery_api(host);
             return Err(CoreReloadError::ActiveStopped);
         }
-        let started = match candidate.start() {
+        let staged = match candidate.start_for_reload() {
             Ok(instance) => instance,
             Err(error) => {
                 self.handoff.discard_candidate();
@@ -184,13 +184,13 @@ impl Cutover {
             }
         };
         if self.stopping(host) {
-            retire_candidate(host, started);
+            retire_candidate(host, staged.instance);
             self.defer_recovery_api(host);
             return Err(CoreReloadError::ActiveStopped);
         }
         if let Err(error) = self.handoff.promote_state() {
-            started.control().skip_shutdown_drain();
-            let stopped = started.shutdown();
+            staged.instance.control().skip_shutdown_drain();
+            let stopped = staged.instance.shutdown();
             self.handoff.discard_candidate();
             let recovery = if let Ok(report) = &stopped {
                 self.restore(host, report, reservation)
@@ -202,6 +202,7 @@ impl Cutover {
             host.last_recovery = Some(recovery);
             return Err(CoreReloadError::StatePromotion(error));
         }
+        let started = staged.commit_logging();
         let retiring_api = self.handoff.commit(&self.previous, &started, reservation, Some(options));
         host.retired_api.push(retiring_api);
         host.install(started, lifecycle, self.allow_interruption);
@@ -259,10 +260,11 @@ impl Cutover {
             }
         };
         if self.handoff.promote_state().is_err() {
-            retire_candidate(host, restored);
+            retire_candidate(host, restored.instance);
             self.defer_recovery_api(host);
             return Outcome::RestartFailed;
         }
+        let restored = restored.commit_logging();
         let retiring_api = self.handoff.commit(&self.previous, &restored, reservation, None);
         host.retired_api.push(retiring_api);
         host.install(restored, host.active_lifecycle, self.allow_interruption);

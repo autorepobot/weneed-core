@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use weneed_config_adapter::{NativeTunPlan, NativeTunStack};
 use weneed_platform_net::connection_budget::{CoreResourceBudgets, StreamBudget};
-use weneed_platform_net::tun_subnets::{ActiveTunSubnet, ActiveTunSubnets};
+use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{InboundIdentity, InboundProtocol};
 use weneed_tun_tcp::{AcceptedTcpFlow, OwnedPacketIo, TunTcpHandle, TunTcpReport};
@@ -251,7 +251,9 @@ pub struct TunCoreReport {
     pub registry_entries: usize,
     pub raw_io: usize,
     pub native_resources: TunNativeResources,
+    /// The first device's report, absent if its actor failed to join.
     pub stack: Option<TunTcpReport>,
+    /// First exit or join error in device order across all packet stacks.
     pub packet_error: Option<io::ErrorKind>,
     pub network_monitor: Option<NetworkMonitorStatus>,
     #[cfg(feature = "transport-grpc")]
@@ -524,18 +526,8 @@ pub async fn spawn_tun_stacks(
             {
                 dev.dns_config.sibling_tun_ips.push((v4, v6));
             }
-            if has_dev_runtime_addrs {
-                // Keep all addresses of one TUN together for the own-IP exception.
-                active_tun_subnets.push_runtime(ActiveTunSubnet {
-                    netns: tun.netns().map(Box::from),
-                    ipv4: ipv4_addrs.iter().map(|&(ip, plen)| (ip, plen, ip)).collect(),
-                    ipv6: ipv6_addrs.iter().map(|&(ip, plen)| (ip, plen, ip)).collect(),
-                });
-            } else if let Some(rt_addrs) = runtime_override {
-                active_tun_subnets.push_runtime(ActiveTunSubnet::from_addresses(
-                    tun.netns().map(Box::from),
-                    rt_addrs,
-                ));
+            if has_dev_runtime_addrs || runtime_override.is_some() {
+                active_tun_subnets.set_runtime(tun.tag(), tun.netns(), ipv4_addrs, ipv6_addrs);
             }
         }
         let dev_dns = if let Some(resolver) = dns_resolver {
@@ -797,7 +789,7 @@ mod tun_runtime_subnet_tests {
                 "tag": "tun-in",
                 "protocol": "tun",
                 "settings": {
-                    "address": ["192.0.2.1/24", "192.0.2.5/24", "2001:db8::1/64", "2001:db8::5/64"],
+                    "address": ["192.0.2.1/24", "2001:db8::1/64"],
                     "mtu": 1500,
                     "stack": "weneed",
                     "dns": {"mode": "disabled"},
@@ -812,19 +804,19 @@ mod tun_runtime_subnet_tests {
             None,
             TunHostPlatform::Linux,
         )
-        .unwrap();
+        .expect("runtime alias plan");
         let tun = plan.tuns()[0].clone();
-        let subnets = ActiveTunSubnets::default();
+        let subnets = ActiveTunSubnets::from_config(&plan);
         let authority = NetworkAuthority::default();
-        let (device, _peer) = weneed_tun_tcp::MemoryPacketIo::pair(1500, 64).unwrap();
+        let (device, _peer) = weneed_tun_tcp::MemoryPacketIo::pair(1500, 64).expect("packet pair");
         let device: Box<dyn PacketIo> = Box::new(device);
         let dev = PreparedDeviceInput {
             io: CorePacketIo {
                 inner: OwnedPacketIo::new(device),
                 stop: CoreStop::new(authority.clone()),
             },
-            runtime_ipv4_addresses: Some(tun.ipv4_addresses().to_vec()),
-            runtime_ipv6_addresses: Some(tun.ipv6_addresses().to_vec()),
+            runtime_ipv4_addresses: Some(vec![("192.0.2.1".parse().expect("IPv4"), 24), ("192.0.2.5".parse().expect("IPv4 alias"), 24)]),
+            runtime_ipv6_addresses: Some(vec![("2001:db8::1".parse().expect("IPv6"), 64), ("2001:db8::5".parse().expect("IPv6 alias"), 64)]),
             runtime_mtu: Some(1500),
             tun: Some(tun),
             tcp_config: TunTcpConfig::default(),
@@ -833,29 +825,31 @@ mod tun_runtime_subnet_tests {
         };
         let spawned = spawn_tun_stacks(vec![dev], &authority, None, 0, None, false, &subnets)
             .await
-            .unwrap();
+            .expect("activate device with aliases");
 
         let block_own_ip = cfg!(any(target_os = "macos", target_os = "ios"));
         for target in ["192.0.2.1", "192.0.2.5", "2001:db8::1", "2001:db8::5"] {
             assert_eq!(
-                subnets.is_self_loop(None, target.parse().unwrap()),
+                subnets.is_self_loop(None, target.parse().expect("local address")),
                 block_own_ip,
                 "{target}"
             );
         }
         for neighbor in ["192.0.2.9", "2001:db8::9"] {
             assert!(
-                subnets.is_self_loop(None, neighbor.parse().unwrap()),
+                subnets.is_self_loop(None, neighbor.parse().expect("neighbor address")),
                 "{neighbor}"
             );
         }
         for stack in spawned.stacks {
-            stack.stop().await.unwrap();
+            let report = stack.stop().await.expect("stop test packet actor");
+            assert!(report.exit_error.is_none() && report.snapshot.backend_closed, "{report:?}");
         }
     }
 }
 
 mod pac;
+mod stack_shutdown;
 pub use owner_and_flow::run_owner;
 pub use pac::{
     ResolvedTunPacProxy, TunLoopbackPacServer,

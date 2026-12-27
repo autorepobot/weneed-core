@@ -314,7 +314,7 @@ impl TaggedTcpEchoServer {
                 }
             }
             for worker in workers {
-                drop(worker.join());
+                worker.join().expect("join tagged TCP echo");
             }
         });
         Self {
@@ -406,75 +406,41 @@ fn serve_tagged_tcp_connection(
 #[cfg(feature = "udp-relay")]
 struct TaggedUdpEchoServer {
     addr: SocketAddr,
-    packets_echoed: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+    worker: weneed_platform_net::test_support::SocketWorker<usize>,
 }
 
 #[cfg(feature = "udp-relay")]
 impl TaggedUdpEchoServer {
     fn start(tag: [u8; 4]) -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind TaggedUdpEchoServer");
-        socket
-            .set_nonblocking(true)
-            .expect("set TaggedUdpEchoServer nonblocking");
-        let addr = socket
-            .local_addr()
-            .expect("TaggedUdpEchoServer local_addr");
-        let packets_echoed = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let packets_ref = Arc::clone(&packets_echoed);
-        let stop_ref = Arc::clone(&stop);
-        let join = thread::spawn(move || {
+        use weneed_platform_net::test_support::{SocketWorker, poll_datagram, send_datagram};
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind tagged UDP echo");
+        socket.set_nonblocking(true).expect("nonblocking tagged UDP echo");
+        let addr = socket.local_addr().expect("tagged UDP address");
+        let worker = SocketWorker::spawn("tagged-udp-echo", move |stop| {
             let mut buf = vec![0_u8; 65_535];
-            while !stop_ref.load(Ordering::Acquire) {
-                match socket.recv_from(&mut buf) {
-                    Ok((len, peer)) => {
-                        if stop_ref.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let mut out = Vec::with_capacity(tag.len() + len);
-                        out.extend_from_slice(&tag);
-                        out.extend_from_slice(&buf[..len]);
-                        if socket.send_to(&out, peer).is_ok() {
-                            packets_ref.fetch_add(1, Ordering::AcqRel);
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        thread::park_timeout(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
+            let mut echoed = 0;
+            while !stop.load(Ordering::Acquire) {
+                let Some((len, peer)) = poll_datagram(&socket, &mut buf)
+                    .unwrap_or_else(|e| panic!("receive on {addr} after {echoed} echoes: {e}"))
+                else {
+                    continue;
+                };
+                let mut out = Vec::with_capacity(tag.len() + len);
+                out.extend_from_slice(&tag);
+                out.extend_from_slice(&buf[..len]);
+                send_datagram(&socket, &out, peer)
+                    .unwrap_or_else(|e| panic!("echo from {addr} to {peer} after {echoed} replies: {e}"));
+                echoed += 1;
             }
+            echoed
         });
-        Self {
-            addr,
-            packets_echoed,
-            stop,
-            join: Some(join),
-        }
+        Self { addr, worker }
     }
 
-    fn packets_echoed(&self) -> usize {
-        self.packets_echoed.load(Ordering::Acquire)
-    }
-
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.join.take() {
-            handle.thread().unpark();
-            if let Ok(poke) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
-                drop(poke.send_to(b"x", self.addr));
-            }
-            handle.join().expect("join TaggedUdpEchoServer worker");
-        }
-    }
-}
-
-#[cfg(feature = "udp-relay")]
-impl Drop for TaggedUdpEchoServer {
-    fn drop(&mut self) {
-        self.shutdown();
+    // The client can receive a datagram before send_to returns. Only the
+    // sending thread's final result certifies how many complete writes succeeded.
+    fn shutdown(self) -> usize {
+        self.worker.finish().expect("join tagged UDP echo")
     }
 }
 
@@ -1001,30 +967,36 @@ fn verify_tagged_socks5_udp(
     let mut recv_buf = vec![0_u8; 8192];
     loop {
         let (_control, client_udp, relay_addr) = open_socks5_udp_associate(socks_port);
-        if client_udp.send_to(&frame, relay_addr).is_ok()
-            && let Ok((len, _)) = client_udp.recv_from(&mut recv_buf)
-        {
-            let (seen_source, body) = decode_socks5_udp_packet(&recv_buf[..len]);
-            assert_eq!(
-                seen_source, logical_target,
-                "SOCKS5 UDP source address restoration mismatch"
-            );
-            assert_eq!(body.len(), expected_tag.len() + payload.len());
-            assert_eq!(
-                &body[..4],
-                expected_tag.as_slice(),
-                "UDP cross-talk or wrong generation tag: expected {:?}, got {:?}",
-                std::str::from_utf8(&expected_tag),
-                std::str::from_utf8(&body[..4])
-            );
-            assert_eq!(&body[4..], payload, "echoed UDP payload mismatch");
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out awaiting tagged SOCKS5 UDP reply on port {socks_port}"
+        let sent = client_udp.send_to(&frame, relay_addr).expect("send tagged SOCKS5 UDP request");
+        assert_eq!(sent, frame.len(), "short tagged UDP request to {relay_addr}");
+        let (len, from) = match client_udp.recv_from(&mut recv_buf) {
+            Ok(packet) => packet,
+            Err(error)
+                if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+                    && Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(error) => panic!(
+                "SOCKS5 UDP port {socks_port}, relay={relay_addr}, target={logical_target}, tag={expected_tag:?}: {error}"
+            ),
+        };
+        assert_eq!(from, relay_addr, "unexpected SOCKS5 UDP relay address");
+        let (seen_source, body) = decode_socks5_udp_packet(&recv_buf[..len]);
+        assert_eq!(
+            seen_source, logical_target,
+            "SOCKS5 UDP source address restoration mismatch"
         );
-        thread::park_timeout(Duration::from_millis(25));
+        assert_eq!(body.len(), expected_tag.len() + payload.len());
+        assert_eq!(
+            &body[..4],
+            expected_tag.as_slice(),
+            "UDP cross-talk or wrong generation tag: expected {:?}, got {:?}",
+            std::str::from_utf8(&expected_tag),
+            std::str::from_utf8(&body[..4])
+        );
+        assert_eq!(&body[4..], payload, "echoed UDP payload mismatch");
+        return;
     }
 }
 
@@ -1034,9 +1006,9 @@ fn single_core_vless_reverse_and_nowhere_egress_coexist_without_cross_talk() {
     let mut vless_tcp = TaggedTcpEchoServer::start(*b"VLCO");
     let mut nowhere_tcp = TaggedTcpEchoServer::start(*b"NWCO");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp = TaggedUdpEchoServer::start(*b"VLUD");
+    let vless_udp = TaggedUdpEchoServer::start(*b"VLUD");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp = TaggedUdpEchoServer::start(*b"NWUD");
+    let nowhere_udp = TaggedUdpEchoServer::start(*b"NWUD");
 
     let initial_spec = GenerationSpec {
         vless_uuid: VLESS_UUID_ALPHA,
@@ -1106,24 +1078,20 @@ fn single_core_vless_reverse_and_nowhere_egress_coexist_without_cross_talk() {
     for result in results {
         result.expect("concurrent coexistence client worker");
     }
+    vless_tcp.shutdown();
+    nowhere_tcp.shutdown();
     assert_eq!(vless_tcp.frames_echoed(), 8);
     assert_eq!(vless_tcp.eof_completed(), 4);
     assert_eq!(nowhere_tcp.frames_echoed(), 8);
     assert_eq!(nowhere_tcp.eof_completed(), 4);
     #[cfg(feature = "udp-relay")]
     {
-        assert!(vless_udp.packets_echoed() >= 3);
-        assert!(nowhere_udp.packets_echoed() >= 3);
+        let vless = vless_udp.shutdown();
+        let nowhere = nowhere_udp.shutdown();
+        assert!(vless >= 3 && nowhere >= 3, "completed UDP echoes: vless={vless}, nowhere={nowhere}");
     }
 
     shutdown_cohosted_reload_host(host, &mut vless_probe, &mut nowhere_probe);
-    vless_tcp.shutdown();
-    nowhere_tcp.shutdown();
-    #[cfg(feature = "udp-relay")]
-    {
-        vless_udp.shutdown();
-        nowhere_udp.shutdown();
-    }
 }
 
 #[test]
@@ -1133,11 +1101,11 @@ fn single_core_reload_vless_reverse_only_reuses_nowhere_egress_and_drains_old_vl
     let mut vless_tcp_beta = TaggedTcpEchoServer::start(*b"VG02");
     let mut nowhere_tcp = TaggedTcpEchoServer::start(*b"NG01");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp_alpha = TaggedUdpEchoServer::start(*b"VU01");
+    let vless_udp_alpha = TaggedUdpEchoServer::start(*b"VU01");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp_beta = TaggedUdpEchoServer::start(*b"VU02");
+    let vless_udp_beta = TaggedUdpEchoServer::start(*b"VU02");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp = TaggedUdpEchoServer::start(*b"NU01");
+    let nowhere_udp = TaggedUdpEchoServer::start(*b"NU01");
 
     let initial_spec = GenerationSpec {
         vless_uuid: VLESS_UUID_ALPHA,
@@ -1266,11 +1234,11 @@ fn single_core_reload_nowhere_egress_only_reuses_vless_reverse_and_drains_old_no
     let mut nowhere_tcp_alpha = TaggedTcpEchoServer::start(*b"NG01");
     let mut nowhere_tcp_beta = TaggedTcpEchoServer::start(*b"NG02");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp = TaggedUdpEchoServer::start(*b"VU01");
+    let vless_udp = TaggedUdpEchoServer::start(*b"VU01");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp_alpha = TaggedUdpEchoServer::start(*b"NU01");
+    let nowhere_udp_alpha = TaggedUdpEchoServer::start(*b"NU01");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp_beta = TaggedUdpEchoServer::start(*b"NU02");
+    let nowhere_udp_beta = TaggedUdpEchoServer::start(*b"NU02");
 
     let initial_spec = GenerationSpec {
         vless_uuid: VLESS_UUID_ALPHA,
@@ -1410,13 +1378,13 @@ fn single_core_simultaneous_vless_reverse_and_nowhere_egress_reload_drains_and_c
     let mut nowhere_tcp_old = TaggedTcpEchoServer::start(*b"NG01");
     let mut nowhere_tcp_new = TaggedTcpEchoServer::start(*b"NG03");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp_old = TaggedUdpEchoServer::start(*b"VU01");
+    let vless_udp_old = TaggedUdpEchoServer::start(*b"VU01");
     #[cfg(feature = "udp-relay")]
-    let mut vless_udp_new = TaggedUdpEchoServer::start(*b"VU03");
+    let vless_udp_new = TaggedUdpEchoServer::start(*b"VU03");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp_old = TaggedUdpEchoServer::start(*b"NU01");
+    let nowhere_udp_old = TaggedUdpEchoServer::start(*b"NU01");
     #[cfg(feature = "udp-relay")]
-    let mut nowhere_udp_new = TaggedUdpEchoServer::start(*b"NU03");
+    let nowhere_udp_new = TaggedUdpEchoServer::start(*b"NU03");
 
     let initial_spec = GenerationSpec {
         vless_uuid: VLESS_UUID_ALPHA,

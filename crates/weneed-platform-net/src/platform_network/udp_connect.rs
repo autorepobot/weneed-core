@@ -552,7 +552,7 @@ impl PlatformNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tun_subnets::{ActiveTunSubnet, ActiveTunSubnets};
+    use crate::tun_subnets::ActiveTunSubnets;
     use crate::PlatformPolicyError;
     use std::net::Ipv4Addr;
     use std::time::Duration;
@@ -560,11 +560,7 @@ mod tests {
     #[tokio::test]
     async fn udp_connect_and_bound_udp_enforce_tun_self_loop_guard() {
         let subnets = ActiveTunSubnets::default();
-        subnets.push_runtime(ActiveTunSubnet {
-            netns: None,
-            ipv4: vec![(Ipv4Addr::new(198, 18, 0, 1), 16, Ipv4Addr::new(198, 18, 0, 1))],
-            ipv6: Vec::new(),
-        });
+        subnets.set_runtime("test-tun", None, &[(Ipv4Addr::new(198, 18, 0, 1), 16)], &[]);
         let net = PlatformNetwork::default().with_active_tun_subnets(subnets);
         let deadline = Instant::now() + Duration::from_secs(2);
         let cancel = CancellationToken::new();

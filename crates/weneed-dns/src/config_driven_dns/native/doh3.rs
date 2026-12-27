@@ -139,12 +139,12 @@ async fn query_stream(
             .send_data(Bytes::copy_from_slice(wire))
             .await
             .map_err(|_| LookupFailure::Network)?;
+        request.stream.finish().await.map_err(|_| LookupFailure::Network)?;
+    } else {
+        weneed_h3_transport::client::finish_bodyless_request(&mut request.stream)
+            .await
+            .map_err(|_| LookupFailure::Network)?;
     }
-    request
-        .stream
-        .finish()
-        .await
-        .map_err(|_| LookupFailure::Network)?;
     let head = request
         .stream
         .recv_response()

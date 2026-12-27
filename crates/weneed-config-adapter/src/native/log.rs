@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+mod paths;
+mod rotation_slots;
+
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
@@ -226,7 +229,11 @@ struct FileWriterSignature {
     rotation: Option<NativeLogRotationPlan>,
 }
 
-type FileWriters = HashMap<String, (FileWriterSignature, PathBuf, String)>;
+#[derive(Default)]
+struct FileWriters {
+    signatures: HashMap<String, FileWriterSignature>,
+    paths: Vec<(PathBuf, String, Option<NativeLogRotationPlan>)>,
+}
 
 pub(super) fn parse(
     general: &mut JsonObject,
@@ -236,7 +243,7 @@ pub(super) fn parse(
     let Some(mut obj) = take_object(general, "log")? else {
         return Ok(NativeLogPlan::default());
     };
-    let mut file_signatures = FileWriters::new();
+    let mut file_signatures = FileWriters::default();
 
     let runtime = if let Some(rt_obj) = take_object(&mut obj, "runtime")? {
         parse_runtime(rt_obj, directory, &mut file_signatures, warnings)?
@@ -257,57 +264,15 @@ pub(super) fn parse(
     };
 
     obj.finish()?;
-    validate_rotation_paths(&file_signatures)?;
+    NativeLogRotationPlan::validate_paths(
+        file_signatures.paths.iter().map(|(path, _, rotation)| (path.as_path(), *rotation)),
+    )
+    .map_err(|(index, reason)| invalid(&file_signatures.paths[index].1, reason))?;
     Ok(NativeLogPlan {
         runtime,
         access,
         dns_query,
     })
-}
-
-fn validate_rotation_paths(writers: &FileWriters) -> Result<(), ConfigError> {
-    let entry_key = |path: &Path| {
-        let parent = best_effort_canonicalize(path.parent().unwrap_or_else(|| Path::new("")));
-        log_path_key(&parent.join(path.file_name().unwrap_or_default()))
-    };
-    let archives: HashMap<_, _> = writers
-        .values()
-        .filter_map(|(sig, path, _)| {
-            // Rotation also cleans up maxFiles through maxFiles + 4.
-            sig.rotation
-                .map(|r| (entry_key(path), r.max_files.get().saturating_add(4)))
-        })
-        .collect();
-    if archives.is_empty() {
-        return Ok(());
-    }
-    for (key, (_, path, field)) in writers {
-        // A normal new file is fine; an unresolved link is not safe to classify.
-        if path
-            .ancestors()
-            .find(|p| p.symlink_metadata().is_ok())
-            .is_some_and(|p| p.is_symlink() && p.canonicalize().is_err())
-        {
-            return Err(invalid(
-                field,
-                "unresolved log symlink with rotation enabled",
-            ));
-        }
-        let entry = entry_key(path);
-        for candidate in [entry.as_str(), key] {
-            if let Some((base, suffix)) = candidate.rsplit_once('.')
-                && matches!(suffix.as_bytes().first(), Some(b'1'..=b'9'))
-                && let Ok(n) = suffix.parse::<usize>()
-                && archives.get(base).is_some_and(|&last| n <= last)
-            {
-                return Err(invalid(
-                    field,
-                    "log file path conflicts with a rotation archive",
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn parse_runtime(
@@ -574,7 +539,7 @@ fn parse_file_output_target(
     let (resolved, canonical_key) = resolve_log_path(&raw_path, directory, &file_path_field)?;
     if let Some(signatures) = signatures {
         let sig = FileWriterSignature { format, rotation };
-        if let Some((existing, ..)) = signatures.get(&canonical_key) {
+        if let Some(existing) = signatures.signatures.get(&canonical_key) {
             if *existing != sig {
                 return Err(invalid(
                     &file_path_field,
@@ -582,11 +547,9 @@ fn parse_file_output_target(
                 ));
             }
         } else {
-            signatures.insert(
-                canonical_key.clone(),
-                (sig, resolved.clone(), file_path_field),
-            );
+            signatures.signatures.insert(canonical_key.clone(), sig);
         }
+        signatures.paths.push((resolved.clone(), file_path_field, rotation));
     }
     Ok(NativeLogOutputTarget::File {
         path: resolved,
@@ -683,7 +646,7 @@ fn resolve_log_path(
         return Err(invalid(field_path, "log file path must end with a file name"));
     }
 
-    let key = log_path_key(&best_effort_canonicalize(&normalized));
+    let key = NativeLogPlan::file_key(&normalized);
     Ok((normalized, key))
 }
 
@@ -721,6 +684,9 @@ fn best_effort_canonicalize(path: &Path) -> PathBuf {
     }
     path.to_path_buf()
 }
+
+#[cfg(test)]
+mod path_tests;
 
 #[cfg(test)]
 mod tests {
@@ -799,33 +765,45 @@ mod tests {
     }
 
     #[cfg(unix)]
+    pub(super) fn new_log_directory() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..64 {
+            let path = std::env::temp_dir().join(format!(
+                "weneed-log-paths-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("create log test directory: {e}"),
+            }
+        }
+        panic!("could not reserve log directory")
+    }
+
+    #[cfg(unix)]
     #[test]
     fn log_rotation_rejects_unresolved_symlinks_but_not_missing_files() {
-        use std::{fs, os::unix::fs::symlink, time::SystemTime};
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("weneed-log-{nonce}"));
-        fs::create_dir(&dir).unwrap();
-        symlink("app.log.1", dir.join("alias.log")).unwrap();
-        fs::write(dir.join("existing.log"), b"").unwrap();
-        symlink("existing.log", dir.join("valid.log")).unwrap();
+        use std::{fs, os::unix::fs::symlink};
+        let dir = new_log_directory();
+        symlink("app.log.1", dir.join("alias.log")).expect("create dangling archive alias");
+        fs::write(dir.join("existing.log"), b"").expect("create existing log");
+        symlink("existing.log", dir.join("valid.log")).expect("link to existing log");
         let valid = parse_archive_log("valid.log", Some(&dir), true);
         let dangling = parse_archive_log("alias.log", Some(&dir), true);
         let unused_rotation = parse_archive_log("alias.log", Some(&dir), false);
         let ordinary = parse_archive_log("new.log", Some(&dir), true);
         assert!(!dir.join("app.log.1").exists());
-        fs::write(dir.join("app.log.1"), b"existing log").unwrap();
-        symlink("app.log.1", dir.join("app.log")).unwrap();
+        fs::write(dir.join("app.log.1"), b"existing log").expect("create archive");
+        symlink("app.log.1", dir.join("app.log")).expect("link base to its archive");
         let own_archive = parse_archive_log("new.log", Some(&dir), true);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).expect("remove symlink fixture");
         assert_eq!(
-            dangling.unwrap_err().path(),
+            dangling.expect_err("dangling archive alias").path(),
             "$.general.log.runtime.outputs[0].path"
         );
         assert_eq!(
-            own_archive.unwrap_err().path(),
+            own_archive.expect_err("rotating archive alias").path(),
             "$.general.log.access.outputs[0].path"
         );
         assert!(valid.is_ok());

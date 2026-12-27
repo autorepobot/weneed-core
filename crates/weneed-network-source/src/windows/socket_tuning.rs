@@ -870,7 +870,7 @@ pub fn bind_windows_test_tcp_stream(
     exclusive: bool,
 ) -> std::io::Result<std::net::TcpStream> {
     use std::net::{Ipv4Addr, TcpStream, UdpSocket};
-    use std::os::windows::io::FromRawSocket as _;
+    use std::os::windows::io::{FromRawSocket as _, RawSocket};
     use std::sync::Once;
     use windows_sys::Win32::Networking::WinSock::{
         INVALID_SOCKET, IPPROTO_TCP, SO_EXCLUSIVEADDRUSE, SOCK_STREAM, SOCKET_ERROR, SOL_SOCKET,
@@ -901,8 +901,10 @@ pub fn bind_windows_test_tcp_stream(
         }));
     }
 
-    // SAFETY: `raw` is a fresh, valid, uniquely owned Winsock socket; `TcpStream` closes it on drop.
-    let stream = unsafe { TcpStream::from_raw_socket(raw as _) };
+    let socket = RawSocket::try_from(raw)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `socket` is the validated fresh, uniquely owned Winsock socket; `TcpStream` closes it on drop.
+    let stream = unsafe { TcpStream::from_raw_socket(socket) };
     if exclusive {
         let enabled = 1_i32;
         // SAFETY: `raw` is live and unbound; `enabled` is a 4-byte Win32 BOOL.

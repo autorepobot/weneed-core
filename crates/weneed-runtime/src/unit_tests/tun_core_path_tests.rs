@@ -17,6 +17,9 @@ mod udp;
 #[path = "tun_core_fault_tests.rs"]
 mod faults;
 
+#[path = "tun_core_multi_stack_tests.rs"]
+mod multi_stack;
+
 struct Facts {
     current: Mutex<NetworkSourceSnapshot>,
     notifier: Mutex<Option<NetworkChangeNotifier>>,
@@ -34,8 +37,9 @@ impl Facts {
     }
     async fn publish(&self, core: &TunCore, snapshot: NetworkSourceSnapshot) {
         let sequence = snapshot.accepted_sequence;
-        *self.current.lock().unwrap() = snapshot;
-        self.notifier.lock().unwrap().as_ref().unwrap().notify();
+        *self.current.lock().expect("publish injected network facts") = snapshot;
+        self.notifier.lock().expect("network source notifier")
+            .as_ref().expect("registered monitor").notify();
         tokio::time::timeout(BOUND, async {
             // Authority acceptance precedes cancellation and temporary lease release.
             while core
@@ -48,8 +52,12 @@ impl Facts {
             }
         })
         .await
-        .unwrap();
-        assert!(core.network_authority().snapshot().accepted_sequence >= sequence);
+        .unwrap_or_else(|error| panic!(
+            "monitor did not publish {sequence}: {error:?}, monitor={:?}, authority={:?}",
+            core.network_monitor_snapshot(), core.network_authority().snapshot()
+        ));
+        let accepted = core.network_authority().snapshot().accepted_sequence;
+        assert!(accepted >= sequence, "monitor published {sequence}, authority at {accepted}");
     }
 }
 impl NetworkSource for Facts {

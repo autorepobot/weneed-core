@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use socket2::{SockRef, TcpKeepalive};
+use socket2::SockRef;
 use weneed_config_adapter::{
     InboundAccessControl, InboundHostSelectionPlan, InboundSocketOptions, NativeLogLevel,
 };
@@ -165,9 +165,11 @@ fn to_network_source_tuning(
 ) -> SocketTuningOptions<'_> {
     // Omitted `dualStack` defaults to `false` (IPV6_V6ONLY = 1) on every platform.
     let ipv6_only = is_ipv6.then_some(!options.dual_stack.unwrap_or(false));
+    // The native tuning API carries only the two enabled timers. An
+    // explicit disable is applied to the socket before returning it.
     let tcp_keep_alive = options
         .tcp_keep_alive
-        .filter(|ka| ka.0)
+        .filter(|ka| is_tcp && ka.0)
         .map(|(_, idle, interval)| (idle, interval));
     SocketTuningOptions {
         is_tcp,
@@ -248,8 +250,8 @@ fn apply_socket2_common_options(
     is_tcp: bool,
     is_ipv6: bool,
     is_tproxy: bool,
-    log_runtime: Option<&LogRuntime>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
+    let mut warnings = Vec::new();
     if is_ipv6 {
         socket.set_only_v6(!options.dual_stack.unwrap_or(false))?;
     }
@@ -263,24 +265,30 @@ fn apply_socket2_common_options(
         let _ = socket.set_send_buffer_size(usize::try_from(tx).unwrap_or(i32::MAX as usize));
     }
     if is_tcp {
-        let _ = socket.set_tcp_nodelay(options.tcp_no_delay.unwrap_or(true));
-        if let Some((enabled, idle, interval)) = options.tcp_keep_alive
-            && enabled
-        {
-            let ka = TcpKeepalive::new()
-                .with_time(Duration::from_secs(idle.max(1)))
-                .with_interval(Duration::from_secs(interval.max(1)));
-            if let Err(err) = socket.set_tcp_keepalive(&ka) {
-                emit_tuning_warnings(
-                    log_runtime,
-                    vec![format!(
-                        "tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
-                    )],
-                );
-            }
-        }
+        crate::tcp_options::apply(
+            socket,
+            options.tcp_no_delay.unwrap_or(true),
+            options.tcp_keep_alive,
+            |message| warnings.push(message),
+        );
     }
-    Ok(())
+    Ok(warnings)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn finish_native_tcp_listener(
+    listener: std::net::TcpListener,
+    options: &InboundSocketOptions,
+    mut warnings: Vec<String>,
+    log_runtime: Option<&LogRuntime>,
+) -> std::net::TcpListener {
+    if let Some((false, _, _)) = options.tcp_keep_alive
+        && let Err(error) = SockRef::from(&listener).set_keepalive(false)
+    {
+        warnings.push(format!("SO_KEEPALIVE(0) degraded: {error}"));
+    }
+    emit_tuning_warnings(log_runtime, warnings);
+    listener
 }
 
 /// Binds a TCP listener applying full cross-platform `InboundSocketOptions` in the caller's current netns.
@@ -305,8 +313,7 @@ pub fn bind_configured_tcp_listener(
         let tuning = to_network_source_tuning(options, true, addr.is_ipv6(), is_transparent);
         let (listener, warnings) =
             weneed_network_source::linux::bind_linux_tcp_listener_tuned(addr, &tuning, backlog)?;
-        emit_tuning_warnings(log_runtime, warnings);
-        Ok(listener)
+        Ok(finish_native_tcp_listener(listener, options, warnings, log_runtime))
     }
     #[cfg(windows)]
     {
@@ -314,12 +321,12 @@ pub fn bind_configured_tcp_listener(
         let _ = is_transparent;
         let tuning = to_network_source_tuning(options, true, addr.is_ipv6(), false);
         let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-        apply_socket2_common_options(&socket, options, true, addr.is_ipv6(), false, log_runtime)?;
-        let warnings = weneed_network_source::apply_windows_socket_tuning(
+        let mut warnings = apply_socket2_common_options(&socket, options, true, addr.is_ipv6(), false)?;
+        warnings.extend(weneed_network_source::apply_windows_socket_tuning(
             socket.as_socket(),
             &tuning,
             Some(addr.ip()),
-        )?;
+        )?);
         socket.bind(&SockAddr::from(addr))?;
         socket.listen(backlog.max(16))?;
         socket.set_nonblocking(true)?;
@@ -332,8 +339,7 @@ pub fn bind_configured_tcp_listener(
         let tuning = to_network_source_tuning(options, true, addr.is_ipv6(), false);
         let (listener, warnings) =
             weneed_network_source::darwin::bind_darwin_tcp_listener_tuned(addr, &tuning, backlog)?;
-        emit_tuning_warnings(log_runtime, warnings);
-        Ok(listener)
+        Ok(finish_native_tcp_listener(listener, options, warnings, log_runtime))
     }
     #[cfg(target_os = "freebsd")]
     {
@@ -342,8 +348,7 @@ pub fn bind_configured_tcp_listener(
         let (listener, warnings) = weneed_network_source::freebsd::bind_freebsd_tcp_listener_tuned(
             addr, &tuning, backlog,
         )?;
-        emit_tuning_warnings(log_runtime, warnings);
-        Ok(listener)
+        Ok(finish_native_tcp_listener(listener, options, warnings, log_runtime))
     }
     #[cfg(not(any(
         windows,
@@ -354,9 +359,17 @@ pub fn bind_configured_tcp_listener(
         target_os = "freebsd"
     )))]
     {
-        let _ = (is_transparent, backlog, log_runtime);
+        let _unsupported_listener_tuning = (is_transparent, backlog);
         let listener = std::net::TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
+        let mut warnings = Vec::new();
+        crate::tcp_options::apply(
+            &SockRef::from(&listener),
+            options.tcp_no_delay.unwrap_or(true),
+            options.tcp_keep_alive,
+            |message| warnings.push(message),
+        );
+        emit_tuning_warnings(log_runtime, warnings);
         Ok(listener)
     }
 }
@@ -391,12 +404,12 @@ pub fn bind_configured_udp_listener(
         let is_ipv6 = addr.is_ipv6();
         let tuning = to_network_source_tuning(options, false, is_ipv6, is_tproxy);
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-        apply_socket2_common_options(&socket, options, false, is_ipv6, is_tproxy, log_runtime)?;
-        let warnings = weneed_network_source::apply_windows_socket_tuning(
+        let mut warnings = apply_socket2_common_options(&socket, options, false, is_ipv6, is_tproxy)?;
+        warnings.extend(weneed_network_source::apply_windows_socket_tuning(
             socket.as_socket(),
             &tuning,
             Some(addr.ip()),
-        )?;
+        )?);
         socket.bind(&SockAddr::from(addr))?;
         socket.set_nonblocking(true)?;
         emit_tuning_warnings(log_runtime, warnings);
@@ -525,8 +538,7 @@ pub fn apply_accepted_tcp_options(
     stream: &tokio::net::TcpStream,
     options: &InboundSocketOptions,
 ) {
-    let nodelay = options.tcp_no_delay.unwrap_or(true);
-    let _ = stream.set_nodelay(nodelay);
+    static RECENT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
     let sock = SockRef::from(stream);
     if let Some(rx) = options.rx_buffer_bytes.filter(|&v| v > 0) {
         let _ = sock.set_recv_buffer_size(usize::try_from(rx).unwrap_or(i32::MAX as usize));
@@ -534,24 +546,15 @@ pub fn apply_accepted_tcp_options(
     if let Some(tx) = options.tx_buffer_bytes.filter(|&v| v > 0) {
         let _ = sock.set_send_buffer_size(usize::try_from(tx).unwrap_or(i32::MAX as usize));
     }
-    if let Some((enabled, idle, interval)) = options.tcp_keep_alive
-        && enabled
-    {
-        let ka = TcpKeepalive::new()
-            .with_time(std::time::Duration::from_secs(idle.max(1)))
-            .with_interval(std::time::Duration::from_secs(interval.max(1)));
-        if let Err(err) = sock.set_tcp_keepalive(&ka) {
-            static RECENT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-            emit_recent_tuning_warning(
-                &RECENT,
-                &format!(
-                    "accepted tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
-                ),
-                Instant::now(),
-                crate::log_runtime::emit_global_runtime_warn,
-            );
-        }
-    }
+    crate::tcp_options::apply(
+        &sock,
+        options.tcp_no_delay.unwrap_or(true),
+        options.tcp_keep_alive,
+        |msg| emit_recent_tuning_warning(
+            &RECENT, &format!("accepted {msg}"), Instant::now(),
+            crate::log_runtime::emit_global_runtime_warn,
+        ),
+    );
 }
 
 fn match_interface_name(iface: &HostInterfaceInfo, target: &str) -> bool {
@@ -841,6 +844,114 @@ pub use stream_io::InboundStreamIo;
 #[cfg(test)]
 mod temp_socket_options_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_listener_reports_rejected_tcp_tuning_and_skips_udp() {
+        let udp = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .expect("UDP handle for TCP option rejection");
+        let options = InboundSocketOptions {
+            tcp_keep_alive: Some((true, 30, 10)),
+            ..InboundSocketOptions::default()
+        };
+        let warnings = apply_socket2_common_options(&udp, &options, true, false, false)
+            .expect("TCP options are nonfatal");
+        assert!(warnings.iter().any(|msg| msg.contains("tcpKeepAlive")), "{warnings:?}");
+        let ignored = apply_socket2_common_options(&udp, &options, false, false, false)
+            .expect("UDP options");
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert!(to_network_source_tuning(&options, false, false, false).tcp_keep_alive.is_none());
+    }
+
+    #[tokio::test]
+    async fn bound_listener_and_accepted_stream_apply_explicit_keepalive_states() {
+        for enabled in [true, false] {
+            let options = InboundSocketOptions {
+                tcp_keep_alive: Some((enabled, 30, 10)),
+                ..InboundSocketOptions::default()
+            };
+            let std_listener = bind_configured_tcp_listener(
+                (std::net::Ipv4Addr::LOCALHOST, 0).into(), &options, false, 16, None,
+            ).expect("bind configured listener");
+            assert_eq!(SockRef::from(&std_listener).keepalive().expect("listener keepalive"), enabled);
+            let listener = tokio::net::TcpListener::from_std(std_listener).expect("async listener");
+            let addr = listener.local_addr().expect("bound address");
+            let (_client, (server, _)) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::try_join!(tokio::net::TcpStream::connect(addr), listener.accept())
+            }).await.expect("bounded configured listener").expect("connect configured socket");
+            let sock = SockRef::from(&server);
+            sock.set_keepalive(!enabled).expect("preconfigure accepted socket");
+            apply_accepted_tcp_options(&server, &options);
+            assert_eq!(sock.keepalive().expect("accepted keepalive"), enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_keepalive_distinguishes_omitted_disabled_and_enabled() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await.expect("bind keepalive test");
+        let address = listener.local_addr().expect("TCP address");
+        let (_peer, (accepted, _)) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::try_join!(tokio::net::TcpStream::connect(address), listener.accept())
+        }).await.expect("bounded loopback connection").expect("accept loopback connection");
+        let socket = SockRef::from(&accepted);
+        for (before, requested, after) in [
+            (false, None, false), (true, None, true),
+            (true, Some(false), false), (false, Some(true), true),
+        ] {
+            socket.set_keepalive(before).expect("seed accepted keepalive");
+            let options = InboundSocketOptions {
+                tcp_keep_alive: requested.map(|enabled| (enabled, 30, 10)),
+                ..InboundSocketOptions::default()
+            };
+            apply_accepted_tcp_options(&accepted, &options);
+            assert_eq!(socket.keepalive().expect("query accepted SO_KEEPALIVE"), after,
+                "before={before}, requested={requested:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prebind_keepalive_distinguishes_omitted_disabled_and_enabled() {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("TCP listener socket");
+        for (before, requested, after) in [
+            (false, None, false), (true, None, true),
+            (true, Some(false), false), (false, Some(true), true),
+        ] {
+            socket.set_keepalive(before).expect("seed listener keepalive");
+            let options = InboundSocketOptions {
+                tcp_keep_alive: requested.map(|enabled| (enabled, 30, 10)),
+                ..InboundSocketOptions::default()
+            };
+            let warnings = apply_socket2_common_options(&socket, &options, true, false, false)
+                .expect("tune TCP listener");
+            assert_eq!(socket.keepalive().expect("query listener SO_KEEPALIVE"), after,
+                "before={before}, requested={requested:?}, warnings={warnings:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_tuning_preserves_nodelay_and_enables_keepalive() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await.expect("bind TCP option fixture");
+        let address = listener.local_addr().expect("listen address");
+        let (peer, accepted) = tokio::try_join!(
+            tokio::net::TcpStream::connect(address), listener.accept(),
+        ).expect("loopback connection");
+        let (server, _) = accepted;
+        for configured in [Some(false), None, Some(true)] {
+            let options = InboundSocketOptions {
+                tcp_no_delay: configured,
+                tcp_keep_alive: Some((true, 30, 10)),
+                ..InboundSocketOptions::default()
+            };
+            apply_accepted_tcp_options(&server, &options);
+            assert_eq!(server.nodelay().expect("accepted TCP_NODELAY"), configured.unwrap_or(true));
+            assert!(SockRef::from(&server).keepalive().expect("accepted SO_KEEPALIVE"));
+        }
+        drop(peer);
+    }
 
     #[test]
     fn tuning_warnings_without_logger_are_emitted_and_bounded() {

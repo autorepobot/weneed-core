@@ -345,6 +345,14 @@ impl WriteQueue {
         Ok(rx)
     }
 
+    pub(super) async fn flush_pending(&self) -> io::Result<()> {
+        // The barrier has no wire representation and cannot be revoked by
+        // resetting a stream which happened to contribute one of the frames.
+        self.flush(&WriteOwner::control(0))?
+            .await
+            .map_err(|_|io::ErrorKind::BrokenPipe.into())
+    }
+
     async fn next(&self) -> io::Result<(Write, bool)> {
         loop {
             {

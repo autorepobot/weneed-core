@@ -1,23 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+mod file_registry;
+mod file_sink;
+
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use weneed_config_adapter::{
     NativeDomainMask, NativeIpMask, NativeLogFormat, NativeLogLevel, NativeLogOutputPlan,
-    NativeLogOutputTarget, NativeLogPlan, NativeLogRotationPlan,
+    NativeLogOutputTarget, NativeLogPlan,
 };
 use weneed_routing_core::{Destination, Host, Network};
 
-static OPEN_LOG_FILES: Mutex<BTreeMap<String, Weak<SharedLogFile>>> = Mutex::new(BTreeMap::new());
+use file_registry::ActiveFiles;
+
 static ACTIVE_LOG_RUNTIME: Mutex<Option<Weak<LogRuntime>>> = Mutex::new(None);
 
 pub fn set_active_log_runtime(runtime: &Arc<LogRuntime>) {
@@ -36,9 +36,18 @@ pub fn emit_global_runtime_warn(module: &str, message: &str) {
         logger.emit_runtime(NativeLogLevel::Warn, module, message);
     } else {
         let canonical = canonicalize_runtime_module(module);
-        let _ = writeln!(io::stderr().lock(), "WARN [{canonical}] {message}");
+        report_stderr(&format!("WARN [{canonical}] {message}"));
     }
 }
+
+fn report_stderr(message: &str) {
+    // There is no second fallback when the process has no writable stderr.
+    if writeln!(io::stderr().lock(), "{message}").is_err() {
+        STDERR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+static STDERR_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Access log payload emitted at routing admission / rejection boundaries.
 pub struct AccessLogRecord<'a> {
@@ -64,181 +73,14 @@ pub struct DnsQueryLogRecord<'a> {
     pub elapsed: Duration,
 }
 
-struct LogFileState {
-    file: Option<File>,
-    written_bytes: u64,
-    opened_at: Instant,
-}
-
-struct SharedLogFile {
-    path: PathBuf,
-    rotation: Mutex<Option<NativeLogRotationPlan>>,
-    inner: Mutex<LogFileState>,
-}
-
-impl SharedLogFile {
-    fn open_initial(
-        path: &Path,
-        rotation: Option<NativeLogRotationPlan>,
-    ) -> io::Result<Arc<Self>> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let written_bytes = file.metadata().map_or(0, |m| m.len());
-        Ok(Arc::new(Self {
-            path: path.to_path_buf(),
-            rotation: Mutex::new(rotation),
-            inner: Mutex::new(LogFileState {
-                file: Some(file),
-                written_bytes,
-                opened_at: Instant::now(),
-            }),
-        }))
-    }
-
-    fn update_rotation(&self, rotation: Option<NativeLogRotationPlan>) {
-        *self
-            .rotation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = rotation;
-    }
-
-    fn write_line(&self, line: &[u8]) -> io::Result<()> {
-        let rotation = *self
-            .rotation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rot) = rotation
-            && state.written_bytes > 0
-            && should_rotate(&state, rot, line.len())
-        {
-            rotate_locked(&self.path, &mut state, rot)?;
-        }
-        let file = if let Some(file) = state.file.as_mut() {
-            file
-        } else {
-            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            let opened = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            state.written_bytes = opened.metadata().map_or(0, |m| m.len());
-            state.opened_at = Instant::now();
-            state.file.insert(opened)
-        };
-        file.write_all(line)?;
-        file.flush()?;
-        state.written_bytes = state.written_bytes.saturating_add(line.len() as u64);
-        Ok(())
-    }
-}
-
-fn should_rotate(state: &LogFileState, rot: NativeLogRotationPlan, next_len: usize) -> bool {
-    let size_hit = rot
-        .max_bytes
-        .is_some_and(|max| state.written_bytes.saturating_add(next_len as u64) > max.get());
-    let time_hit = rot
-        .interval_secs
-        .is_some_and(|iv| state.opened_at.elapsed() >= Duration::from_secs(iv.get()));
-    size_hit || time_hit
-}
-
-fn suffixed_log_path(base: &Path, index: usize) -> PathBuf {
-    let mut os: OsString = base.as_os_str().to_os_string();
-    os.push(format!(".{index}"));
-    PathBuf::from(os)
-}
-
-fn rotate_locked(
-    base: &Path,
-    state: &mut LogFileState,
-    rot: NativeLogRotationPlan,
-) -> io::Result<()> {
-    // Close our active handle before renaming so Windows does not reject rename on an open file.
-    if let Some(mut existing) = state.file.take() {
-        let _ = existing.flush();
-    }
-    let max_files = rot.max_files.get();
-    if max_files <= 1 {
-        if fs::symlink_metadata(base).is_ok() {
-            let _ = fs::remove_file(base);
-        }
-    } else {
-        let max_archives = max_files - 1;
-        let oldest = suffixed_log_path(base, max_archives);
-        if fs::symlink_metadata(&oldest).is_ok() {
-            let _ = fs::remove_file(&oldest);
-        }
-        for idx in (2..=max_archives).rev() {
-            let src = suffixed_log_path(base, idx - 1);
-            if fs::symlink_metadata(&src).is_ok() {
-                let dst = suffixed_log_path(base, idx);
-                if fs::symlink_metadata(&dst).is_ok() {
-                    let _ = fs::remove_file(&dst);
-                }
-                let _ = fs::rename(&src, &dst);
-            }
-        }
-        let first = suffixed_log_path(base, 1);
-        if fs::symlink_metadata(&first).is_ok() {
-            let _ = fs::remove_file(&first);
-        }
-        if fs::symlink_metadata(base).is_ok() {
-            fs::rename(base, &first)?;
-        }
-    }
-    for idx in max_files..=(max_files.saturating_add(4)) {
-        let extra = suffixed_log_path(base, idx);
-        if fs::symlink_metadata(&extra).is_ok() {
-            let _ = fs::remove_file(&extra);
-        }
-    }
-    let new_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(base)?;
-    state.file = Some(new_file);
-    state.written_bytes = 0;
-    state.opened_at = Instant::now();
-    Ok(())
-}
-
-fn acquire_shared_log_file(
-    path: &Path,
-    canonical_key: &str,
-    rotation: Option<NativeLogRotationPlan>,
-) -> io::Result<(Arc<SharedLogFile>, bool)> {
-    let mut registry = OPEN_LOG_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(weak) = registry.get(canonical_key)
-        && let Some(shared) = weak.upgrade()
-    {
-        return Ok((shared, true));
-    }
-    let shared = SharedLogFile::open_initial(path, rotation)?;
-    registry.insert(canonical_key.to_owned(), Arc::downgrade(&shared));
-    Ok((shared, false))
-}
-
 /// Process-local runtime/access/dnsQuery logger constructed from a validated `NativeLogPlan`.
 ///
 /// Construction via [`Self::new_prepared`] has zero filesystem side effects so `--check` never
 /// creates log directories or files; [`Self::activate`] opens active file sinks lazily on start
-/// while deferring rotation updates on already-open shared files until [`Self::commit_activated`].
+/// while deferring shared format and rotation updates until [`Self::commit_activated`].
 pub struct LogRuntime {
     plan: NativeLogPlan,
-    files: Mutex<BTreeMap<String, Arc<SharedLogFile>>>,
-    pending_rotations: Mutex<Vec<(Arc<SharedLogFile>, Option<NativeLogRotationPlan>)>>,
+    files: Mutex<Option<Arc<ActiveFiles>>>,
 }
 
 impl LogRuntime {
@@ -246,8 +88,7 @@ impl LogRuntime {
     pub fn new_prepared(plan: &NativeLogPlan) -> Arc<Self> {
         Arc::new(Self {
             plan: plan.clone(),
-            files: Mutex::new(BTreeMap::new()),
-            pending_rotations: Mutex::new(Vec::new()),
+            files: Mutex::new(None),
         })
     }
 
@@ -263,74 +104,20 @@ impl LogRuntime {
     /// # Errors
     /// Returns an `io::Error` if parent directories cannot be created or a log file cannot be opened.
     pub fn activate(&self) -> io::Result<()> {
-        let mut requested: BTreeMap<String, (&PathBuf, Option<NativeLogRotationPlan>)> =
-            BTreeMap::new();
-        for (enabled, outputs) in [
-            (
-                self.plan.runtime.level != NativeLogLevel::Off,
-                &self.plan.runtime.outputs,
-            ),
-            (self.plan.access.enabled, &self.plan.access.outputs),
-            (self.plan.dns_query.enabled, &self.plan.dns_query.outputs),
-        ] {
-            if !enabled {
-                continue;
-            }
-            for output in outputs {
-                if let NativeLogOutputTarget::File {
-                    path,
-                    canonical_key,
-                    rotation,
-                } = &output.target
-                {
-                    requested
-                        .entry(canonical_key.clone())
-                        .or_insert((path, *rotation));
-                }
-            }
-        }
-        if requested.is_empty() {
-            self.pending_rotations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            return Ok(());
-        }
-        let mut opened = BTreeMap::new();
-        let mut staged_rotations = Vec::new();
-        for (key, (path, rotation)) in requested {
-            let (file, reused) = acquire_shared_log_file(path, &key, rotation)?;
-            if reused {
-                staged_rotations.push((Arc::clone(&file), rotation));
-            }
-            opened.insert(key, file);
-        }
-        *self
-            .files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = opened;
-        *self
-            .pending_rotations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = staged_rotations;
+        let opened = ActiveFiles::acquire(&self.plan)?;
+        *self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opened;
         Ok(())
     }
 
-    /// Commits deferred rotation updates on reused shared log files after the
-    /// owning generation starts and publishes cleanly.
-    ///
-    /// Leaving rotation updates staged until commit ensures that a rolled-back
-    /// candidate startup never mutates an active generation's rotation policy.
+    /// Publish each writer's format and rotation policy at generation commit.
     pub fn commit_activated(&self) {
-        let staged = std::mem::take(
-            &mut *self
-                .pending_rotations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (file, rotation) in staged {
-            file.update_rotation(rotation);
+        if let Some(files) = self.active_files() {
+            files.commit();
         }
+    }
+
+    fn active_files(&self) -> Option<Arc<ActiveFiles>> {
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     #[must_use]
@@ -378,7 +165,7 @@ impl LogRuntime {
                     .get_or_insert_with(|| format_rfc3339_utc(SystemTime::now()))
                     .as_str()
             });
-            let line = match output.format {
+            self.write_to_output(output, |format| match format {
                 NativeLogFormat::Text => {
                     let mut s = String::with_capacity(32 + module.len() + message.len());
                     if let Some(ts) = ts {
@@ -410,8 +197,7 @@ impl LogRuntime {
                     s.push_str("}\n");
                     s
                 }
-            };
-            self.write_to_output(output, line.as_bytes());
+            });
         }
     }
 
@@ -437,7 +223,7 @@ impl LogRuntime {
                     .get_or_insert_with(|| format_rfc3339_utc(SystemTime::now()))
                     .as_str()
             });
-            let line = match output.format {
+            self.write_to_output(output, |format| match format {
                 NativeLogFormat::Text => {
                     let mut s = String::with_capacity(128);
                     if let Some(ts) = ts {
@@ -513,8 +299,7 @@ impl LogRuntime {
                     s.push_str("}\n");
                     s
                 }
-            };
-            self.write_to_output(output, line.as_bytes());
+            });
         }
     }
 
@@ -535,7 +320,7 @@ impl LogRuntime {
                     .get_or_insert_with(|| format_rfc3339_utc(SystemTime::now()))
                     .as_str()
             });
-            let line = match output.format {
+            self.write_to_output(output, |format| match format {
                 NativeLogFormat::Text => {
                     let mut s = String::with_capacity(128);
                     if let Some(ts) = ts {
@@ -577,32 +362,37 @@ impl LogRuntime {
                     );
                     s
                 }
-            };
-            self.write_to_output(output, line.as_bytes());
+            });
         }
     }
 
-    fn write_to_output(&self, output: &NativeLogOutputPlan, bytes: &[u8]) {
+    fn write_to_output(
+        &self,
+        output: &NativeLogOutputPlan,
+        render: impl FnOnce(NativeLogFormat) -> String,
+    ) {
         match &output.target {
             NativeLogOutputTarget::Stderr => {
+                let line = render(output.format);
                 let mut err = io::stderr().lock();
-                let _ = err.write_all(bytes);
-                let _ = err.flush();
+                if err.write_all(line.as_bytes()).and_then(|()| err.flush()).is_err() {
+                    STDERR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             NativeLogOutputTarget::Stdout => {
+                let line = render(output.format);
                 let mut out = io::stdout().lock();
-                let _ = out.write_all(bytes);
-                let _ = out.flush();
+                if let Err(error) = out.write_all(line.as_bytes()).and_then(|()| out.flush()) {
+                    drop(out);
+                    report_stderr(&format!("WARN [core.log] stdout write failed: {error}"));
+                }
             }
             NativeLogOutputTarget::File { canonical_key, .. } => {
-                let maybe_file = self
-                    .files
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(canonical_key)
-                    .cloned();
-                if let Some(file) = maybe_file {
-                    let _ = file.write_line(bytes);
+                if let Some(files) = self.active_files()
+                    && let Err(error) = files.write_formatted(canonical_key, render)
+                {
+                    // Logging errors must not recurse through the failing sink.
+                    report_stderr(&format!("WARN [core.log] log write failed: {error}"));
                 }
             }
         }
@@ -1219,7 +1009,14 @@ pub fn format_rfc3339_utc(now: SystemTime) -> String {
 }
 
 #[cfg(test)]
+mod file_registry_tests;
+
+#[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use weneed_config_adapter::NativeLogRotationPlan;
+    use super::file_sink::suffixed_log_path;
     use std::num::{NonZeroU64, NonZeroUsize};
 
     use serde_json::Value;
@@ -1775,19 +1572,9 @@ mod tests {
         gen1.commit_activated();
         set_active_log_runtime(&gen1);
 
-        let inspect_rotation = || {
-            let reg = OPEN_LOG_FILES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let shared = reg
-                .get(&canonical_key)
-                .and_then(Weak::upgrade)
-                .expect("shared log file still open");
-            *shared
-                .rotation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
+        let inspect_rotation = || gen1.active_files()
+            .expect("active writer set")
+            .rotation(&canonical_key);
         assert_eq!(inspect_rotation(), Some(rot1));
 
         // Rolled-back candidate activates with tighter rotation and drops without commit.

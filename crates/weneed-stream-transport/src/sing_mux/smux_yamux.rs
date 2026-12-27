@@ -151,18 +151,44 @@ impl Drop for FramedStream {
     }
 }
 
-pub(super) struct ActiveStream(Arc<AtomicUsize>);
+#[derive(Default)]
+pub(super) struct StreamActivity {
+    count: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl StreamActivity {
+    pub(super) fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub(super) async fn wait_idle(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+}
+
+pub(super) struct ActiveStream(Arc<StreamActivity>);
 
 impl ActiveStream {
-    pub(super) fn new(active: Arc<AtomicUsize>) -> Self {
-        active.fetch_add(1, Ordering::AcqRel);
+    pub(super) fn new(active: Arc<StreamActivity>) -> Self {
+        active.count.fetch_add(1, Ordering::AcqRel);
         Self(active)
     }
 }
 
 impl Drop for ActiveStream {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 

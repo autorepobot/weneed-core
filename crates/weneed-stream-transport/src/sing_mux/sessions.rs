@@ -4,7 +4,7 @@
 use super::admission::Requests;
 use super::driver::{Accept, FramedSession, ReceiveTimeout};
 use super::frames::Framing;
-use super::smux_yamux::ActiveStream;
+use super::smux_yamux::{ActiveStream, StreamActivity};
 use super::wire::{
     ACCEPT_QUEUE_CAPACITY, BRUTAL_EXCHANGE_DOMAIN, BRUTAL_MIN_SPEED_BPS, H2_CONN_WINDOW,
     H2_MAX_FRAME_SIZE, H2_PING_INTERVAL, H2_STREAM_WINDOW, MAX_STREAM_ERROR_LEN, SESSION_VERSION_1,
@@ -12,12 +12,16 @@ use super::wire::{
     read_uvarint_async,
 };
 use super::{
-    Address, Arc, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool, AtomicUsize,
+    Address, Arc, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, AtomicBool,
     BrutalTcpHandle, Bytes, CancellationToken, Destination, H2StreamIo,
     JoinHandle, Mutex, MuxSubStream, Ordering, SessionRequest, SingMuxClientStream,
     SingMuxPaddingStream, SingMuxProtocol, SingMuxServerStream, StreamRequest, TrackedMuxStream,
     io, map_h2_error, mpsc,
 };
+
+mod companion;
+mod workers;
+use workers::ClientWorkers;
 
 const H2_FRAME_HEADER_LEN: usize = 9;
 const MIN_ALIGNED_H2_SEND_FRAME_BYTES: usize = 256;
@@ -56,10 +60,10 @@ pub(super) enum ClientSessionBackend {
 pub struct SingMuxClientSession {
     pub(super) backend: ClientSessionBackend,
     pub(super) preferred_write_chunk: Option<usize>,
-    pub(super) active_streams: Arc<AtomicUsize>,
+    active_streams: Arc<StreamActivity>,
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cancel: CancellationToken,
-    pub(super) tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<ClientWorkers>,
 }
 
 impl SingMuxClientSession {
@@ -76,6 +80,47 @@ impl SingMuxClientSession {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         Self::connect_with_record_budget(io, protocol, padding, None, cancel).await
+    }
+
+    /// Poll a transport companion through setup and join it with the session.
+    /// A failed or cancelled handshake drops the companion before it is spawned.
+    ///
+    /// # Errors
+    /// Returns the transport or handshake error if establishment cannot complete.
+    pub async fn connect_with_driver<IO>(
+        io: IO,
+        protocol: SingMuxProtocol,
+        padding: bool,
+        cancel: CancellationToken,
+        driver: impl Future<Output = io::Result<()>> + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (io, retired) = companion::CarrierIo::track(io);
+        let mut driver = Box::pin(driver);
+        let mut session = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(io::ErrorKind::ConnectionAborted.into()),
+            result = &mut driver => {
+                result?;
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            result = Self::connect(io, protocol, padding, cancel.clone()) => result?,
+        };
+        session.tasks.get_mut().push(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = retired => {}
+                result = driver => {
+                    if result.is_err() {
+                        cancel.cancel();
+                    }
+                }
+            }
+        }));
+        Ok(session)
     }
 
     /// Connects a `sing-mux` client session with an optional outer TLS record
@@ -117,7 +162,7 @@ impl SingMuxClientSession {
         outer_max_plaintext: Option<usize>,
         cancel: CancellationToken,
     ) -> io::Result<Self> {
-        let active_streams = Arc::new(AtomicUsize::new(0));
+        let active_streams = Arc::new(StreamActivity::default());
         let closed = Arc::new(AtomicBool::new(false));
         let preferred_write_chunk = sing_mux_aligned_payload(protocol, outer_max_plaintext);
         match protocol {
@@ -175,7 +220,7 @@ impl SingMuxClientSession {
                     active_streams,
                     closed,
                     cancel,
-                    tasks: Mutex::new(tasks),
+                    tasks: Mutex::new(ClientWorkers::new(tasks)),
                 })
             }
             SingMuxProtocol::Smux | SingMuxProtocol::Yamux => {
@@ -185,19 +230,14 @@ impl SingMuxClientSession {
                     Framing::SmuxV1
                 };
                 let session = FramedSession::new(framing, preferred_write_chunk);
-                let task = session.spawn(
-                    io,
-                    Accept::Client,
-                    Arc::clone(&closed),
-                    cancel.clone(),
-                );
+                let tasks = session.spawn_client(io, Arc::clone(&closed), cancel.clone());
                 Ok(Self {
                     backend: ClientSessionBackend::Framed(session),
                     preferred_write_chunk,
                     active_streams,
                     closed,
                     cancel,
-                    tasks: Mutex::new(vec![task]),
+                    tasks: Mutex::new(ClientWorkers::new(tasks)),
                 })
             }
         }
@@ -213,7 +253,25 @@ impl SingMuxClientSession {
     }
 
     pub fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
+        self.active_streams.count()
+    }
+
+    /// Wait for the last logical stream to release both halves. The caller
+    /// must fence new opens first when using this for graceful retirement.
+    pub async fn wait_until_idle(&self) {
+        self.active_streams.wait_idle().await;
+    }
+
+    /// Flush frames left by dropped logical streams before retiring an idle carrier.
+    /// HTTP/2 streams use the HTTP/2 driver's own send and reset semantics.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the framed writer has already failed.
+    pub async fn flush_pending_frames(&self) -> io::Result<()> {
+        if let ClientSessionBackend::Framed(session) = &self.backend {
+            session.output.flush_pending().await?;
+        }
+        Ok(())
     }
 
     /// # Errors
@@ -226,7 +284,7 @@ impl SingMuxClientSession {
         if self.is_closed() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
-        let active = ActiveStream::new(Arc::clone(&self.active_streams));
+        let activate = || ActiveStream::new(Arc::clone(&self.active_streams));
         let tracked = match &self.backend {
             ClientSessionBackend::H2(sender) => {
                 let mut guard = sender.lock().await;
@@ -241,10 +299,10 @@ impl SingMuxClientSession {
                 let (response, send_stream) = guard
                     .send_request(req, false)
                     .map_err(|err| map_h2_error(&err))?;
-                TrackedMuxStream::new(H2StreamIo::client(send_stream, response), active)
+                TrackedMuxStream::new(H2StreamIo::client(send_stream, response), activate())
             }
             ClientSessionBackend::Framed(session) => {
-                TrackedMuxStream::new(session.open().await?, active)
+                TrackedMuxStream::new(session.open().await?, activate())
             }
         };
         SingMuxClientStream::new_with_preferred_write_chunk(
@@ -322,30 +380,16 @@ impl SingMuxClientSession {
     pub async fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let handles = std::mem::take(&mut *self.tasks.lock().await);
-        for handle in handles {
-            let _ = handle.await;
-        }
+        self.tasks.lock().await.join(None).await;
     }
 
     pub async fn shutdown_bounded(&self, deadline: std::time::Instant) -> bool {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let handles = std::mem::take(&mut *self.tasks.lock().await);
-        let mut clean = true;
-        for mut handle in handles {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            match tokio::time::timeout(remaining, &mut handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => clean = false,
-                Err(_) => {
-                    clean = false;
-                    handle.abort();
-                    let _ = handle.await;
-                }
-            }
-        }
-        clean
+        let Ok(mut tasks) = tokio::time::timeout_at(deadline.into(), self.tasks.lock()).await else {
+            return false;
+        };
+        tasks.join(Some(deadline)).await
     }
 }
 
@@ -353,9 +397,6 @@ impl Drop for SingMuxClientSession {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        for task in self.tasks.get_mut().drain(..) {
-            task.abort();
-        }
     }
 }
 
@@ -656,18 +697,21 @@ impl Drop for TrojanGoSmuxServerSession {
 }
 
 #[cfg(test)]
+mod companion_tests;
+
+#[cfg(test)]
 mod bounded_shutdown_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn test_session(task: JoinHandle<()>, cancel: CancellationToken) -> SingMuxClientSession {
+    pub(super) fn test_session(task: JoinHandle<()>, cancel: CancellationToken) -> SingMuxClientSession {
         SingMuxClientSession {
             backend: ClientSessionBackend::Framed(FramedSession::new(Framing::SmuxV1, None)),
             preferred_write_chunk: None,
-            active_streams: Arc::new(AtomicUsize::new(0)),
+            active_streams: Arc::new(StreamActivity::default()),
             closed: Arc::new(AtomicBool::new(false)),
             cancel,
-            tasks: Mutex::new(vec![task]),
+            tasks: Mutex::new(ClientWorkers::new(vec![task])),
         }
     }
 

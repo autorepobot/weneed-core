@@ -2476,11 +2476,7 @@ pub fn process_open_fds() -> Option<u64> {
     }
 
     // Older kernels require enumeration, which opens one FD of its own.
-    std::fs::read_dir(path)
-        .ok()?
-        .try_fold(0_u64, |n, entry| entry.and(Ok(n + 1)))
-        .ok()?
-        .checked_sub(1)
+    crate::count_descriptor_directory(path)
 }
 
 fn apply_linux_tcp_tuning_fd(
@@ -2489,8 +2485,10 @@ fn apply_linux_tcp_tuning_fd(
     is_listener: bool,
     warnings: &mut Vec<String>,
 ) {
-    if let Some(nodelay) = options.tcp_no_delay {
-        let _ = set_sockopt_int(fd, SOL_TCP, TCP_NODELAY, c_int::from(nodelay));
+    if let Some(nodelay) = options.tcp_no_delay
+        && let Err(err) = set_sockopt_int(fd, SOL_TCP, TCP_NODELAY, c_int::from(nodelay))
+    {
+        warnings.push(format!("TCP_NODELAY({nodelay}) degraded: {err}"));
     }
     if let Some((idle, interval)) = options.tcp_keep_alive {
         let idle_i = c_int::try_from(idle.max(1)).unwrap_or(c_int::MAX);

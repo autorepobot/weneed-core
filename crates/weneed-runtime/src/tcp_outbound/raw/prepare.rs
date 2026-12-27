@@ -25,11 +25,9 @@ use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::ws_resolution::{SharedWsResolver, SharedWsSelector, WsPhysicalResolution};
 use crate::{CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork, TcpDispatcher};
 
-#[cfg(feature = "udp-relay")]
-use super::ActiveTunSubnets;
 use super::dispatcher::RawDispatcher;
 use super::platforms::{
-    build_outbound_platforms, build_wireguard_endpoint_platform, build_xhttp_download_platforms,
+    DialPlatformBuilder, build_outbound_platforms, build_xhttp_download_platforms,
     outbound_explicit_handshake_timeout_secs,
 };
 use super::{
@@ -153,16 +151,22 @@ where
     let platform = platform
         .with_detour_hub(Some(Arc::clone(&detour_hub)))
         .with_log_runtime(Some(Arc::clone(&log_runtime)));
+    // Runtime FD geometry is published after preparation. All physical legs must
+    // retain the very same registry as the dispatcher for this generation.
+    let builder = DialPlatformBuilder::new(config, &platform)?;
+    // Keep the same owner on routes and probes, including standalone callers
+    // which arrive without a generation platform.
+    let platform = platform.clone().with_active_tun_subnets(builder.active_tun_subnets.clone());
     let outbound_platforms: Arc<[PlatformNetwork]> =
-        build_outbound_platforms(config, effective_outbounds, &platform)?;
+        build_outbound_platforms(config, effective_outbounds, &builder)?;
     let mut download_platforms: Vec<Option<PlatformNetwork>> =
-        build_xhttp_download_platforms(config, effective_outbounds, &platform)?;
+        build_xhttp_download_platforms(config, effective_outbounds, &builder)?;
     let outbound_netns: Arc<[Option<Box<str>>]> = effective_outbounds
         .iter()
         .map(|outbound| outbound.dial_options().netns.as_deref().map(Box::from))
         .collect();
     #[cfg(feature = "udp-relay")]
-    let active_tun_subnets = ActiveTunSubnets::from_config(config);
+    let active_tun_subnets = builder.active_tun_subnets.clone();
     let (routes, native_indices) = TcpDispatcher::from_native_plans(
         effective_outbounds,
         config.routing(),
@@ -400,7 +404,7 @@ where
     let mut wireguard_endpoints: BTreeMap<Box<str>, Arc<crate::wireguard::WireguardEndpointRuntime>> =
         BTreeMap::new();
     for ep_plan in config.wireguard_endpoints() {
-        let ep_dial = build_wireguard_endpoint_platform(config, &ep_plan.dial.options, &platform)?;
+        let ep_dial = builder.build(&ep_plan.dial.options, false)?;
         let ep_runtime = Arc::new(
             crate::wireguard::WireguardEndpointRuntime::new(
                 Arc::clone(ep_plan),

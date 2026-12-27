@@ -67,7 +67,7 @@ impl RawEndpoint {
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<
         (
-            tokio::io::DuplexStream,
+            crate::shadowsocks_stream::ClientMuxBridge,
             Option<weneed_stream_transport::sing_mux::BrutalTcpHandle>,
         ),
         VlessRawFailure,
@@ -85,7 +85,7 @@ impl RawEndpoint {
         expected_scope: Option<crate::ResolverScope>,
     ) -> Result<
         (
-            tokio::io::DuplexStream,
+            crate::shadowsocks_stream::ClientMuxBridge,
             Option<weneed_stream_transport::sing_mux::BrutalTcpHandle>,
         ),
         VlessRawFailure,

@@ -3,23 +3,25 @@
 
 #![cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 
-use std::ffi::c_int;
 use std::net::{Ipv4Addr, UdpSocket};
 
-unsafe extern "C" {
-    fn getdtablesize() -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-}
-
 fn independently_count_open_fds() -> u64 {
-    const F_GETFD: c_int = 1;
     // SAFETY: getdtablesize queries the process's descriptor limit.
-    let limit = unsafe { getdtablesize() };
+    let limit = unsafe { libc::getdtablesize() };
     assert!(limit > 0);
     let count = (0..limit)
         .filter(|&fd| {
-            // SAFETY: F_GETFD queries flags for this descriptor without opening a new one.
-            unsafe { fcntl(fd, F_GETFD, 0) >= 0 }
+            // SAFETY: F_GETFD takes no variadic argument and never dereferences a pointer.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                return true;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::EBADF),
+                "query FD {fd}: {error}"
+            );
+            false
         })
         .count();
     u64::try_from(count).expect("FD count fits in u64")
@@ -33,12 +35,22 @@ fn process_open_fds_matches_live_descriptors() {
     assert_eq!(weneed_network_source::process_open_fds(), Some(baseline));
 
     let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("first UDP socket");
-    assert_eq!(weneed_network_source::process_open_fds(), Some(baseline + 1));
+    assert_eq!(
+        weneed_network_source::process_open_fds(),
+        Some(baseline + 1)
+    );
 
     let second = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("second UDP socket");
-    assert_eq!(weneed_network_source::process_open_fds(), Some(baseline + 2));
+    assert_eq!(
+        weneed_network_source::process_open_fds(),
+        Some(baseline + 2)
+    );
 
     drop(second);
+    assert_eq!(
+        weneed_network_source::process_open_fds(),
+        Some(baseline + 1)
+    );
     drop(first);
     assert_eq!(weneed_network_source::process_open_fds(), Some(baseline));
 }

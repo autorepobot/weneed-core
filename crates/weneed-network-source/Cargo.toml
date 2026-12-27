@@ -23,6 +23,9 @@ socket2 = "0.6"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 socket2 = { workspace = true, features = ["all"] }
 
+[target.'cfg(any(target_os = "freebsd", target_os = "macos"))'.dev-dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",

@@ -1835,13 +1835,13 @@ impl Drop for LocalFreeGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::mem::{align_of, offset_of, size_of};
-
     use super::*;
 
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn x64_wfp_abi_struct_layouts_match_windows_sdk() {
+        use std::mem::{align_of, offset_of, size_of};
+
         assert_eq!(size_of::<GUID>(), 16);
         assert_eq!(align_of::<GUID>(), 4);
         assert_eq!(size_of::<FwpByteBlob>(), 16);

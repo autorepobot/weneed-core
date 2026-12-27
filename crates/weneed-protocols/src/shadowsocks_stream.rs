@@ -25,6 +25,9 @@ use crate::shadowsocks_crypto::{
 };
 use crate::shadowsocks_replay::{PingPongBloomFilter, SaltCheckError, Ss2022SaltReplayCache};
 
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+mod bridge_tests;
+
 pub const LEGACY_AEAD_MAX_CHUNK_LEN: usize = 0x3FFF;
 pub const SS2022_MAX_CHUNK_LEN: usize = 0xFFFF;
 const SS2022_HDR_TYPE_CLIENT: u8 = 0x00;
@@ -1378,174 +1381,9 @@ impl<W: AsyncWrite + Unpin> crate::anytls_uot::UotAsyncWrite for ClientStreamWri
     }
 }
 
-/// Runs both duplex bridge halves inside a single Tokio task so carrier drivers (such as
-/// `legacy_http::h2_stream::ClientIo`) never lose their socket read waker across tasks.
-fn spawn_duplex_tasks<F1, F2>(r2w: F1, w2r: F2)
-where
-    F1: std::future::Future<Output = ()> + Send + 'static,
-    F2: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut r_done = false;
-        let mut w_done = false;
-        tokio::pin!(r2w, w2r);
-        while !r_done || !w_done {
-            tokio::select! {
-                () = &mut r2w, if !r_done => {
-                    r_done = true;
-                }
-                () = &mut w2r, if !w_done => {
-                    w_done = true;
-                }
-            }
-        }
-    });
-}
-
-pub fn spawn_client_duplex_bridge<R, W>(
-    mut reader: ClientStreamReader<R>,
-    mut writer: ClientStreamWriter<W>,
-) -> tokio::io::DuplexStream
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
-    let (mut bridge_rd, mut bridge_wr) = tokio::io::split(server_side);
-    let cancel = weneed_reality_server_flight::CancellationToken::new();
-    let rd_cancel = cancel.clone();
-    let r2w = async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                biased;
-                () = rd_cancel.cancelled() => break,
-                res = reader.read_payload(&mut buf) => match res {
-                    Ok(0) => {
-                        let _ = bridge_wr.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let Some(slice) = buf.get(..n) else {
-                            rd_cancel.cancel();
-                            break;
-                        };
-                        if bridge_wr.write_all(slice).await.is_err() {
-                            rd_cancel.cancel();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        rd_cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    let w2r = async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = bridge_rd.read(&mut buf) => match res {
-                    Ok(0) => {
-                        let _ = writer.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let Some(slice) = buf.get(..n) else {
-                            cancel.cancel();
-                            break;
-                        };
-                        if writer.write_payload(slice).await.is_err() {
-                            cancel.cancel();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    spawn_duplex_tasks(r2w, w2r);
-    client_side
-}
-
-pub fn spawn_server_duplex_bridge<R, W>(
-    mut reader: ServerStreamReader<R>,
-    mut writer: ServerStreamWriter<W>,
-) -> tokio::io::DuplexStream
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let (app_side, ss_side) = tokio::io::duplex(64 * 1024);
-    let (mut bridge_rd, mut bridge_wr) = tokio::io::split(ss_side);
-    let cancel = weneed_reality_server_flight::CancellationToken::new();
-    let rd_cancel = cancel.clone();
-    let r2w = async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                biased;
-                () = rd_cancel.cancelled() => break,
-                res = reader.read_payload(&mut buf) => match res {
-                    Ok(0) => {
-                        let _ = bridge_wr.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let Some(slice) = buf.get(..n) else {
-                            rd_cancel.cancel();
-                            break;
-                        };
-                        if bridge_wr.write_all(slice).await.is_err() {
-                            rd_cancel.cancel();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        rd_cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    let w2r = async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = bridge_rd.read(&mut buf) => match res {
-                    Ok(0) => {
-                        let _ = writer.shutdown().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let Some(slice) = buf.get(..n) else {
-                            cancel.cancel();
-                            break;
-                        };
-                        if writer.write_payload(slice).await.is_err() {
-                            cancel.cancel();
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        cancel.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    spawn_duplex_tasks(r2w, w2r);
-    app_side
-}
+#[cfg(feature = "experimental-vless-raw-async")]
+mod bridge;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub use bridge::ClientMuxBridge;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub(crate) use bridge::server_bridge;

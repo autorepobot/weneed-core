@@ -41,6 +41,10 @@ use super::{GroupSlot, OutboundGroupRegistry};
 
 const HEALTH_LOOP_MAX_SLEEP_MS: u64 = 1000;
 
+#[cfg(test)]
+#[path = "../unit_tests/health_tun_subnets.rs"]
+mod health_tun_subnets;
+
 #[derive(Clone)]
 pub(crate) struct DirectProbeLeaf {
     platform: PlatformNetwork,
@@ -124,7 +128,9 @@ pub(crate) fn build_internal_escape_platform(
     config: &CoreConfigPlan,
     base: &PlatformNetwork,
 ) -> PlatformNetwork {
-    build_escape_platform(config, base, None).unwrap_or_else(|_| base.clone())
+    build_escape_platform(config, base, None).unwrap_or_else(|_| {
+        base.clone().with_active_tun_subnets(base.tun_subnets_for(config))
+    })
 }
 
 #[cfg_attr(
@@ -185,10 +191,9 @@ pub(crate) fn build_escape_platform(
         auto_detect_interface,
         Arc::clone(&excluded_ifnames),
     );
-    let mut platform = base.clone().with_outbound_dial(generic_cfg);
-    if !platform.has_active_tun_subnets() {
-        platform = platform.with_active_tun_subnets(ActiveTunSubnets::from_config(config));
-    }
+    let platform = base.clone()
+        .with_outbound_dial(generic_cfg)
+        .with_active_tun_subnets(base.tun_subnets_for(config));
     #[cfg(target_os = "linux")]
     let platform = {
         let netns = dial
@@ -292,7 +297,8 @@ impl PreparedHealthCheck {
             fallback_resolver,
             dns_slot,
         } = inputs;
-        let active_tun_subnets = ActiveTunSubnets::from_config(config);
+        let active_tun_subnets = platform.tun_subnets_for(config);
+        let platform = platform.clone().with_active_tun_subnets(active_tun_subnets.clone());
         let leaves = config
             .outbounds()
             .iter()
@@ -300,7 +306,7 @@ impl PreparedHealthCheck {
             .map(|(index, outbound)| {
                 build_health_check_leaf(
                     config,
-                    platform,
+                    &platform,
                     raw_endpoints,
                     index,
                     outbound,
@@ -1133,6 +1139,18 @@ async fn execute_leaf_probe(
         .await
     }
     .await;
+    #[cfg(test)]
+    if let Err(error) = &result
+        && !cancel.is_cancelled()
+        && !local_probe_rejection(error)
+    {
+        eprintln!(
+            "outbound health check failed after {:?}, kind={:?}, transport={:?}",
+            started.elapsed(),
+            error.kind(),
+            error.get_ref().and_then(|cause| cause.downcast_ref::<crate::VlessRawFailure>()),
+        );
+    }
     match result {
         _ if cancel.is_cancelled() => ProbeOutcome::Skipped,
         Ok(delay) => ProbeOutcome::Measured(delay),

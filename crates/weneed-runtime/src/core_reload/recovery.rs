@@ -8,8 +8,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{CoreInstance, CoreReloadHost, CoreReloadRecovery, PreparedCorePlan};
-use crate::core_host::ReloadBindInventory;
+use super::{CoreReloadHost, CoreReloadRecovery, PreparedCorePlan};
+use crate::core_host::{ReloadBindInventory, StagedCore};
 use crate::{CoreRunReport, CoreStartFailure};
 
 pub(crate) type RecoverySource = Arc<dyn Fn() -> Option<PreparedCorePlan> + Send + Sync>;
@@ -78,7 +78,7 @@ impl CoreReloadHost {
         &mut self,
         staged: Result<Recovery, CoreReloadRecovery>,
         candidate: &CoreRunReport,
-    ) -> Result<CoreInstance, CoreReloadRecovery> {
+    ) -> Result<StagedCore, CoreReloadRecovery> {
         use CoreReloadRecovery as Status;
         let staged = staged?;
         if self.stopping.is_cancelled() || staged.generation != self.current_config_gen() {
@@ -88,23 +88,23 @@ impl CoreReloadHost {
             return Err(Status::UncleanRollback);
         }
         let started = Instant::now();
-        let restored = staged.prepared.start().map_err(|err| match err.failure() {
+        let restored = staged.prepared.start_for_reload().map_err(|err| match err.failure() {
             CoreStartFailure::StartupTimeout { .. } => Status::TimedOut,
             _ => Status::RestartFailed,
         })?;
-        let failure = if self.stopping.is_cancelled() || restored.status().shutdown_requested() {
+        let failure = if self.stopping.is_cancelled() || restored.instance.status().shutdown_requested() {
             Some(Status::Stopping)
         } else if started.elapsed() > LIMIT {
             Some(Status::TimedOut)
-        } else if restored.bind_inventory() != &staged.expected
-            || restored.status().terminal_report_available()
+        } else if restored.instance.bind_inventory() != &staged.expected
+            || restored.instance.status().terminal_report_available()
         {
             Some(Status::BindingsChanged)
         } else {
             None
         };
         if let Some(failure) = failure {
-            super::cutover::retire_candidate(self, restored);
+            super::cutover::retire_candidate(self, restored.instance);
             return Err(failure);
         }
         Ok(restored)

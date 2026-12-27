@@ -15,7 +15,7 @@ use weneed_config_adapter::parse_native_config_json;
 use weneed_platform_net::test_support::SocketWorker;
 use weneed_routing_core::FirstAddress;
 
-use super::{ScriptedHttpResponse, free_loopback_port, handle_http_io, socks_inbound};
+use super::{ScriptedHttpResponse, handle_http_io, socks_inbound};
 use crate::loopback::{BOUND, core_policy};
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreInstance, PlatformNetwork,
@@ -93,8 +93,26 @@ fn prepare(config: &Value) -> crate::PreparedCorePlan {
         .expect("prepare loopback core")
 }
 
-fn start(config: &Value) -> CoreInstance {
-    prepare(config).start().expect("start loopback core")
+fn reserve_tcp() -> (u16, TcpListener) {
+    let listener = crate::test_ports::reserve_v4_tcp().expect("reserve TCP listener");
+    (listener.local_addr().expect("TCP reservation").port(), listener)
+}
+
+#[cfg(any(
+    feature = "transport-hysteria2",
+    feature = "transport-tuic",
+    feature = "transport-mkcp",
+    feature = "udp-relay"
+))]
+fn reserve_udp() -> (u16, std::net::UdpSocket) {
+    let socket = crate::test_ports::reserve_v4_udp();
+    (socket.local_addr().expect("UDP reservation").port(), socket)
+}
+
+fn start(config: &Value, reservation: impl Sized) -> CoreInstance {
+    let prepared = prepare(config);
+    drop(reservation);
+    prepared.start().expect("start loopback core")
 }
 
 fn application(socks: SocketAddr, advertised: u16) -> io::Result<()> {
@@ -121,9 +139,16 @@ fn application(socks: SocketAddr, advertised: u16) -> io::Result<()> {
     Ok(())
 }
 
-fn wait_for_measurement(core: &CoreInstance) {
-    let deadline = Instant::now() + BOUND;
+fn wait_for_measurement(core: &CoreInstance, upstream: &CoreInstance) {
+    let started = Instant::now();
+    let deadline = started + BOUND;
     let control = core.control();
+    let diagnostics = || format!(
+        "elapsed={:?}, client={:?}, server={:?}",
+        started.elapsed(),
+        control.native_raw_socks_snapshot(),
+        upstream.control().native_raw_socks_snapshot(),
+    );
     loop {
         let groups = control.outbound_group_snapshots();
         let group = groups
@@ -135,14 +160,14 @@ fn wait_for_measurement(core: &CoreInstance) {
         assert_eq!(member.tag, "pilot");
         assert_eq!(
             member.consecutive_failures, 0,
-            "failed health check: {member:?}"
+            "failed health check: {member:?}, {}", diagnostics()
         );
         if member.last_rtt_ms.is_some() {
             assert!(member.healthy);
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "missing probe result: {member:?}");
+        assert!(!remaining.is_zero(), "missing probe result: {member:?}, {}", diagnostics());
         std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
     }
 }
@@ -161,7 +186,8 @@ fn prepare_download(
     mut server: Value,
     client: &mut Value,
     peer_port: u16,
-) -> (CoreInstance, TcpListener, SocketAddr) {
+    reservation: impl Sized,
+) -> (CoreInstance, TcpListener, TcpListener) {
     let trap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve direct path");
     let advertised = trap.local_addr().expect("advertised HTTP peer");
     let general = json!({
@@ -175,11 +201,11 @@ fn prepare_download(
             "action":{"type":"route","outbound":"local","overridePort":peer_port}}],
         "final":"local"
     });
-    let upstream = start(&server);
+    let upstream = start(&server, reservation);
 
-    let socks = SocketAddr::from((Ipv4Addr::LOCALHOST, free_loopback_port()));
+    let (port, socks) = reserve_tcp();
     client["general"] = general;
-    client["inbound"] = json!([socks_inbound("application", socks.port(), None)]);
+    client["inbound"] = json!([socks_inbound("application", port, None)]);
     client["ruleSets"] = json!([{
         "tag":"downloaded","type":"remote",
         "settings":{"format":"textIp", "url":format!("http://{advertised}/rules"),
@@ -188,9 +214,10 @@ fn prepare_download(
     (upstream, trap, socks)
 }
 
-fn exercise(server: Value, mut client: Value) {
+fn exercise(server: Value, mut client: Value, reservation: impl Sized) {
     let peer = HttpPeer::start();
-    let (upstream, trap, socks) = prepare_download(server, &mut client, peer.port);
+    let (upstream, trap, listener) = prepare_download(server, &mut client, peer.port, reservation);
+    let socks = listener.local_addr().expect("application address");
     let advertised = trap.local_addr().expect("advertised port");
     client["outbound"]
         .as_array_mut()
@@ -209,9 +236,10 @@ fn exercise(server: Value, mut client: Value) {
         ],
         "final":"checked"
     });
-    let downstream = start(&client);
+    let downstream = start(&client, listener);
+    assert!(downstream.listener_addrs().contains(&socks), "wrong application listener");
     // Force the first shared carrier to be created by a health probe.
-    wait_for_measurement(&downstream);
+    wait_for_measurement(&downstream, &upstream);
     application(socks, advertised.port()).expect("SOCKS application exchange");
     peer.finish();
     #[cfg(feature = "quic")]
@@ -265,58 +293,63 @@ fn secure(server: &mut Value, client: &mut Value, quic: bool) {
 #[cfg(feature = "transport-anytls")]
 #[test]
 fn anytls_application_health_and_rule_download() {
+    let (port, reservation) = reserve_tcp();
     let (mut server, mut client) = proxy_pair(
         "anytls",
-        free_loopback_port(),
+        port,
         &json!({"password":"test-only"}),
     );
     secure(&mut server, &mut client, false);
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "transport-tuic")]
 #[test]
 fn tuic_application_health_and_rule_download() {
+    let (port, reservation) = reserve_udp();
     let (mut server, mut client) = proxy_pair(
         "tuic",
-        crate::test_ports::free_v4_udp_port(),
+        port,
         &json!({"uuid":UUID, "password":"test-only"}),
     );
     secure(&mut server, &mut client, true);
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "transport-hysteria2")]
 #[test]
 fn hysteria2_application_health_and_rule_download() {
+    let (port, reservation) = reserve_udp();
     let (mut server, mut client) = proxy_pair(
         "hysteria2",
-        crate::test_ports::free_v4_udp_port(),
+        port,
         &json!({"password":"test-only"}),
     );
     server["inbound"][0]["settings"]["users"][0]["name"] = json!("sample");
     secure(&mut server, &mut client, true);
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "transport-mkcp")]
 #[test]
 fn mkcp_probe_before_application_retires_all_drivers() {
+    let (port, reservation) = reserve_udp();
     let (mut server, mut client) = proxy_pair(
         "vless",
-        crate::test_ports::free_v4_udp_port(),
+        port,
         &json!({"uuid":UUID}),
     );
     let transport = json!({"type":"mkcp", "settings":{"seed":"loopback-mkcp"}});
     server["inbound"][0]["transport"] = transport.clone();
     client["outbound"][0]["transport"] = transport;
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "transport-xhttp")]
 #[test]
 fn xhttp_probe_before_application_retires_the_shared_h2_parent() {
-    let (mut server, mut client) = proxy_pair("vless", free_loopback_port(), &json!({"uuid":UUID}));
+    let (port, reservation) = reserve_tcp();
+    let (mut server, mut client) = proxy_pair("vless", port, &json!({"uuid":UUID}));
     server["inbound"][0]["transport"] = json!({
         "type":"xhttp", "settings":{"path":"/pilot","httpVersions":["h2"],"mode":"auto"}
     });
@@ -324,29 +357,31 @@ fn xhttp_probe_before_application_retires_the_shared_h2_parent() {
         "type":"xhttp", "settings":{"path":"/pilot","httpVersion":"h2","mode":"stream-up",
             "xmux":{"maxConnections":1, "maxStreamsPerConnection":8}}
     });
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[test]
 fn vmess_application_health_and_rule_download() {
-    let (server, mut client) = proxy_pair("vmess", free_loopback_port(), &json!({"uuid":UUID}));
+    let (port, reservation) = reserve_tcp();
+    let (server, mut client) = proxy_pair("vmess", port, &json!({"uuid":UUID}));
     client["outbound"][0]["settings"]["cipher"] = json!("aes-128-gcm");
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "transport-ws")]
 #[test]
 fn vmess_websocket_application_health_and_rule_download() {
-    let (mut server, mut client) = proxy_pair("vmess", free_loopback_port(), &json!({"uuid":UUID}));
+    let (port, reservation) = reserve_tcp();
+    let (mut server, mut client) = proxy_pair("vmess", port, &json!({"uuid":UUID}));
     let transport = json!({"type":"ws", "settings":{"path":"/pilot"}});
     server["inbound"][0]["transport"] = transport.clone();
     client["outbound"][0]["transport"] = transport;
     client["outbound"][0]["settings"]["cipher"] = json!("chacha20-poly1305");
-    exercise(server, client);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "udp-relay")]
-fn wireguard_pair() -> (Value, Value) {
+fn wireguard_pair(port: u16) -> (Value, Value) {
     use crate::wireguard::crypto::WgSecretKey;
     use base64ct::{Base64, Encoding};
     let pair = |seed: u8| {
@@ -359,7 +394,6 @@ fn wireguard_pair() -> (Value, Value) {
     };
     let (server_secret, server_public) = pair(17);
     let (client_secret, client_public) = pair(37);
-    let port = crate::test_ports::free_v4_udp_port();
     let server = json!({"endpoints":[{"tag":"peer","type":"wireguard","settings":{
         "privateKey":server_secret, "address":["10.44.0.2/24"], "acceptInbound":true,
         "listen":{"address":"127.0.0.1","port":port},
@@ -376,18 +410,20 @@ fn wireguard_pair() -> (Value, Value) {
 #[cfg(feature = "udp-relay")]
 #[test]
 fn wireguard_application_health_and_rule_download() {
-    let (server, client) = wireguard_pair();
-    exercise(server, client);
+    let (port, reservation) = reserve_udp();
+    let (server, client) = wireguard_pair(port);
+    exercise(server, client, reservation);
 }
 
 #[cfg(feature = "udp-relay")]
 #[test]
 fn failed_cold_download_retires_the_prepared_wireguard_executor() {
-    let (server, mut client) = wireguard_pair();
+    let (port, reservation) = reserve_udp();
+    let (server, mut client) = wireguard_pair(port);
     let peer = super::LoopbackHttpServer::spawn(None, |_| {
         ScriptedHttpResponse::ok(b"invalid-cidr\n", None, None)
     });
-    let (upstream, _trap, _socks) = prepare_download(server, &mut client, peer.addr.port());
+    let (upstream, _trap, listener) = prepare_download(server, &mut client, peer.addr.port(), reservation);
     client["route"] = json!({
         "rules":[{"when":{"ruleSet":["downloaded"]}, "action":{"type":"reject"}}],
         "final":"pilot"
@@ -397,6 +433,7 @@ fn failed_cold_download_retires_the_prepared_wireguard_executor() {
     let runtime = tokio::runtime::Builder::new_current_thread().build().expect("host runtime");
     let result = {
         let _entered = runtime.enter();
+        drop(listener);
         prepared.start().expect_err("reject the downloaded payload")
     };
     assert!(matches!(result.failure(), crate::CoreStartFailure::RuleSets { .. }));
@@ -406,7 +443,7 @@ fn failed_cold_download_retires_the_prepared_wireguard_executor() {
     clean_shutdown(upstream);
 }
 
-fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Value) {
+fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Value, reservation: TcpListener) {
     let http_srv = super::LoopbackHttpServer::spawn(None, |_| ScriptedHttpResponse {
         status: 204,
         reason: "No Content",
@@ -416,10 +453,11 @@ fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Va
     server["general"] = json!({"schema": {"major": 1, "minor": 0}});
     server["outbound"] = json!([{"tag": "direct", "protocol": "direct"}]);
     server["route"] = json!({"final": "direct"});
-    let upstream = start(&server);
+    let upstream = start(&server, reservation);
 
     client["general"] = json!({"schema": {"major": 1, "minor": 0}});
-    client["inbound"] = json!([socks_inbound("socks-in", free_loopback_port(), None)]);
+    let (port, listener) = reserve_tcp();
+    client["inbound"] = json!([socks_inbound("socks-in", port, None)]);
     client["outbound"]
         .as_array_mut()
         .expect("outbound array")
@@ -436,8 +474,8 @@ fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Va
             }
         }));
     client["route"] = json!({"final": "checked"});
-    let downstream = start(&client);
-    wait_for_measurement(&downstream);
+    let downstream = start(&client, listener);
+    wait_for_measurement(&downstream, &upstream);
 
     let deadline = Instant::now() + BOUND;
     let snapshot = loop {
@@ -470,19 +508,20 @@ fn assert_health_probe_closes_upstream_cleanly(mut server: Value, mut client: Va
 
 #[test]
 fn vless_tls_health_probe_closes_upstream_session_cleanly() {
-    let (mut server, mut client) = proxy_pair("vless", free_loopback_port(), &json!({"uuid": UUID}));
+    let (port, reservation) = reserve_tcp();
+    let (mut server, mut client) = proxy_pair("vless", port, &json!({"uuid": UUID}));
     secure(&mut server, &mut client, false);
-    assert_health_probe_closes_upstream_cleanly(server, client);
+    assert_health_probe_closes_upstream_cleanly(server, client, reservation);
 }
 
 #[cfg(feature = "transport-nowhere")]
 #[test]
 fn nowhere_tls_health_probe_closes_upstream_session_cleanly() {
+    let (port, reservation) = reserve_tcp();
     let tls = rcgen::generate_simple_self_signed(vec!["loopback.test".to_owned()])
         .expect("ephemeral loopback certificate");
     let cert = super::pem_encode("CERTIFICATE", tls.cert.der());
     let key = super::pem_encode("PRIVATE KEY", &tls.signing_key.serialize_der());
-    let port = free_loopback_port();
     let shared_key = "00112233445566778899aabbccddeeff";
     let server = json!({
         "inbound": [{
@@ -515,5 +554,5 @@ fn nowhere_tls_health_probe_closes_upstream_session_cleanly() {
             }
         }]
     });
-    assert_health_probe_closes_upstream_cleanly(server, client);
+    assert_health_probe_closes_upstream_cleanly(server, client, reservation);
 }

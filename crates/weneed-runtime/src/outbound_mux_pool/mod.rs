@@ -36,6 +36,7 @@ const MAX_MUX_META_LEN: usize = 512;
 const MUX_CHANNEL_CAP: usize = 64;
 const MUX_WRITER_CAP: usize = 128;
 const MUX_COOL_HARD_SESSION_CAP: u32 = 1024;
+const MUX_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 const MUX_CARRIER_KEEPALIVE: Duration = Duration::from_secs(10);
 
 // ============================================================================
@@ -299,6 +300,17 @@ pub(crate) struct MuxWireMsg {
     global_id: Option<[u8; 8]>,
 }
 
+fn mux_end_msg(session_id: u16) -> MuxWireMsg {
+    MuxWireMsg::plain(MuxFrame {
+        session_id,
+        status: MuxStatus::End,
+        opt: 0,
+        target: None,
+        endpoints: None,
+        payload: None,
+    })
+}
+
 impl MuxWireMsg {
     const fn plain(frame: MuxFrame) -> Self {
         Self {
@@ -476,6 +488,8 @@ pub(crate) async fn read_forward_mux_frame<R: AsyncRead + Unpin>(
 }
 
 mod client;
+#[cfg(feature = "udp-relay")]
+mod datagram;
 #[cfg(feature = "udp-relay")]
 mod migration;
 mod pool;

@@ -40,6 +40,7 @@ pub mod process_info;
 pub mod quic_memory_budget;
 pub mod record_budget;
 pub mod system_proxy;
+mod tcp_options;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tun_subnets;
@@ -83,7 +84,7 @@ pub use process_info::{
 };
 pub use record_budget::{RecordPlaintextBudget, aligned_read_len};
 pub use system_proxy::set_process_default_registry_key;
-pub use tun_subnets::{ActiveTunSubnet, ActiveTunSubnets};
+pub use tun_subnets::ActiveTunSubnets;
 
 #[cfg(test)]
 #[path = "unit_tests/inline/seam_primitives_tests.rs"]

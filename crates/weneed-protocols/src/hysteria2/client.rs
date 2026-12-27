@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::Request;
 use quinn::AsyncUdpSocket as _;
 use rustls::ClientConfig;
 use rustls::pki_types::CertificateDer;
@@ -43,9 +42,9 @@ use weneed_routing_core::{Host, Network};
 
 use super::obfs::ObfsUdpSocket;
 use super::protocol::{
-    AUTH_RESPONSE_STATUS, CLOSE_ERR_CODE_OK, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING,
+    CLOSE_ERR_CODE_OK, HEADER_CC_RX,
     encode_tcp_request, format_destination, parse_cc_rx_header,
-    random_padding_ascii, read_tcp_response,
+    read_tcp_response,
 };
 #[cfg(feature = "udp-relay")]
 use super::protocol::{
@@ -82,6 +81,8 @@ use crate::vless_raw_state::{
     VlessRawPhase as Phase,
 };
 use crate::{PlatformNetwork, PlatformNetworkError, PlatformNetworkPurpose};
+
+mod auth;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -838,40 +839,20 @@ impl Hysteria2OutboundEndpoint {
         });
 
         let client_rx_bytes = mbps_to_bps(self.inner.plan.down_mbps());
-        let auth_req = Request::builder()
-            .method("POST")
-            .uri("https://hysteria/auth")
-            .header(HEADER_AUTH, self.inner.plan.password())
-            .header(HEADER_CC_RX, client_rx_bytes.to_string())
-            .header(HEADER_PADDING, random_padding_ascii(64, 256))
-            .body(())
-            .map_err(|_| failure(Phase::Authentication, Kind::Internal))?;
-
-        let mut req_stream = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(failure(Phase::Authentication, Kind::Cancelled)),
-            () = initial_lease.cancelled() => return Err(failure(Phase::Authentication, Kind::Cancelled)),
-            res = tokio::time::timeout_at(hs_deadline.into(), send_request.send_request(auth_req)) => match res {
-                Ok(Ok(s)) => s,
-                _ => return Err(failure(Phase::Authentication, Kind::Internal)),
-            },
-        };
-        if req_stream.finish().await.is_err() {
-            return Err(failure(Phase::Authentication, Kind::Internal));
-        }
+        let exchange = auth::exchange(
+            &mut send_request,
+            &conn,
+            self.inner.plan.password(),
+            client_rx_bytes,
+        );
         let auth_resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(failure(Phase::Authentication, Kind::Cancelled)),
             () = initial_lease.cancelled() => return Err(failure(Phase::Authentication, Kind::Cancelled)),
-            res = tokio::time::timeout_at(hs_deadline.into(), req_stream.recv_response()) => match res {
-                Ok(Ok(r)) => r,
-                _ => return Err(failure(Phase::Authentication, Kind::Internal)),
-            },
+            response = tokio::time::timeout_at(hs_deadline.into(), exchange) => {
+                response.map_err(|_| failure(Phase::Authentication, Kind::Deadline))??
+            }
         };
-        if auth_resp.status().as_u16() != AUTH_RESPONSE_STATUS {
-            conn.close(CLOSE_ERR_CODE_OK.into(), b"auth failed");
-            return Err(failure(Phase::Authentication, Kind::Authentication));
-        }
 
         #[cfg(feature = "udp-relay")]
         let server_udp_enabled = auth_resp

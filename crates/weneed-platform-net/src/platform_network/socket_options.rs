@@ -11,9 +11,8 @@ use std::os::fd::AsRawFd;
 use std::os::windows::io::AsSocket;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use socket2::{Protocol, Socket, TcpKeepalive, Type};
+use socket2::{Protocol, Socket, Type};
 
 #[cfg(target_os = "android")]
 use super::dial_selection::select_android_bind_interface;
@@ -272,25 +271,20 @@ impl PlatformNetwork {
             let _ = socket.set_send_buffer_size(bytes);
         }
         if is_tcp {
-            let nodelay = cfg.and_then(|c| c.tcp_no_delay).unwrap_or(true);
-            let _ = socket.set_tcp_nodelay(nodelay);
-            if let Some((enabled, idle, interval)) = cfg.and_then(|c| c.tcp_keep_alive) {
-                if enabled {
-                    let ka = TcpKeepalive::new()
-                        .with_time(Duration::from_secs(idle.max(1)))
-                        .with_interval(Duration::from_secs(interval.max(1)));
-                    // Unix retries keepalive tuning after protect.
-                    if let Err(err) = socket.set_tcp_keepalive(&ka)
-                        && cfg!(windows)
-                    {
-                        self.emit_dial_warning_once(&format!(
-                            "tcpKeepAlive(idle={idle}s, interval={interval}s) degraded: {err}"
-                        ));
-                    }
-                } else if let Err(err) = socket.set_keepalive(false) {
-                    self.emit_dial_warning_once(&format!("SO_KEEPALIVE(0) degraded: {err}"));
-                }
-            }
+            // On these platforms post-protect tuning applies every enabled
+            // keepalive control independently and reports partial failures.
+            let native_keepalive = cfg!(any(
+                target_os = "linux", target_os = "android", target_os = "macos",
+                target_os = "ios", target_os = "freebsd"
+            ));
+            let keepalive = cfg.and_then(|c| c.tcp_keep_alive)
+                .filter(|&(enabled, _, _)| !enabled || !native_keepalive);
+            crate::tcp_options::apply(
+                socket,
+                cfg.and_then(|c| c.tcp_no_delay).unwrap_or(true),
+                keepalive,
+                |message| self.emit_dial_warning_once(&message),
+            );
         }
         Ok(())
     }
@@ -648,7 +642,7 @@ fn build_outbound_tuning_options<'a>(
         tcp_no_delay: is_tcp.then(|| cfg.tcp_no_delay.unwrap_or(true)),
         tcp_keep_alive: cfg
             .tcp_keep_alive
-            .and_then(|(enabled, idle, interval)| enabled.then_some((idle, interval))),
+            .and_then(|(enabled, idle, interval)| (is_tcp && enabled).then_some((idle, interval))),
         tcp_fast_open: is_tcp && cfg.tcp_fast_open == Some(true) && !suppress_tfo,
         tcp_fast_open_queue_length: 0,
         tcp_multi_path: is_tcp && cfg.tcp_multi_path == Some(true),
@@ -686,6 +680,43 @@ mod socket_option_edge_tests {
             needs_freebind: false,
             override_bind_interface: None,
         }
+    }
+
+    #[test]
+    fn outbound_keepalive_applies_only_to_tcp_and_reports_repeated_failures_once() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        let warnings = Arc::new(Mutex::new(BTreeSet::new()));
+        let config = OutboundDialConfig {
+            tcp_keep_alive: Some((true, 45, 15)),
+            emitted_warnings: Some(Arc::clone(&warnings)),
+            ..OutboundDialConfig::default()
+        };
+        for (kind, expected) in [
+            (PlatformSocketKind::Udp, None),
+            (PlatformSocketKind::Tcp, Some((45, 15))),
+        ] {
+            let ctx = test_ctx(kind, PlatformAddressFamily::Ipv4);
+            let opts = build_outbound_tuning_options(&config, ctx, None, 0, None);
+            assert_eq!(opts.tcp_keep_alive, expected);
+        }
+        let network = PlatformNetwork::default()
+            .with_log_runtime(Some(crate::LogRuntime::disabled()))
+            .with_outbound_dial(config);
+        let udp = Socket::new(socket2::Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .expect("create non-TCP socket");
+        network.apply_socket2_outbound_options(&udp, false, false, None, None)
+            .expect("valid UDP options");
+        assert!(warnings.lock().expect("UDP warnings").is_empty());
+        for _ in 0..2 {
+            network.apply_socket2_outbound_options(&udp, true, false, None, None)
+                .expect("unsupported TCP options only warn");
+        }
+        let messages = warnings.lock().expect("deduplicated TCP warnings");
+        assert_eq!(messages.iter().filter(|m| m.contains("TCP_NODELAY")).count(), 1, "{messages:?}");
+        #[cfg(windows)]
+        assert_eq!(messages.iter().filter(|m| m.contains("tcpKeepAlive")).count(), 1, "{messages:?}");
     }
 
     #[test]

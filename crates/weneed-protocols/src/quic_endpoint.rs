@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Preparation dependencies shared by the QUIC-native proxy endpoints.
+//! Preparation and connection ownership shared by the QUIC-native proxy endpoints.
 
 use std::sync::Arc;
 
@@ -11,6 +11,29 @@ use weneed_routing_core::AddressSelector;
 use crate::PlatformNetwork;
 use crate::server_resolution::ServerResolutionBackend;
 use crate::vless_raw_state::RawCounters;
+
+/// A remote close must retire the whole session, including workers without any
+/// outstanding transport I/O. Keep polling their cleanup before releasing admission.
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub(crate) async fn supervise_server_session(
+    connection: &quinn::Connection,
+    cancellation: &weneed_reality_server_flight::CancellationToken,
+    revoked: impl Future<Output = ()>,
+    workers: impl Future<Output = ()>,
+) {
+    tokio::pin!(workers);
+    let finished = tokio::select! {
+        biased;
+        () = revoked => false,
+        _ = connection.closed() => false,
+        () = cancellation.cancelled() => false,
+        () = &mut workers => true,
+    };
+    cancellation.cancel();
+    if !finished {
+        workers.await;
+    }
+}
 
 /// The endpoint owns the dial network, resolver and budgets for this configuration
 /// generation. A missing dial plan selects the same defaults as a direct dial.

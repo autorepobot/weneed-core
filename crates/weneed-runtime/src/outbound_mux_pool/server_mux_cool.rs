@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use weneed_protocols::hooks::{
     InboundMuxDispatchContext, NonSpinningMuxIo, NullMuxObserver,
 };
@@ -26,7 +25,7 @@ use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::{SocksConnectHost, SocksReplyVersion};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::vless_reverse::{
-    MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxNet, MuxStatus, MuxTarget,
+    MuxFrame, MuxNet, MuxStatus, MuxTarget,
 };
 #[cfg(feature = "udp-relay")]
 use {
@@ -38,7 +37,10 @@ use {
     },
 };
 
-use super::client::{MuxCoolCloser, MuxTcpStreamReader, MuxTcpStreamWriter};
+#[cfg(any(feature = "udp-relay",test))]
+use crate::vless_reverse::MUX_OPT_DATA;
+use super::client::MuxTcpStreamReader;
+use super::mux_end_msg;
 #[cfg(feature = "udp-relay")]
 use super::migration;
 use super::server_sing_mux::{
@@ -47,7 +49,7 @@ use super::server_sing_mux::{
 #[cfg(feature = "udp-relay")]
 use super::{mux_target_to_route_udp, route_dest_to_mux_target};
 use super::{
-    MUX_CHANNEL_CAP, MUX_WRITER_CAP, MuxWireMsg, encode_forward_mux_frame,
+    MUX_CHANNEL_CAP, MUX_WRITER_CAP, MuxWireMsg,
     mux_addr_to_connect_host, read_forward_mux_frame,
 };
 
@@ -67,58 +69,51 @@ enum NewFrameAction {
     ProtocolError,
 }
 
-pub(super) fn mux_end_msg(session_id: u16) -> MuxWireMsg {
-    MuxWireMsg::plain(MuxFrame {
-        session_id,
-        status: MuxStatus::End,
-        opt: 0,
-        target: None,
-        endpoints: None,
-        payload: None,
-    })
+mod writer;
+use writer::MuxNatWriteAdapter;
+
+#[cfg(test)]
+mod lifecycle_tests;
+
+fn handler_failure(error: &tokio::task::JoinError) -> AsyncSocksSessionError {
+    if error.is_panic() {
+        crate::SocksSessionError::RelayWorkerPanicked {
+            direction: crate::SocksRelayDirection::Uplink,
+        }.into()
+    } else {
+        crate::SocksSessionError::RelayAborted.into()
+    }
 }
 
-fn spawn_mux_cool_server_writer<W>(
-    mut wr: W,
-    mut writer_rx: mpsc::Receiver<MuxWireMsg>,
-    cancel_w: CancellationToken,
-) -> JoinHandle<()>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        loop {
-            let msg = tokio::select! {
-                biased;
-                () = cancel_w.cancelled() => break,
-                item = writer_rx.recv() => match item {
-                    Some(f) => f,
-                    None => break,
+fn invalid_frame() -> AsyncSocksSessionError {
+    crate::SocksHandshakeIoError::Read { kind: io::ErrorKind::InvalidData }.into()
+}
+
+async fn receive_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    tasks: &mut JoinSet<()>,
+    writer: &mpsc::Sender<MuxWireMsg>,
+    cancellation: &CancellationToken,
+) -> Result<Option<(MuxFrame, Option<[u8; 8]>)>, AsyncSocksSessionError> {
+    // Joining a sibling must not discard a partially consumed frame.
+    let frame = read_forward_mux_frame(reader);
+    tokio::pin!(frame);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(None),
+            () = writer.closed() => return Ok(None),
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    return Err(handler_failure(&error));
                 }
-            };
-            let Ok(encoded) = encode_forward_mux_frame(&msg.frame, msg.global_id) else {
-                break;
-            };
-            let write_res = tokio::select! {
-                biased;
-                () = cancel_w.cancelled() => break,
-                res = async {
-                    wr.write_all(&encoded).await?;
-                    wr.flush().await
-                } => res,
-            };
-            if write_res.is_err() {
-                break;
             }
+            result = &mut frame => return Ok(result.ok()),
         }
-        if !cancel_w.is_cancelled() {
-            let _ = wr.shutdown().await;
-        }
-    })
+    }
 }
 
-fn prune_closed_subs(subs: &mut BTreeMap<u16, InboundSubEntry>, sub_tasks: &mut JoinSet<()>) {
-    while sub_tasks.try_join_next().is_some() {}
+fn prune_closed_subs(subs: &mut BTreeMap<u16, InboundSubEntry>) {
     subs.retain(|_, entry| match entry {
         InboundSubEntry::Tcp(tx) => !tx.is_closed(),
         #[cfg(feature = "udp-relay")]
@@ -217,25 +212,13 @@ fn build_mux_cool_tcp_adapters(
         rx: up_rx,
         buf: Vec::new(),
         off: 0,
-        cancel: sub_cancel.clone(),
-        carrier_cancel: conn_cancel.clone(),
-        active: Arc::new(AtomicUsize::new(1)),
-    };
-    let closer = MuxCoolCloser {
-        session_id: sid,
-        writer_tx: w_tx.clone(),
-        sent: Arc::new(AtomicBool::new(false)),
-    };
-    let writer = MuxTcpStreamWriter::MuxCool {
-        session_id: sid,
-        writer_tx: w_tx.clone(),
-        closer,
         cancel: sub_cancel,
-        end_at: None,
+        carrier_cancel: conn_cancel.clone(),
+        _lease: None,
     };
     (
         MuxNatReadAdapter { inner: reader },
-        MuxNatWriteAdapter { inner: writer },
+        MuxNatWriteAdapter::new(sid,w_tx.clone(),conn_cancel.clone()),
     )
 }
 
@@ -290,7 +273,7 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
 
     if !precheck_mux_cool_tcp_route(&sub_ctx, &pending, &mut cr, &mut cw, &conn_cancel).await {
         let _admitted = admitted_policy;
-        let _ = w_tx.try_send(mux_end_msg(sid));
+        cw.finish().await;
         return;
     }
 
@@ -328,12 +311,12 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
             )
             .await;
             drop(reg_guard);
-            let _ = w_tx.try_send(mux_end_msg(sid));
+            cw.finish().await;
             return;
         }
         _ => {
             drop(reg_guard);
-            let _ = w_tx.try_send(mux_end_msg(sid));
+            cw.finish().await;
             return;
         }
     };
@@ -347,6 +330,7 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
         &conn_cancel,
     )
     .await;
+    cw.finish().await;
     drop(reg_guard);
 }
 
@@ -716,7 +700,7 @@ async fn handle_mux_cool_new_frame(
         let _ = state.writer_tx.send(mux_end_msg(frame.session_id)).await;
         return NewFrameAction::Continue;
     }
-    prune_closed_subs(state.subs, state.sub_tasks);
+    prune_closed_subs(state.subs);
     if state.subs.contains_key(&frame.session_id)
         || (state.per_conn_limit > 0 && state.subs.len() >= state.per_conn_limit)
     {
@@ -828,7 +812,9 @@ where
 {
     let (mut rd, wr) = tokio::io::split(NonSpinningMuxIo(stream));
     let (writer_tx, writer_rx) = mpsc::channel::<MuxWireMsg>(MUX_WRITER_CAP);
-    let writer_task = spawn_mux_cool_server_writer(wr, writer_rx, cancellation.clone());
+    let drain = CancellationToken::new();
+    let mut writers = JoinSet::new();
+    writers.spawn(writer::run(wr, writer_rx, cancellation.clone(), drain.clone()));
 
     let mut subs: BTreeMap<u16, InboundSubEntry> = BTreeMap::new();
     let mut sub_tasks = JoinSet::new();
@@ -837,25 +823,23 @@ where
     // is permitted only as single-session XUDP (`SessionID == 0 && TargetNetwork == 0x02`).
     let empty_flow_vision_xudp_only = !ctx.is_vision && !ctx.tcp_relay;
     let mut empty_flow_vision_first_seen = false;
-    let mut protocol_error = false;
+    let mut failure = None;
 
     loop {
-        prune_closed_subs(&mut subs, &mut sub_tasks);
-        let next = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            joined = sub_tasks.join_next(), if !sub_tasks.is_empty() => {
-                let _ = joined;
-                continue;
+        prune_closed_subs(&mut subs);
+        let (frame, global_id) = match receive_frame(
+            &mut rd, &mut sub_tasks, &writer_tx, cancellation,
+        ).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                failure = Some(error);
+                break;
             }
-            res = read_forward_mux_frame(&mut rd) => res,
-        };
-        let Ok((frame, global_id)) = next else {
-            break;
         };
         if empty_flow_vision_xudp_only {
             if !validate_empty_flow_vision_xudp_frame(empty_flow_vision_first_seen, &frame) {
-                protocol_error = true;
+                failure = Some(invalid_frame());
                 break;
             }
             empty_flow_vision_first_seen = true;
@@ -871,17 +855,28 @@ where
                     subs: &mut subs,
                     sub_tasks: &mut sub_tasks,
                 };
-                match handle_mux_cool_new_frame(&mut state, frame, global_id).await {
+                let action = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => break,
+                    () = writer_tx.closed() => break,
+                    result = handle_mux_cool_new_frame(&mut state, frame, global_id) => result,
+                };
+                match action {
                     NewFrameAction::Continue => {}
                     NewFrameAction::Break => break,
                     NewFrameAction::ProtocolError => {
-                        protocol_error = true;
+                        failure = Some(invalid_frame());
                         break;
                     }
                 }
             }
             MuxStatus::Keep => {
-                handle_mux_cool_keep_frame(&ctx, &subs, frame).await;
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => break,
+                    () = writer_tx.closed() => break,
+                    () = handle_mux_cool_keep_frame(&ctx, &subs, frame) => {}
+                }
             }
             MuxStatus::End => {
                 #[cfg(feature = "udp-relay")]
@@ -892,29 +887,45 @@ where
         }
     }
 
-    if protocol_error {
+    if let Some(error) = failure {
         drop(subs);
-        sub_tasks.abort_all();
-        while sub_tasks.join_next().await.is_some() {}
+        sub_tasks.shutdown().await;
         drop(writer_tx);
-        writer_task.abort();
-        let _ = writer_task.await;
-        return Err(crate::SocksSessionError::Handshake(
-            crate::SocksHandshakeIoError::Read {
-                kind: io::ErrorKind::InvalidData,
-            },
-        )
-        .into());
+        writers.shutdown().await;
+        return Err(error);
     }
 
     // Do not cancel or evict GlobalID XUDP sessions on carrier EOF so a new
     // carrier reusing the same GlobalID can migrate the shared UDP NAT socket;
     // explicit MuxStatus::End, the 120s idle timeout, and shutdown handle cleanup.
     drop(subs);
-    while sub_tasks.join_next().await.is_some() {}
+    let handlers = drain_handlers(&mut sub_tasks, &writer_tx, cancellation).await;
+    drain.cancel();
     drop(writer_tx);
-    let _ = writer_task.await;
-    Ok(())
+    handlers.and(writer::join(&mut writers).await)
+}
+
+async fn drain_handlers(
+    tasks: &mut JoinSet<()>,
+    writer: &mpsc::Sender<MuxWireMsg>,
+    cancellation: &CancellationToken,
+) -> Result<(), AsyncSocksSessionError> {
+    let mut status = Ok(());
+    while !tasks.is_empty() {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => break,
+            () = writer.closed() => break,
+            result = tasks.join_next() => {
+                if let Some(Err(error)) = result {
+                    status = Err(handler_failure(&error));
+                    break;
+                }
+            }
+        }
+    }
+    tasks.shutdown().await;
+    status
 }
 
 pub(super) struct MuxNatReadAdapter {
@@ -975,67 +986,6 @@ impl AsyncRead for MuxNatReadAdapter {
     }
 }
 
-pub(super) struct MuxNatWriteAdapter {
-    pub(super) inner: MuxTcpStreamWriter,
-}
-
-impl AsyncWrite for MuxNatWriteAdapter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if let MuxTcpStreamWriter::MuxCool {
-            session_id,
-            writer_tx,
-            cancel,
-            ..
-        } = &mut self.inner
-        {
-            if cancel.is_cancelled() {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
-            }
-            let take = buf.len().min(MAX_MUX_TCP_CHUNK);
-            if take == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            let Some(chunk) = buf.get(..take) else {
-                return Poll::Ready(Ok(0));
-            };
-            match writer_tx.try_send(MuxWireMsg::plain(MuxFrame {
-                session_id: *session_id,
-                status: MuxStatus::Keep,
-                opt: MUX_OPT_DATA,
-                target: None,
-                endpoints: None,
-                payload: Some(chunk.to_vec()),
-            })) {
-                Ok(()) => Poll::Ready(Ok(take)),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-        } else {
-            Poll::Ready(Ok(buf.len()))
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let MuxTcpStreamWriter::MuxCool { closer, .. } = &self.inner {
-            closer.emit_end();
-        }
-        Poll::Ready(Ok(()))
-    }
-}
-
 fn validate_empty_flow_vision_xudp_frame(first_seen: bool, frame: &MuxFrame) -> bool {
     if first_seen {
         frame.session_id == 0
@@ -1061,7 +1011,7 @@ mod empty_flow_vision_xudp_tests {
         }
     }
 
-    fn tcp_target() -> MuxTarget {
+    pub(super) fn tcp_target() -> MuxTarget {
         MuxTarget {
             net: MuxNet::Tcp,
             port: 80,
@@ -1111,7 +1061,7 @@ mod empty_flow_vision_xudp_tests {
         assert!(!validate_empty_flow_vision_xudp_frame(false, &ok_keep));
     }
 
-    fn mux_context(is_vision: bool, is_trojan: bool) -> InboundMuxDispatchContext {
+    pub(super) fn mux_context(is_vision: bool, is_trojan: bool) -> InboundMuxDispatchContext {
         use std::net::{IpAddr, SocketAddr};
 
         struct DummyTcpDispatcher;

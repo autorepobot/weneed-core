@@ -102,13 +102,13 @@ impl CreateOptions {
         self.validate_named()
     }
 
-    /// Validate with a caller-chosen non-empty Windows adapter name.
+    /// The Windows adapter name buffer includes its terminating UTF-16 NUL.
     ///
     /// # Errors
     /// Returns `InvalidInput` for an invalid name, nil GUID, MTU, or ring size.
     pub fn validate_named(&self) -> io::Result<()> {
         if self.name.is_empty()
-            || self.name.encode_utf16().count() > 127
+            || self.name.encode_utf16().nth(127).is_some()
             || self
                 .name
                 .bytes()
@@ -241,25 +241,26 @@ mod tests {
         };
         for name in [
             "a".repeat(127),
-            "网".repeat(43),
-            "网".repeat(127),
-            "🌐".repeat(32),
-            "🌐".repeat(63),
-            format!("{}网", "🌐".repeat(63)),
+            "\u{7f51}".repeat(43),
+            "\u{7f51}".repeat(127),
+            "\u{1f310}".repeat(32),
+            "\u{1f310}".repeat(63),
+            format!("{}\u{7f51}", "\u{1f310}".repeat(63)),
         ] {
             options.name = name;
             assert!(options.validate_named().is_ok(), "{:?}", options.name);
         }
         for name in [
             "a".repeat(128),
-            "网".repeat(128),
-            "🌐".repeat(64),
-            format!("{}网网", "🌐".repeat(63)),
+            "\u{7f51}".repeat(128),
+            "\u{1f310}".repeat(64),
+            format!("{}\u{7f51}\u{7f51}", "\u{1f310}".repeat(63)),
         ] {
             options.name = name;
             assert_eq!(
-                options.validate_named().expect_err(&options.name).kind(),
-                io::ErrorKind::InvalidInput
+                options.validate_named().expect_err("overlong adapter name").kind(),
+                io::ErrorKind::InvalidInput,
+                "{:?}", options.name
             );
         }
     }

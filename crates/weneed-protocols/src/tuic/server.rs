@@ -1115,10 +1115,9 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
             return;
         }
         drop(udp_rx);
-        std::future::pending::<()>().await;
     };
     #[cfg(not(feature = "udp-relay"))]
-    let udp_worker_fut = std::future::pending::<()>();
+    let udp_worker_fut = std::future::ready(());
 
     let hb_conn = conn.clone();
     let hb_ctx = Arc::clone(&ctx);
@@ -1152,14 +1151,10 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         conn.close(CLOSE_ERR_CODE_OK.into(), b"");
     };
 
-    tokio::select! {
-        biased;
-        () = revoke_fut => {}
-        () = async {
-            tokio::join!(bi_fut, uni_fut, dgram_fut, udp_worker_fut, hb_fut);
-        } => {}
-    }
-    session_cancel.cancel();
+    crate::quic_endpoint::supervise_server_session(&conn, &session_cancel, revoke_fut, async {
+        tokio::join!(bi_fut, uni_fut, dgram_fut, udp_worker_fut, hb_fut);
+    })
+    .await;
 }
 
 async fn run_server_heartbeat_and_migration_loop(
@@ -2027,7 +2022,6 @@ async fn run_server_udp_worker(
     cancel: CancellationToken,
 ) {
     let Some(udp_dispatcher) = ctx.services.udp_dispatcher.as_ref().map(Arc::clone) else {
-        std::future::pending::<()>().await;
         return;
     };
     let mut defrag = UdpFragments::default();

@@ -405,6 +405,16 @@ impl PlatformNetwork {
         self.tun_subnets.is_some()
     }
 
+    /// Reuse the live device registry attached to this generation. Standalone
+    /// preparation without an owner starts with the configured addresses.
+    #[must_use]
+    pub fn tun_subnets_for(
+        &self,
+        config: &weneed_config_adapter::CoreConfigPlan,
+    ) -> crate::ActiveTunSubnets {
+        self.tun_subnets.clone().unwrap_or_else(|| crate::ActiveTunSubnets::from_config(config))
+    }
+
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn with_linux_netns_name(mut self, netns_name: Option<Box<str>>) -> Self {
@@ -539,7 +549,7 @@ impl PlatformNetwork {
                 guard.insert(message.to_owned())
             });
         if should_emit {
-            self.emit_runtime_warn("network.dial", message);
+            self.emit_runtime_warn_or_global("network.dial", message);
         }
     }
 

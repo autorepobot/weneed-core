@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -294,22 +293,11 @@ pub async fn run_owner(
     for s in stacks {
         stack_reports.push(s.stop().await);
     }
-    let all_stacks_clean = stack_reports.iter().all(|r| {
-        r.as_ref().is_ok_and(|report| {
-            !report.snapshot.actor_alive
-                && report.snapshot.backend_closed
-                && report.snapshot.active_flows == 0
-                && report.snapshot.queued_packets == 0
-        })
-    });
-    let packet_error = stack_reports
-        .iter()
-        .find_map(|result| match result {
-            Ok(report) => report.exit_error,
-            Err(error) => Some(error.kind()),
-        })
-        .or_else(|| stack_reports.is_empty().then_some(io::ErrorKind::Other));
-    let packet = stack_reports.into_iter().next().and_then(Result::ok);
+    let super::stack_shutdown::StackShutdown {
+        primary: packet,
+        packet_error,
+        drained: all_stacks_clean,
+    } = super::stack_shutdown::StackShutdown::summarize(stack_reports);
     let drain = async {
         while let Some(result) = flows.join_next().await {
             joined(result, &state);

@@ -145,6 +145,47 @@ impl FramedSession {
         self.output.reply(flow.id, flow.framing.reject(flow.id))
     }
 
+    pub(super) fn spawn_client(
+        self: &Arc<Self>,
+        io: Box<dyn MuxSubStream>,
+        closed: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> Vec<JoinHandle<()>> {
+        if self.framing != Framing::Yamux {
+            return vec![self.spawn(io, Accept::Client, closed, cancel)];
+        }
+
+        // Keep the independently scheduled Yamux writer in the client's join
+        // set. Aborting the reader must not detach a still-running writer.
+        let (reader, writer) = tokio::io::split(io);
+        let (mut completion, result) = tokio::sync::oneshot::channel();
+        let session = Arc::clone(self);
+        let send = tokio::spawn(async move {
+            tokio::select! {
+                () = completion.closed() => {}
+                outcome = session.output.run(writer) => {
+                    // A closed receiver means the reader already retired.
+                    drop(completion.send(outcome));
+                }
+            }
+        });
+        let mut owner = Owner {
+            session: Arc::clone(self),
+            closed,
+            cause: io::ErrorKind::ConnectionAborted,
+        };
+        let receive = tokio::spawn(async move {
+            let mut accept = Accept::Client;
+            owner.cause = tokio::select! {
+                () = cancel.cancelled() => io::ErrorKind::ConnectionAborted,
+                outcome = result => terminal_error(outcome.unwrap_or(Err(io::ErrorKind::ConnectionAborted.into()))),
+                received = accept.run(&owner.session, reader) => terminal_error(received),
+            };
+            drop(owner);
+        });
+        vec![send, receive]
+    }
+
     pub(super) fn spawn(
         self: &Arc<Self>,
         io: Box<dyn MuxSubStream>,

@@ -16,7 +16,7 @@ use crate::native_socks_transport::{
 };
 use crate::hooks::{InboundMuxDispatchContext, serve_inbound_sing_mux_io};
 use crate::shadowsocks_accounts::ShadowsocksAuthenticatedAccount;
-use crate::shadowsocks_stream::{ServerHandshakeError, ServerHandshakeOutcome, ServerStreamReader, ServerStreamWriter, deterministic_legacy_drain, is_forbidden_mux_cool_domain, is_sing_mux_domain, is_sing_uot_domain, read_server_handshake, spawn_server_duplex_bridge};
+use crate::shadowsocks_stream::{ServerHandshakeError, ServerHandshakeOutcome, ServerStreamReader, ServerStreamWriter, deterministic_legacy_drain, is_forbidden_mux_cool_domain, is_sing_mux_domain, is_sing_uot_domain, read_server_handshake, server_bridge};
 use crate::inbound::{HandshakeDropGuard, InboundServices};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver};
 use crate::socks_handshake::{PendingSocksConnect, SocksConnectHost, SocksReplyVersion};
@@ -456,7 +456,7 @@ async fn serve_shadowsocks_wire_dyn(
                         request_salt,
                         prepared.runtime.clock_arc(),
                     );
-                    let duplex = spawn_server_duplex_bridge(ss_rd, ss_wr);
+                    let (duplex, bridge) = server_bridge(ss_rd, ss_wr);
                     let parent_policy = admitted_policy.map(Arc::new);
                     let mut mux_ctx = build_shadowsocks_mux_ctx(
                         prepared,
@@ -467,16 +467,16 @@ async fn serve_shadowsocks_wire_dyn(
                         streams,
                     );
                     mux_ctx.parent_policy = parent_policy.clone();
-                    let mux_res = Box::pin(serve_inbound_sing_mux_io(
-                        duplex,
-                        require_padding,
-                        mux_ctx,
-                        &session_cancel,
-                    ))
-                    .await;
+                    let service = async {
+                        serve_inbound_sing_mux_io(
+                            duplex, require_padding, mux_ctx, &session_cancel,
+                        )
+                        .await?;
+                        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+                    };
+                    let outcome = bridge.serve(service, &session_cancel, services.establishment_timeout).await;
                     drop(parent_policy);
-                    let _ = mux_res;
-                    Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+                    outcome
                 } else {
                     Err(handshake_read_err(io::ErrorKind::PermissionDenied))
                 }
@@ -492,7 +492,7 @@ async fn serve_shadowsocks_wire_dyn(
                     request_salt,
                     prepared.runtime.clock_arc(),
                 );
-                let duplex = spawn_server_duplex_bridge(ss_rd, ss_wr);
+                let (duplex, bridge) = server_bridge(ss_rd, ss_wr);
                 let pending = PendingSocksConnect::for_inbound(
                     host_to_socks_host(target.destination.host()),
                     target.destination.port(),
@@ -507,7 +507,7 @@ async fn serve_shadowsocks_wire_dyn(
                     ),
                 )
                 .with_endpoint_context(endpoint);
-                Box::pin(serve_ss_raw_forward(
+                let service = serve_ss_raw_forward(
                     Box::new(duplex),
                     pending,
                     &auth_user,
@@ -524,8 +524,8 @@ async fn serve_shadowsocks_wire_dyn(
                     observer,
                     streams,
                     report,
-                ))
-                .await
+                );
+                bridge.serve(service, &session_cancel, services.establishment_timeout).await
             };
 
             watcher_stop.cancel();

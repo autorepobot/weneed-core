@@ -33,6 +33,10 @@ use super::detour_backend::RuleSetDetourBackend;
 use crate::raw_native::raw_physical_target;
 use super::{EventBusRuleSetSink, RuleSetStartupError, TunExcludeDnsMonitor};
 
+#[cfg(test)]
+#[path = "../unit_tests/detour_tun_subnets.rs"]
+mod detour_tun_subnets;
+
 #[derive(Clone, Copy)]
 pub(super) enum DetourConfigSource<'a> {
     Full(&'a CoreConfigPlan),
@@ -42,6 +46,13 @@ pub(super) enum DetourConfigSource<'a> {
 }
 
 impl<'a> DetourConfigSource<'a> {
+    fn dial_platform(self, parent: &PlatformNetwork) -> PlatformNetwork {
+        match self {
+            Self::Full(config) => parent.clone().with_active_tun_subnets(parent.tun_subnets_for(config)),
+            Self::OutboundsOnly { .. } => parent.clone(),
+        }
+    }
+
     pub(super) fn outbounds(self) -> &'a [weneed_config_adapter::OutboundHandlerPlan] {
         match self {
             Self::Full(c) => c.outbounds(),
@@ -220,7 +231,6 @@ pub(super) struct DetourDialEnv<'a> {
     pub(super) parent_detour_hub: Option<Arc<crate::dial_detour::DetourHub>>,
     pub(super) tun_entries: Vec<DetourTunEntry<'a>>,
     tuns: &'a [weneed_config_adapter::NativeTunPlan],
-    pub(super) active_tun_subnets: crate::tcp_outbound::raw::ActiveTunSubnets,
     #[cfg(target_os = "linux")]
     pub(super) netns_map: Option<crate::tcp_outbound::raw::LinuxNetnsMap>,
     pub(super) policy_enforcer: Arc<crate::PolicyEnforcer>,
@@ -253,15 +263,7 @@ impl<'a> DetourDialEnv<'a> {
             dns_slot.cloned(),
         ));
         local_hub.install(&(backend.clone() as Arc<dyn crate::dial_detour::DetourBackend>));
-        let base_platform = platform.clone().with_detour_hub(Some(Arc::clone(&local_hub)));
-        let active_tun_subnets = match source {
-            DetourConfigSource::Full(config) => {
-                crate::tcp_outbound::raw::ActiveTunSubnets::from_config(config)
-            }
-            DetourConfigSource::OutboundsOnly { .. } => {
-                crate::tcp_outbound::raw::ActiveTunSubnets::default()
-            }
-        };
+        let base_platform = source.dial_platform(platform).with_detour_hub(Some(Arc::clone(&local_hub)));
 
         #[cfg(target_os = "linux")]
         let netns_map = build_linux_netns_map(source)?;
@@ -287,7 +289,6 @@ impl<'a> DetourDialEnv<'a> {
             parent_detour_hub,
             tun_entries: base.tun_entries,
             tuns: base.tuns,
-            active_tun_subnets,
             #[cfg(target_os = "linux")]
             netns_map,
             policy_enforcer: base.policy_enforcer,
@@ -357,8 +358,7 @@ impl DetourDialEnv<'_> {
         let platform = self
             .base_platform
             .clone()
-            .with_outbound_dial(generic_cfg)
-            .with_active_tun_subnets(self.active_tun_subnets.clone());
+            .with_outbound_dial(generic_cfg);
         let platform = if apply_detour_index {
             platform.with_detour_index(dial.detour_index)
         } else {
@@ -734,6 +734,7 @@ impl PreparedRuleSets {
             return Ok(None);
         }
         let mut detour_groups = DetourGroups::default();
+        let platform = DetourConfigSource::Full(config).dial_platform(platform);
         let indices = runtime
             .remote_groups
             .iter()
@@ -741,7 +742,7 @@ impl PreparedRuleSets {
         let detours = prepare_detours_map(
             config,
             indices,
-            platform,
+            &platform,
             client,
             dns_slot.as_ref(),
             &mut detour_groups,
@@ -763,7 +764,7 @@ impl PreparedRuleSets {
             }
         }
 
-        let escape_platform = crate::outbound_group::build_internal_escape_platform(config, platform);
+        let escape_platform = crate::outbound_group::build_internal_escape_platform(config, &platform);
         Ok(Some(Self {
             controls: super::control::Controls::new(&runtime),
             updates: super::UpdateLease::new(),
@@ -962,12 +963,13 @@ pub(super) fn prepare_detours_from_source(
     if requested.is_empty() {
         return Ok(HashMap::new());
     }
-    let env = DetourDialEnv::new(source, platform, dns_slot)?;
+    let platform = source.dial_platform(platform);
+    let env = DetourDialEnv::new(source, &platform, dns_slot)?;
     let owners = env.owners.lease(env.backend.clone());
 
     let mut ctx = DetourPrepareCtx {
         source,
-        base_platform: platform,
+        base_platform: &platform,
         client,
         env: Some(env),
         detour_groups,

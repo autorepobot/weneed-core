@@ -13,6 +13,8 @@ use weneed_config_adapter::load_core_config_json_at;
 use weneed_routing_core::FirstAddress;
 
 use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions};
+#[path = "reload_log_format_tests.rs"]
+mod reload_log_format_tests;
 use crate::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreHostPolicy,
     CoreStartFailure, PlatformNetwork, PlatformNetworkCoverage,

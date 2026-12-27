@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,81 +19,71 @@ use weneed_vless_wire::Destination;
 
 #[cfg(feature = "udp-relay")]
 use crate::TcpDispatchError;
-use crate::native_socks_transport::{
-    NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
-};
+use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 use crate::sing_mux::{SingMuxClientStream, TrackedMuxStream};
-#[cfg(feature = "udp-relay")]
-use weneed_protocols::udp_hooks::UdpDispatchError;
 use crate::vless_raw_io::VlessRawUploadEnd;
 #[cfg(feature = "udp-relay")]
-use crate::vless_reverse::{MAX_MUX_UDP_PAYLOAD, MuxTarget};
+use crate::vless_reverse::MAX_MUX_UDP_PAYLOAD;
 use crate::vless_reverse::{
-    MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxNet, MuxStatus, encode_mux_frame,
+    MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxNet, MuxStatus, MuxTarget,
 };
+#[cfg(feature = "udp-relay")]
+use weneed_protocols::udp_hooks::UdpDispatchError;
 
+use super::{
+    MUX_CHANNEL_CAP, MUX_COOL_HARD_SESSION_CAP, MUX_WRITER_CAP, MuxWireMsg,
+    route_dest_to_mux_target,
+};
 #[cfg(feature = "udp-relay")]
 use super::{
     mux_target_to_route_udp, random_non_zero_global_id, route_dest_to_vless,
     vless_dest_to_route_udp,
 };
-use super::{
-    MUX_CARRIER_KEEPALIVE, MUX_CHANNEL_CAP, MUX_WRITER_CAP, MuxWireMsg, encode_forward_mux_frame,
-    read_forward_mux_frame, route_dest_to_mux_target,
-};
 
-// ============================================================================
-// Forward `Mux.Cool` Client Session
-// ============================================================================
+#[cfg(test)]
+mod admission_tests;
+#[cfg(test)]
+mod close_tests;
+#[cfg(feature = "udp-relay")]
+mod datagram_writer;
+mod substreams;
+mod workers;
 
-pub(crate) struct MuxCoolCloser {
-    pub(super) session_id: u16,
-    pub(super) writer_tx: mpsc::Sender<MuxWireMsg>,
-    pub(super) sent: Arc<AtomicBool>,
-}
-
-impl MuxCoolCloser {
-    pub(super) fn emit_end(&self) {
-        if !self.sent.swap(true, Ordering::AcqRel) {
-            let _ = self.writer_tx.try_send(MuxWireMsg::plain(MuxFrame {
-                session_id: self.session_id,
-                status: MuxStatus::End,
-                opt: 0,
-                target: None,
-                endpoints: None,
-                payload: None,
-            }));
-        }
-    }
-
-    pub(super) async fn finish_end(&self) {
-        if !self.sent.swap(true, Ordering::AcqRel) {
-            let _ = self
-                .writer_tx
-                .send(MuxWireMsg::plain(MuxFrame {
-                    session_id: self.session_id,
-                    status: MuxStatus::End,
-                    opt: 0,
-                    target: None,
-                    endpoints: None,
-                    payload: None,
-                }))
-                .await;
-        }
-    }
-}
+use substreams::{MuxCoolCloser, StreamLease, Substreams};
 
 #[derive(Clone)]
 pub(super) enum MuxCoolSubstreamTx {
     Tcp(mpsc::Sender<Vec<u8>>),
     #[cfg(feature = "udp-relay")]
-    Udp(mpsc::Sender<(Option<MuxTarget>, Vec<u8>)>),
+    Udp {
+        sender: mpsc::Sender<(Option<MuxTarget>, Vec<u8>)>,
+        cancel: CancellationToken,
+    },
+}
+
+// TCP and control frames do not allocate a receipt or wait for the wire.
+// Keep the optional datagram completion on the local queue only.
+pub(super) struct QueuedFrame {
+    message: MuxWireMsg,
+    #[cfg(feature = "udp-relay")]
+    completion: Option<super::datagram::Completion>,
+}
+
+impl From<MuxWireMsg> for QueuedFrame {
+    fn from(message: MuxWireMsg) -> Self {
+        Self {
+            message,
+            #[cfg(feature = "udp-relay")]
+            completion: None,
+        }
+    }
 }
 
 pub(crate) struct MuxCoolClientSession {
-    pub(super) writer_tx: mpsc::Sender<MuxWireMsg>,
-    pub(super) substreams: Arc<Mutex<HashMap<u16, MuxCoolSubstreamTx>>>,
-    pub(super) active_streams: Arc<AtomicUsize>,
+    pub(super) writer_tx: mpsc::Sender<QueuedFrame>,
+    pub(super) substreams: Arc<Substreams>,
+    join_failed: AtomicBool,
+    aborting: AtomicBool,
     pub(super) next_sid: AtomicU32,
     #[cfg(feature = "udp-relay")]
     pub(super) udp_encoding: Option<VlessUdpEncoding>,
@@ -102,114 +92,13 @@ pub(crate) struct MuxCoolClientSession {
     pub(super) tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
-fn spawn_mux_cool_writer_task<W>(
-    mut wr: W,
-    mut writer_rx: mpsc::Receiver<MuxWireMsg>,
-    cancel_w: CancellationToken,
-    closed_w: Arc<AtomicBool>,
-) -> JoinHandle<()>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(MUX_CARRIER_KEEPALIVE);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        keepalive.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel_w.cancelled() => break,
-                _ = keepalive.tick() => {
-                    let Ok(bytes) = encode_mux_frame(&MuxFrame {
-                        session_id: 0,
-                        status: MuxStatus::KeepAlive,
-                        opt: 0,
-                        target: None,
-                        endpoints: None,
-                        payload: None,
-                    }) else {
-                        break;
-                    };
-                    if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
-                        break;
-                    }
-                }
-                item = writer_rx.recv() => {
-                    let Some(msg) = item else { break };
-                    let Ok(bytes) = encode_forward_mux_frame(&msg.frame, msg.global_id) else {
-                        break;
-                    };
-                    if wr.write_all(&bytes).await.is_err() || wr.flush().await.is_err() {
-                        break;
-                    }
-                }
-            }
+impl Drop for MuxCoolClientSession {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for task in self.tasks.get_mut() {
+            task.abort();
         }
-        closed_w.store(true, Ordering::Release);
-        let _ = wr.shutdown().await;
-    })
-}
-
-fn spawn_mux_cool_reader_task<R>(
-    mut rd: R,
-    subs_r: Arc<Mutex<HashMap<u16, MuxCoolSubstreamTx>>>,
-    cancel_r: CancellationToken,
-    closed_r: Arc<AtomicBool>,
-) -> JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        loop {
-            let res = tokio::select! {
-                biased;
-                () = cancel_r.cancelled() => break,
-                r = read_forward_mux_frame(&mut rd) => r,
-            };
-            let Ok((frame, _gid)) = res else { break };
-            match frame.status {
-                MuxStatus::KeepAlive | MuxStatus::New => {}
-                MuxStatus::Keep => {
-                    if let Some(payload) = frame.payload
-                        && !payload.is_empty()
-                        && let Some(tx) = subs_r.lock().await.get(&frame.session_id).cloned()
-                    {
-                        match tx {
-                            MuxCoolSubstreamTx::Tcp(tx) => {
-                                let _ = tx.send(payload).await;
-                            }
-                            #[cfg(feature = "udp-relay")]
-                            MuxCoolSubstreamTx::Udp(tx) => {
-                                let _ = tx.send((frame.target, payload)).await;
-                            }
-                        }
-                    }
-                }
-                MuxStatus::End => {
-                    let tx = subs_r.lock().await.remove(&frame.session_id);
-                    if let Some(tx) = tx {
-                        if let Some(payload) = frame.payload
-                            && !payload.is_empty()
-                        {
-                            match &tx {
-                                MuxCoolSubstreamTx::Tcp(tx) => {
-                                    let _ = tx.send(payload).await;
-                                }
-                                #[cfg(feature = "udp-relay")]
-                                MuxCoolSubstreamTx::Udp(tx) => {
-                                    let _ = tx.send((frame.target, payload)).await;
-                                }
-                            }
-                        }
-                        drop(tx);
-                    }
-                }
-            }
-        }
-        closed_r.store(true, Ordering::Release);
-        let mut guard = subs_r.lock().await;
-        guard.clear();
-    })
+    }
 }
 
 impl MuxCoolClientSession {
@@ -222,19 +111,20 @@ impl MuxCoolClientSession {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (rd, wr) = tokio::io::split(io);
-        let (writer_tx, writer_rx) = mpsc::channel::<MuxWireMsg>(MUX_WRITER_CAP);
-        let substreams: Arc<Mutex<HashMap<u16, MuxCoolSubstreamTx>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let active_streams = Arc::new(AtomicUsize::new(0));
+        let (writer_tx, writer_rx) = mpsc::channel(MUX_WRITER_CAP);
+        let max_ids = usize::try_from(MUX_COOL_HARD_SESSION_CAP).unwrap_or(1024);
+        let (control, commands) = mpsc::channel(2 * max_ids + 1);
+        let substreams = Arc::new(Substreams::new(control, cancel.clone()));
         let closed = Arc::new(AtomicBool::new(false));
-
-        let writer_task = spawn_mux_cool_writer_task(
+        let writer_task = workers::writer(
             wr,
             writer_rx,
+            commands,
+            Arc::clone(&substreams),
             cancel.clone(),
             Arc::clone(&closed),
         );
-        let reader_task = spawn_mux_cool_reader_task(
+        let reader_task = workers::reader(
             rd,
             Arc::clone(&substreams),
             cancel.clone(),
@@ -244,7 +134,8 @@ impl MuxCoolClientSession {
         Self {
             writer_tx,
             substreams,
-            active_streams,
+            join_failed: AtomicBool::new(false),
+            aborting: AtomicBool::new(false),
             next_sid: AtomicU32::new(1),
             #[cfg(feature = "udp-relay")]
             udp_encoding,
@@ -259,39 +150,87 @@ impl MuxCoolClientSession {
     }
 
     pub(super) fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
+        self.substreams.count()
     }
 
-    pub(super) async fn open_tcp(&self, target: &RouteDest) -> io::Result<(MuxTcpStreamReader, MuxTcpStreamWriter)> {
+    pub(super) async fn wait_until_idle(&self) {
+        self.substreams.wait_idle().await;
+    }
+
+    pub(super) async fn drain_writer(&self) {
+        self.substreams.drain_writer().await;
+    }
+
+    async fn publish(
+        &self,
+        target: MuxTarget,
+        global_id: Option<[u8; 8]>,
+        inbox: MuxCoolSubstreamTx,
+    ) -> io::Result<(u16, Arc<StreamLease>, MuxCoolCloser)> {
         if self.is_closed() {
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let sid_raw = self.next_sid.fetch_add(1, Ordering::AcqRel);
-        let sid = u16::try_from(sid_raw).map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let (permit, mut entries) = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
+            ready = async {
+                let permit = self.writer_tx.reserve().await.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok::<_,io::ErrorKind>((permit, self.substreams.lock().await))
+            } => ready?,
+        };
+        if self.is_closed() || self.writer_tx.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+
+        // No suspension from SID assignment through publication. Both TCP
+        // and UDP release an uncommitted permit on every cancellation path.
+        let raw = self.next_sid.load(Ordering::Relaxed);
+        if raw == 0 || raw > MUX_COOL_HARD_SESSION_CAP {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let id = u16::try_from(raw).map_err(|_| io::ErrorKind::WouldBlock)?;
+        let slot = match entries.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => slot,
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+        };
+        let msg = MuxWireMsg {
+            frame: MuxFrame {
+                session_id: id,
+                status: MuxStatus::New,
+                opt: 0,
+                target: Some(target),
+                endpoints: None,
+                payload: None,
+            },
+            global_id,
+        };
+        let lease = self.substreams.lease(id);
+        let closer = MuxCoolCloser::new(
+            id,
+            self.writer_tx.clone(),
+            self.cancel.clone(),
+            Arc::clone(&lease),
+        );
+        slot.insert(inbox);
+        self.next_sid.store(raw + 1, Ordering::Release);
+        permit.send(msg.into());
+        Ok((id, lease, closer))
+    }
+
+    pub(super) async fn open_tcp(
+        &self,
+        target: &RouteDest,
+    ) -> io::Result<(MuxTcpStreamReader, MuxTcpStreamWriter)> {
         let (rx_tx, rx) = mpsc::channel(MUX_CHANNEL_CAP);
-        self.substreams
-            .lock()
-            .await
-            .insert(sid, MuxCoolSubstreamTx::Tcp(rx_tx));
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
-        let new_frame = MuxFrame {
-            session_id: sid,
-            status: MuxStatus::New,
-            opt: 0,
-            target: Some(route_dest_to_mux_target(target, MuxNet::Tcp)),
-            endpoints: None,
-            payload: None,
-        };
-        if self.writer_tx.send(MuxWireMsg::plain(new_frame)).await.is_err() {
-            self.substreams.lock().await.remove(&sid);
-            self.active_streams.fetch_sub(1, Ordering::AcqRel);
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        }
-        let closer = MuxCoolCloser {
-            session_id: sid,
-            writer_tx: self.writer_tx.clone(),
-            sent: Arc::new(AtomicBool::new(false)),
-        };
+        let (sid, lease, closer) = self
+            .publish(
+                route_dest_to_mux_target(target, MuxNet::Tcp),
+                None,
+                MuxCoolSubstreamTx::Tcp(rx_tx),
+            )
+            .await?;
         let sub_cancel = CancellationToken::new();
         Ok((
             MuxTcpStreamReader::MuxCool {
@@ -300,11 +239,10 @@ impl MuxCoolClientSession {
                 off: 0,
                 cancel: sub_cancel.clone(),
                 carrier_cancel: self.cancel.clone(),
-                active: Arc::clone(&self.active_streams),
+                _lease: Some(lease),
             },
             MuxTcpStreamWriter::MuxCool {
                 session_id: sid,
-                writer_tx: self.writer_tx.clone(),
                 closer,
                 cancel: sub_cancel,
                 end_at: None,
@@ -321,44 +259,24 @@ impl MuxCoolClientSession {
         if self.is_closed() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
-        let sid_raw = self.next_sid.fetch_add(1, Ordering::AcqRel);
-        let sid = u16::try_from(sid_raw).map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         let (rx_tx, rx) = mpsc::channel(MUX_CHANNEL_CAP);
-        self.substreams
-            .lock()
-            .await
-            .insert(sid, MuxCoolSubstreamTx::Udp(rx_tx));
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
         let global_id = if self.udp_encoding == Some(VlessUdpEncoding::Native) {
             None
         } else {
             Some(random_non_zero_global_id())
         };
         let mux_target = route_dest_to_mux_target(target, MuxNet::Udp);
-        let new_frame = MuxFrame {
-            session_id: sid,
-            status: MuxStatus::New,
-            opt: 0,
-            target: Some(mux_target.clone()),
-            endpoints: None,
-            payload: None,
-        };
-        if self
-            .writer_tx
-            .send(MuxWireMsg::with_global_id(new_frame, global_id))
-            .await
-            .is_err()
-        {
-            self.substreams.lock().await.remove(&sid);
-            self.active_streams.fetch_sub(1, Ordering::AcqRel);
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        }
-        let closer = MuxCoolCloser {
-            session_id: sid,
-            writer_tx: self.writer_tx.clone(),
-            sent: Arc::new(AtomicBool::new(false)),
-        };
         let sub_cancel = CancellationToken::new();
+        let (sid, lease, closer) = self
+            .publish(
+                mux_target.clone(),
+                global_id,
+                MuxCoolSubstreamTx::Udp {
+                    sender: rx_tx,
+                    cancel: sub_cancel.clone(),
+                },
+            )
+            .await?;
         Ok((
             MuxUdpReader::MuxCool {
                 rx,
@@ -366,28 +284,49 @@ impl MuxCoolClientSession {
                 multi_target: allow_multi_target,
                 cancel: sub_cancel.clone(),
                 carrier_cancel: self.cancel.clone(),
-                active: Arc::clone(&self.active_streams),
+                _lease: Some(lease),
             },
             MuxUdpWriter::MuxCool {
                 session_id: sid,
                 target: mux_target,
                 multi_target: allow_multi_target,
                 global_id,
-                writer_tx: self.writer_tx.clone(),
                 closer,
                 cancel: sub_cancel,
             },
         ))
     }
 
-    pub(super) async fn shutdown(&self) {
+    pub(super) async fn shutdown_bounded(&self, deadline: Instant) -> bool {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        let handles = std::mem::take(&mut *self.tasks.lock().await);
-        for handle in handles {
-            handle.abort();
-            let _ = handle.await;
+        let limit = tokio::time::Instant::from_std(deadline);
+        let Ok(mut tasks) = tokio::time::timeout_at(limit, self.tasks.lock()).await else {
+            return false;
+        };
+        while let Some(task) = tasks.last_mut() {
+            match tokio::time::timeout_at(limit, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    if !error.is_cancelled() || !self.aborting.load(Ordering::Acquire) {
+                        self.join_failed.store(true, Ordering::Release);
+                    }
+                }
+                Err(_) => {
+                    self.aborting.store(true, Ordering::Release);
+                    for unfinished in tasks.iter() {
+                        unfinished.abort();
+                    }
+                    return false;
+                }
+            }
+            tasks.pop();
         }
+        let Ok(mut entries) = tokio::time::timeout_at(limit, self.substreams.lock()).await else {
+            return false;
+        };
+        entries.clear();
+        !self.join_failed.load(Ordering::Acquire)
     }
 }
 
@@ -403,16 +342,8 @@ pub(crate) enum MuxTcpStreamReader {
         off: usize,
         cancel: CancellationToken,
         carrier_cancel: CancellationToken,
-        active: Arc<AtomicUsize>,
+        _lease: Option<Arc<StreamLease>>,
     },
-}
-
-impl Drop for MuxTcpStreamReader {
-    fn drop(&mut self) {
-        if let Self::MuxCool { active, .. } = self {
-            active.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 }
 
 impl NativeSocksRead for MuxTcpStreamReader {
@@ -486,7 +417,6 @@ pub(crate) enum MuxTcpStreamWriter {
     },
     MuxCool {
         session_id: u16,
-        writer_tx: mpsc::Sender<MuxWireMsg>,
         closer: MuxCoolCloser,
         cancel: CancellationToken,
         end_at: Option<Instant>,
@@ -533,7 +463,7 @@ impl NativeSocksWrite for MuxTcpStreamWriter {
             }
             Self::MuxCool {
                 session_id,
-                writer_tx,
+                closer,
                 cancel,
                 ..
             } => {
@@ -549,22 +479,18 @@ impl NativeSocksWrite for MuxTcpStreamWriter {
                         endpoints: None,
                         payload: Some(chunk.to_vec()),
                     };
-                    writer_tx
-                        .send(MuxWireMsg::plain(frame))
-                        .await
-                        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                    closer.send(MuxWireMsg::plain(frame), cancel).await?;
                 }
                 Ok(input.len())
             }
         }
     }
 
-
     async fn close_session(&mut self) -> io::Result<()> {
         match self {
             Self::SingMux { wr, .. } => wr.shutdown().await,
             Self::MuxCool { closer, .. } => {
-                closer.finish_end().await;
+                closer.finish_end().await?;
                 Ok(())
             }
         }
@@ -593,7 +519,7 @@ impl NativeStreamingWrite for MuxTcpStreamWriter {
                 Ok(VlessRawUploadEnd::TcpWriteShutdown { at })
             }
             Self::MuxCool { closer, end_at, .. } => {
-                closer.finish_end().await;
+                closer.finish_end().await?;
                 let at = *end_at.get_or_insert_with(Instant::now);
                 Ok(VlessRawUploadEnd::TcpWriteShutdown { at })
             }
@@ -619,17 +545,8 @@ pub(crate) enum MuxUdpReader {
         multi_target: bool,
         cancel: CancellationToken,
         carrier_cancel: CancellationToken,
-        active: Arc<AtomicUsize>,
+        _lease: Option<Arc<StreamLease>>,
     },
-}
-
-#[cfg(feature = "udp-relay")]
-impl Drop for MuxUdpReader {
-    fn drop(&mut self) {
-        if let Self::MuxCool { active, .. } = self {
-            active.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 }
 
 #[cfg(feature = "udp-relay")]
@@ -674,7 +591,9 @@ impl MuxUdpReader {
         }
     }
 
-    pub(crate) async fn recv_with_addr(&mut self) -> Result<(RouteDest, Vec<u8>), UdpDispatchError> {
+    pub(crate) async fn recv_with_addr(
+        &mut self,
+    ) -> Result<(RouteDest, Vec<u8>), UdpDispatchError> {
         match self {
             Self::SingMux {
                 rx,
@@ -732,18 +651,17 @@ impl MuxUdpReader {
 #[cfg(feature = "udp-relay")]
 pub(crate) enum MuxUdpWriter {
     SingMux {
-        tx: mpsc::Sender<(Destination, Vec<u8>)>,
+        tx: mpsc::Sender<super::datagram::Datagram>,
         target: Destination,
         multi_target: bool,
         cancel: CancellationToken,
-        driver: Option<JoinHandle<()>>,
+        done: Option<tokio::sync::oneshot::Receiver<()>>,
     },
     MuxCool {
         session_id: u16,
         target: MuxTarget,
         multi_target: bool,
         global_id: Option<[u8; 8]>,
-        writer_tx: mpsc::Sender<MuxWireMsg>,
         closer: MuxCoolCloser,
         cancel: CancellationToken,
     },
@@ -753,12 +671,7 @@ pub(crate) enum MuxUdpWriter {
 impl Drop for MuxUdpWriter {
     fn drop(&mut self) {
         match self {
-            Self::SingMux { cancel, driver, .. } => {
-                cancel.cancel();
-                if let Some(h) = driver.take() {
-                    h.abort();
-                }
-            }
+            Self::SingMux { cancel, .. } => cancel.cancel(),
             Self::MuxCool { closer, .. } => closer.emit_end(),
         }
     }
@@ -766,117 +679,34 @@ impl Drop for MuxUdpWriter {
 
 #[cfg(feature = "udp-relay")]
 impl MuxUdpWriter {
-    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
-        if payload.len() > MAX_MUX_UDP_PAYLOAD {
-            return Err(UdpDispatchError::Wire);
-        }
-        match self {
-            Self::SingMux { tx, target, cancel, .. } => {
-                if cancel.is_cancelled() {
-                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-                }
-                tx.send((target.clone(), payload.to_vec()))
-                    .await
-                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
-            }
-            Self::MuxCool {
-                session_id,
-                target,
-                global_id,
-                writer_tx,
-                cancel,
-                ..
-            } => {
-                if cancel.is_cancelled() {
-                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-                }
-                writer_tx
-                    .send(MuxWireMsg::with_global_id(
-                        MuxFrame {
-                            session_id: *session_id,
-                            status: MuxStatus::Keep,
-                            opt: MUX_OPT_DATA,
-                            target: Some(target.clone()),
-                            endpoints: None,
-                            payload: Some(payload.to_vec()),
-                        },
-                        *global_id,
-                    ))
-                    .await
-                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
-            }
-        }
-    }
-
-    pub(crate) async fn send_to(
-        &mut self,
-        dest: &RouteDest,
-        payload: &[u8],
-    ) -> Result<(), UdpDispatchError> {
-        if payload.len() > MAX_MUX_UDP_PAYLOAD {
-            return Err(UdpDispatchError::Wire);
-        }
-        match self {
-            Self::SingMux {
-                tx,
-                multi_target,
-                cancel,
-                ..
-            } => {
-                if !*multi_target {
-                    return Err(UdpDispatchError::Unsupported);
-                }
-                if cancel.is_cancelled() {
-                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-                }
-                tx.send((route_dest_to_vless(dest), payload.to_vec()))
-                    .await
-                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
-            }
-            Self::MuxCool {
-                session_id,
-                multi_target,
-                global_id,
-                writer_tx,
-                cancel,
-                ..
-            } => {
-                if !*multi_target {
-                    return Err(UdpDispatchError::Unsupported);
-                }
-                if cancel.is_cancelled() {
-                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-                }
-                writer_tx
-                    .send(MuxWireMsg::with_global_id(
-                        MuxFrame {
-                            session_id: *session_id,
-                            status: MuxStatus::Keep,
-                            opt: MUX_OPT_DATA,
-                            target: Some(route_dest_to_mux_target(dest, MuxNet::Udp)),
-                            endpoints: None,
-                            payload: Some(payload.to_vec()),
-                        },
-                        *global_id,
-                    ))
-                    .await
-                    .map_err(|_| UdpDispatchError::Io(io::ErrorKind::BrokenPipe))
-            }
-        }
-    }
-
     pub(crate) async fn close(&mut self) -> Result<(), UdpDispatchError> {
         match self {
-            Self::SingMux { cancel, driver, .. } => {
+            Self::SingMux { cancel, done, .. } => {
                 cancel.cancel();
-                if let Some(h) = driver.take() {
-                    let _ = h.await;
+                if let Some(receiver) = done.as_mut() {
+                    let result = tokio::time::timeout(super::MUX_DRAIN_LIMIT, receiver)
+                        .await
+                        .map_err(|_| UdpDispatchError::Io(io::ErrorKind::TimedOut))?;
+                    *done = None;
+                    if result.is_err() {
+                        return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+                    }
                 }
                 Ok(())
             }
-            Self::MuxCool { closer, .. } => {
-                closer.finish_end().await;
-                Ok(())
+            Self::MuxCool { closer, cancel, .. } => {
+                if cancel.is_cancelled() {
+                    closer.emit_end();
+                    return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+                }
+                let Ok(result) =
+                    tokio::time::timeout(super::MUX_DRAIN_LIMIT, closer.finish_end()).await
+                else {
+                    cancel.cancel();
+                    closer.emit_end();
+                    return Err(UdpDispatchError::Io(io::ErrorKind::TimedOut));
+                };
+                result.map_err(UdpDispatchError::from)
             }
         }
     }
