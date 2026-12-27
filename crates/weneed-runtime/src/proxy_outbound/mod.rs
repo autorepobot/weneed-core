@@ -5,7 +5,6 @@
 //! outbound endpoints sharing the physical TCP, TLS/REALITY, and path-lease boundary.
 use crate::dial_detour::PlatformNetworkDetourExt as _;
 
-use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +28,7 @@ use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(unix)]
 use crate::unix_outbound::UnixDialBuffers;
-use crate::vless_raw_io::{RawIo, RawReader, RawWriter, VlessRawUploadEnd, observed};
+use crate::vless_raw_io::{RawIo, RawReader, RawWriter, VlessRawUploadEnd};
 use crate::vless_raw_native::{RawTransportDialContext, StreamSecurity, VlessRawPrepareError};
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -41,7 +40,6 @@ use crate::{
 };
 
 const MAX_HTTP_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
-const MAX_H2_DATA_CHUNK: usize = 16 * 1024;
 
 fn proxy_admission_failure(error: crate::NetworkAdmissionError) -> VlessRawFailure {
     VlessRawFailure::new(
@@ -445,27 +443,12 @@ pub(crate) struct ProxyRawReader {
     facts: Arc<RawSessionFacts>,
 }
 
-pub(crate) struct ProxyH2Reader {
-    recv: h2::RecvStream,
-    current: Bytes,
-    recv_closed: bool,
-    facts: Arc<RawSessionFacts>,
-    counters: Arc<RawCounters>,
-    _driver: Arc<H2DriverHandle>,
-}
+mod h2_tunnel;
+use h2_tunnel::{ProxyH2Reader, ProxyH2Writer};
 
 pub(crate) enum ProxyStreamReader {
     Raw(Box<ProxyRawReader>),
     H2(Box<ProxyH2Reader>),
-}
-
-pub(crate) struct ProxyH2Writer {
-    send: Option<h2::SendStream<Bytes>>,
-    facts: Arc<RawSessionFacts>,
-    counters: Arc<RawCounters>,
-    finished_upload: Option<VlessRawUploadEnd>,
-    closed: bool,
-    driver: Arc<H2DriverHandle>,
 }
 
 pub(crate) enum ProxyStreamWriter {
@@ -493,43 +476,7 @@ impl NativeSocksRead for ProxyStreamReader {
                 }
                 raw.inner.read(output).await
             }
-            Self::H2(h2_reader) => {
-                loop {
-                    if !h2_reader.current.is_empty() {
-                        let count = output.len().min(h2_reader.current.len());
-                        if let (Some(dst), Some(src)) =
-                            (output.get_mut(..count), h2_reader.current.get(..count))
-                        {
-                            dst.copy_from_slice(src);
-                        }
-                        h2_reader.current.advance(count);
-                        let _ = h2_reader.recv.flow_control().release_capacity(count);
-                        h2_reader
-                            .facts
-                            .update(|s| s.payload_read_bytes += count as u64);
-                        return Ok(count);
-                    }
-                    if h2_reader.recv_closed {
-                        return Ok(0);
-                    }
-                    let next = observed(h2_reader.recv.data(), &h2_reader.counters.reads).await;
-                    match next {
-                        Some(Ok(chunk)) if chunk.is_empty() => {}
-                        Some(Ok(chunk)) => h2_reader.current = chunk,
-                        Some(Err(err)) => {
-                            let io_err = h2_to_io_error(&err);
-                            h2_reader
-                                .facts
-                                .fail(VlessRawFailure::io(Phase::Read, &io_err));
-                            return Err(io_err);
-                        }
-                        None => {
-                            h2_reader.recv_closed = true;
-                            return Ok(0);
-                        }
-                    }
-                }
-            }
+            Self::H2(reader) => reader.read(output).await,
         }
     }
 }
@@ -549,111 +496,21 @@ impl NativeSocksWrite for ProxyStreamWriter {
     async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         match self {
             Self::Raw(writer) => writer.write(input).await,
-            Self::H2(h2_writer) => {
-                if input.is_empty() {
-                    return Ok(0);
-                }
-                if h2_writer.facts.cancellation.is_cancelled() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if h2_writer.closed {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                }
-                let Some(send_stream) = h2_writer.send.as_mut() else {
-                    return Err(io::ErrorKind::BrokenPipe.into());
-                };
-                if let Some(err) = send_stream.send_error() {
-                    let io_err = h2_to_io_error(&err);
-                    h2_writer
-                        .facts
-                        .fail(VlessRawFailure::io(Phase::Write, &io_err));
-                    return Err(io_err);
-                }
-                let requested = input
-                    .len()
-                    .min(h2_writer.driver.data_cap.unwrap_or(MAX_H2_DATA_CHUNK));
-                send_stream.reserve_capacity(requested);
-                let cap = loop {
-                    let existing = send_stream.capacity();
-                    if existing > 0 {
-                        break existing;
-                    }
-                    let wait = observed(
-                        poll_fn(|cx| send_stream.poll_capacity(cx)),
-                        &h2_writer.counters.writes,
-                    );
-                    tokio::pin!(wait);
-                    let res = tokio::select! {
-                        biased;
-                        () = h2_writer.facts.cancellation.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-                        res = &mut wait => res,
-                    };
-                    match res {
-                        Some(Ok(c)) if c > 0 => break c,
-                        Some(Ok(_)) => {}
-                        Some(Err(err)) => {
-                            let io_err = h2_to_io_error(&err);
-                            h2_writer
-                                .facts
-                                .fail(VlessRawFailure::io(Phase::Write, &io_err));
-                            return Err(io_err);
-                        }
-                        None => return Err(io::ErrorKind::BrokenPipe.into()),
-                    }
-                };
-                let n = cap.min(requested);
-                let Some(slice) = input.get(..n) else {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                };
-                h2_writer
-                    .facts
-                    .update(|s| s.payload_write_uncertain_bytes = Some(n));
-                match send_stream.send_data(Bytes::copy_from_slice(slice), false) {
-                    Ok(()) => {
-                        h2_writer.facts.update(|s| {
-                            s.payload_write_accepted_bytes += n as u64;
-                            s.payload_write_uncertain_bytes = None;
-                            if s.first_payload_write_at.is_none() {
-                                s.first_payload_write_at = Some(Instant::now());
-                            }
-                        });
-                        Ok(n)
-                    }
-                    Err(err) => {
-                        let io_err = h2_to_io_error(&err);
-                        h2_writer
-                            .facts
-                            .fail(VlessRawFailure::io(Phase::Write, &io_err));
-                        Err(io_err)
-                    }
-                }
-            }
+            Self::H2(writer) => writer.write(input).await,
         }
     }
 
+    fn skip_graceful_close(&self) {
+        match self {
+            Self::Raw(writer) => writer.skip_graceful_close(),
+            Self::H2(writer) => writer.facts.cancellation.cancel(),
+        }
+    }
 
     async fn close_session(&mut self) -> io::Result<()> {
         match self {
             Self::Raw(writer) => writer.close_session().await,
-            Self::H2(h2_writer) => {
-                if h2_writer.closed {
-                    return Ok(());
-                }
-                h2_writer.closed = true;
-                if let Some(mut send_stream) = h2_writer.send.take() {
-                    if h2_writer.finished_upload.is_none() && send_stream.send_error().is_none() {
-                        let _ = send_stream.send_data(Bytes::new(), true);
-                    }
-                    let at = Instant::now();
-                    h2_writer.facts.update(|s| {
-                        s.write_shutdown_at.get_or_insert(at);
-                    });
-                    h2_writer
-                        .finished_upload
-                        .get_or_insert(VlessRawUploadEnd::TcpWriteShutdown { at });
-                }
-                Ok(())
-            }
+            Self::H2(writer) => writer.close().await,
         }
     }
 
@@ -684,33 +541,7 @@ impl NativeStreamingWrite for ProxyStreamWriter {
     async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
         match self {
             Self::Raw(writer) => writer.finish_upload().await,
-            Self::H2(h2_writer) => {
-                if let Some(obs) = h2_writer.finished_upload {
-                    return Ok(obs);
-                }
-                if let Some(send_stream) = h2_writer.send.as_mut() {
-                    if send_stream.send_error().is_none() {
-                        let res = send_stream.send_data(Bytes::new(), true);
-                        if let Err(err) = res {
-                            let io_err = h2_to_io_error(&err);
-                            h2_writer
-                                .facts
-                                .fail(VlessRawFailure::io(Phase::Shutdown, &io_err));
-                            return Err(io_err);
-                        }
-                    }
-                    let _state = observed(
-                        poll_fn(|cx| send_stream.poll_send_drain(cx)),
-                        &h2_writer.counters.shutdowns,
-                    )
-                    .await;
-                }
-                let at = Instant::now();
-                h2_writer.facts.update(|s| s.write_shutdown_at = Some(at));
-                let obs = VlessRawUploadEnd::TcpWriteShutdown { at };
-                h2_writer.finished_upload = Some(obs);
-                Ok(obs)
-            }
+            Self::H2(writer) => writer.finish().await,
         }
     }
 }

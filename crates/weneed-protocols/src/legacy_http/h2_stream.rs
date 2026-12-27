@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use weneed_config_adapter::LegacyHttpPlan;
 
 use weneed_stream_transport::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
-use weneed_stream_transport::h2_body::H2BodyReader;
+use weneed_stream_transport::h2_body::{H2BodyReader, response_preceded_reset};
 use crate::vless_raw_io::RawIo;
 
 const MAX_DATA: usize = 16 * 1024;
@@ -84,15 +84,7 @@ impl BodyIo {
         // RFC 9113 section 8.1 permits the server to stop the upload after
         // a complete response. The receive and reset facts must be from
         // this stream, in that order.
-        self.reads_response
-            && error.is_remote()
-            && error.is_reset()
-            && error.reason() == Some(h2::Reason::NO_ERROR)
-            && self
-                .send
-                .send_state()
-                .remote_reset
-                .is_some_and(|reset| reset.reason == h2::Reason::NO_ERROR && reset.after_end_stream)
+        self.reads_response && response_preceded_reset(error, &self.send.send_state())
     }
 }
 

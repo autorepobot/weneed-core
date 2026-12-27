@@ -535,17 +535,9 @@ struct StreamingUpload {
 // A peer can stop receiving after ending its response. The reset and
 // END_STREAM must belong to this exact stream, even on a shared H2 parent.
 fn peer_finished_response(stream: &SendStream<Bytes>, error: &h2::Error) -> bool {
+    use weneed_stream_transport::h2_body::{payload_drained, response_preceded_reset};
     let state = stream.send_state();
-    error.is_remote()
-        && error.is_reset()
-        && error.reason() == Some(h2::Reason::NO_ERROR)
-        && !state.peer_excluded_by_goaway
-        && state.queued_data_bytes == 0
-        && state.codec_pending_data_bytes == 0
-        && state.discarded_data_bytes == 0
-        && state.remote_reset.is_some_and(|reset| {
-            reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR
-        })
+    response_preceded_reset(error, &state) && payload_drained(&state)
 }
 
 impl StreamingUpload {

@@ -1872,7 +1872,7 @@ impl Drop for WriteWaitGuard {
 /// physical parent closure. Local submission and peer termination stay distinct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VlessRawUploadEnd {
-    /// Legacy HTTP/2 request upload ended independently of the TLS carrier.
+    /// HTTP/2 request or CONNECT upload ended independently of its carrier.
     Http2UploadClosed { at: Instant },
     /// Queued gRPC request DATA drained and request `END_STREAM` submitted.
     /// The response and reusable HTTP/2 parent remain independent owners.

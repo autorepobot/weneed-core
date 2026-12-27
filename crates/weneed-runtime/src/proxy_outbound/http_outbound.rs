@@ -34,8 +34,8 @@ use crate::{CoreVlessClientConfig, PlatformNetwork};
 
 use super::socks_udp::map_dispatch_deadline;
 use super::{
-    H2DriverHandle, MAX_HTTP_CONNECT_RESPONSE_BYTES, OuterTransportSecurity, ProxyH2Reader,
-    ProxyH2Writer, ProxyPhysicalServer, ProxyPhysicalServerInit, ProxyRawReader, ProxyStreamReader,
+    H2DriverHandle, MAX_HTTP_CONNECT_RESPONSE_BYTES, OuterTransportSecurity,
+    ProxyPhysicalServer, ProxyPhysicalServerInit, ProxyRawReader, ProxyStreamReader,
     ProxyStreamWriter, ProxyTargetDial, ProxyUploadReady, format_target_authority, h2_to_io_error,
     prepare_legacy_source,
 };
@@ -368,7 +368,7 @@ impl HttpOutboundEndpoint {
         let data_cap = weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&owned)
             .and_then(|limit| limit.checked_sub(9))
             .filter(|&payload| payload >= 256)
-            .map(|payload| payload.min(super::MAX_H2_DATA_CHUNK));
+            .map(|payload| payload.min(super::h2_tunnel::MAX_DATA));
         if let Some(cap) = data_cap.and_then(|value| u32::try_from(value).ok())
         {
             builder.max_send_frame_size(cap);
@@ -645,26 +645,14 @@ impl HttpOutboundEndpoint {
             return Err(facts.fail(VlessRawFailure::new(Phase::ResponseHeader, kind)));
         }
         facts.update(|s| s.response_validated_at = Some(Instant::now()));
-        let recv_stream = response.into_body();
-        Ok(ProxyUploadReady {
-            reader: ProxyStreamReader::H2(Box::new(ProxyH2Reader {
-                recv: recv_stream,
-                current: Bytes::new(),
-                recv_closed: false,
-                facts: Arc::clone(&facts),
-                counters: Arc::clone(&self.counters),
-                _driver: Arc::clone(&client.driver),
-            })),
-            writer: ProxyStreamWriter::H2(Box::new(ProxyH2Writer {
-                send: Some(send_stream),
-                facts,
-                counters: Arc::clone(&self.counters),
-                finished_upload: None,
-                closed: false,
-                driver: client.driver,
-            })),
-            network_lease_id: client.lease.as_ref().map(crate::PathLease::id),
-        })
+        Ok(super::h2_tunnel::tunnel(
+            response.into_body(),
+            send_stream,
+            facts,
+            Arc::clone(&self.counters),
+            client.driver,
+            client.lease.as_ref().map(crate::PathLease::id),
+        ))
     }
 }
 
@@ -755,6 +743,9 @@ mod tfo_tests;
 
 #[cfg(test)]
 mod h2_admission_tests;
+
+#[cfg(test)]
+mod h2_terminal_tests;
 
 #[cfg(test)]
 mod http_outbound_alpn_tests {

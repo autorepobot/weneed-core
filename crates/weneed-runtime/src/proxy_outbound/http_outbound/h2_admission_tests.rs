@@ -25,7 +25,7 @@ impl crate::PlatformSocketPolicy for RequireLease {
     }
 }
 
-fn endpoint(port: u16, authority: crate::NetworkAuthority) -> HttpOutboundEndpoint {
+pub(super) fn endpoint(port: u16, authority: crate::NetworkAuthority) -> HttpOutboundEndpoint {
     let config = serde_json::json!({
         "general":{"schema":{"major":1,"minor":0}},
         "inbound":[{"tag":"in","protocol":"socks","listen":{"address":"127.0.0.1","port":1080},

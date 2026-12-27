@@ -9,6 +9,30 @@ use h2::RecvStream;
 use std::task::{Context, Poll, ready};
 use tokio::io::ReadBuf;
 
+fn remote_no_error(error: &h2::Error) -> bool {
+    error.is_remote() && error.is_reset() && error.reason() == Some(h2::Reason::NO_ERROR)
+}
+
+/// RFC 9113 section 8.1. Callers supply the reset and the state of the
+/// same client stream. This says nothing about the upload draining.
+#[must_use]
+pub fn response_preceded_reset(error: &h2::Error, state: &h2::SendState) -> bool {
+    remote_no_error(error)
+        && state.remote_reset.is_some_and(|reset| {
+            reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR
+        })
+}
+
+/// Check real payload ownership. Protocols that require proof of a local
+/// empty END also check the two terminal flags on the send state.
+#[must_use]
+pub fn payload_drained(state: &h2::SendState) -> bool {
+    state.queued_data_bytes == 0
+        && state.codec_pending_data_bytes == 0
+        && state.discarded_data_bytes == 0
+        && !state.peer_excluded_by_goaway
+}
+
 /// Owns a receive stream and at most one unconsumed DATA suffix.
 pub struct H2BodyReader {
     stream: RecvStream,
@@ -76,6 +100,13 @@ impl H2BodyReader {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<http::HeaderMap>, h2::Error>> {
         self.stream.poll_trailers(cx)
+    }
+
+    /// For split readers without a send handle. The local h2 receive state
+    /// retains whether the peer ended the response before resetting it.
+    #[must_use]
+    pub fn complete_response_before_reset(&self, error: &h2::Error) -> bool {
+        remote_no_error(error) && self.suffix.is_empty() && self.stream.is_end_stream()
     }
 
     #[cfg(any(test, feature = "test-support"))]

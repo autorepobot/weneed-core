@@ -4,7 +4,7 @@
 //! Shared `H2Mux` stream IO. Request and response halves share a driver,
 //! but only a completed response can be followed by a clean `NO_ERROR` reset.
 use super::wire::H2_MAX_FRAME_SIZE;
-use crate::h2_body::H2BodyReader;
+use crate::h2_body::{H2BodyReader, payload_drained as drained, response_preceded_reset};
 use bytes::Bytes;
 use h2::{RecvStream, SendState, SendStream};
 use std::io;
@@ -60,11 +60,7 @@ impl H2StreamIo {
         operation: &'static str,
     ) -> bool {
         let reset = state.remote_reset;
-        let complete = self.reads_response
-            && error.is_remote()
-            && error.is_reset()
-            && error.reason() == Some(h2::Reason::NO_ERROR)
-            && reset.is_some_and(|rst| rst.after_end_stream && rst.reason == h2::Reason::NO_ERROR);
+        let complete = self.reads_response && response_preceded_reset(error, state);
         weneed_platform_net::h2_diag_observe::note_lifecycle_event("h2mux:stream_end", || {
             format!(
                 "op={operation},client={},remote={},reason={:?},after_eos={},queued={},codec={},discarded={},complete={complete}",
@@ -129,13 +125,6 @@ impl H2StreamIo {
         }
         Poll::Ready(Ok(()))
     }
-}
-
-fn drained(state: &SendState) -> bool {
-    state.queued_data_bytes == 0
-        && state.codec_pending_data_bytes == 0
-        && state.discarded_data_bytes == 0
-        && !state.peer_excluded_by_goaway
 }
 
 impl AsyncRead for H2StreamIo {
