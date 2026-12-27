@@ -18,6 +18,24 @@ use weneed_platform_net::prefixed_io::PrefixedIo;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd;
 
+impl super::InboundTransport {
+    // Every HTTP/1 response unit is explicitly flushed. The last unit
+    // of a dedicated GET can therefore be submitted with close_notify.
+    pub(crate) fn prepare_server_writes<IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        mut stream: weneed_stream_transport::reality_async::RustlsAsyncStream<rustls::ServerConnection, IO>,
+    ) -> weneed_stream_transport::reality_async::RustlsAsyncStream<rustls::ServerConnection, IO> {
+        if let Self::Xhttp(config) = self
+            && config.tcp_mode == XhttpTcpMode::Tls
+            && config.options.has_h1
+            && matches!(stream.negotiated_server_alpn(), Some(b"http/1.1") | None)
+        {
+            stream.enable_explicit_flush();
+        }
+        stream
+    }
+}
+
 // A finite request that selected Connection: close still has a completed
 // response. Keep the read half only for the existing bounded TLS grace.
 fn observe_final_h1_response(mode: XhttpTcpMode, end: H1ServerConnectionEnd) -> bool {
@@ -43,19 +61,22 @@ async fn serve_h1(
     let verified_peer = endpoint.verified_client();
     let effective_max_plaintext =
         weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
+    let budget = live.drain.min(PEER_GRACE);
+    let mut streaming = weneed_xhttp::xhttp_h1_server::H1StreamShutdown::new(budget);
     let report = Box::pin(
-        weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
+        weneed_xhttp::xhttp_h1_server::serve_h1_connection_with_stream_shutdown(
             &mut io,
             router,
             cancellation.clone(),
             cancellation.clone(),
-            live.h1_policy,
+            live.h1_policy.with_tls_datagram_end(mode == XhttpTcpMode::Tls),
             weneed_xhttp::xhttp_h1_server::H1EndpointPeerContext {
                 peer: verified_peer,
                 endpoint: Some(endpoint),
                 mtls_admission: None,
                 effective_max_plaintext,
             },
+            (mode == XhttpTcpMode::Tls).then_some(&mut streaming),
         ),
     )
     .await;
@@ -68,17 +89,8 @@ async fn serve_h1(
         .into()
     };
     let observe = observe_final_h1_response(mode, report.end());
-    let mut close = Shutdown::new(live.drain.min(PEER_GRACE), observe);
-    let closed = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => {
-            // Keep the original deadline for the local shutdown. Do not
-            // retain a cancelled connection merely to collect a peer alert.
-            close.skip_observation();
-            std::future::poll_fn(|cx| close.poll(cx, io.as_mut())).await
-        }
-        result = std::future::poll_fn(|cx| close.poll(cx, io.as_mut())) => result,
-    };
+    let mut close = Shutdown::new(budget, observe);
+    let closed = close.finish_server(io.as_mut(), streaming, cancellation).await;
     if cancellation.is_cancelled() {
         Ok(AsyncRawSocksSessionTermination::Cancelled)
     } else if let H1ServerConnectionEnd::IncompleteUpload(kind) = report.end() {

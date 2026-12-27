@@ -263,6 +263,45 @@ fn dropping_stream_rejects_pending_confirmed_chunks_and_runs_close_callback() {
 }
 
 #[tokio::test]
+async fn a_get_write_fin_cannot_withdraw_the_pending_response() {
+    use super::connection_io::write_server_streaming_body;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    let (mut wire, mut peer) = tokio::io::duplex(512);
+    let (events, mut stream) = H1ServerResponseStream::channel(4);
+    let stop = CancellationToken::new();
+    let mut written = 0;
+    let (ready, started) = tokio::sync::oneshot::channel();
+    stream.set_ready_callback(move |status| ready.send(status).expect("ready observer"));
+    let transfer = write_server_streaming_body(
+        &mut wire, &mut stream, Instant::now() + Duration::from_secs(30),
+        &stop, &mut written, true, None, None, None,
+    );
+    tokio::pin!(transfer);
+    tokio::time::timeout(Duration::from_secs(35), async {
+        events.send(H1ServerStreamEvent::Ready).await.expect("ready");
+        tokio::select! {
+            status = started => assert!(status.expect("dispatch")),
+            outcome = &mut transfer => panic!("early response end: {outcome:?}"),
+        }
+        peer.shutdown().await.expect("request half-close");
+        // No response event can race this poll. The reader observes the FIN.
+        poll_fn(|cx| {
+            let turn = transfer.as_mut().poll(cx);
+            assert!(turn.is_pending(), "GET was lost on peer FIN: {turn:?}");
+            Poll::Ready(())
+        }).await;
+        events.send(H1ServerStreamEvent::Data(Bytes::from_static(b"late"))).await.expect("late data");
+        events.send(H1ServerStreamEvent::Finish).await.expect("HTTP end");
+        transfer.await.expect("response after FIN");
+        let mut body = [0; 14];
+        peer.read_exact(&mut body).await.expect("complete response");
+        assert_eq!(&body, b"4\r\nlate\r\n0\r\n\r\n");
+    }).await.expect("bounded exchange");
+}
+
+#[tokio::test]
 async fn download_completion_requires_the_final_chunk_to_reach_the_writer() {
     use super::connection_io::write_server_streaming_body;
     use std::future::poll_fn;
@@ -282,7 +321,7 @@ async fn download_completion_requires_the_final_chunk_to_reach_the_writer() {
             let finish = write_server_streaming_body(
                 &mut wire, &mut stream,
                 std::time::Instant::now() + Duration::from_secs(30),
-                &stop, &mut written, false, None, None,
+                &stop, &mut written, false, None, None, None,
             );
             tokio::pin!(finish);
             poll_fn(|cx| {
@@ -301,7 +340,8 @@ async fn download_completion_requires_the_final_chunk_to_reach_the_writer() {
             }
         }
         drop(stream);
-        assert_eq!(result.await.expect("exactly one outcome"), complete);
+        let expected = if complete { super::StreamEnd::Flushed } else { super::StreamEnd::Interrupted };
+        assert_eq!(result.await.expect("exactly one outcome"), expected);
     }
 }
 

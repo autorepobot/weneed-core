@@ -384,18 +384,45 @@ pub fn classify_response_error(error: &io::Error, observer: &RawServerAsyncObser
     }
 }
 
+/// Final result for an application whose HTTP response can outlive its relay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApplicationOutcome {
+    Complete,
+    Cancelled,
+    Failed,
+}
+
 pub fn record_relay_result(
     result: io::Result<AuthenticatedRelayTermination>,
     observer: &RawServerAsyncObserver,
 ) {
+    relay_outcome(result, observer);
+}
+
+pub(crate) fn relay_outcome(
+    result: io::Result<AuthenticatedRelayTermination>,
+    observer: &RawServerAsyncObserver,
+) -> ApplicationOutcome {
     match result {
-        Ok(AuthenticatedRelayTermination::EndOfStream) => observer.sessions_completed(),
-        Ok(AuthenticatedRelayTermination::Cancelled) => observer.sessions_cancelled(),
+        Ok(AuthenticatedRelayTermination::EndOfStream) => {
+            observer.sessions_completed();
+            ApplicationOutcome::Complete
+        }
+        Ok(AuthenticatedRelayTermination::Cancelled) => {
+            observer.sessions_cancelled();
+            ApplicationOutcome::Cancelled
+        }
         // A cancellation can arrive after a biased select polled its stop arm
         // but before the carrier's IO poll. Only that typed source is a cancel;
         // an earlier real error stays a failure even if stop is now signalled.
-        Err(error) if is_raw_async_cancellation(&error) => observer.sessions_cancelled(),
-        Err(error) => observer.relay_failure(error.to_string()),
+        Err(error) if is_raw_async_cancellation(&error) => {
+            observer.sessions_cancelled();
+            ApplicationOutcome::Cancelled
+        }
+        Err(error) => {
+            observer.relay_failure(error.to_string());
+            ApplicationOutcome::Failed
+        }
     }
 }
 
@@ -499,8 +526,7 @@ pub async fn run_plain_session<R, D, S>(
 /// Counter classification points mirror `run_plain_session` line by line.
 #[allow(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "One ordered encrypted session"
+    reason = "Existing transport entry point forwards its termination policy"
 )]
 pub async fn run_plain_encrypted_session<R, D, S, IO>(
     client: IO,
@@ -519,6 +545,41 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
         crate::grpc_transport::GrpcDeadlineHandle,
     >,
 ) where
+    R: Resolver + Send + Sync + 'static,
+    D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
+    S: AddressSelector + Send + Sync + 'static,
+    IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin,
+{
+    encrypted_session_outcome(
+        client, encryption, service, peer, deadline, established, cancellation, observer, bridge,
+        #[cfg(feature = "transport-ws")]
+        close_budget,
+        #[cfg(feature = "transport-grpc")]
+        grpc_establishment,
+        #[cfg(feature = "transport-grpc")]
+        grpc_completion_budget,
+        #[cfg(feature = "transport-grpc")]
+        grpc_read_stop,
+    ).await;
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, reason = "One ordered encrypted session")]
+pub(crate) async fn encrypted_session_outcome<R, D, S, IO>(
+    client: IO,
+    encryption: &ServerEncryptionRuntime,
+    service: &Arc<VlessTcpService<R, D, S>>,
+    peer: ApplicationPeer,
+    deadline: Option<Instant>,
+    established: impl FnOnce(),
+    cancellation: &CancellationToken,
+    observer: &RawServerAsyncObserver,
+    bridge: &RawServerEstablishHandle,
+    #[cfg(feature = "transport-ws")] close_budget: Option<&crate::ws_transport::WsCloseBudget>,
+    #[cfg(feature = "transport-grpc")] grpc_establishment: bool,
+    #[cfg(feature = "transport-grpc")] grpc_completion_budget: Option<std::time::Duration>,
+    #[cfg(feature = "transport-grpc")] grpc_read_stop: Option<crate::grpc_transport::GrpcDeadlineHandle>,
+) -> ApplicationOutcome
+where
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
@@ -546,13 +607,13 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
     )
     .await
     else {
-        return;
+        return ApplicationOutcome::Failed;
     };
     let body_mode = parsed.request.body_mode();
     let vision_padding = weneed_stream_transport::vless::vision_padding_params(parsed.request.vision_padding());
     let Some(destination) = parsed.request.request().destination().cloned() else {
         observer.handshake_failure("VLESS TCP request has no destination".to_owned());
-        return;
+        return ApplicationOutcome::Failed;
     };
     let target = match establish_via_bridge(
         service,
@@ -573,15 +634,15 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
         EstablishPhase::Connected(target) => *target,
         EstablishPhase::Blocked => {
             observer.sessions_blocked();
-            return;
+            return ApplicationOutcome::Failed;
         }
-        EstablishPhase::Failed => return,
+        EstablishPhase::Failed => return ApplicationOutcome::Failed,
     };
     let target = match prepare_target(target) {
         Ok(target) => target,
         Err(error) => {
             observer.dispatch_failure(format!("preparing raw async target: {error}"));
-            return;
+            return ApplicationOutcome::Failed;
         }
     };
     if let Err(error) =
@@ -594,7 +655,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             }
             EncryptedResponseError::Io(error) => classify_response_error(&error, observer),
         }
-        return;
+        return ApplicationOutcome::Failed;
     }
     established();
     observer.sessions_started();
@@ -608,9 +669,9 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             if let Some(completion_budget) = grpc_completion_budget {
                 let Some(grpc_read_stop) = grpc_read_stop else {
                     observer.relay_failure("gRPC session missing read admission owner".to_owned());
-                    return;
+                    return ApplicationOutcome::Failed;
                 };
-                return record_relay_result(
+                return relay_outcome(
                     crate::raw_server_async_relay::relay_with_revocation(
                         revoke,
                         crate::grpc_server_session::relay_grpc_directions_aligned(
@@ -632,7 +693,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             }
             #[cfg(feature = "transport-ws")]
             if let Some(close_budget) = close_budget {
-                return record_relay_result(
+                return relay_outcome(
                     crate::raw_server_async_relay::relay_with_revocation(
                         revoke,
                         crate::raw_server_async_relay::relay_ws_directions_aligned(
@@ -676,9 +737,9 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             if let Some(completion_budget) = grpc_completion_budget {
                 let Some(grpc_read_stop) = grpc_read_stop else {
                     observer.relay_failure("gRPC session missing read admission owner".to_owned());
-                    return;
+                    return ApplicationOutcome::Failed;
                 };
-                return record_relay_result(
+                return relay_outcome(
                     crate::raw_server_async_relay::relay_with_revocation(
                         revoke,
                         crate::grpc_vision_relay::relay_encrypted_vision_grpc(
@@ -720,7 +781,7 @@ pub async fn run_plain_encrypted_session<R, D, S, IO>(
             .await
         }
     };
-    record_relay_result(result, observer);
+    relay_outcome(result, observer)
 }
 
 /// Establishment prologue of one encrypted session: the encryption

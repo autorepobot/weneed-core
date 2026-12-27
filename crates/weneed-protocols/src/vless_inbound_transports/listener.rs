@@ -364,6 +364,8 @@ pub(crate) async fn serve_vless_direct_listener(
             let conn_alpn = alpn
                 .as_deref()
                 .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
+            #[cfg(feature = "transport-xhttp")]
+            let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
             dispatch_vless_carrier(
                 super::observation::ServerTlsIo {
                     stream: tls_stream,

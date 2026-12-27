@@ -114,7 +114,11 @@ impl Association<'_> {
                                 traffic.up = traffic.up.saturating_add(data.len() as u64);
                             }
                             None if ended || self.upload_end == UploadEnd::Close => break,
-                            None => tail.end_upload(Instant::now()),
+                            None => {
+                                #[cfg(feature = "transport-xhttp")]
+                                self.ctx.observer.transport_datagrams_drained();
+                                tail.end_upload(Instant::now());
+                            }
                         }
                     }
                     packet = reader.recv() => {

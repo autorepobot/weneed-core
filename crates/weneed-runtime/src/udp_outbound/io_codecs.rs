@@ -84,6 +84,22 @@ pub(crate) enum RuntimeUdpWriter {
     SocksUdp(Box<crate::proxy_outbound::SocksUdpWriter>),
     Mux(Box<crate::outbound_mux_pool::MuxUdpWriter>),
 }
+
+pub(super) async fn finish_trojan<W: AsyncWrite + Unpin>(
+    writer: &mut crate::trojan_udp::TrojanUdpWriter<W>,
+    #[cfg(feature = "transport-ws")]
+    ws: &mut Option<crate::ws_transport::WsMaintenance<
+        crate::ws_transport::WsClientIo<crate::vless_raw_io::RawIo>,
+    >>,
+) -> Result<(), UdpDispatchError> {
+    let result = writer.shutdown().await.map_err(UdpDispatchError::from);
+    #[cfg(feature = "transport-ws")]
+    if let Some(maintenance) = ws {
+        return result.and(maintenance.join_retirement().await.require_closed().map_err(Into::into));
+    }
+    result
+}
+
 impl RuntimeUdpReader {
     /// Cancellation safe: every consumed byte is retained in the reader owner.
     pub(crate) async fn recv(&mut self) -> Result<Vec<u8>, UdpDispatchError> {
@@ -208,31 +224,25 @@ impl RuntimeUdpWriter {
     }
 
     pub(crate) async fn close(&mut self) -> Result<(), UdpDispatchError> {
+        weneed_protocols::udp_hooks::bounded_retirement(self.retire_transport()).await
+    }
+
+    async fn retire_transport(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::NativeTrojan {
                 writer,
                 #[cfg(feature = "transport-ws")]
                 ws_maintenance,
-            } => {
-                let res = writer.shutdown().await;
+            } => finish_trojan(
+                writer,
                 #[cfg(feature = "transport-ws")]
-                if let Some(mut maintenance) = ws_maintenance.take() {
-                    let _ = maintenance.join_retirement().await;
-                }
-                res.map_err(Into::into)
-            }
-            Self::Shadowsocks(writer) => writer.close().await.map_err(Into::into),
-            #[cfg(feature = "transport-ws")]
-            Self::NativeVmess { writer, .. } if writer.websocket.is_some() => writer.finish().await,
-            #[cfg(feature = "transport-xhttp")]
-            Self::NativeVmess { writer, .. } if writer.request_shutdown.is_some() => {
-                writer.close().await
-            }
-            Self::Direct(_) | Self::NativeVmess { .. } | Self::SocksUdp(_) => Ok(()),
-            Self::NativeVless { io, .. } => {
-                let _ = io.shutdown().await;
-                Ok(())
-            }
+                ws_maintenance,
+            ).await,
+            Self::Shadowsocks(writer) => writer.finish_association().await.map_err(Into::into),
+            Self::NativeVmess { writer, .. } => writer.close().await,
+            Self::SocksUdp(writer) => writer.finish_association().await,
+            Self::Direct(_) => Ok(()),
+            Self::NativeVless { io, .. } => io.shutdown().await.map_err(Into::into),
             Self::Mux(writer) => writer.close().await,
         }
     }
@@ -332,8 +342,14 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
             if self.finished {
                 return self.io.shutdown().await.map_err(Into::into);
             }
+            return self.finish().await;
         }
-        self.finish().await
+        self.finish().await?;
+        #[cfg(feature = "transport-ws")]
+        if self.websocket.is_some() {
+            return Ok(());
+        }
+        self.io.shutdown().await.map_err(Into::into)
     }
 
     pub(super) async fn finish(&mut self) -> Result<(), UdpDispatchError> {

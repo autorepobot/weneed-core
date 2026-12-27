@@ -80,6 +80,7 @@ mod types_and_policy;
 mod endpoint;
 mod accept_loop;
 mod connection_io;
+pub(crate) use types_and_policy::StreamEnd;
 
 
 pub use types_and_policy::{H1ServerTimeouts, H1ServerTimeoutsError, H1ServerPolicy, H1ServerPolicyError, H1ServerRequest, H1ServerStreamEvent, H1ServerResponseStream, H1ServerResponse, H1ServerHandler};
@@ -91,7 +92,10 @@ pub use endpoint::{H1ServerLifecycle, H1ServerConnectionEnd, H1ServerConnectionR
 pub use accept_loop::{
     H1EndpointPeerContext, serve_h1_connection, serve_h1_connection_from,
     serve_h1_connection_from_endpoint, serve_h1_connection_from_endpoint_with_mtls,
+    serve_h1_connection_with_stream_shutdown,
 };
+mod response_shutdown;
+pub use response_shutdown::H1StreamShutdown;
 
 #[cfg(test)]
 #[path = "../unit_tests/xhttp_h1_server_tests.rs"]

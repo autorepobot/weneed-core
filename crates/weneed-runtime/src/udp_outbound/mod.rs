@@ -348,6 +348,7 @@ mod connections;
 mod dispatcher_open;
 mod dispatcher_trait;
 mod io_codecs;
+mod selected_writer;
 mod unaddressed;
 #[cfg(feature = "transport-ws")]
 mod vmess_ws;

@@ -85,6 +85,39 @@ async fn execute(socket: &mut Script) -> io::Result<PeerEnd> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resumed_observation_never_reissues_a_write_or_restarts_the_clock() {
+    for late in [false, true] {
+        let mut peer = Script::new(Action::Error(io::ErrorKind::ConnectionReset.into()), Action::Finish);
+        let deadline = Instant::now() + PEER_GRACE;
+        if late {
+            advance(Duration::from_secs(1)).await;
+        }
+        let mut close = Shutdown::new(PEER_GRACE, true);
+        close.resume_observation(deadline);
+        let end = poll_fn(|cx| close.poll(cx, &mut peer)).await.expect("peer observation");
+        assert_eq!(end, if late { PeerEnd::Deadline } else { PeerEnd::Confirmed });
+        assert_eq!(peer.writes, 0);
+        assert_eq!(peer.reads, usize::from(!late));
+    }
+}
+
+#[cfg(feature = "udp-relay")]
+#[tokio::test(start_paused = true)]
+async fn withdrawing_datagrams_tolerates_in_flight_replies_but_never_a_truncated_record() {
+    let mut peer = Script::new(Action::Finish, Action::TrailingData);
+    let mut close = Shutdown::new(Duration::from_secs(3), true);
+    let outcome = poll_fn(|cx| close.poll_withdrawal(cx, &mut peer)).await.expect("notification");
+    assert_eq!(outcome, PeerEnd::Confirmed);
+    assert_eq!(peer.writes, 1);
+    assert_eq!(peer.reads, 2);
+    let error = io::Error::new(io::ErrorKind::UnexpectedEof, RawTlsEof::TruncatedRecord);
+    let mut peer = Script::new(Action::Finish, Action::Error(error));
+    let mut close = Shutdown::new(Duration::from_secs(3), true);
+    let error = poll_fn(|cx| close.poll_withdrawal(cx, &mut peer)).await.expect_err("partial TLS");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test(start_paused = true)]
 async fn mandatory_shutdown_does_not_turn_write_failures_into_peer_observations() {
     for kind in [
         io::ErrorKind::ConnectionReset,
@@ -149,6 +182,12 @@ async fn cancellation_skips_only_the_optional_observation() {
         assert_eq!(socket.writes, 1);
         assert_eq!(socket.reads, usize::from(!cancel_before_send));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unclassified_eof_is_not_proof_of_a_complete_tls_record() {
+    let mut peer = Script::new(Action::Finish, Action::Error(io::ErrorKind::UnexpectedEof.into()));
+    assert_eq!(execute(&mut peer).await.expect_err("unproven TLS end").kind(), io::ErrorKind::UnexpectedEof);
 }
 
 #[tokio::test(start_paused = true)]

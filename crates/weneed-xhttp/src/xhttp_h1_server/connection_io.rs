@@ -208,6 +208,60 @@ mod request_body;
 pub(super) use request_body::read_duplex_request;
 
 #[cfg(feature = "transport-xhttp")]
+pub(super) async fn single_response<R: AsyncRead + Send + Unpin>(
+    request: impl Future<Output = Result<(u64, R), H1ServerConnectionEnd>>,
+    response: impl Future<Output = Result<(), H1ServerConnectionEnd>>,
+    boundary: &crate::upload_boundary::UploadBoundary,
+    tls_datagram_end: bool,
+) -> Result<u64, H1ServerConnectionEnd> {
+    tokio::pin!(request, response);
+    // Poll the request first to install the framing gate before the
+    // application can publish a terminal. Neither half waits on the other.
+    let (submitted, mut source) = tokio::select! {
+        biased;
+        completed = &mut request => completed?,
+        completed = &mut response => {
+            completed?;
+            return request.await.map(|(count, _)| count);
+        }
+    };
+    let check_peer = async {
+        if !boundary.datagram_terminal().await {
+            return Ok(());
+        }
+        if boundary.discarded(submitted) {
+            return Err(H1ServerConnectionEnd::IncompleteUpload(std::io::ErrorKind::InvalidData));
+        }
+        let mut extra = [0];
+        match source.read(&mut extra).await {
+            // This private transport policy requires a complete request,
+            // consumed datagrams, and the separate TLS end notification.
+            Ok(0) if tls_datagram_end => Err(H1ServerConnectionEnd::PeerClosed),
+            // A plain write half-close does not withdraw the response.
+            Ok(0) => Ok(()),
+            Ok(_) => Err(H1ServerConnectionEnd::IncompleteUpload(std::io::ErrorKind::InvalidData)),
+            Err(_) => Err(H1ServerConnectionEnd::StreamingAborted),
+        }
+    };
+    tokio::select! {
+        biased;
+        completed = &mut response => completed?,
+        peer = check_peer => match peer {
+            Ok(()) => response.await?,
+            Err(H1ServerConnectionEnd::PeerClosed) => {
+                boundary.withdraw_download();
+                return Err(H1ServerConnectionEnd::PeerClosed);
+            }
+            Err(error) => {
+                boundary.abort_response();
+                return Err(error);
+            }
+        },
+    }
+    Ok(submitted)
+}
+
+#[cfg(feature = "transport-xhttp")]
 pub(super) async fn write_duplex_body(
     application: &mut (dyn AsyncRead + Unpin + Send),
     destination: &mut (dyn AsyncWrite + Unpin + Send),
@@ -421,6 +475,7 @@ pub(super) async fn write_server_streaming_body(
     bytes_written: &mut u64,
     mut watch_peer: bool,
     max_chunk_body: Option<usize>,
+    stream_shutdown: Option<&mut super::H1StreamShutdown>,
     #[cfg(any(test, feature = "test-support"))] mut diagnostic: Option<
         &mut ConnectionDiagnosticGuard,
     >,
@@ -437,14 +492,15 @@ pub(super) async fn write_server_streaming_body(
         }
         let next = timeout(remaining, async {
             // A streaming response dedicates this H1 connection to its body.
-            // Notice peer shutdown even when a target has no reply queued.
+            // A FIN only ends the request direction. Stop polling that
+            // direction once it ends, while still serving the response.
             if watch_peer {
                 let mut unexpected = [0_u8; 1];
                 tokio::select! {
                     result = body.next_chunk() => return result.map_err(|_| H1ServerConnectionEnd::StreamingAborted),
                     result = io.read(&mut unexpected) => match result {
-                        Ok(0) | Err(_) => return Err(H1ServerConnectionEnd::PeerClosed),
-                        Ok(_) => watch_peer = false, // The response already commits Connection: close.
+                        Err(_) => return Err(H1ServerConnectionEnd::PeerClosed),
+                        Ok(_) => watch_peer = false, // No further request on this dedicated socket.
                     },
                 }
             }
@@ -479,13 +535,18 @@ pub(super) async fn write_server_streaming_body(
                 diagnostic.zero_written();
                 diagnostic.phase(H1ServerConnectionDiagnosticPhase::ZeroChunkFlush);
             }
-            let result = flush_server_response(
-                io.as_write_mut(),
-                lifetime_deadline,
-                H1ServerConnectionEnd::MaxLifetime,
-                forced,
-            )
-            .await;
+            // Shutdown includes a flush. Do not release the streaming
+            // response or its completion callback before that succeeds.
+            let result = if let Some(shutdown) = stream_shutdown {
+                shutdown.submit(io.as_write_mut(), lifetime_deadline, forced).await
+            } else {
+                flush_server_response(
+                    io.as_write_mut(),
+                    lifetime_deadline,
+                    H1ServerConnectionEnd::MaxLifetime,
+                    forced,
+                ).await
+            };
             #[cfg(any(test, feature = "test-support"))]
             if result.is_ok()
                 && let Some(diagnostic) = diagnostic.as_deref_mut()

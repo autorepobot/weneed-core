@@ -407,6 +407,8 @@ pub(crate) async fn serve_vmess_direct_listener(
             }
             let (mtls_cancel, _mtls_guard) =
                 weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
+            #[cfg(feature = "transport-xhttp")]
+            let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
             dispatch_transport_carrier(
                 tls_stream,
                 alpn.as_deref(),
@@ -646,10 +648,6 @@ where
     })
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "VMess AEAD session handler performs prefix auth, header decryption, replay admission, and command dispatch"
-)]
 pub(crate) async fn serve_vmess_protocol_io_inner(
     mut io: Box<dyn crate::hooks::BoxedAsyncIo>,
     ctx: VmessDynSessionContext<'_>,
@@ -657,10 +655,8 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
     handshake_guard: crate::inbound::DynHandshakeDropGuard<'_>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let raw_tcp_plain = ctx.raw_tcp_plain;
-    let endpoint = &ctx.endpoint;
     let deadline = ctx.deadline;
     let prepared = ctx.prepared;
-    let dispatcher = ctx.dispatcher;
     let admitted_at = ctx.admitted_at;
     let cancellation = ctx.cancellation;
     let observer = ctx.observer;
@@ -831,7 +827,22 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
         return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
     }
 
-    let verified_peer = endpoint.verified_client();
+    dispatch_authenticated(io, &ctx, parsed, auth_user, report, handshake_guard).await
+}
+
+// Select policy once, after authentication and replay admission. Every
+// command receives the same request decoder and transport boundary.
+async fn dispatch_authenticated(
+    io: Box<dyn crate::hooks::BoxedAsyncIo>,
+    ctx: &VmessDynSessionContext<'_>,
+    parsed: ParsedServerRequest,
+    auth_user: VmessAuthenticatedUser,
+    report: &mut AsyncRawSocksSessionReport,
+    handshake_guard: crate::inbound::DynHandshakeDropGuard<'_>,
+) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+    let prepared = ctx.prepared;
+    let dispatcher = ctx.dispatcher;
+    let verified_peer = ctx.endpoint.verified_client();
     let is_mux_carrier = matches!(parsed.command, Command::Mux)
         || (matches!(parsed.command, Command::Tcp)
             && parsed.destination.as_ref().is_some_and(is_sing_mux_wire_dest)
@@ -876,7 +887,7 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
     match parsed.command {
         Command::Mux => {
             drop(handshake_guard);
-            Box::pin(dispatch_vmess_mux_cool(stream, allow_udp, &ctx)).await
+            Box::pin(dispatch_vmess_mux_cool(stream, allow_udp, ctx)).await
         }
         Command::Tcp => {
             let Some(wire_dest) = parsed.destination else {
@@ -892,14 +903,14 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
                     stream,
                     mux_plan.require_padding,
                     allow_udp,
-                    &ctx,
+                    ctx,
                 ))
                 .await;
             }
             Box::pin(dispatch_vmess_tcp(
                 stream,
                 wire_dest,
-                &ctx,
+                ctx,
                 report,
                 handshake_guard,
             ))
@@ -909,7 +920,6 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
             drop(handshake_guard);
             #[cfg(not(feature = "udp-relay"))]
             {
-                let _ = (stream, allow_udp);
                 Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
             }
             #[cfg(feature = "udp-relay")]
@@ -922,7 +932,7 @@ pub(crate) async fn serve_vmess_protocol_io_inner(
                         SocksSessionError::Dispatch(TcpDispatchError::InvalidDestination).into(),
                     );
                 };
-                Box::pin(association::serve(stream, wire_dest, &ctx, report)).await
+                Box::pin(association::serve(stream, wire_dest, ctx, report)).await
             }
         }
     }

@@ -527,12 +527,20 @@ impl XhttpH1PacketApplicationRouter {
             control.before_download_end().await;
             !control.error_termination()
         });
-        body.set_response_end_callback(move |flushed| {
-            if flushed && !lease.control().is_cancelled() && !lease.control().error_termination() {
-                lease.finish_download();
-            } else {
-                lease.cancel();
+        body.set_response_end_callback(move |end| {
+            use crate::xhttp_h1_server::StreamEnd;
+            let session = lease.control();
+            match end {
+                StreamEnd::Flushed if !session.is_cancelled() && !session.error_termination() => {
+                    lease.finish_download();
+                    return;
+                }
+                StreamEnd::BeforeReady => session.mark_error_termination(),
+                #[cfg(feature = "transport-xhttp")]
+                StreamEnd::Interrupted => session.download_lost(),
+                _ => {}
             }
+            lease.cancel();
         });
         if events.try_send(H1ServerStreamEvent::Ready).is_err() {
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR, true);

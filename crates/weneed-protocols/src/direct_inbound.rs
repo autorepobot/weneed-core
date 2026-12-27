@@ -933,7 +933,9 @@ async fn run_udp_session(
             }
         }
     }
-    let _ = writer.finish().await;
+    rx.close();
+    drop(reader);
+    writer.retire(&stop).await;
     stats.record_bytes(Some(inbound_tag), outbound_tag, None, up_bytes, down_bytes);
 }
 

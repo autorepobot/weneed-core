@@ -145,6 +145,8 @@ pub struct H1ServerPolicy {
     pub(super) timeouts: H1ServerTimeouts,
     pub(super) codec: H1CodecLimits,
     pub(super) watch_streaming_peer: bool,
+    #[cfg(feature = "transport-xhttp")]
+    pub(super) tls_datagram_end: bool,
 }
 
 impl H1ServerPolicy {
@@ -169,6 +171,8 @@ impl H1ServerPolicy {
             timeouts,
             codec,
             watch_streaming_peer: false,
+            #[cfg(feature = "transport-xhttp")]
+            tls_datagram_end: false,
         })
     }
 
@@ -205,6 +209,15 @@ impl H1ServerPolicy {
         self
     }
 
+    /// The TLS endpoint reports authenticated closure separately from a
+    /// truncated record. Plain stream EOF never provides this evidence.
+    #[cfg(feature = "transport-xhttp")]
+    #[must_use]
+    pub const fn with_tls_datagram_end(mut self, enabled: bool) -> Self {
+        self.tls_datagram_end = enabled;
+        self
+    }
+
     #[cfg(feature = "transport-xhttp")]
     #[must_use]
     pub const fn without_total_request_limit(mut self) -> Self {
@@ -221,6 +234,8 @@ impl Default for H1ServerPolicy {
             timeouts: H1ServerTimeouts::default(),
             codec: H1CodecLimits::default(),
             watch_streaming_peer: false,
+            #[cfg(feature = "transport-xhttp")]
+            tls_datagram_end: false,
         }
     }
 }
@@ -346,13 +361,22 @@ pub(super) enum H1ServerResponseStreamError {
     DuplicateReady,
 }
 
+/// The pairing owner has to decide whether to reject the independent
+/// upload before dropping the channel or waking its response task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StreamEnd {
+    BeforeReady,
+    Interrupted,
+    Flushed,
+}
+
 /// One bounded chunked response body. Creation and event production stay
 /// crate-private so applications cannot bypass the endpoint's framing owner.
 pub struct H1ServerResponseStream {
     pub(super) events: mpsc::Receiver<H1ServerStreamEvent>,
     pub(super) ready: bool,
     pub(super) ready_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
-    pub(super) close_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+    close_callback: Option<Box<dyn FnOnce(StreamEnd) + Send + 'static>>,
     end_check: Option<std::pin::Pin<Box<dyn Future<Output = bool> + Send>>>,
     #[cfg(feature = "transport-xhttp")]
     pub(super) aborted: Option<CancellationToken>,
@@ -410,13 +434,13 @@ impl H1ServerResponseStream {
         self.aborted = Some(rejected);
     }
 
-    pub(crate) fn set_response_end_callback(&mut self, callback: impl FnOnce(bool) + Send + 'static) {
+    pub(crate) fn set_response_end_callback(&mut self, callback: impl FnOnce(StreamEnd) + Send + 'static) {
         self.close_callback = Some(Box::new(callback));
     }
 
     pub(super) fn response_flushed(&mut self) {
         if let Some(callback) = self.close_callback.take() {
-            callback(true);
+            callback(StreamEnd::Flushed);
         }
     }
 
@@ -499,6 +523,11 @@ impl fmt::Debug for H1ServerResponseStream {
 
 impl Drop for H1ServerResponseStream {
     fn drop(&mut self) {
+        // Publish withdrawal before closing the queue. A writer returning
+        // from a cancelled handler must not fail a separate, valid POST.
+        if let Some(callback) = self.close_callback.take() {
+            callback(if self.ready { StreamEnd::Interrupted } else { StreamEnd::BeforeReady });
+        }
         self.events.close();
         while let Ok(event) = self.events.try_recv() {
             if let H1ServerStreamEvent::ConfirmedData { completed, .. } = event {
@@ -506,9 +535,6 @@ impl Drop for H1ServerResponseStream {
             }
         }
         if let Some(callback) = self.ready_callback.take() {
-            callback(false);
-        }
-        if let Some(callback) = self.close_callback.take() {
             callback(false);
         }
     }

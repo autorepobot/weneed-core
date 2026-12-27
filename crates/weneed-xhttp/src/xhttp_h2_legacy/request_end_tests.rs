@@ -79,6 +79,11 @@ async fn exchange(tail: Tail) {
         Tail::Missing | Tail::Queued => {}
     }
     let result = body.await;
+    if matches!(tail, Tail::DataEnd | Tail::Trailers | Tail::Stop) {
+        marker.track_application();
+        marker.withdraw_download();
+        assert_eq!(marker.unconfirmed_after_withdrawal(3), tail == Tail::Stop);
+    }
     if matches!(tail, Tail::Queued | Tail::Surplus | Tail::Missing) {
         assert!(
             matches!(result, Err(XhttpH2LegacyError::Upload(_))),

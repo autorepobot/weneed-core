@@ -10,6 +10,36 @@ use rustls::unbuffered::{ConnectionState, EncodeError};
 use rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedCipherSuite};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn kernel_receive_never_supplies_userspace_record_eof_evidence() {
+    let active = ActiveKtlsState {
+        rx: RxBackend::Kernel {
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            scratch: Vec::new(),
+            hs_frag_buf: Vec::new(),
+            peer_close_notify: false,
+        },
+        tx: TxBackend::Kernel {
+            pending_close_notify: false,
+            close_notify_sent: false,
+        },
+        pending_plaintext: Vec::new(),
+        pending_plaintext_pos: 0,
+        meta: KtlsSessionMetadata {
+            alpn_protocol: None,
+            protocol_version: Some(ProtocolVersion::TLSv1_3),
+            peer_certificates: None,
+            server_name: None,
+            reality_verification: None,
+            effective_max_plaintext: 16_384,
+        },
+    };
+    assert!(!active.is_at_record_boundary());
+    assert_eq!(active.observed_eof_boundary(), None);
+}
+
 fn test_cert_and_configs(
     suite: SupportedCipherSuite,
     version: &'static rustls::SupportedProtocolVersion,

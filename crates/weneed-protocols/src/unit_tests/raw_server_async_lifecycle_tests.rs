@@ -183,6 +183,42 @@ fn service(
     (Arc::new(service), receive_entered)
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn rejected_raw_xhttp_request_does_not_acknowledge_its_body() {
+    use crate::vless_stream_server::StreamOwner;
+    use crate::xhttp_server::{application_queue, run_applications};
+    use weneed_xhttp::xhttp_h2_legacy::XhttpH2LegacyApplication;
+
+    let stop = CancellationToken::new();
+    let bound = Duration::from_secs(30);
+    let policy = PlainVlessServerPolicy::new(1, 1, Duration::from_millis(20)).expect("policy");
+    let (dispatch, receiver) = application_queue(policy, stop.clone());
+    let (application, control) =
+        XhttpH2LegacyApplication::for_test(bytes::Bytes::from_static(b"\xffinvalid"));
+    dispatch.legacy.try_dispatch(application).expect("queue");
+    let observer = RawServerAsyncObserver::new(1, 1);
+    let mut bridge = RawServerEstablishBridge::start(1).expect("bridge");
+    let owner = StreamOwner {
+        cancel: stop.clone(),
+        observer,
+        bridge: bridge.handle(),
+        peer: None.into(),
+    };
+    let (service, _entered) = service(&stop, &Arc::new(DialObservations::default()));
+    let (status, rejected) = tokio::time::timeout(bound, async {
+        tokio::join!(run_applications(receiver, service, owner, bound, bound), async {
+            control.cancelled().await;
+            let rejected = control.error_termination();
+            stop.cancel();
+            rejected
+        })
+    }).await.expect("raw XHTTP dispatch did not settle");
+    tokio::task::spawn_blocking(move || bridge.shutdown()).await.expect("join bridge");
+    status.expect("dispatch");
+    assert!(rejected, "a failed handshake cannot acknowledge the upload");
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

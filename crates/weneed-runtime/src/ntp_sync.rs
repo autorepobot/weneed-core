@@ -617,45 +617,48 @@ async fn exchange_sntp_detour_udp(
         ));
     };
     let _permit = open.stream;
-    let (mut reader, mut writer) = conn.split();
     let (req, cookie) = build_sntp_request();
     let t1_ms = prepared.host_now_unix_ms();
-    let started = Instant::now();
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            let _ = writer.finish().await;
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        () = tokio::time::sleep_until(deadline.into()) => {
-            let _ = writer.finish().await;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "NTP detour send timed out"));
-        }
-        res = writer.send(&req) => {
-            if let Err(err) = res {
-                let _ = writer.finish().await;
-                return Err(io::Error::other(format!("NTP detour send failed: {err:?}")));
-            }
-        }
-    }
-    let reply = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            let _ = writer.finish().await;
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        () = tokio::time::sleep_until(deadline.into()) => {
-            let _ = writer.finish().await;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "NTP detour recv timed out"));
-        }
-        res = reader.recv() => {
-            res.map_err(|err| io::Error::other(format!("NTP detour recv failed: {err:?}")))?
-        }
-    };
-    let t4_ms = t1_ms.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(0));
-    let _ = writer.finish().await;
+    let (reply, elapsed) = detour_datagram(conn.split(), &req, deadline.into(), cancel).await?;
+    let t4_ms = t1_ms.saturating_add(i64::try_from(elapsed.as_millis()).unwrap_or(0));
     parse_sntp_reply(&reply, &cookie, t1_ms, t4_ms).map_err(io::Error::other)
 }
+
+#[cfg(feature = "udp-relay")]
+async fn detour_datagram(
+    (mut reader, mut writer): (weneed_protocols::udp_hooks::UdpReader, weneed_protocols::udp_hooks::UdpWriter),
+    request: &[u8],
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> io::Result<(Vec<u8>, Duration)> {
+    // A cancelled or failed transfer owns no more sends. A successful
+    // exchange must finish its carrier within the original SNTP deadline.
+    let exchange = async {
+        let started = tokio::time::Instant::now();
+        writer.send(request).await
+            .map_err(|error| io::Error::other(format!("NTP detour send failed: {error:?}")))?;
+        let reply = reader.recv().await
+            .map_err(|error| io::Error::other(format!("NTP detour recv failed: {error:?}")))?;
+        let elapsed = started.elapsed();
+        drop(reader);
+        writer.finish_association().await.map_err(|error| {
+            io::Error::other(format!("NTP detour association end failed: {error:?}"))
+        })?;
+        Ok((reply, elapsed))
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        () = tokio::time::sleep_until(deadline) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "NTP detour deadline exceeded"))
+        }
+        result = exchange => result,
+    }
+}
+
+#[cfg(all(test, feature = "udp-relay"))]
+#[path = "unit_tests/ntp_datagram_retirement.rs"]
+mod datagram_retirement;
 
 async fn exchange_sntp_udp(
     prepared: &PreparedNtpSync,

@@ -66,16 +66,7 @@ impl VmessWebSocket {
             }
             writer.io.shutdown().await?;
             let mut owner = self.owner.clone();
-            let retired = owner.join_retirement().await;
-            if let Some(error) = retired.error {
-                return Err(error.into());
-            }
-            if retired.snapshot.protocol_closed_at.is_none()
-                || retired.snapshot.retired_at.is_none()
-            {
-                return Err(UdpDispatchError::Io(io::ErrorKind::UnexpectedEof));
-            }
-            Ok(())
+            owner.join_retirement().await.require_closed().map_err(Into::into)
         };
         tokio::time::timeout_at(deadline.into(), close)
             .await

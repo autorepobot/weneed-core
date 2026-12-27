@@ -363,7 +363,7 @@ pub(super) async fn serve_h1_transport_connection(
     options.peer = peer;
     match transport {
         H1ServerTransport::Plain => {
-            serve_h1_connection_observed_dyn(&mut stream, handler, options).await
+            serve_h1_connection_observed_dyn(&mut stream, handler, options, None).await
         }
         H1ServerTransport::Tls {
             config,
@@ -440,7 +440,7 @@ pub(super) async fn serve_h1_transport_connection(
             };
             options.mtls_admission = Some(mtls_admission);
             options.effective_max_plaintext = secure.effective_max_plaintext();
-            serve_h1_connection_observed_dyn(&mut secure, handler, options).await
+            serve_h1_connection_observed_dyn(&mut secure, handler, options, None).await
         }
     }
 }
@@ -590,8 +590,28 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send,
     H: H1ServerHandler,
 {
-    serve_h1_connection_observed_with_mtls(
-        io,
+    serve_h1_connection_with_stream_shutdown(
+        io, handler, draining, forced, policy, peer_context, None,
+    ).await
+}
+
+/// A dedicated streaming response may submit its final chunk with a
+/// transport shutdown. Finite responses and duplex uploads remain separate.
+pub async fn serve_h1_connection_with_stream_shutdown<I, H>(
+    mut io: I,
+    handler: Arc<H>,
+    draining: CancellationToken,
+    forced: CancellationToken,
+    policy: H1ServerPolicy,
+    peer_context: H1EndpointPeerContext,
+    stream_shutdown: Option<&mut super::H1StreamShutdown>,
+) -> H1ServerConnectionReport
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send,
+    H: H1ServerHandler,
+{
+    serve_h1_connection_observed_dyn(
+        &mut io,
         handler,
         H1ServeOptions {
             draining,
@@ -605,24 +625,13 @@ where
             #[cfg(any(test, feature = "test-support"))]
             diagnostic: None,
         },
+        stream_shutdown,
     )
     .await
 }
 
-#[cfg(all(test, any(test, feature = "test-support")))]
+#[cfg(test)]
 pub(super) async fn serve_h1_connection_observed<I, H>(
-    io: I,
-    handler: Arc<H>,
-    options: H1ServeOptions,
-) -> H1ServerConnectionReport
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send,
-    H: H1ServerHandler,
-{
-    serve_h1_connection_observed_with_mtls(io, handler, options).await
-}
-
-pub(super) async fn serve_h1_connection_observed_with_mtls<I, H>(
     mut io: I,
     handler: Arc<H>,
     options: H1ServeOptions,
@@ -632,13 +641,14 @@ where
     H: H1ServerHandler,
 {
     let handler: Arc<dyn DynH1ServerHandler> = handler;
-    serve_h1_connection_observed_dyn(&mut io, handler, options).await
+    serve_h1_connection_observed_dyn(&mut io, handler, options, None).await
 }
 
 pub(super) async fn serve_h1_connection_observed_dyn(
     io: &mut dyn H1ServerIo,
     handler: Arc<dyn DynH1ServerHandler>,
     options: H1ServeOptions,
+    stream_shutdown: Option<&mut super::H1StreamShutdown>,
 ) -> H1ServerConnectionReport {
     let H1ServeOptions {
         draining,
@@ -669,6 +679,7 @@ pub(super) async fn serve_h1_connection_observed_dyn(
         spawn_mtls_watch(mtls_admission.as_ref(), draining, forced, policy.timeouts.idle);
     H1ConnectionExecution {
         io,
+        stream_shutdown,
         handler,
         draining: eff_draining,
         forced: eff_forced,
@@ -693,6 +704,7 @@ pub(super) async fn serve_h1_connection_observed_dyn(
 
 pub(super) struct H1ConnectionExecution<'a> {
     pub(super) io: &'a mut dyn H1ServerIo,
+    pub(super) stream_shutdown: Option<&'a mut super::H1StreamShutdown>,
     pub(super) handler: Arc<dyn DynH1ServerHandler>,
     pub(super) draining: CancellationToken,
     pub(super) forced: CancellationToken,
@@ -920,6 +932,7 @@ impl H1ConnectionExecution<'_> {
             &mut self.bytes_written,
             self.policy.watch_streaming_peer,
             max_chunk_body,
+            self.stream_shutdown.as_deref_mut(),
             #[cfg(any(test, feature = "test-support"))]
             self.diagnostic.as_deref_mut(),
         );
@@ -957,6 +970,7 @@ impl H1ConnectionExecution<'_> {
         let (mut download, mut upload) = tokio::io::split(connection);
         let lifetime = self.lifetime_deadline;
         let stop = &self.forced;
+        let tls_datagram_end = self.policy.tls_datagram_end;
         let H1UploadOwner { boundary, upload_finished, on_first_payload, response_owner } = upload_owner;
         let context = H1DuplexIo {
             deadline: lifetime,
@@ -975,20 +989,31 @@ impl H1ConnectionExecution<'_> {
                 }
                 Ok(())
             };
-            let request = read_duplex_request(
-                &mut read,
-                &mut upload,
-                &mut self.buffer,
-                framing,
-                &mut self.bytes_read,
-                &context,
-                on_first_payload,
-            );
-            let (submitted, (), ()) = tokio::try_join!(
-                boundary.request_body(request, upload_finished.is_none()),
-                write_duplex_body(&mut download, &mut write, &mut self.bytes_written, context),
-                hold,
-            )?;
+            let request = async {
+                let body = read_duplex_request(
+                    &mut read, &mut upload, &mut self.buffer, framing,
+                    &mut self.bytes_read, &context, on_first_payload,
+                );
+                let count = boundary.request_body(body, upload_finished.is_none()).await?;
+                Ok::<_, H1ServerConnectionEnd>((count, read))
+            };
+            let submitted = {
+                let response = write_duplex_body(
+                    &mut download, &mut write, &mut self.bytes_written, context,
+                );
+                // Keep the request decoder off the listener's stack. Both
+                // paths share one allocation per streaming HTTP/1 request.
+                let mut request = Box::pin(request);
+                tokio::pin!(response);
+                if upload_finished.is_none() {
+                    super::connection_io::single_response(
+                        request.as_mut(), response.as_mut(), &boundary, tls_datagram_end,
+                    ).await?
+                } else {
+                    let ((count, _), (), ()) = tokio::try_join!(request.as_mut(), response.as_mut(), hold)?;
+                    count
+                }
+            };
             if boundary.discarded(submitted) {
                 return Err(H1ServerConnectionEnd::IncompleteUpload(std::io::ErrorKind::InvalidData));
             }

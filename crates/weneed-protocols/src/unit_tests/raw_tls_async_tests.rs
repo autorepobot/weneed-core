@@ -17,6 +17,14 @@ use crate::vless_raw_state::{VlessRawFailureKind, VlessRawPhase};
 #[path = "tls_post_close_memory_tests.rs"]
 mod tls_post_close_memory;
 
+#[cfg(feature = "transport-xhttp")]
+#[path = "tls_reader_eof.rs"]
+mod tls_reader_eof;
+
+#[cfg(feature = "transport-xhttp")]
+#[path = "tls_response_submission.rs"]
+mod tls_response_submission;
+
 #[cfg(feature = "transport-ws")]
 #[path = "wss_tls_closure_tests.rs"]
 mod wss_closure;
@@ -38,6 +46,7 @@ struct IoState {
     read_limit: usize,
     write_limit: usize,
     write_allowance: usize,
+    read_error: Option<io::Error>,
     write_error: Option<io::Error>,
     flush_blocked: bool,
     flush_error: Option<io::Error>,
@@ -64,6 +73,7 @@ impl Default for IoState {
             read_limit: 3,
             write_limit: 3,
             write_allowance: usize::MAX,
+            read_error: None,
             write_error: None,
             flush_blocked: false,
             flush_error: None,
@@ -100,6 +110,9 @@ impl AsyncRead for ProbeIo {
         let mut state = self.0.lock().unwrap();
         state.reads += 1;
         if state.incoming.is_empty() {
+            if let Some(error) = state.read_error.take() {
+                return Poll::Ready(Err(error));
+            }
             if state.eof {
                 return Poll::Ready(Ok(()));
             }
@@ -537,6 +550,62 @@ fn raw_tls_notify_eof_keeps_upload_but_transport_eof_and_truncation_fail() {
                     VlessRawFailureKind::TlsTruncatedRecord
                 }
             );
+        }
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test(start_paused = true)]
+async fn eof_before_local_shutdown_remains_a_tls_read_error() {
+    use tokio::io::AsyncReadExt;
+    use weneed_stream_transport::reality_async::MissingPeerCloseNotify;
+
+    let (_client, server) = established();
+    let state = Arc::new(Mutex::new(IoState::default()));
+    let mut stream = RustlsAsyncStream::new(ProbeIo(Arc::clone(&state)), server);
+    add_wire(&state, Vec::new(), true);
+    let error = stream.read(&mut [0]).await.expect_err("peer EOF before shutdown");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(error.get_ref().is_none_or(|e| !e.is::<MissingPeerCloseNotify>()));
+    assert!(stream.closure_snapshot().local_shutdown_at.is_none());
+}
+
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test(start_paused = true)]
+async fn h1_post_shutdown_eof_distinguishes_missing_notification_from_partial_record() {
+    use crate::xhttp_h1_close::{PeerEnd, Shutdown};
+    use std::future::poll_fn;
+    use std::time::Duration;
+    use weneed_stream_transport::reality_async::TlsFailureSource;
+
+    for bytes in [1, 4, 5, 6, 0] {
+        let (mut client, server) = established();
+        client.send_close_notify();
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            assert!(client.write_tls(&mut wire).expect("client closure") > 0);
+        }
+        assert!(wire.len() > bytes);
+        wire.truncate(bytes);
+        let state = Arc::new(Mutex::new(IoState::default()));
+        let mut transport = RustlsAsyncStream::new(ProbeIo(Arc::clone(&state)), server);
+        add_wire(&state, wire, true);
+        let mut close = Shutdown::new(Duration::from_secs(3), true);
+        let outcome = poll_fn(|cx| close.poll(cx, &mut transport)).await;
+        let facts = transport.closure_snapshot();
+        assert!(facts.local_close_notify_flushed_at.is_some());
+        assert!(facts.local_shutdown_at.is_some());
+        assert!(facts.peer_close_notify_at.is_none());
+        let source = facts.first_failure.expect("record the TLS EOF").source;
+        if bytes == 0 {
+            assert_eq!(source, TlsFailureSource::MissingCloseNotify);
+            assert_eq!(
+                outcome.expect("complete record boundary"),
+                PeerEnd::Disconnect(io::ErrorKind::UnexpectedEof)
+            );
+        } else {
+            assert_eq!(source, TlsFailureSource::TruncatedRecord);
+            assert_eq!(outcome.expect_err("partial TLS record").kind(), io::ErrorKind::UnexpectedEof);
         }
     }
 }

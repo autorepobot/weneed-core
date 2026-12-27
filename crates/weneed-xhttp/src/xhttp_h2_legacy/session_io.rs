@@ -88,6 +88,11 @@ impl LegacySessionControl {
         }
     }
 
+    /// May run under the registry transition lock. Do not invoke wakers here.
+    pub(crate) fn latch_failure(&self) {
+        self.error_termination.store(true, Ordering::SeqCst);
+    }
+
     /// Marks this legacy session as error-terminated: later cancellation- or
     /// channel-close-driven wire endings reset the affected streams instead
     /// of sending the graceful empty DATA + `END_STREAM` used for normal
@@ -95,7 +100,7 @@ impl LegacySessionControl {
     /// shutdown; normal FIN, caller cancellation and shutdown teardown keep
     /// the graceful mapping.
     pub fn mark_error_termination(&self) {
-        self.error_termination.store(true, Ordering::SeqCst);
+        self.latch_failure();
         #[cfg(feature = "transport-xhttp")]
         self.boundary.abort_response();
     }
@@ -103,6 +108,13 @@ impl LegacySessionControl {
     pub fn cancel_with_error(&self) {
         self.mark_error_termination();
         self.cancel();
+    }
+
+    /// A disappeared GET has no application left to receive its datagrams.
+    /// Keep this distinct from a clean download FIN and a failed POST.
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn download_lost(&self) {
+        self.boundary.withdraw_download();
     }
 
     #[must_use]
@@ -888,9 +900,16 @@ impl Drop for LegacyDownlinkWriter {
     fn drop(&mut self) {
         if let LegacyDownlinkSink::H1(events) = &self.sink
             && !self.control.error_termination()
-            && events.try_send(H1ServerStreamEvent::Finish).is_err()
         {
-            self.control.cancel_with_error();
+            match events.try_send(H1ServerStreamEvent::Finish) {
+                Ok(()) => {}
+                // The GET owner publishes withdrawal before closing the
+                // channel. Inspect it after observing closure, never before.
+                #[cfg(feature = "transport-xhttp")]
+                Err(mpsc::error::TrySendError::Closed(_))
+                    if self.control.boundary.response_aborted().is_cancelled() => {}
+                Err(_) => self.control.cancel_with_error(),
+            }
         }
     }
 }

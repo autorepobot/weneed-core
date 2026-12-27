@@ -362,6 +362,19 @@ async fn send_proxy_datagram(
     spawn_proxy_assoc_task(st, assoc_key, dgram, target_scope).await
 }
 
+// The outer receive loop cannot see cancellation while inside a send
+// branch. Recheck before writing both the first and all later datagrams.
+async fn sent_while_active<E>(
+    cancel: &CancellationToken,
+    send: impl Future<Output = Result<(), E>>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        result = send => result.is_ok(),
+    }
+}
+
 async fn run_single_target_proxy_assoc(
     conn: UdpConnection,
     first: ProxyAssocDatagram,
@@ -371,8 +384,7 @@ async fn run_single_target_proxy_assoc(
 ) {
     let (mut reader, mut writer) = conn.split();
     let fixed_dst = first.virtual_dst;
-    if writer.send(&first.payload).await.is_err() {
-        let _ = writer.close().await;
+    if !sent_while_active(&cancel, writer.send(&first.payload)).await {
         return;
     }
     loop {
@@ -381,22 +393,16 @@ async fn run_single_target_proxy_assoc(
             () = cancel.cancelled() => break,
             nxt = prx.recv() => match nxt {
                 Some(dgram) => {
-                    if writer.send(&dgram.payload).await.is_err() {
-                        break;
+                    if !sent_while_active(&cancel, writer.send(&dgram.payload)).await {
+                        return;
                     }
                 }
                 None => break,
             },
             res = reader.recv() => match res {
                 Ok(pkt) => {
-                    if reply_tx
-                        .send(UdpFullConePacket {
-                            source: fixed_dst,
-                            payload: pkt,
-                        })
-                        .await
-                        .is_err()
-                    {
+                    let reply = UdpFullConePacket { source: fixed_dst, payload: pkt };
+                    if !sent_while_active(&cancel, reply_tx.send(reply)).await {
                         break;
                     }
                 }
@@ -404,7 +410,7 @@ async fn run_single_target_proxy_assoc(
             }
         }
     }
-    let _ = writer.close().await;
+    writer.retire(&cancel).await;
 }
 
 async fn spawn_proxy_assoc_task(
@@ -456,12 +462,8 @@ async fn spawn_proxy_assoc_task(
                 Ok((mut mt_reader, mut mt_writer)) => {
                     let mut table = ProxyMultiTargetTable::default();
                     table.record_outbound(first.virtual_dst, &first.dest);
-                    if mt_writer
-                        .send_to(&first.dest, &first.payload)
-                        .await
-                        .is_err()
-                    {
-                        let _ = mt_writer.close().await;
+                    let send = mt_writer.send_to(&first.dest, &first.payload);
+                    if !sent_while_active(&cancel, send).await {
                         return (assoc_key, task_gen);
                     }
                     loop {
@@ -471,8 +473,9 @@ async fn spawn_proxy_assoc_task(
                             nxt = prx.recv() => match nxt {
                                 Some(dgram) => {
                                     table.record_outbound(dgram.virtual_dst, &dgram.dest);
-                                    if mt_writer.send_to(&dgram.dest, &dgram.payload).await.is_err() {
-                                        break;
+                                    let send = mt_writer.send_to(&dgram.dest, &dgram.payload);
+                                    if !sent_while_active(&cancel, send).await {
+                                        return (assoc_key, task_gen);
                                     }
                                 }
                                 None => break,
@@ -483,22 +486,20 @@ async fn spawn_proxy_assoc_task(
                                         &reply_dest,
                                         effective_filtering,
                                         domain_only_assoc,
-                                    ) && reply_tx
-                                        .send(UdpFullConePacket {
-                                            source: reply_source,
-                                            payload: pkt,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
+                                    ) {
+                                        let reply = UdpFullConePacket { source: reply_source, payload: pkt };
+                                        if !sent_while_active(&cancel, reply_tx.send(reply)).await {
+                                            break;
+                                        }
                                     }
                                 }
                                 Err(_) => break,
                             }
                         }
                     }
-                    let _ = mt_writer.close().await;
+                    crate::udp_hooks::retire_in_background(&cancel, async {
+                        mt_writer.close().await
+                    }).await;
                     return (assoc_key, task_gen);
                 }
                 Err(conn) => conn,

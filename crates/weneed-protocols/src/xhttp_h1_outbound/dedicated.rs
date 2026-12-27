@@ -16,6 +16,25 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 // and local carrier shutdown share one non-renewing deadline.
 const RETIREMENT_LIMIT: Duration = Duration::from_secs(3);
 
+#[cfg(all(test, feature = "udp-relay"))]
+#[tokio::test(start_paused = true)]
+async fn single_request_close_preserves_the_readers_expired_shutdown() {
+    use tokio::io::AsyncWriteExt;
+    let (mut client, _peer, _) = super::retirement_tests::connected(false).await;
+    let signal = crate::CancellationToken::new();
+    client.session.datagram_close = Some(signal.clone());
+    client.shutdown().await.expect("upload only");
+    // Model a cancelled read that saw the terminal and suspended during
+    // the local shutdown. The original deadline must remain authoritative.
+    client.io.end = End::Retiring(Half::Download, Shutdown::new(RETIREMENT_LIMIT, true));
+    tokio::time::advance(RETIREMENT_LIMIT + Duration::from_secs(1)).await;
+    signal.cancel();
+    for _ in 0..2 {
+        let error = client.shutdown().await.expect_err("shutdown was not completed");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Half {
     Upload,
@@ -45,6 +64,7 @@ pub(super) struct Dedicated {
 struct DatagramRetirement {
     reader: Option<std::task::Waker>,
     wait: Option<Pin<Box<tokio::time::Sleep>>>,
+    withdrawal: Option<Shutdown>,
 }
 
 impl Dedicated {
@@ -129,6 +149,12 @@ impl Dedicated {
                 drop(self.download.take());
             }
             ready!(Self::poll_post_response(&mut self.primary, cx))?;
+            // A complete early POST makes the GET grace unnecessary. Do
+            // not retain the reader through a possibly blocked TLS shutdown.
+            #[cfg(feature = "udp-relay")]
+            if self.datagram.as_mut().is_some_and(|state| state.wait.take().is_some()) {
+                drop(self.download.take());
+            }
         }
         if !self.primary.incoming.is_empty() {
             return Poll::Ready(Err(io::Error::new(
@@ -156,15 +182,19 @@ impl Dedicated {
         if target.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if closed && !matches!(self.end, End::Retiring(Half::Download, _)) {
+        // Full close transfers the final response to the writer. A reader
+        // woken during handoff must never replace the new owner's waker.
+        if closed {
             return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
         }
         let result = Pin::new(&mut *self).poll_read(cx, target);
-        if self.split_post {
-            let state = self.datagram.get_or_insert_with(Box::default);
-            if result.is_ready() {
+        if result.is_ready() {
+            if let Some(state) = self.datagram.as_mut() {
                 state.reader = None;
-            } else if state.reader.as_ref().is_none_or(|old| !old.will_wake(cx.waker())) {
+            }
+        } else {
+            let state = self.datagram.get_or_insert_with(Box::default);
+            if state.reader.as_ref().is_none_or(|old| !old.will_wake(cx.waker())) {
                 state.reader = Some(cx.waker().clone());
             }
         }
@@ -172,19 +202,47 @@ impl Dedicated {
     }
 
     #[cfg(feature = "udp-relay")]
-    pub(super) fn wake_datagram_reader(&mut self) {
+    pub(super) fn poll_datagram_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Preserve the pending shutdown, including any bytes already
+        // flushed and the original deadline, on both single and split H1.
+        if let End::Retiring(owner, _) = &mut self.end {
+            *owner = Half::Upload;
+        }
         if let Some(reader) = self.datagram.as_mut().and_then(|state| state.reader.take()) {
             reader.wake();
         }
+        let result = match Pin::new(&mut *self).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => self.poll_datagram_end(cx),
+            other => other,
+        };
+        if result.is_ready() {
+            drop(self.download.take());
+            self.datagram = None;
+        }
+        result
     }
 
     /// Full UDP association close owns any remaining POST acknowledgement.
     /// A one-way request finish never reaches this transition.
     #[cfg(feature = "udp-relay")]
-    pub(super) fn poll_datagram_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_datagram_end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.split_post && matches!(self.end, End::Returned(Half::Upload)) {
+            // Only whole association retirement reaches this path. A
+            // directional finish flushes the HTTP terminal and retains TLS.
+            let wait = self.primary.io.has_standard_tls();
+            let state = self.datagram.get_or_insert_with(Box::default);
+            let notify = state.withdrawal.get_or_insert_with(|| Shutdown::new(RETIREMENT_LIMIT, wait));
+            let result = ready!(poll_socket_result(notify.poll_withdrawal(cx, &mut self.primary.io), cx));
+            self.end = match &result {
+                Ok(_) => End::Closed,
+                Err(error) => End::Failed(error.kind()),
+            };
+            result?.observe("datagram_download");
+            return Poll::Ready(Ok(()));
+        }
         if self.split_post && matches!(self.end, End::Returned(Half::Upload)) {
             let state = self.datagram.get_or_insert_with(Box::default);
-            state.wait = Some(Box::pin(tokio::time::sleep(crate::xhttp_h1_close::PEER_GRACE)));
+            state.wait = Some(Box::pin(tokio::time::sleep(crate::xhttp_post_response::DATAGRAM_GET_GRACE)));
             return self.poll_end(cx, Half::Upload);
         }
         Poll::Ready(Ok(()))
@@ -217,6 +275,23 @@ impl Dedicated {
             End::Retiring(owner, _) if owner == half => Some(self.poll_end(cx, half)),
             End::Returned(_) | End::Retiring(..) | End::Closed => Some(Poll::Ready(Ok(()))),
             End::Failed(kind) => Some(Poll::Ready(Err(kind.into()))),
+        }
+    }
+}
+
+impl Drop for Dedicated {
+    fn drop(&mut self) {
+        // A plaintext FIN still allows the remote endpoint to reply. A
+        // dropped, unfinished GET has no remaining user of the read half.
+        if self.primary.method == "GET"
+            && matches!(self.end, End::Returned(Half::Upload))
+            && !matches!(self.primary.response, super::ResponseState::Complete)
+            && let Some(tcp) = self.primary.io.exclusive_plain_tcp()
+            && let Err(error) = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO))
+        {
+            weneed_transport_core::diag_observe::note_lifecycle_event("h1:abort_failed", || {
+                format!("download {:?}", error.kind())
+            });
         }
     }
 }

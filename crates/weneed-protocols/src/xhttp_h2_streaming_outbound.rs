@@ -377,7 +377,10 @@ impl StreamingIo {
             return Poll::Ready(Ok(()));
         };
         stream.response.check()?;
-        if !self.download_finished || !stream.closed || stream.duplex {
+        let done = self.download_finished;
+        #[cfg(feature = "udp-relay")]
+        let done = done || self.response_close.withdrawing();
+        if !done || !stream.closed || stream.duplex {
             return Poll::Ready(Ok(()));
         }
         match self.response_close.poll(cx, half, |cx| stream.poll_response(cx)) {
@@ -425,13 +428,29 @@ impl Upload {
 
 impl AsyncRead for StreamingIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let this = self.get_mut();
+        #[cfg(feature = "udp-relay")]
+        if let Some(signal) = this.session.split_datagram() {
+            if signal.is_cancelled() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
+            let result = this.poll_download(cx, output);
+            this.response_close.observe_reader(cx, result.is_pending());
+            return result;
+        }
+        this.poll_download(cx, output)
+    }
+}
+
+impl StreamingIo {
+    fn poll_download(&mut self, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if self.download_finished {
             return self.poll_final_response(cx, FinalHalf::Download);
         }
@@ -479,9 +498,18 @@ impl AsyncWrite for StreamingIo {
         Pin::new(self.upload.writer()).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(self.upload.writer()).poll_shutdown(cx))?;
-        self.poll_final_response(cx, FinalHalf::Upload)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        #[cfg(feature = "udp-relay")]
+        this.response_close.take_upload(&this.session);
+        ready!(Pin::new(this.upload.writer()).poll_shutdown(cx))?;
+        let result = this.poll_final_response(cx, FinalHalf::Upload);
+        #[cfg(feature = "udp-relay")]
+        if !this.download_finished && this.response_close.release_get(cx, result.is_ready()) {
+            this.download = Box::new(tokio::io::empty());
+            this.download_finished = true;
+        }
+        result
     }
 }
 

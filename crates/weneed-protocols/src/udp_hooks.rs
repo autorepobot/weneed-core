@@ -24,6 +24,12 @@ use crate::{NetworkAuthority, PathLease, PlatformNetworkError, ResolverScope, Tc
 
 /// Shared capacity reserve for packet-oriented listeners.
 pub const MAX_BOUNDED_UDP_SESSIONS: usize = 1024;
+const ASSOCIATION_END_LIMIT: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "udp-relay")]
+mod relays;
+#[cfg(feature = "udp-relay")]
+pub(crate) use relays::RelaySet;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UdpDispatchError {
@@ -447,6 +453,13 @@ pub trait ProtocolUdpWriter: Send {
     fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>>;
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
     fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
+
+    /// Final graceful retirement. By default keep the existing upload
+    /// terminal. Split transports also have a response to acknowledge.
+    /// Calling close instead would abort some inbound detour adapters.
+    fn finish_association(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+        self.finish()
+    }
 }
 
 /// Type-erased UDP reader returned by [`UdpConnection::split`].
@@ -507,7 +520,62 @@ impl UdpWriter {
     pub async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         self.inner.finish().await
     }
+
+    /// Finish a complete association after its owner has stopped reading.
+    /// The request terminal and the final reply share one outer bound.
+    ///
+    /// # Errors
+    /// Returns a transport error or a deadline error if retirement stalls.
+    pub async fn finish_association(&mut self) -> Result<(), UdpDispatchError> {
+        bounded_retirement(self.inner.finish_association()).await
+    }
+
+    /// The background pump has no caller to return an error to. Keep the
+    /// diagnostic separate from datagram delivery. Stop wins over all I/O.
+    #[cfg(feature = "udp-relay")]
+    pub(crate) async fn retire(mut self, stop: &CancellationToken) {
+        retire_in_background(stop, async { self.inner.finish_association().await }).await;
+    }
 }
+
+/// Spend one deadline across transport termination and acknowledgement.
+///
+/// # Errors
+/// Returns the original transport error or a deadline error on a stalled peer.
+pub async fn bounded_retirement(
+    close: impl Future<Output = Result<(), UdpDispatchError>>,
+) -> Result<(), UdpDispatchError> {
+    tokio::time::timeout(ASSOCIATION_END_LIMIT, close)
+        .await
+        .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded))?
+}
+
+#[cfg(feature = "udp-relay")]
+pub(crate) async fn retire_in_background(
+    stop: &CancellationToken,
+    close: impl Future<Output = Result<(), UdpDispatchError>>,
+) {
+    let error = tokio::select! {
+        biased;
+        () = stop.cancelled() => return,
+        outcome = bounded_retirement(close) => match outcome {
+            Ok(()) => return,
+            Err(error) => error,
+        },
+    };
+    weneed_transport_core::diag_observe::note_lifecycle_event("udp:retirement_failed", || {
+        match error {
+            UdpDispatchError::Io(kind) => format!("io {kind:?}"),
+            UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded) => "deadline".into(),
+            UdpDispatchError::Dispatch(TcpDispatchError::Cancelled) => "cancelled".into(),
+            _ => "transport".into(),
+        }
+    });
+}
+
+#[cfg(all(test, feature = "udp-relay"))]
+#[path = "unit_tests/udp_retirement.rs"]
+mod retirement;
 
 /// Object-safe backend for [`UdpConnection`].
 pub trait ProtocolUdpConnection: Send + 'static {

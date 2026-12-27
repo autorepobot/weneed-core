@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 mod closure;
 #[cfg(feature = "transport-ws")]
 pub use closure::TlsFailureObservation;
-pub use closure::{TlsClosureSnapshot, TlsFailureOperation, TlsFailureSource};
+pub use closure::{MissingPeerCloseNotify, TlsClosureSnapshot, TlsFailureOperation, TlsFailureSource};
 
 use weneed_reality_server_flight::CancellationToken;
 use weneed_reality_server_runtime::{AuthenticatedRelayHandoff, TlsRecordBoundary};
@@ -52,6 +52,8 @@ struct RustlsStreamState<C> {
     io_flags: StreamIoFlags,
     #[cfg(feature = "transport-xhttp")]
     h2_peer_eof: bool,
+    #[cfg(feature = "transport-xhttp")]
+    explicit_flush: bool,
     closure: TlsClosureSnapshot,
     tls_record: TlsRecordBoundary,
     direct_control: Option<RealityDirectControl>,
@@ -403,6 +405,8 @@ where
                 io_flags: StreamIoFlags::default(),
                 #[cfg(feature = "transport-xhttp")]
                 h2_peer_eof: false,
+                #[cfg(feature = "transport-xhttp")]
+                explicit_flush: false,
                 closure: TlsClosureSnapshot::default(),
                 tls_record: TlsRecordBoundary::default(),
                 direct_control: None,
@@ -607,6 +611,14 @@ impl<IO> RustlsAsyncStream<ServerConnection, IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Opt in only for a message writer that flushes every delivery unit.
+    /// This lets its last data record and the local alert share one system
+    /// write. The record boundaries and ordinary stream writes are unchanged.
+    #[cfg(feature = "transport-xhttp")]
+    pub fn enable_explicit_flush(&mut self) {
+        self.state.explicit_flush = true;
+    }
+
     /// Resumes an authenticated test peer without losing a partial TLS record.
     #[cfg(all(any(test, feature = "test-support"), feature = "experimental-vless-raw-async"))]
     pub fn from_server_record_boundary(
@@ -1133,6 +1145,8 @@ where
                 io_flags: StreamIoFlags::default(),
                 #[cfg(feature = "transport-xhttp")]
                 h2_peer_eof: false,
+                #[cfg(feature = "transport-xhttp")]
+                explicit_flush: false,
                 closure: TlsClosureSnapshot::default(),
                 tls_record: TlsRecordBoundary::default(),
                 direct_control: None,
@@ -1248,18 +1262,36 @@ where
             .is_some_and(<dyn std::error::Error + Send + Sync>::is::<rustls::Error>)
         {
             TlsFailureSource::Tls
-        } else if operation == TlsFailureOperation::ReadPlaintext
-            && error.kind() == io::ErrorKind::UnexpectedEof
-        {
-            if self.state.tls_record.is_at_record_boundary() {
-                TlsFailureSource::MissingCloseNotify
-            } else {
-                TlsFailureSource::TruncatedRecord
-            }
         } else {
             TlsFailureSource::Io
         };
         self.state.closure.fail(operation, source, error);
+    }
+
+    fn plaintext_read_error(&mut self, error: io::Error) -> io::Error {
+        let operation = TlsFailureOperation::ReadPlaintext;
+        let boundary = match &self.state.connection {
+            ConnectionBackend::Rustls(_) if self.state.io_flags.eof => {
+                Some(self.state.tls_record.is_at_record_boundary())
+            }
+            ConnectionBackend::Ktls(state) => state.observed_eof_boundary(),
+            ConnectionBackend::Rustls(_) | ConnectionBackend::Transitioning => None,
+        };
+        if error.kind() == io::ErrorKind::UnexpectedEof
+            && let Some(at_boundary) = boundary
+            && !error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<rustls::Error>)
+        {
+            let source = if at_boundary {
+                TlsFailureSource::MissingCloseNotify
+            } else {
+                TlsFailureSource::TruncatedRecord
+            };
+            let error = self.state.closure.after_local_shutdown(error, at_boundary);
+            self.state.closure.fail(operation, source, &error);
+            return error;
+        }
+        self.observe_tls_failure(operation, &error);
+        error
     }
 
     pub fn is_at_tls_record_boundary(&self) -> bool {
@@ -1362,6 +1394,8 @@ where
         let mut adapter = SyncWriteAdapter {
             io: &mut self.io,
             cx,
+            #[cfg(feature = "transport-xhttp")]
+            gather: self.state.explicit_flush && self.state.io_flags.sent_close_notify,
         };
         let result = conn.write_tls(&mut adapter);
         let wants_write_after = conn.wants_write();
@@ -1759,13 +1793,6 @@ where
             .state.direct_control
             .as_ref()
             .is_some_and(RealityDirectControl::read_requested);
-        if direct_read && !self.is_at_tls_record_boundary() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Reality Direct read requested inside a TLS record",
-            )));
-        }
-
         if let ConnectionBackend::Ktls(_) = &self.state.connection {
             if direct_read {
                 return Poll::Ready(Err(io::Error::new(
@@ -1796,12 +1823,16 @@ where
                     }
                     Poll::Ready(Ok(()))
                 }
-                Poll::Ready(Err(error)) => {
-                    this.observe_tls_failure(TlsFailureOperation::ReadPlaintext, &error);
-                    Poll::Ready(Err(error))
-                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(this.plaintext_read_error(error))),
                 Poll::Pending => Poll::Pending,
             };
+        }
+
+        if direct_read && !self.is_at_tls_record_boundary() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reality Direct read requested inside a TLS record",
+            )));
         }
 
         loop {
@@ -1823,10 +1854,7 @@ where
                     return Poll::Ready(Ok(()));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => {
-                    self.observe_tls_failure(TlsFailureOperation::ReadPlaintext, &error);
-                    return Poll::Ready(Err(error));
-                }
+                Err(error) => return Poll::Ready(Err(self.plaintext_read_error(error))),
             }
 
             if direct_read {
@@ -2113,6 +2141,12 @@ where
         };
         if written > 0 {
             self.state.io_flags.need_flush = true;
+            // Only defer bytes already accepted by rustls. When its bounded
+            // buffer fills, the zero-progress path still drives the socket.
+            #[cfg(feature = "transport-xhttp")]
+            if self.state.explicit_flush {
+                return Poll::Ready(Ok(written));
+            }
         }
 
         while self
@@ -2366,9 +2400,25 @@ impl<IO: AsyncRead + Unpin> io::Read for SyncReadAdapter<'_, '_, IO> {
 struct SyncWriteAdapter<'a, 'b, IO> {
     io: &'a mut IO,
     cx: &'a mut Context<'b>,
+    #[cfg(feature = "transport-xhttp")]
+    gather: bool,
 }
 
 impl<IO: AsyncWrite + Unpin> io::Write for SyncWriteAdapter<'_, '_, IO> {
+    #[cfg(feature = "transport-xhttp")]
+    fn write_vectored(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        if self.gather && slices.len() > 1 && self.io.is_write_vectored() {
+            return match Pin::new(&mut *self.io).poll_write_vectored(self.cx, slices) {
+                Poll::Ready(result) => result,
+                Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
+            };
+        }
+        match slices.iter().find(|slice| !slice.is_empty()) {
+            Some(slice) => self.write(slice),
+            None => Ok(0),
+        }
+    }
+
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         match Pin::new(&mut *self.io).poll_write(self.cx, buffer) {
             Poll::Ready(result) => result,

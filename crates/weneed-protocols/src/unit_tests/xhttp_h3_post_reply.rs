@@ -7,6 +7,36 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 type Reply = tokio::sync::oneshot::Sender<io::Result<()>>;
 
+#[cfg(feature = "udp-relay")]
+#[tokio::test(start_paused = true)]
+async fn datagram_teardown_inherits_the_download_deadline_and_excludes_reader_reentry() {
+    let (mut stream, mut get, _reply) = pair();
+    let close = crate::CancellationToken::new();
+    stream.session.datagram_close = Some(close.clone());
+    stream.shutdown().await.expect("directional end");
+    get.shutdown().await.expect("GET end");
+    std::future::poll_fn(|cx| {
+        let mut buffer = [0];
+        assert!(Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut buffer)).is_pending());
+        Poll::Ready(())
+    }).await;
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    close.cancel();
+    std::future::poll_fn(|cx| {
+        assert!(Pin::new(&mut stream).poll_shutdown(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    assert_eq!(stream.read(&mut [0]).await.expect_err("reader was released").kind(),
+        io::ErrorKind::ConnectionAborted);
+    tokio::time::advance(std::time::Duration::from_millis(1500)).await;
+    std::future::poll_fn(|cx| {
+        let result = Pin::new(&mut stream).poll_shutdown(cx);
+        assert!(matches!(result, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::TimedOut),
+            "expected the first deadline, got {result:?}");
+        Poll::Ready(())
+    }).await;
+}
+
 fn pair() -> (ClientIo, DuplexStream, Reply) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (reader, peer) = tokio::io::duplex(32);
@@ -26,7 +56,7 @@ fn pair() -> (ClientIo, DuplexStream, Reply) {
         ),
         flights: None,
         _parent: None,
-        _download_parent: None,
+        download_parent: None,
     };
     assert!(matches!(stream.post, PostResponse::Pending(..)));
     (stream, peer, tx)

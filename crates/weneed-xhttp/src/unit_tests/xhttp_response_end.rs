@@ -7,6 +7,30 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::time::timeout;
 
+#[test]
+fn a_withdrawn_download_requires_a_receipt_even_before_dispatch() {
+    let boundary = UploadBoundary::default();
+    boundary.record_request_end(4);
+    boundary.withdraw_download();
+    assert!(boundary.unconfirmed_after_withdrawal(4));
+    boundary.consumed(4);
+    assert!(!boundary.unconfirmed_after_withdrawal(4));
+}
+
+#[test]
+fn withdrawal_needs_both_wire_end_and_full_consumer_progress() {
+    for (seen, count, acceptable) in [(false, 3, false), (true, 2, false), (true, 3, true)] {
+        let boundary = UploadBoundary::default();
+        boundary.track_application();
+        boundary.consumed(count);
+        if seen {
+            boundary.record_request_end(3);
+        }
+        boundary.withdraw_download();
+        assert_eq!(boundary.unconfirmed_after_withdrawal(3), !acceptable);
+    }
+}
+
 #[tokio::test]
 async fn explicit_half_close_does_not_require_a_request_end() {
     let marker = UploadBoundary::default();

@@ -7,7 +7,7 @@ use super::{StreamHandler, StreamRequest, XhttpInbound};
 use crate::inbound::{HandshakeDropGuard, InboundServices, child_session::ChildSession};
 use crate::native_socks_transport::NativeFrontendReport;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
-use crate::raw_server_async_session::select_establishment;
+use crate::raw_server_async_session::{ApplicationOutcome, select_establishment};
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::xhttp_server::QueuedApplication;
 use crate::xhttp_stream_io::XhttpStreamIo;
@@ -122,28 +122,18 @@ impl Applications {
     }
 
     async fn dispatch(self: Arc<Self>, application: QueuedApplication) {
-        let boundary = application.io.upload_boundary();
-        if self.stop.is_cancelled() || boundary.response_aborted().is_cancelled() {
-            return;
-        }
-        // The HTTP request may outlive upload EOF indefinitely. Propagate
-        // loss to its own relay, never to a sibling on the same carrier.
-        let session = CancellationToken::new();
-        let task = self.serve_application(application, &session);
-        tokio::pin!(task);
-        tokio::select! {
-            biased;
-            () = self.stop.cancelled() => {}
-            () = boundary.response_aborted().cancelled() => {}
-            () = &mut task => return,
-        }
-        session.cancel();
-        task.await;
+        application.supervise(&self.stop, async |application, cancel| {
+            self.serve_application(application, &cancel).await
+        }).await;
     }
 
-    async fn serve_application(&self, application: QueuedApplication, cancel: &CancellationToken) {
+    async fn serve_application(
+        &self,
+        application: QueuedApplication,
+        cancel: &CancellationToken,
+    ) -> ApplicationOutcome {
         if cancel.is_cancelled() || self.stop.is_cancelled() {
-            return;
+            return ApplicationOutcome::Failed;
         }
         let QueuedApplication {
             mut io,
@@ -151,11 +141,10 @@ impl Applications {
             _permit: _active,
             handshake,
         } = application;
-        let outcome = io.begin_application(&self.stop);
         let Some(deadline) = admitted_at.checked_add(self.handshake) else {
             self.observer
                 .handshake_failure("XHTTP application deadline overflow".to_owned());
-            return;
+            return ApplicationOutcome::Failed;
         };
         let observer = ChildSession::with_handshake(&self.services.registry, handshake)
             .with_upload(io.upload_boundary());
@@ -163,14 +152,14 @@ impl Applications {
         // Legacy uploads can report their real peer only after the first read.
         let mut first = [0u8; 1];
         match select_establishment(io.read(&mut first), Some(deadline), cancel).await {
-            Ok(0) => return,
+            Ok(0) => return ApplicationOutcome::Failed,
             Ok(_) => {}
             Err(error) => {
                 if !self.stop.is_cancelled() {
                     self.observer
                         .handshake_failure(format!("XHTTP first byte: {:?}", error.kind()));
                 }
-                return;
+                return ApplicationOutcome::Failed;
             }
         }
         let endpoint = if let Some(peer) = io.application_peer().address() {
@@ -201,13 +190,16 @@ impl Applications {
             guard,
         };
         match self.handler.serve(session).await {
-            Ok(_) if report.close_error.is_none() => outcome.complete(),
-            Err(error) if !self.stop.is_cancelled() => self.services.log_runtime.emit_runtime(
-                weneed_config_adapter::NativeLogLevel::Debug,
-                "inbound.xhttp",
-                &format!("stream ended with {error}"),
-            ),
-            Ok(_) | Err(_) => {}
+            Ok(_) if report.close_error.is_none() => ApplicationOutcome::Complete,
+            Err(error) if !self.stop.is_cancelled() => {
+                self.services.log_runtime.emit_runtime(
+                    weneed_config_adapter::NativeLogLevel::Debug,
+                    "inbound.xhttp",
+                    &format!("stream ended with {error}"),
+                );
+                ApplicationOutcome::Failed
+            }
+            Ok(_) | Err(_) => ApplicationOutcome::Failed,
         }
     }
 }

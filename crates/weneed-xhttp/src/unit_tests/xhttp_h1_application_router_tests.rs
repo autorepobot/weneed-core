@@ -80,6 +80,29 @@ fn native_inbound_xhttp(settings: &str) -> XhttpPlan {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn dropping_a_get_before_ready_rejects_its_unclaimed_post() {
+    use crate::xhttp_h2_legacy::XhttpH2LegacyApplicationUpload;
+    let plan = native_inbound_xhttp(r#"{"path":"/xhttp/","mode":"packet-up"}"#);
+    let router = XhttpH1PacketApplicationRouter::spawn(&plan, CancellationToken::new())
+        .expect("packet router");
+    let (app, _) = XhttpH2LegacyApplication::for_test(bytes::Bytes::from_static(b"body"));
+    let (upload, _writer, _original) = app.into_duplex().into_parts();
+    let XhttpH2LegacyApplicationUpload::Direct(reader) = upload else {
+        panic!("the test fixture must expose a direct reader");
+    };
+    let lease = router.application.registry().register_stream_up("paired", reader).expect("POST");
+    lease.mark_stream_up_payload();
+    #[cfg(feature = "transport-xhttp")]
+    lease.control().upload_boundary().record_request_end(4);
+    let response = router.route_legacy_stream_down("paired", HeaderMap::new(), None);
+    assert!(!lease.control().is_cancelled());
+    drop(response);
+    assert!(lease.control().is_cancelled());
+    assert!(lease.control().error_termination(), "unclaimed POST was accepted");
+    assert!(router.take_ready_vless_application().expect("queue").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn h1_packet_router_rejects_duplicate_and_conflict_sequences() {
     let plan = native_inbound_xhttp(
         r#"{

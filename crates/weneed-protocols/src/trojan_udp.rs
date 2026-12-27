@@ -50,6 +50,9 @@ enum WriterState {
     Initial,
     HeaderSent,
     Broken,
+    ShuttingDown,
+    Closed,
+    ShutdownFailed(io::ErrorKind),
 }
 
 pub struct TrojanUdpWriter<W> {
@@ -117,10 +120,15 @@ impl<W: AsyncWrite + Unpin> TrojanUdpWriter<W> {
         target: &Destination,
         payload: &[u8],
     ) -> Result<(), TrojanUdpError> {
-        if self.state == WriterState::Broken {
-            return Err(TrojanUdpError::PartialFrameAbandoned);
-        }
-        let header_sent = self.state == WriterState::HeaderSent;
+        let header_sent = match self.state {
+            WriterState::Initial => false,
+            WriterState::HeaderSent => true,
+            WriterState::Broken => return Err(TrojanUdpError::PartialFrameAbandoned),
+            WriterState::ShuttingDown | WriterState::Closed => {
+                return Err(TrojanUdpError::Io(io::ErrorKind::BrokenPipe));
+            }
+            WriterState::ShutdownFailed(kind) => return Err(TrojanUdpError::Io(kind)),
+        };
         let framed = if self.allow_extended_payload {
             if payload.len() > MAX_UDP_PAYLOAD_LEN && !self.warned_oversize {
                 self.warned_oversize = true;
@@ -180,11 +188,23 @@ impl<W: AsyncWrite + Unpin> TrojanUdpWriter<W> {
     /// Returns [`TrojanUdpError::PartialFrameAbandoned`] if already broken, or an I/O error if
     /// shutting down the underlying writer fails.
     pub async fn shutdown(&mut self) -> Result<(), TrojanUdpError> {
-        if self.state == WriterState::Broken {
-            return Err(TrojanUdpError::PartialFrameAbandoned);
+        match self.state {
+            WriterState::Broken => return Err(TrojanUdpError::PartialFrameAbandoned),
+            WriterState::Closed => return Ok(()),
+            WriterState::ShutdownFailed(kind) => return Err(TrojanUdpError::Io(kind)),
+            WriterState::Initial | WriterState::HeaderSent | WriterState::ShuttingDown => {}
         }
-        self.state = WriterState::Broken;
-        self.io.shutdown().await.map_err(Into::into)
+        self.state = WriterState::ShuttingDown;
+        match self.io.shutdown().await {
+            Ok(()) => {
+                self.state = WriterState::Closed;
+                Ok(())
+            }
+            Err(error) => {
+                self.state = WriterState::ShutdownFailed(error.kind());
+                Err(error.into())
+            }
+        }
     }
 }
 

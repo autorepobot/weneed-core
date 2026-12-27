@@ -47,11 +47,20 @@ pub(crate) struct XhttpSessionMetadata {
     pub(crate) dedicated_h1: bool,
     #[cfg(feature = "udp-relay")]
     pub(crate) datagram_close: Option<crate::CancellationToken>,
+    #[cfg(feature = "udp-relay")]
+    end_association_on_shutdown: bool,
     framed_response: Option<Arc<termination::FramedResponse>>,
 }
 
 #[cfg(feature = "transport-xhttp")]
 impl XhttpSessionMetadata {
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn split_datagram(&self) -> Option<&crate::CancellationToken> {
+        self.datagram_close.as_ref().filter(|_| {
+            self.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp
+        })
+    }
+
     pub(crate) fn new(
         mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
         id: &str,
@@ -64,6 +73,8 @@ impl XhttpSessionMetadata {
             dedicated_h1: false,
             #[cfg(feature = "udp-relay")]
             datagram_close: None,
+            #[cfg(feature = "udp-relay")]
+            end_association_on_shutdown: false,
             framed_response: None,
         }
     }
@@ -572,6 +583,21 @@ impl RawIo {
             Self::Prefixed(stream) => stream.io.enable_xhttp_h2_peer_eof(),
             Self::Shadowsocks(stream) => stream.get_mut().enable_xhttp_h2_peer_eof(),
             _ => {}
+        }
+    }
+
+    /// Only an exclusive plaintext connection can signal an abandoned
+    /// HTTP/1 response with an abortive TCP close. Never reach through
+    /// another protocol or a shared parent to change socket options.
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn exclusive_plain_tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Plain(stream) => Some(stream),
+            Self::TfoPlain(stream) => stream.as_tcp_stream(),
+            Self::AntiDpiPlain(stream) => Some(stream.as_tcp_stream()),
+            Self::Network(network) => network.inner.exclusive_plain_tcp(),
+            Self::Prefixed(stream) => stream.io.exclusive_plain_tcp(),
+            _ => None,
         }
     }
 
@@ -1113,6 +1139,23 @@ impl EstablishmentAdmission {
 }
 
 impl OwnedRawIo {
+    /// Native VLESS, Trojan and Shadowsocks `UoT` datagrams have no
+    /// independent upload terminal. Only the whole association calls
+    /// transport shutdown.
+    #[cfg(all(feature = "udp-relay", feature = "transport-xhttp"))]
+    pub(crate) fn with_datagram_shutdown(mut self) -> Self {
+        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+
+        if let Some(session) = self.inner.as_mut().and_then(RawIo::xhttp_session_mut)
+            && (session.mode == XhttpClientMode::StreamUp
+                || (session.mode == XhttpClientMode::StreamOne && session.dedicated_h1))
+        {
+            session.datagram_close.get_or_insert_default();
+            session.end_association_on_shutdown = true;
+        }
+        self
+    }
+
     /// `VMess` UDP has an inner terminal even when a logical HTTP request
     /// still needs to submit its framing end or drain finite POSTs.
     #[cfg(all(feature = "udp-relay", feature = "transport-xhttp"))]
@@ -1439,13 +1482,16 @@ impl AsyncWrite for OwnedRawIo {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
         #[cfg(feature = "transport-xhttp")]
-        if let Some(deadline) = inner
-            .xhttp_session_mut()
-            .and_then(|session| session.retirement_deadline())
-        {
-            // The request was already submitted. The session owner is now
-            // completing the response, including an independent download leg.
-            return termination::poll_response_end(Pin::new(this), cx, deadline);
+        if let Some(session) = inner.xhttp_session_mut() {
+            #[cfg(feature = "udp-relay")]
+            if session.end_association_on_shutdown && let Some(end) = &session.datagram_close {
+                end.cancel();
+            }
+            if let Some(deadline) = session.retirement_deadline() {
+                // The request was already submitted. The session owner is now
+                // completing the response, including an independent download leg.
+                return termination::poll_response_end(Pin::new(this), cx, deadline);
+            }
         }
         let result = match &this.establishment {
             Some(admission) => admission.poll(|| Pin::new(&mut *inner).poll_shutdown(cx)),

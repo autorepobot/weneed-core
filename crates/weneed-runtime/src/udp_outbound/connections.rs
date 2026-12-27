@@ -21,6 +21,7 @@ use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
 
 use super::io_codecs::VlessNativeUdpReader;
 use super::io_codecs::{RuntimeUdpReader, RuntimeUdpWriter, VmessReader, VmessWriter};
+use super::selected_writer::SelectedWriter;
 use crate::PathLease;
 use crate::TcpDispatchError;
 use crate::native_socks_transport::NativeFuture;
@@ -765,6 +766,12 @@ impl ProtocolUdpWriter for RuntimeUdpWriter {
     fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(Self::finish(self))
     }
+
+    fn finish_association(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+        // All variants owned here implement a full protocol end. Do not
+        // change the default for adapters where close means interruption.
+        Box::pin(Self::close(self))
+    }
 }
 
 pub(super) fn trojan_dest_to_routing_dest(
@@ -906,26 +913,24 @@ impl MultiTargetProxyWriter {
     }
 
     pub(crate) async fn close(&mut self) -> Result<(), UdpDispatchError> {
+        weneed_protocols::udp_hooks::bounded_retirement(self.retire_transport()).await
+    }
+
+    async fn retire_transport(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::NativeTrojan {
                 writer,
                 #[cfg(feature = "transport-ws")]
                 ws_maintenance,
-            } => {
-                let res = writer.shutdown().await;
+            } => super::io_codecs::finish_trojan(
+                writer,
                 #[cfg(feature = "transport-ws")]
-                if let Some(mut maintenance) = ws_maintenance.take() {
-                    let _ = maintenance.join_retirement().await;
-                }
-                res.map_err(Into::into)
-            }
-            Self::Shadowsocks(writer) => writer.close().await.map_err(Into::into),
-            Self::SocksUdp(writer) => writer.finish().await,
+                ws_maintenance,
+            ).await,
+            Self::Shadowsocks(writer) => writer.finish_association().await.map_err(Into::into),
+            Self::SocksUdp(writer) => writer.finish_association().await,
             Self::Mux(writer) => writer.close().await,
-            Self::NativeVlessPacketAddr { io, .. } => {
-                let _ = io.shutdown().await;
-                Ok(())
-            }
+            Self::NativeVlessPacketAddr { io, .. } => io.shutdown().await.map_err(Into::into),
             Self::NativeVmessPacketAddr { writer, .. } => writer.close().await,
         }
     }
@@ -1030,41 +1035,6 @@ impl ProtocolUdpReader for GroupCancelledUdpReader {
     }
 }
 
-struct GroupCancelledUdpWriter {
-    inner: UdpWriter,
-    group_cancel: crate::outbound_group::GroupCancellation,
-}
-
-impl ProtocolUdpWriter for GroupCancelledUdpWriter {
-    fn send<'a>(&'a mut self, payload: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
-        Box::pin(async move {
-            if self.group_cancel.is_cancelled() {
-                let _ = self.inner.close().await;
-                return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-            }
-            let res = tokio::select! {
-                biased;
-                () = self.group_cancel.cancelled() => None,
-                res = self.inner.send(payload) => Some(res),
-            };
-            if let Some(res) = res {
-                res
-            } else {
-                let _ = self.inner.close().await;
-                Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
-            }
-        })
-    }
-
-    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
-        Box::pin(async move { self.inner.close().await })
-    }
-
-    fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
-        Box::pin(async move { self.inner.finish().await })
-    }
-}
-
 struct GroupCancelledMultiTargetReader {
     inner: Box<dyn ProtocolMultiTargetUdpReader>,
     group_cancel: crate::outbound_group::GroupCancellation,
@@ -1084,41 +1054,6 @@ impl ProtocolMultiTargetUdpReader for GroupCancelledMultiTargetReader {
                 res = self.inner.recv_with_addr() => res,
             }
         })
-    }
-}
-
-struct GroupCancelledMultiTargetWriter {
-    inner: Box<dyn ProtocolMultiTargetUdpWriter>,
-    group_cancel: crate::outbound_group::GroupCancellation,
-}
-
-impl ProtocolMultiTargetUdpWriter for GroupCancelledMultiTargetWriter {
-    fn send_to<'a>(
-        &'a mut self,
-        target: &'a Destination,
-        payload: &'a [u8],
-    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
-        Box::pin(async move {
-            if self.group_cancel.is_cancelled() {
-                let _ = self.inner.close().await;
-                return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-            }
-            let res = tokio::select! {
-                biased;
-                () = self.group_cancel.cancelled() => None,
-                res = self.inner.send_to(target, payload) => Some(res),
-            };
-            if let Some(res) = res {
-                res
-            } else {
-                let _ = self.inner.close().await;
-                Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
-            }
-        })
-    }
-
-    fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
-        Box::pin(async move { self.inner.close().await })
     }
 }
 
@@ -1145,10 +1080,7 @@ impl ProtocolUdpConnection for GroupCancelledUdpConnection {
                 inner: reader,
                 group_cancel: this.group_cancel.clone(),
             })),
-            UdpWriter::new(Box::new(GroupCancelledUdpWriter {
-                inner: writer,
-                group_cancel: this.group_cancel,
-            })),
+            UdpWriter::new(Box::new(SelectedWriter::new(writer, this.group_cancel))),
         )
     }
 
@@ -1168,10 +1100,7 @@ impl ProtocolUdpConnection for GroupCancelledUdpConnection {
                     inner: reader,
                     group_cancel: this.group_cancel.clone(),
                 }),
-                Box::new(GroupCancelledMultiTargetWriter {
-                    inner: writer,
-                    group_cancel: this.group_cancel,
-                }),
+                Box::new(SelectedWriter::new(writer, this.group_cancel)),
             )),
             Err(single) => Err(Box::new(Self {
                 inner: single,
@@ -1278,21 +1207,15 @@ impl ProtocolFullConeWriter for GroupCancelledFullConeWriter {
         dst: SocketAddr,
     ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
-                let _ = self.inner.close().await;
-                return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-            }
-            let res = tokio::select! {
+            tokio::select! {
                 biased;
-                () = self.cancel.cancelled() => None,
-                res = self.inner.send_to(payload, dst) => Some(res),
-            };
-            if let Some(res) = res {
-                res
-            } else {
-                let _ = self.inner.close().await;
-                Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
+                () = self.cancel.cancelled() => {}
+                res = self.inner.send_to(payload, dst) => return res,
             }
+            // Full-cone owners join their pumps and release sockets here.
+            // Revoked proxy pumps may not start a protocol terminal.
+            self.inner.close().await?;
+            Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
         })
     }
 

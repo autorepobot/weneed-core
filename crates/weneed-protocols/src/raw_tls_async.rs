@@ -476,17 +476,23 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> RawTlsAsyncStream<IO> {
     }
 
     fn eof_error(&self, error: io::Error) -> io::Error {
+        use weneed_stream_transport::reality_async::{TlsFailureOperation, TlsFailureSource};
+
         if error.kind() != io::ErrorKind::UnexpectedEof {
             return error;
         }
-        io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            if self.inner.is_at_tls_record_boundary() {
-                RawTlsEof::MissingCloseNotify
-            } else {
-                RawTlsEof::TruncatedRecord
-            },
-        )
+        let Some(failure) = self.inner.closure_snapshot().first_failure else {
+            return error;
+        };
+        if failure.operation != TlsFailureOperation::ReadPlaintext || failure.kind != error.kind() {
+            return error;
+        }
+        let evidence = match failure.source {
+            TlsFailureSource::MissingCloseNotify => RawTlsEof::MissingCloseNotify,
+            TlsFailureSource::TruncatedRecord => RawTlsEof::TruncatedRecord,
+            TlsFailureSource::Io | TlsFailureSource::Tls => return error,
+        };
+        io::Error::new(error.kind(), evidence)
     }
 
     // A blocked write must not block receiving plaintext. The combined waker

@@ -200,12 +200,25 @@ impl ActiveKtlsState {
         )
     }
 
+    /// True only for an observed record boundary. Kernel RX does not
+    /// expose the amount of any incomplete ciphertext it still holds.
     #[must_use]
     pub fn is_at_record_boundary(&self) -> bool {
         match &self.rx {
             #[cfg(target_os = "linux")]
-            RxBackend::Kernel { .. } => true,
+            RxBackend::Kernel { .. } => false,
             RxBackend::Userspace(reader) => reader.is_at_record_boundary(),
+        }
+    }
+
+    /// The last read ended at a complete record (true), inside a record
+    /// (false), or with no conclusive wire EOF observation (None).
+    #[must_use]
+    pub fn observed_eof_boundary(&self) -> Option<bool> {
+        match &self.rx {
+            #[cfg(target_os = "linux")]
+            RxBackend::Kernel { .. } => None,
+            RxBackend::Userspace(reader) => reader.observed_eof_boundary(),
         }
     }
 
@@ -477,7 +490,7 @@ fn poll_kernel_rx_read<IO: AsyncRead + Unpin>(
             Ok((0, _)) => {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "kTLS peer closed TCP connection without close_notify",
+                    "kTLS receive EOF without close_notify, record boundary unknown",
                 )));
             }
             Ok((n, record_type)) => {

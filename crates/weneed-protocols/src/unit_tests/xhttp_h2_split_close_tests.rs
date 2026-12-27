@@ -145,3 +145,45 @@ async fn silent_post_cannot_retain_a_completed_pair() {
         .await
         .expect("final POST deadline");
 }
+
+#[cfg(feature = "udp-relay")]
+#[tokio::test]
+async fn whole_datagram_close_awaits_an_h2_post_even_with_a_live_get() {
+    tokio::time::timeout(WAIT * 4, async {
+        let (listener, mut opened) = Listener::bind().await;
+        let plan = configured_plan("stream-up", 1, 2);
+        let tasks = DriverRegistry::new();
+        let cancel = CancellationToken::new();
+        let post = reserve(&plan, &tasks, &listener, &cancel).await.expect("POST slot");
+        let mut peer = opened.recv().await.expect("peer");
+        let get = reserve(&plan, &tasks, &listener, &cancel).await.expect("GET slot");
+        let mut io = plan.open_shared(post, get, None, Instant::now() + WAIT, &cancel)
+            .await.expect("split");
+        let close = CancellationToken::new();
+        io.session.datagram_close = Some(close.clone());
+        let (get, mut download) = peer.requests.recv().await.expect("GET");
+        let (post, mut upload) = peer.requests.recv().await.expect("POST");
+        assert_eq!(get.method(), http::Method::GET);
+        assert_eq!(post.method(), http::Method::POST);
+        let mut response = download.send_response(http::Response::new(()), false).expect("GET open");
+        let mut body = post.into_body();
+        io.shutdown().await.expect("directional finish");
+        assert_eq!(remote_end(&mut body).await, None);
+        response.send_data(Bytes::from_static(b"L"), false).expect("late reply");
+        assert_eq!(io.read_u8().await.expect("GET still live"), b'L');
+        close.cancel();
+        let mut done = Box::pin(io.shutdown());
+        tokio::select! {
+            biased;
+            result = &mut done => panic!("returned before POST confirmation: {result:?}"),
+            reset = poll_fn(|cx| response.poll_reset(cx)) => {
+                assert_eq!(reset.expect("GET released"), h2::Reason::CANCEL);
+            }
+        }
+        upload.send_response(http::Response::new(()), true).expect("POST not reset");
+        done.await.expect("complete response");
+        io.shutdown().await.expect("idempotent shutdown");
+        drop((get, body, response, upload, io));
+        stopped(&tasks, [peer]).await;
+    }).await.expect("POST retirement");
+}

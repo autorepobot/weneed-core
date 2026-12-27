@@ -44,15 +44,16 @@ fn late_disconnect(error: &io::Error) -> bool {
     if let Some(source) = error.get_ref() {
         // In particular, a truncated TLS record and network admission failures
         // must not be mistaken for an omitted final notification.
-        return matches!(
-            source.downcast_ref::<crate::raw_tls_async::RawTlsEof>(),
-            Some(crate::raw_tls_async::RawTlsEof::MissingCloseNotify)
-        );
+        return error.kind() == io::ErrorKind::UnexpectedEof
+            && (source.is::<weneed_stream_transport::reality_async::MissingPeerCloseNotify>()
+                || matches!(
+                    source.downcast_ref::<crate::raw_tls_async::RawTlsEof>(),
+                    Some(crate::raw_tls_async::RawTlsEof::MissingCloseNotify)
+                ));
     }
     matches!(
         error.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionReset
+        io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::NotConnected
             | io::ErrorKind::BrokenPipe
@@ -78,6 +79,32 @@ impl Shutdown {
         !self.sent
     }
 
+    /// The streaming writer already submitted the local end. Transfer only
+    /// peer observation, without restarting the original deadline.
+    fn resume_observation(&mut self, deadline: Instant) {
+        self.sent = true;
+        self.deadline.as_mut().reset(deadline);
+    }
+
+    pub(crate) async fn finish_server<I: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        channel: &mut I,
+        streaming: weneed_xhttp::xhttp_h1_server::H1StreamShutdown,
+        cancellation: &crate::CancellationToken,
+    ) -> io::Result<PeerEnd> {
+        if let Some(submitted) = streaming.into_result() {
+            self.resume_observation(submitted?);
+        }
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                self.skip_observation();
+                std::future::poll_fn(|cx| self.poll(cx, channel)).await
+            }
+            result = std::future::poll_fn(|cx| self.poll(cx, channel)) => result,
+        }
+    }
+
     pub(crate) fn skip_observation(&mut self) {
         self.observe_peer = false;
     }
@@ -93,6 +120,28 @@ impl Shutdown {
         &mut self,
         cx: &mut Context<'_>,
         channel: &mut I,
+    ) -> Poll<io::Result<PeerEnd>> {
+        self.poll_end(cx, channel, &mut [0], false)
+    }
+
+    /// A consumer that explicitly abandoned the download can still have
+    /// unread replies in flight. Do not count them as delivered. A completed
+    /// HTTP response always uses the strict, one-byte check above.
+    #[cfg(feature = "udp-relay")]
+    pub(crate) fn poll_withdrawal<I: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        channel: &mut I,
+    ) -> Poll<io::Result<PeerEnd>> {
+        self.poll_end(cx, channel, &mut [0; 2048], true)
+    }
+
+    fn poll_end<I: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+        &mut self,
+        cx: &mut Context<'_>,
+        channel: &mut I,
+        storage: &mut [u8],
+        withdrawing: bool,
     ) -> Poll<io::Result<PeerEnd>> {
         if !self.sent {
             self.check_deadline(cx)?;
@@ -110,10 +159,13 @@ impl Shutdown {
         if self.deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(PeerEnd::Deadline));
         }
-        let mut storage = [0];
-        let mut input = ReadBuf::new(&mut storage);
+        let mut input = ReadBuf::new(storage);
         match ready!(Pin::new(channel).poll_read(cx, &mut input)) {
             Ok(()) if input.filled().is_empty() => Poll::Ready(Ok(PeerEnd::Confirmed)),
+            Ok(()) if withdrawing => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             Ok(()) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected application data after terminal H1 message",

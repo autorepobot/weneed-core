@@ -459,6 +459,9 @@ pub struct UserspaceTlsRecordReader {
     plain_pos: usize,
     hs_frag_buf: Vec<u8>,
     peer_close_notify: bool,
+    // Only the reader that actually observed a zero-length wire read can
+    // attribute it. A nested carrier may return its own UnexpectedEof.
+    observed_eof_boundary: Option<bool>,
     kernel_conn: Option<KernelConnection<ClientConnectionData>>,
 }
 
@@ -498,6 +501,7 @@ impl UserspaceTlsRecordReader {
             plain_pos: 0,
             hs_frag_buf: Vec::new(),
             peer_close_notify: false,
+            observed_eof_boundary: None,
             kernel_conn,
         })
     }
@@ -505,6 +509,10 @@ impl UserspaceTlsRecordReader {
     #[must_use]
     pub fn is_at_record_boundary(&self) -> bool {
         self.wire_pos >= self.wire_buf.len()
+    }
+
+    pub(super) fn observed_eof_boundary(&self) -> Option<bool> {
+        self.observed_eof_boundary
     }
 
     #[must_use]
@@ -910,6 +918,7 @@ impl UserspaceTlsRecordReader {
     ) -> Poll<io::Result<()>> {
         const READ_SCRATCH_LEN: usize =
             MAX_TLS_PLAINTEXT_LEN + MAX_TLS_CIPHERTEXT_EXPANSION + 5;
+        self.observed_eof_boundary = None;
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -939,9 +948,15 @@ impl UserspaceTlsRecordReader {
                         if self.peer_close_notify {
                             return Poll::Ready(Ok(()));
                         }
+                        let boundary = self.is_at_record_boundary();
+                        // A fragmented post-handshake message is not evidence
+                        // of a clean boundary even after a complete record.
+                        if !boundary || self.hs_frag_buf.is_empty() {
+                            self.observed_eof_boundary = Some(boundary);
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            if self.is_at_record_boundary() {
+                            if boundary {
                                 "TLS peer closed TCP connection without close_notify"
                             } else {
                                 "TLS peer closed TCP connection mid-record"
@@ -1150,6 +1165,7 @@ mod vectored_record_tests {
             plain_pos: 0,
             hs_frag_buf: Vec::new(),
             peer_close_notify: false,
+            observed_eof_boundary: None,
             kernel_conn: None,
         };
 

@@ -479,6 +479,20 @@ impl SocksUdpWriter {
         }
     }
 
+    pub(crate) async fn finish_association(&mut self) -> Result<(), UdpDispatchError> {
+        match self {
+            Self::DetourNative { writer, _ctrl_write: control, .. } => {
+                writer.finish_association().await?;
+                control.shutdown().await?;
+            }
+            Self::Native { _ctrl_write: control, .. } => control.shutdown().await?,
+            Self::SingUotV2 { io }
+            | Self::SingUotV2Multi { io, .. }
+            | Self::SingUotV1 { io, .. } => io.shutdown().await?,
+        }
+        Ok(())
+    }
+
     pub(crate) async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::SingUotV2 { io }

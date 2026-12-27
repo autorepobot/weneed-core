@@ -69,6 +69,10 @@ pub(super) async fn serve(
     report: &mut AsyncRawSocksSessionReport,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let destination = target(destination)?;
+    #[cfg(feature = "transport-xhttp")]
+    if let Some(boundary) = &ctx.upload_boundary {
+        boundary.track_datagrams();
+    }
     let user = &stream.auth_user;
     let context = Context {
         services: ctx.services,

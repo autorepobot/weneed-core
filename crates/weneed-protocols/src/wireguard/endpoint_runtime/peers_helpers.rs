@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-#[cfg(feature = "udp-relay")]
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
@@ -423,43 +421,29 @@ pub(super) async fn run_detour_outer_pump(
     stop: CancellationToken,
     parent_cancel: CancellationToken,
 ) {
-    let mut active: HashMap<SocketAddr, (u64, tokio::sync::mpsc::Sender<Vec<u8>>)> = HashMap::new();
-    let mut next_gen: u64 = 1;
-    let mut pumps: tokio::task::JoinSet<(SocketAddr, u64)> = tokio::task::JoinSet::new();
+    let mut pumps = crate::udp_hooks::RelaySet::new();
     loop {
         tokio::select! {
             biased;
             () = parent_cancel.cancelled() => break,
             () = stop.cancelled() => break,
-            Some(joined) = pumps.join_next(), if !pumps.is_empty() => {
-                if let Ok((gone, gone_gen)) = joined
-                    && active
-                        .get(&gone)
-                        .is_some_and(|(cur_gen, _)| *cur_gen == gone_gen)
-                {
-                    active.remove(&gone);
-                }
-            }
+            _ = pumps.completed() => {}
             item = outbound_rx.recv() => {
                 let Some((sock_idx, dst_addr, payload)) = item else { break };
-                let payload = if let Some((_, tx)) = active.get(&dst_addr) {
-                    match tx.try_send(payload) {
-                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => continue,
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
-                            active.remove(&dst_addr);
-                            returned
-                        }
-                    }
-                } else {
-                    payload
-                };
+                let Some(payload) = pumps.offer(dst_addr, payload) else { continue };
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let target = Destination::new(
                     weneed_routing_core::Network::Udp,
                     Host::Ip(dst_addr.ip()),
                     dst_addr.port(),
                 );
-                let open = match detour.open_udp(target, deadline, stop.clone()).await {
+                let opened = tokio::select! {
+                    biased;
+                    () = parent_cancel.cancelled() => break,
+                    () = stop.cancelled() => break,
+                    result = detour.open_udp(target, deadline, stop.clone()) => result,
+                };
+                let open = match opened {
                     Ok(open) => open,
                     Err(err) => {
                         if crate::dial_failover::is_local_unreachable_platform_error(&err) {
@@ -476,13 +460,10 @@ pub(super) async fn run_detour_outer_pump(
                 if tx.try_send(payload).is_err() {
                     continue;
                 }
-                let pump_gen = next_gen;
-                next_gen = next_gen.wrapping_add(1).max(1);
-                active.insert(dst_addr, (pump_gen, tx));
                 let in_tx = inbound_tx.clone();
                 let handle_c = device_handle.clone();
                 let stop_c = stop.clone();
-                pumps.spawn(async move {
+                pumps.spawn(dst_addr, tx, async move {
                     let _permit = permit;
                     let (mut reader, mut writer) = conn.split();
                     loop {
@@ -510,17 +491,18 @@ pub(super) async fn run_detour_outer_pump(
                             }
                         }
                     }
-                    if writer.finish().await.is_err() {
-                        // Detour UDP writer already closed.
-                    }
-                    (dst_addr, pump_gen)
+                    rx.close();
+                    drop(reader);
+                    writer.retire(&stop_c).await;
                 });
             }
         }
     }
-    active.clear();
-    pumps.abort_all();
-    while pumps.join_next().await.is_some() {}
+    if stop.is_cancelled() {
+        pumps.stop().await;
+    } else {
+        pumps.drain(&parent_cancel).await;
+    }
 }
 
 pub(super) fn build_pre_handshake_filter(listen: &[WireguardListenPlan]) -> Option<PreHandshakeIpFilter> {

@@ -218,6 +218,8 @@ pub(crate) async fn serve_shadowsocks_direct_listener(
             let conn_alpn = tls_stream
                 .negotiated_server_alpn()
                 .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
+            #[cfg(feature = "transport-xhttp")]
+            let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
             Box::pin(serve_shadowsocks_carrier_stream(
                 tls_stream,
                 conn_sni,

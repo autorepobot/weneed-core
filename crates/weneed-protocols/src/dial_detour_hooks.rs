@@ -393,7 +393,7 @@ impl DetourDialer {
     )
 ))]
 mod quinn_detour {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashSet, VecDeque};
     use std::future::Future;
     use std::io::{self, IoSliceMut};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -409,7 +409,7 @@ mod quinn_detour {
     use weneed_routing_core::{Destination, Host};
 
     use super::DetourBackend;
-    use crate::udp_hooks::UdpOpen;
+    use crate::udp_hooks::{RelaySet, UdpOpen};
 
     const MAX_QUEUE_LEN: usize = 256;
 
@@ -509,66 +509,74 @@ mod quinn_detour {
             let rx_c = Arc::clone(&rx_queue);
             let stop_c = stop.clone();
             tokio::spawn(async move {
-                let mut peers: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
-                let (dead_tx, mut dead_rx) = mpsc::channel::<SocketAddr>(32);
-                spawn_peer_pump(
-                    initial_dest,
-                    initial_open,
-                    &mut peers,
-                    Arc::clone(&rx_c),
-                    dead_tx.clone(),
-                    stop_c.clone(),
-                );
+                let mut peers = RelaySet::new();
+                let mut blackholes = HashSet::new();
+                let start = |peers: &mut RelaySet<SocketAddr, Vec<u8>, ()>, blocked: &mut HashSet<_>,
+                             peer, open: UdpOpen, first| {
+                    let Some(conn) = open.connection else {
+                        // Cache the drop decision without creating an idle worker.
+                        blocked.insert(peer);
+                        return;
+                    };
+                    let (tx, rx) = mpsc::channel(MAX_QUEUE_LEN);
+                    if let Some(packet) = first && tx.try_send(packet).is_err() {
+                        return;
+                    }
+                    let permit = open.stream;
+                    let relay = run_peer_pump(
+                        peer, conn, rx, Arc::clone(&rx_c), stop_c.clone(), parent_cancel.clone(),
+                    );
+                    peers.spawn(peer, tx, async move {
+                        let _permit = permit;
+                        relay.await;
+                    });
+                };
+                start(&mut peers, &mut blackholes, initial_dest, initial_open, None);
                 loop {
                     tokio::select! {
                         biased;
                         () = parent_cancel.cancelled() => break,
                         () = stop_c.cancelled() => break,
-                        Some(gone) = dead_rx.recv() => {
-                            peers.remove(&gone);
-                        }
+                        _ = peers.completed() => {}
                         pkt = rx_cmd.recv() => {
                             let Some(OutPacket { dst, payload }) = pkt else { break };
-                            let sender = if let Some(s) = peers.get(&dst) {
-                                s.clone()
+                            if blackholes.contains(&dst) {
+                                continue;
+                            }
+                            let Some(payload) = peers.offer(dst, payload) else { continue };
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            let host = if dst.ip() == initial_dest.ip() {
+                                initial_host.clone()
                             } else {
-                                let deadline = Instant::now() + Duration::from_secs(10);
-                                let host = if dst.ip() == initial_dest.ip() {
-                                    initial_host.clone()
-                                } else {
-                                    Host::Ip(dst.ip())
-                                };
-                                let target = Destination::new(
-                                    weneed_routing_core::Network::Udp,
-                                    host,
-                                    dst.port(),
-                                );
-                                let Ok(open) = backend
-                                    .open_udp(outbound_index, target, deadline, stop_c.clone())
-                                    .await
-                                else {
-                                    continue;
-                                };
-                                spawn_peer_pump(
-                                    dst,
-                                    open,
-                                    &mut peers,
-                                    Arc::clone(&rx_c),
-                                    dead_tx.clone(),
-                                    stop_c.clone(),
-                                )
+                                Host::Ip(dst.ip())
                             };
-                            let _ = sender.try_send(payload);
+                            let target = Destination::new(
+                                weneed_routing_core::Network::Udp,
+                                host,
+                                dst.port(),
+                            );
+                            let opened = tokio::select! {
+                                biased;
+                                () = parent_cancel.cancelled() => break,
+                                () = stop_c.cancelled() => break,
+                                result = backend.open_udp(outbound_index, target, deadline, stop_c.clone()) => result,
+                            };
+                            if let Ok(open) = opened {
+                                start(&mut peers, &mut blackholes, dst, open, Some(payload));
+                            }
                         }
                     }
                 }
-                let mut guard = rx_c
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.closed = true;
-                if let Some(w) = guard.waker.take() {
-                    w.wake();
+                stop_c.cancel();
+                let wake = {
+                    let mut guard = rx_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.closed = true;
+                    guard.waker.take()
+                };
+                if let Some(waker) = wake {
+                    waker.wake();
                 }
+                peers.drain(&parent_cancel).await;
             });
             Arc::new(Self {
                 local_addr,
@@ -579,56 +587,49 @@ mod quinn_detour {
         }
     }
 
-    fn spawn_peer_pump(
+    async fn run_peer_pump(
         peer: SocketAddr,
-        open: UdpOpen,
-        peers: &mut HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+        connection: crate::udp_hooks::UdpConnection,
+        mut prx: mpsc::Receiver<Vec<u8>>,
         rx_queue: Arc<Mutex<RecvQueue>>,
-        dead_tx: mpsc::Sender<SocketAddr>,
         stop: CancellationToken,
-    ) -> mpsc::Sender<Vec<u8>> {
-        let (ptx, mut prx) = mpsc::channel::<Vec<u8>>(MAX_QUEUE_LEN);
-        peers.insert(peer, ptx.clone());
-        let Some(conn) = open.connection else {
-            return ptx;
-        };
-        let permit = open.stream;
-        tokio::spawn(async move {
-            let _permit = permit;
-            let (mut reader, mut writer) = conn.split();
-            loop {
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    pkt = prx.recv() => {
-                        let Some(pkt) = pkt else { break };
-                        if writer.send(&pkt).await.is_err() {
-                            break;
-                        }
+        revoked: CancellationToken,
+    ) {
+        let (mut reader, mut writer) = connection.split();
+        loop {
+            tokio::select! {
+                biased;
+                () = revoked.cancelled() => return,
+                () = stop.cancelled() => break,
+                pkt = prx.recv() => {
+                    let Some(pkt) = pkt else { break };
+                    tokio::select! {
+                        biased;
+                        () = revoked.cancelled() => return,
+                        () = stop.cancelled() => return,
+                        result = writer.send(&pkt) => if result.is_err() { return },
                     }
-                    res = reader.recv() => {
-                        match res {
-                            Ok(pkt) => {
-                                let mut guard = rx_queue
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if guard.packets.len() >= MAX_QUEUE_LEN {
-                                    guard.packets.pop_front();
-                                }
-                                guard.packets.push_back((peer, pkt));
-                                if let Some(w) = guard.waker.take() {
-                                    w.wake();
-                                }
-                            }
-                            Err(_) => break,
+                }
+                res = reader.recv() => {
+                    let Ok(pkt) = res else { break };
+                    let wake = {
+                        let mut guard = rx_queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.closed { break }
+                        if guard.packets.len() >= MAX_QUEUE_LEN {
+                            guard.packets.pop_front();
                         }
+                        guard.packets.push_back((peer, pkt));
+                        guard.waker.take()
+                    };
+                    if let Some(waker) = wake {
+                        waker.wake();
                     }
                 }
             }
-            let _ = writer.finish().await;
-            let _ = dead_tx.try_send(peer);
-        });
-        ptx
+        }
+        prx.close();
+        drop(reader);
+        writer.retire(&revoked).await;
     }
 
     impl AsyncUdpSocket for DetourQuinnUdpSocket {
@@ -719,6 +720,64 @@ mod quinn_detour {
 
         fn may_fragment(&self) -> bool {
             false
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn only_a_live_parent_can_finish_the_quic_detour_association() {
+        use crate::native_socks_transport::NativeFuture;
+        use crate::udp_hooks::{ProtocolUdpReader, ProtocolUdpWriter, UdpConnection, UdpDispatchError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Pending;
+        impl ProtocolUdpReader for Pending {
+            fn recv(&mut self) -> NativeFuture<'_, Result<Vec<u8>, UdpDispatchError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        struct Terminal(Arc<AtomicUsize>);
+        impl ProtocolUdpWriter for Terminal {
+            fn send<'a>(&'a mut self, _: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+                Box::pin(async { Err(UdpDispatchError::Unsupported) })
+            }
+            fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+                Box::pin(async { Err(UdpDispatchError::Wire) })
+            }
+            fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+                Box::pin(async { Err(UdpDispatchError::Wire) })
+            }
+            fn finish_association(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+        }
+        for revoke in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let conn = UdpConnection::from_parts(
+                Box::new(Pending),
+                Box::new(Terminal(Arc::clone(&calls))),
+                None,
+                #[cfg(feature = "transport-mkcp")]
+                None,
+            );
+            let (_sender, packets) = mpsc::channel(1);
+            let owner = CancellationToken::new();
+            let parent = CancellationToken::new();
+            owner.cancel();
+            if revoke {
+                parent.cancel();
+            }
+            let task = run_peer_pump(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                conn,
+                packets,
+                Arc::default(),
+                owner,
+                parent,
+            );
+            tokio::time::timeout(Duration::from_secs(30), task).await.expect("driver exit");
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(!revoke));
         }
     }
 }

@@ -14,6 +14,35 @@ async fn poll_once<T>(mut work: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
 }
 
 #[tokio::test]
+async fn a_pending_post_cannot_receive_a_successful_end_on_expiry() {
+    use crate::xhttp_session_registry::XhttpSessionRegistry;
+    use crate::xhttp_session_registry::{XhttpH2ApplicationPolicy, XhttpSessionRegistryPolicy};
+    let expiry = XhttpH2ApplicationPolicy::new(
+        XhttpH2ApplicationPolicy::default().packet_limits(), Duration::from_secs(1),
+    ).expect("timed policy");
+    let registry = XhttpSessionRegistry::spawn_with_application_policy(
+        CancellationToken::new(), XhttpSessionRegistryPolicy::default(), expiry,
+    ).expect("registry");
+    let mut controls = Vec::new();
+    for (name, finished) in [("still-writing", false), ("complete", true)] {
+        let (_tx, rx) = super::session_io::legacy_upload_channel(2, &LegacySessionControl::new());
+        let post = registry.register_stream_up(name, rx).expect("independent POST");
+        post.mark_stream_up_payload();
+        if finished {
+            post.control().upload_boundary().record_request_end(4);
+        }
+        controls.push(post);
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for post in &controls {
+            post.control().cancelled().await;
+            assert!(post.control().error_termination(), "an unpaired upload was acknowledged");
+        }
+    }).await.expect("pending expiry");
+    assert_eq!(registry.session_count(), 0);
+}
+
+#[tokio::test]
 async fn losing_a_post_guard_is_distinct_from_an_acknowledgement_or_local_shutdown() {
     use super::wire_and_close::LegacyRequestGuard;
     use crate::xhttp_session_registry::XhttpSessionRegistry;
@@ -33,7 +62,35 @@ async fn losing_a_post_guard_is_distinct_from_an_acknowledgement_or_local_shutdo
         }
         assert!(app.control.is_cancelled());
         assert_eq!(app.control.error_termination(), name == "lost");
+        assert_eq!(app.control.upload_boundary().response_aborted().is_cancelled(), name == "lost");
         assert_eq!(registry.session_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn losing_get_interrupts_a_datagram_wait_but_preserves_post_validation() {
+    use super::wire_and_close::LegacyRequestGuard;
+    use crate::xhttp_session_registry::XhttpSessionRegistry;
+
+    let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");
+    for (name, sent) in [("ended", true), ("withdrawn", false)] {
+        let app = registry.claim_legacy_application(name).expect("GET");
+        let guard = LegacyRequestGuard::new(app.lease.clone());
+        let boundary = app.control.upload_boundary();
+        boundary.track_application();
+        boundary.consumed(4);
+        boundary.protocol_finished();
+        if sent {
+            boundary.release_download();
+            guard.download_sent();
+        } else {
+            drop(guard);
+        }
+        assert_eq!(boundary.response_aborted().is_cancelled(), !sent);
+        assert!(!app.control.surplus_after_terminal(4));
+        assert!(app.control.surplus_after_terminal(5));
+        assert!(!app.control.error_termination());
+        app.lease.cancel();
     }
 }
 
@@ -77,6 +134,25 @@ async fn an_h1_writer_does_not_depend_on_a_dead_flush_consumer() {
     assert!(matches!(result, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionAborted),
         "H1 receipt after cancellation: {result:?}");
     rx.close();
+}
+
+#[tokio::test]
+async fn withdrawal_explains_a_closed_get_queue_but_not_undelivered_data() {
+    for (lost, full) in [(true, false), (false, false), (true, true)] {
+        let control = LegacySessionControl::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        if full {
+            assert!(sender.try_send(super::H1ServerStreamEvent::Data(Bytes::from_static(b"pending"))).is_ok());
+        } else {
+            receiver.close();
+        }
+        let writer = LegacyDownlinkWriter::for_h1(sender, &control);
+        if lost {
+            control.download_lost();
+        }
+        drop(writer);
+        assert_eq!(control.error_termination(), !lost || full, "lost={lost} full={full}");
+    }
 }
 
 #[tokio::test]

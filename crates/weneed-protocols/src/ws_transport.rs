@@ -201,6 +201,27 @@ pub struct WsRetirementJoin {
 }
 
 impl WsRetirementJoin {
+    /// A caller ending a datagram carrier has no subsequent stream read to
+    /// surface a close failure. Require the protocol and carrier receipts.
+    ///
+    /// # Errors
+    /// Returns the original I/O error, or an EOF for a missing receipt.
+    pub fn require_closed(self) -> io::Result<()> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if let Some(error) = self.snapshot.retirement_error {
+            return Err(error.kind.into());
+        }
+        if self.snapshot.protocol_closed_at.is_none()
+            || self.snapshot.retired_at.is_none()
+            || self.snapshot.outcome != Some(WsRetirementOutcome::PeerEof)
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn into_snapshot(self) -> WsClosureSnapshot {
         let mut snapshot = self.snapshot;

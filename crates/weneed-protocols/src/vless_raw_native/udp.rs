@@ -103,6 +103,8 @@ impl RawEndpoint {
                 .open_carrier(Purpose::Relay, deadline, cancel, &facts, expected_scope)
                 .await?;
             let lease = io.network_lease().cloned();
+            #[cfg(feature = "transport-xhttp")]
+            let io = io.with_datagram_shutdown();
             #[cfg(feature = "transport-mkcp")]
             let mkcp_peer_close = io.mkcp_peer_close();
             #[cfg(feature = "transport-ws")]
@@ -171,6 +173,9 @@ impl RawEndpoint {
                 })
                 .await?;
             Ok(NativeTrojanUdpCarrierReady {
+                #[cfg(feature = "transport-xhttp")]
+                io: io.with_datagram_shutdown(),
+                #[cfg(not(feature = "transport-xhttp"))]
                 io,
                 authentication: plan.password_sha224_hex,
                 #[cfg(feature = "transport-ws")]

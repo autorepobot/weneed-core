@@ -18,6 +18,9 @@ use weneed_vmess_wire::SessionMaterial;
 
 #[path = "wireguard_relay_tests.rs"]
 mod wireguard_relay_tests;
+#[cfg(feature = "transport-xhttp")]
+#[path = "udp_association_end.rs"]
+mod association_end;
 
 const BOUND: Duration = Duration::from_secs(5);
 struct NoDns;

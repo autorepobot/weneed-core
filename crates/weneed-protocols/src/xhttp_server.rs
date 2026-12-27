@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rustls::ServerConfig;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
 use weneed_config_adapter::{NativeXhttpPlan, XhttpHttpVersion, XhttpPlan};
@@ -29,7 +29,7 @@ use crate::raw_server_async::{
 };
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver};
 use crate::raw_server_async_session::{
-    RawSessionContext, SessionTaskGuard, is_raw_async_cancellation, run_plain_encrypted_session,
+    ApplicationOutcome, RawSessionContext, SessionTaskGuard, encrypted_session_outcome, is_raw_async_cancellation,
     select_establishment,
 };
 use crate::reality_server_async_cpu::RealityCpuOwner;
@@ -298,6 +298,46 @@ pub struct QueuedApplication {
     pub admitted_at: Instant,
     pub _permit: OwnedSemaphorePermit,
     pub handshake: OwnedSemaphorePermit,
+}
+
+impl QueuedApplication {
+    /// Pair each admitted application with one result guard and a private
+    /// cancellation token, even on the standalone VLESS entry points.
+    pub(crate) async fn supervise<F>(
+        mut self,
+        stop: &CancellationToken,
+        handler: impl FnOnce(Self, CancellationToken) -> F,
+    ) where
+        F: std::future::Future<Output = ApplicationOutcome>,
+    {
+        let boundary = self.io.upload_boundary();
+        if stop.is_cancelled() || boundary.response_aborted().is_cancelled() {
+            return;
+        }
+        let outcome = self.io.begin_application(stop);
+        let session = CancellationToken::new();
+        let work = handler(self, session.clone());
+        tokio::pin!(work);
+        let exit = tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            () = boundary.response_aborted().cancelled() => None,
+            result = &mut work => Some(result),
+        };
+        let result = if let Some(result) = exit {
+            result
+        } else {
+            session.cancel();
+            work.await
+        };
+        // A withdrawn GET can still have a complete, consumed POST. Its
+        // independent request owner validates both facts before sending FIN.
+        if result == ApplicationOutcome::Complete
+            || (result == ApplicationOutcome::Cancelled && boundary.response_aborted().is_cancelled())
+        {
+            outcome.complete();
+        }
+    }
 }
 
 pub use weneed_xhttp::hooks::DuplexDispatcher;
@@ -604,38 +644,43 @@ where
                 let mut owner = owner.clone();
                 owner.observer.task_started();
                 let task = SessionTaskGuard::new(&owner.observer);
+                let stop = owner.cancel.clone();
                 tasks.spawn(async move {
                     let _task = task;
-                    let QueuedApplication { io, admitted_at, _permit, handshake: pending } = application;
-                    if owner.cancel.is_cancelled() {
-                        return;
-                    }
-                    io.upload_boundary().accept_queued();
-                    owner.peer = io.application_peer();
-                    let Some(deadline) = admitted_at.checked_add(handshake) else {
-                        owner.observer.handshake_failure("XHTTP application deadline overflow".to_owned());
-                        return;
-                    };
-                    let established = || {
-                        drop(pending);
-                        owner.observer.vless_response_flushed();
-                    };
-                    if let Some(encryption) = service.server_encryption() {
-                        Box::pin(run_plain_encrypted_session(
-                            io, encryption, &service, owner.peer.clone(), Some(deadline), established,
-                            &owner.cancel, &owner.observer, &owner.bridge,
-                            #[cfg(feature = "transport-ws")]
-                            None,
-                            #[cfg(feature = "transport-grpc")]
-                            false,
-                            #[cfg(feature = "transport-grpc")]
-                            None,
-                            #[cfg(feature = "transport-grpc")]
-                            None,
-                        )).await;
-                    } else {
-                        Box::pin(vless_stream_server::run(io, &service, &owner, deadline, drain, established)).await;
-                    }
+                    application.supervise(&stop, async move |application, cancel| {
+                        let QueuedApplication { io, admitted_at, _permit, handshake: pending } = application;
+                        if cancel.is_cancelled() {
+                            return ApplicationOutcome::Cancelled;
+                        }
+                        owner.cancel = cancel;
+                        owner.peer = io.application_peer();
+                        let Some(deadline) = admitted_at.checked_add(handshake) else {
+                            owner.observer.handshake_failure("XHTTP application deadline overflow".to_owned());
+                            return ApplicationOutcome::Failed;
+                        };
+                        let established = || {
+                            drop(pending);
+                            owner.observer.vless_response_flushed();
+                        };
+                        if let Some(encryption) = service.server_encryption() {
+                            Box::pin(encrypted_session_outcome(
+                                io, encryption, &service, owner.peer.clone(), Some(deadline), established,
+                                &owner.cancel, &owner.observer, &owner.bridge,
+                                #[cfg(feature = "transport-ws")]
+                                None,
+                                #[cfg(feature = "transport-grpc")]
+                                false,
+                                #[cfg(feature = "transport-grpc")]
+                                None,
+                                #[cfg(feature = "transport-grpc")]
+                                None,
+                            )).await
+                        } else {
+                            Box::pin(vless_stream_server::run_with_outcome(
+                                io, &service, &owner, deadline, drain, established,
+                            )).await
+                        }
+                    }).await;
                 });
             }
         }
@@ -834,6 +879,8 @@ impl Server {
                     .await;
             }
             Some(b"http/1.1") | None if self.h1.is_some() => {
+                let mut tls = tls;
+                tls.enable_explicit_flush();
                 self.run_h1_with_mtls(tls, &context, conn_endpoint, Some(mtls_admission))
                     .await;
             }
@@ -948,6 +995,9 @@ impl Server {
     ) where
         IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
     {
+        use crate::xhttp_h1_close::{PEER_GRACE, Shutdown};
+        use weneed_xhttp::xhttp_h1_server::{H1ServerConnectionEnd, H1StreamShutdown};
+
         let Some(router) = self.h1.as_ref() else {
             context
                 .observer
@@ -955,8 +1005,11 @@ impl Server {
             return;
         };
         let effective_max_plaintext = io.effective_max_plaintext();
-        Box::pin(
-            weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
+        let budget = self.drain.min(PEER_GRACE);
+        let tls = matches!(self.security, Security::Tls(_));
+        let mut streaming = H1StreamShutdown::new(budget);
+        let report = Box::pin(
+            weneed_xhttp::xhttp_h1_server::serve_h1_connection_with_stream_shutdown(
                 &mut io,
                 Arc::clone(router),
                 context.cancellation.clone(),
@@ -968,11 +1021,22 @@ impl Server {
                     mtls_admission,
                     effective_max_plaintext,
                 },
+                tls.then_some(&mut streaming),
             ),
         )
         .await;
-        let _ =
-            tokio::time::timeout(self.drain.min(Duration::from_millis(250)), io.shutdown()).await;
+        let observe = tls && matches!(report.end(),
+            H1ServerConnectionEnd::RequestClose | H1ServerConnectionEnd::ResponseClose);
+        let mut close = Shutdown::new(budget, observe);
+        let result = close.finish_server(&mut io, streaming, &context.cancellation).await;
+        if !context.cancellation.is_cancelled() {
+            match result {
+                Ok(peer) => peer.observe("standalone"),
+                Err(error) => context.observer.relay_failure(
+                    format!("HTTP/1.1 connection retirement: {:?}", error.kind()),
+                ),
+            }
+        }
     }
 
     async fn run_h2<IO>(

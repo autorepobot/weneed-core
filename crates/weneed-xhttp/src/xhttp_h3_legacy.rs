@@ -144,6 +144,13 @@ impl XhttpH2LegacyExecutor {
                 // Finishing this POST acknowledges the request. Only the
                 // download on the independent GET may finish earlier.
                 check_consumption(lease.control(), submitted)?;
+                if lease.control().upload_boundary().unconfirmed_after_withdrawal(submitted) {
+                    lease.control().cancel_with_error();
+                    return Err(request_operation_error(
+                        H3RequestOperation::RequestBody,
+                        H3Error::Protocol("incomplete POST after GET withdrawal".into()),
+                    ));
+                }
                 match end {
                     PostEnd::Ready => {
                         finish_response(response, lease.control()).await?;
@@ -345,6 +352,7 @@ async fn pump_upload(
             upload.stop();
             return Ok(());
         }
+        control.upload_boundary().record_request_end(submitted);
         if control.surplus_after_terminal(submitted) {
             return Err(surplus());
         }
@@ -376,6 +384,7 @@ async fn pump_downlink(
             biased;
             () = control.cancelled() => break true,
             result = &mut stopped => {
+                control.download_lost();
                 control.cancel();
                 return stopped_response(result);
             }

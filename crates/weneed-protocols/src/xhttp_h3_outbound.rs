@@ -683,7 +683,7 @@ impl ClientPlan {
             post,
             flights,
             _parent: primary,
-            _download_parent: download_parent.map(StreamReservation::opened),
+            download_parent: download_parent.map(StreamReservation::opened),
         })
     }
 }
@@ -1497,6 +1497,7 @@ impl AsyncRead for DownloadIo {
 enum WriteState {
     Ready(Upload),
     Busy(Operation<Option<Upload>>),
+    Failed(Arc<io::Error>),
     Closed,
 }
 
@@ -1551,23 +1552,49 @@ pub struct ClientIo {
     flights: Option<Arc<PacketFlights>>,
     // Release the logical reservation after both HTTP directions are dropped.
     _parent: Option<StreamReservation>,
-    _download_parent: Option<StreamReservation>,
+    download_parent: Option<StreamReservation>,
 }
 
 impl ClientIo {
+    fn withdraw_download(&mut self) {
+        // Release a dedicated GET slot only after dropping its actual stream.
+        self.download = Reader::new(ReadState::End);
+        self.download_finished = true;
+        drop(self.download_parent.take());
+    }
+
+    fn fail_upload(&mut self, error: io::Error) -> io::Error {
+        let error = Arc::new(error);
+        self.upload = WriteState::Failed(Arc::clone(&error));
+        if let PostResponse::Pending(_, waiters) = &self.post {
+            waiters.wake_by_ref();
+        }
+        io::Error::new(error.kind(), error)
+    }
+
     fn poll_upload(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let WriteState::Busy(operation) = &mut self.upload {
-            let result = ready!(operation.as_mut().poll(cx));
-            self.upload = WriteState::Closed;
-            if let Some(upload) = result? {
-                self.upload = WriteState::Ready(upload);
-            }
+            self.upload = match ready!(operation.as_mut().poll(cx)) {
+                Ok(Some(upload)) => WriteState::Ready(upload),
+                Ok(None) => WriteState::Closed,
+                Err(error) => return Poll::Ready(Err(self.fail_upload(error))),
+            };
         }
         Poll::Ready(Ok(()))
     }
 
     fn poll_post(&mut self, cx: &mut Context<'_>, half: Half) -> Poll<io::Result<()>> {
-        let both_done = self.download_finished && matches!(self.upload, WriteState::Closed);
+        // A failed write is not a submitted FIN. Keep independent GET data
+        // readable, but never report a clean EOF or wait for a POST deadline.
+        if let WriteState::Failed(error) = &self.upload
+            && (half == Half::Upload || self.download_finished)
+        {
+            return Poll::Ready(Err(io::Error::new(error.kind(), Arc::clone(error))));
+        }
+        let done = self.download_finished;
+        #[cfg(feature = "udp-relay")]
+        let done = done || self.response_close.withdrawing();
+        let both_done = done && matches!(self.upload, WriteState::Closed);
         let result = match &mut self.post {
             PostResponse::Inactive => return Poll::Ready(Ok(())),
             PostResponse::Failed(error) => {
@@ -1604,8 +1631,8 @@ impl ClientIo {
             self.post = PostResponse::Failed(Arc::clone(&error));
             // The GET receive half and the POST send half are session-local.
             // Dropping them stops the requests without closing their parent.
-            self.download = Reader::new(ReadState::End);
-            self.upload = WriteState::Closed;
+            self.withdraw_download();
+            self.upload = WriteState::Failed(Arc::clone(&error));
             return Poll::Ready(Err(io::Error::new(error.kind(), error)));
         }
         Poll::Ready(Ok(()))
@@ -1622,13 +1649,29 @@ impl Drop for ClientIo {
 
 impl AsyncRead for ClientIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let this = self.get_mut();
+        #[cfg(feature = "udp-relay")]
+        if let Some(signal) = this.session.split_datagram() {
+            if signal.is_cancelled() {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
+            let result = this.poll_download(cx, output);
+            this.response_close.observe_reader(cx, result.is_pending());
+            return result;
+        }
+        this.poll_download(cx, output)
+    }
+}
+
+impl ClientIo {
+    fn poll_download(&mut self, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if let Some(flights) = &self.flights {
             flights.observe(Direction::Read, cx)?;
         }
@@ -1721,7 +1764,8 @@ impl AsyncWrite for ClientIo {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         let (count, pending) = upload.queue(data, flight).map_err(|error| {
-            if let Some(flights) = &self.flights { flights.fail(error) } else { error }
+            let error = if let Some(flights) = &self.flights { flights.fail(error) } else { error };
+            self.fail_upload(error)
         })?;
         self.upload = WriteState::Busy(pending);
         Poll::Ready(Ok(count))
@@ -1742,8 +1786,22 @@ impl AsyncWrite for ClientIo {
         Poll::Ready(result)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        #[cfg(feature = "udp-relay")]
+        this.response_close.take_upload(&this.session);
+        let result = this.poll_request_end(cx);
+        #[cfg(feature = "udp-relay")]
+        if !this.download_finished && this.response_close.release_get(cx, result.is_ready()) {
+            this.withdraw_download();
+        }
+        result
+    }
+}
+
+impl ClientIo {
+    fn poll_request_end(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut *self).poll_flush(cx))?;
         if let Some(flights) = &self.flights {
             ready!(flights.drained(cx))?;
         }

@@ -510,9 +510,7 @@ impl AsyncRead for ClientIo {
         target: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         #[cfg(feature = "udp-relay")]
-        if let Some(close) = &self.session.datagram_close
-            && self.session.mode == XhttpClientMode::StreamUp
-        {
+        if let Some(close) = &self.session.datagram_close {
             let closed = close.is_cancelled();
             return self.io.poll_datagram_read(cx, target, closed);
         }
@@ -536,8 +534,6 @@ impl AsyncWrite for ClientIo {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         #[cfg(feature = "udp-relay")]
         if self.session.datagram_close.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            self.io.wake_datagram_reader();
-            ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
             return self.io.poll_datagram_close(cx);
         }
         Pin::new(&mut self.io).poll_shutdown(cx)

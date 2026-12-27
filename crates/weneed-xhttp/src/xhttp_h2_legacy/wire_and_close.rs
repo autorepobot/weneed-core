@@ -34,7 +34,9 @@ impl LegacyRequestGuard {
     }
 
     pub(super) fn post_sent(mut self) {
-        self.unfinished_post = None;
+        if let Some(lease) = self.lease.take() {
+            lease.cancel();
+        }
     }
 
     /// A committed GET relinquishes the download only. A dropped future,
@@ -53,8 +55,13 @@ impl LegacyRequestGuard {
 impl Drop for LegacyRequestGuard {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
-            if self.unfinished_post.as_ref().is_some_and(|stop| !stop.is_cancelled()) {
-                lease.control().mark_error_termination();
+            match &self.unfinished_post {
+                Some(stop) if !stop.is_cancelled() => lease.control().mark_error_termination(),
+                Some(_) => {}
+                None => {
+                    #[cfg(feature = "transport-xhttp")]
+                    lease.control().download_lost();
+                }
             }
             lease.cancel();
         }
@@ -261,6 +268,14 @@ pub(super) async fn pump_upload_body(
                     ));
                 }
                 None => {
+                    #[cfg(feature = "transport-xhttp")]
+                    {
+                        if let Err(error) = body.trailers().await {
+                            control.cancel_with_error();
+                            return Err(XhttpH2LegacyError::H2(error));
+                        }
+                        control.upload_boundary().record_request_end(submitted);
+                    }
                     finish_upload_body(&sender, &control, &process_cancellation, cancellation_poll_interval).await;
                     return Ok(submitted);
                 }
@@ -278,28 +293,6 @@ pub(super) fn finish_legacy_response(
         return Ok(());
     }
     response.send_data(Bytes::new(), true).map_err(XhttpH2LegacyError::H2)
-}
-
-async fn finish_cancelled_downlink(
-    response: &mut h2::SendStream<Bytes>,
-    receiver: LegacyDownlinkReceiver,
-    control: &LegacySessionControl,
-    #[cfg(feature = "transport-xhttp")] stop: &CancellationToken,
-) {
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        let proof = control.test_first_cancel.at_cancelled_branch();
-        receiver.record_close(proof);
-    }
-    // Retire even commands that have not reached send_h2_bytes yet.
-    drop(receiver);
-    #[cfg(feature = "transport-xhttp")]
-    control.upload_boundary().cancelled_download(stop.is_cancelled()).await;
-    if control.error_termination() {
-        response.send_reset(h2::Reason::CANCEL);
-    } else {
-        let _ = response.send_data(Bytes::new(), true);
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -354,14 +347,7 @@ pub(super) async fn pump_downlink_response(
             command = receiver.recv() => LegacyDownlinkTurn::Command(command),
         };
         match turn {
-            LegacyDownlinkTurn::Cancelled => {
-                finish_cancelled_downlink(
-                    &mut response, receiver, &control,
-                    #[cfg(feature = "transport-xhttp")]
-                    &process_cancellation,
-                ).await;
-                return Ok(());
-            }
+            LegacyDownlinkTurn::Cancelled => break,
             LegacyDownlinkTurn::Command(None) => {
                 #[cfg(feature = "transport-xhttp")]
                 control.before_download_end().await;
@@ -375,11 +361,15 @@ pub(super) async fn pump_downlink_response(
             }
             #[cfg(any(test, feature = "test-support"))]
             LegacyDownlinkTurn::Reset(value) => {
+                #[cfg(feature = "transport-xhttp")]
+                control.download_lost();
                 record_downlink_reset(&value, &response, &receiver, &control, test_trace.as_ref());
                 return Err(XhttpH2LegacyError::DownlinkReset);
             }
             #[cfg(not(any(test, feature = "test-support")))]
             LegacyDownlinkTurn::Reset => {
+                #[cfg(feature = "transport-xhttp")]
+                control.download_lost();
                 control.cancel();
                 return Err(XhttpH2LegacyError::DownlinkReset);
             }
@@ -402,18 +392,22 @@ pub(super) async fn pump_downlink_response(
                 if let Err(error) = result {
                     control.cancel();
                     if matches!(error, XhttpH2LegacyError::Cancelled) {
-                        finish_cancelled_downlink(
-                            &mut response, receiver, &control,
-                            #[cfg(feature = "transport-xhttp")]
-                            &process_cancellation,
-                        ).await;
-                        return Ok(());
+                        break;
                     }
                     return Err(error);
                 }
             }
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
+    receiver.record_close(control.test_first_cancel.at_cancelled_branch());
+    // Resolve all outstanding write receipts before checking the response.
+    drop(receiver);
+    #[cfg(feature = "transport-xhttp")]
+    control.upload_boundary()
+        .cancelled_download(process_cancellation.is_cancelled())
+        .await;
+    finish_legacy_response(&mut response, &control)
 }
 
 pub(super) async fn hold_stream_up_without_padding(

@@ -19,7 +19,7 @@ use crate::raw_server_async_establish::{AcceptedRequest, read_and_accept_stream}
 use crate::raw_server_async_observe::{ObservedAsyncIo, RawServerAsyncObserver};
 use crate::raw_server_async_relay::relay_directions_aligned;
 use crate::raw_server_async_session::{
-    ApplicationPeer, classify_accept_error, dispatch_respond, record_relay_result,
+    ApplicationPeer, ApplicationOutcome, classify_accept_error, dispatch_respond, relay_outcome,
 };
 use crate::vless_server_udp;
 
@@ -44,16 +44,33 @@ pub async fn run<R, D, S, T>(
     S: AddressSelector + Send + Sync + 'static,
     T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
+    run_with_outcome(io, service, owner, deadline, close_budget, established).await;
+}
+
+pub(crate) async fn run_with_outcome<R, D, S, T>(
+    io: T,
+    service: &Arc<VlessTcpService<R, D, S>>,
+    owner: &StreamOwner,
+    deadline: Instant,
+    close_budget: Duration,
+    established: impl FnOnce() + Send,
+) -> ApplicationOutcome
+where
+    R: Resolver + Send + Sync + 'static,
+    D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
+    S: AddressSelector + Send + Sync + 'static,
+    T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
+{
     let request =
         match read_and_accept_stream(io, service, Some(deadline), &owner.cancel, true).await {
             Ok(request) => request,
             Err(error) => {
                 classify_accept_error(&error, &owner.observer);
-                return;
+                return ApplicationOutcome::Failed;
             }
         };
     if request.accepted.request().command() == Command::Udp {
-        Box::pin(vless_server_udp::serve(
+        Box::pin(vless_server_udp::serve_with_outcome(
             request,
             service,
             vless_server_udp::Session {
@@ -69,9 +86,9 @@ pub async fn run<R, D, S, T>(
             },
             established,
         ))
-        .await;
+        .await
     } else {
-        Box::pin(relay_tcp(request, service, owner, deadline, established)).await;
+        Box::pin(relay_tcp(request, service, owner, deadline, established)).await
     }
 }
 
@@ -81,7 +98,8 @@ async fn relay_tcp<R, D, S, T>(
     owner: &StreamOwner,
     deadline: Instant,
     established: impl FnOnce() + Send,
-) where
+) -> ApplicationOutcome
+where
     R: Resolver + Send + Sync + 'static,
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
@@ -95,7 +113,7 @@ async fn relay_tcp<R, D, S, T>(
         owner
             .observer
             .handshake_failure("legacy HTTP requires empty VLESS flow".to_owned());
-        return;
+        return ApplicationOutcome::Failed;
     }
     let Some((io, target)) = dispatch_respond(
         request.accepted,
@@ -109,7 +127,7 @@ async fn relay_tcp<R, D, S, T>(
     )
     .await
     else {
-        return;
+        return ApplicationOutcome::Failed;
     };
     established();
     owner.observer.sessions_started();
@@ -129,8 +147,7 @@ async fn relay_tcp<R, D, S, T>(
             )),
         )
         .await;
-        record_relay_result(result, &owner.observer);
-        return;
+        return relay_outcome(result, &owner.observer);
     }
     let client_preferred_write_chunk = crate::relay_read::payload_goal(&io);
     let (mut client_reader, mut client_writer) = tokio::io::split(io);
@@ -152,5 +169,5 @@ async fn relay_tcp<R, D, S, T>(
         )),
     )
     .await;
-    record_relay_result(result, &owner.observer);
+    relay_outcome(result, &owner.observer)
 }

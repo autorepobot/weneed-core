@@ -8,6 +8,132 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::io::duplex;
 
+#[tokio::test(start_paused = true)]
+async fn transport_delimited_datagrams_need_a_complete_request_and_a_separate_tls_end() {
+    for (tls, framed, count) in [
+        (true, false, 4), (true, false, 3), (false, false, 4), (true, true, 4),
+    ] {
+        let marker = crate::upload_boundary::UploadBoundary::default();
+        marker.track_application();
+        if framed {
+            marker.track_datagrams();
+        }
+        let request = marker.duplex_request(std::future::ready(Ok::<_, H1ServerConnectionEnd>(4)));
+        let (mut sender, receiver) = duplex(64);
+        let (finish, completed) = tokio::sync::oneshot::channel();
+        let reply = async {
+            completed.await.expect("explicit download finish");
+            Ok(())
+        };
+        let operation = single_response(
+            async { request.await.map(|n| (n, receiver)) },
+            reply, &marker, tls,
+        );
+        tokio::pin!(operation);
+        marker.consumed(count);
+        poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending(), "HTTP end alone");
+            Poll::Ready(())
+        }).await;
+        marker.transport_datagrams_drained();
+        assert!(marker.protocol_end().is_none(), "no inner terminal was received");
+        if count != 4 {
+            assert!(matches!(
+                operation.await,
+                Err(H1ServerConnectionEnd::IncompleteUpload(io::ErrorKind::InvalidData))
+            ));
+            continue;
+        }
+        poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending(), "a late reply is still permitted");
+            Poll::Ready(())
+        }).await;
+        sender.shutdown().await.expect("peer stopped sending");
+        if tls && !framed {
+            let result = tokio::time::timeout(Duration::from_secs(15), operation)
+                .await.expect("close was not observed");
+            assert!(matches!(result, Err(H1ServerConnectionEnd::PeerClosed)));
+            assert!(marker.response_aborted().is_cancelled());
+        } else {
+            poll_fn(|cx| {
+                assert!(operation.as_mut().poll(cx).is_pending(), "lost a valid reply path");
+                Poll::Ready(())
+            }).await;
+            finish.send(()).expect("late response");
+            assert_eq!(operation.await.expect("full response"), 4);
+            assert!(!marker.response_aborted().is_cancelled());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_consumed_datagram_terminal_and_separate_tls_end_withdraw_the_reply() {
+    for (packets, tls) in [(false, false), (false, true), (true, false), (true, true)] {
+        let marker = crate::upload_boundary::UploadBoundary::default();
+        marker.track_application();
+        if packets {
+            marker.track_datagrams();
+        }
+        marker.consumed(4);
+        marker.protocol_finished();
+        let (mut sender, receiver) = duplex(64);
+        let (finish, completed) = tokio::sync::oneshot::channel();
+        let reply = async {
+            completed.await.expect("explicit download finish");
+            Ok(())
+        };
+        let operation = single_response(std::future::ready(Ok((4, receiver))), reply, &marker, tls);
+        tokio::pin!(operation);
+        poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        sender.shutdown().await.expect("peer stopped sending");
+        poll_fn(|cx| {
+            assert!(operation.as_mut().poll(cx).is_pending(), "premature end before delivery");
+            Poll::Ready(())
+        }).await;
+        marker.datagrams_consumed();
+        if packets && tls {
+            assert!(matches!(operation.await, Err(H1ServerConnectionEnd::PeerClosed)));
+            assert!(marker.response_aborted().is_cancelled());
+            assert!(!marker.response_failed());
+        } else {
+            poll_fn(|cx| {
+                assert!(operation.as_mut().poll(cx).is_pending(), "lost a valid half-close");
+                Poll::Ready(())
+            }).await;
+            finish.send(()).expect("late response");
+            assert_eq!(operation.await.expect("full response"), 4);
+            assert!(!marker.response_aborted().is_cancelled());
+        }
+    }
+}
+
+#[tokio::test]
+async fn h1_datagram_retirement_rejects_extra_bytes_and_incomplete_delivery() {
+    for submitted in [4, 5] {
+        let marker = crate::upload_boundary::UploadBoundary::default();
+        marker.track_datagrams();
+        marker.consumed(4);
+        marker.protocol_finished();
+        marker.datagrams_consumed();
+        let (mut sender, receiver) = duplex(64);
+        if submitted == 4 {
+            sender.write_all(b"x").await.expect("unexpected byte");
+        }
+        sender.shutdown().await.expect("close");
+        let result = single_response(
+            std::future::ready(Ok((submitted, receiver))),
+            std::future::pending(),
+            &marker,
+            true,
+        ).await;
+        assert!(matches!(result, Err(H1ServerConnectionEnd::IncompleteUpload(io::ErrorKind::InvalidData))));
+        assert!(marker.response_failed());
+    }
+}
+
 async fn after_consumer(
     parts: &[&[u8]],
     cancel: bool,

@@ -59,6 +59,8 @@ enum Tail {
     Missing,
     FailedApplication,
     BufferedWithoutFin,
+    Withdrawal,
+    WithdrawalAfterFin,
 }
 
 async fn exchange(tail: Tail) {
@@ -100,6 +102,9 @@ async fn exchange(tail: Tail) {
     post.send_data(Bytes::from_static(b"end"))
         .await
         .expect("terminal");
+    if tail == Tail::WithdrawalAfterFin {
+        post.finish().await.expect("full POST");
+    }
     if matches!(tail, Tail::Buffered | Tail::BufferedWithoutFin) {
         post.send_data(Bytes::from_static(b"xx"))
             .await
@@ -158,7 +163,20 @@ async fn exchange(tail: Tail) {
             }
             assert_eq!(pending, b"xx");
         }
-        marker.protocol_finished();
+        if matches!(tail, Tail::Withdrawal | Tail::WithdrawalAfterFin) {
+            marker.track_application();
+            if tail == Tail::WithdrawalAfterFin {
+                let mut extra = [0];
+                let count = tokio::select! {
+                    _ = &mut service => panic!("acknowledged before the GET ended"),
+                    read = application.upload.read_async(&mut extra, true) => read.expect("request end"),
+                };
+                assert_eq!(count, 0);
+            }
+            marker.response_aborted().cancel();
+        } else {
+            marker.protocol_finished();
+        }
         if tail == Tail::FailedApplication {
             application.control.cancel_with_error();
         } else {
@@ -175,7 +193,10 @@ async fn exchange(tail: Tail) {
         service.await.map_err(|failure| failure.error)
     };
     match tail {
-        Tail::Fin => result.expect("normal FIN"),
+        Tail::Fin | Tail::WithdrawalAfterFin => {
+            result.expect("normal FIN");
+            assert!(!application.control.error_termination());
+        }
         Tail::FailedApplication => {
             result.expect("application error must not invent additional request data");
             assert!(application.control.error_termination());
@@ -186,7 +207,7 @@ async fn exchange(tail: Tail) {
                 "expected surplus rather than timeout: {result:?}"
             );
         }
-        Tail::Missing | Tail::Data | Tail::Buffered => {
+        Tail::Missing | Tail::Data | Tail::Buffered | Tail::Withdrawal => {
             assert!(
                 matches!(result, Err(H3Error::Protocol(_))),
                 "malformed suffix: {result:?}"
@@ -208,6 +229,14 @@ async fn application_failure_keeps_count_after_request_terminal() {
     )
     .await
     .expect("cancelled application");
+}
+
+#[tokio::test]
+async fn withdrawing_get_requires_a_complete_post_before_confirming_on_quic() {
+    for tail in [Tail::WithdrawalAfterFin, Tail::Withdrawal] {
+        tokio::time::timeout(STEP_TIMEOUT * 3, Box::pin(exchange(tail)))
+            .await.expect("HTTP/3 request completion");
+    }
 }
 
 #[tokio::test]

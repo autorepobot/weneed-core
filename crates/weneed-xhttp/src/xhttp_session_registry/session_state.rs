@@ -128,24 +128,22 @@ impl RegistrySession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn close_transition_locked(
-        &self,
+    fn close_transition_locked(
         state: &mut RegistrySessionState,
     ) -> (Option<PacketUpServerReader>, Option<LegacyUploadReader>) {
         state.application.phase = RegistryApplicationPhase::Closed;
         state.upload.source = RegistryUploadSource::Closed;
-        let readers = (
+        (
             state.upload.packet_reader.take(),
             state.upload.stream_reader.take(),
-        );
-        self.transition.notify_readers();
-        readers
+        )
     }
 
     pub(super) fn finish_close(
         &self,
         readers: (Option<PacketUpServerReader>, Option<LegacyUploadReader>),
     ) {
+        self.transition.notify_readers();
         drop(readers);
         self.packet_upload.close();
         self.legacy_control.cancel();
@@ -165,8 +163,12 @@ impl RegistrySession {
         if (pending_application || unresolved_legacy)
             && tokio::time::Instant::now().into_std() >= state.application.pending_deadline
         {
-            let readers = self.close_transition_locked(&mut state);
+            // No observer of Closed can acknowledge an unpaired request.
+            // Publish the failure under the lock, then wake outside it.
+            self.legacy_control.latch_failure();
+            let readers = Self::close_transition_locked(&mut state);
             drop(state);
+            self.legacy_control.mark_error_termination();
             self.finish_close(readers);
             true
         } else {
@@ -435,7 +437,7 @@ impl RegistrySession {
     pub(super) fn close_application(&self) {
         let readers = {
             let mut state = self.lock_transition();
-            self.close_transition_locked(&mut state)
+            Self::close_transition_locked(&mut state)
         };
         self.finish_close(readers);
     }

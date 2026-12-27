@@ -21,7 +21,7 @@ use crate::raw_server_async_establish::AcceptedRequest;
 use crate::raw_server_async_observe::{RawServerAsyncObserver, TlsBoundaryObserver};
 use crate::raw_server_async_relay::close_client_write;
 use crate::raw_server_async_session::{
-    RawAsyncServerDeadline, RawAsyncServerEof, record_relay_result, respond_plain,
+    ApplicationOutcome, RawAsyncServerDeadline, RawAsyncServerEof, relay_outcome, respond_plain,
 };
 use crate::{NetworkAdmissionError, PlatformNetworkError, VlessBodyMode};
 
@@ -91,20 +91,35 @@ pub async fn serve<R, D, S, IO>(
     S: AddressSelector + Send + Sync + 'static,
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    serve_with_outcome(request, service, owner, established).await;
+}
+
+pub(crate) async fn serve_with_outcome<R, D, S, IO>(
+    request: AcceptedRequest<IO>,
+    service: &Arc<VlessTcpService<R, D, S>>,
+    owner: Session<'_>,
+    established: impl FnOnce(),
+) -> ApplicationOutcome
+where
+    R: Resolver + Send + Sync + 'static,
+    D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
+    S: AddressSelector + Send + Sync + 'static,
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
     if request.accepted.body_mode() != VlessBodyMode::Plain {
         owner
             .observer
             .handshake_failure("VLESS UDP requires an empty flow".to_owned());
-        return;
+        return ApplicationOutcome::Failed;
     }
     let Some(destination) = request.accepted.request().destination().cloned() else {
         owner
             .observer
             .handshake_failure("VLESS UDP request has no destination".to_owned());
-        return;
+        return ApplicationOutcome::Failed;
     };
     let Ok(_udp_session_permit) = reserve_udp_session_permit(service, owner.observer) else {
-        return;
+        return ApplicationOutcome::Failed;
     };
     let service = Arc::clone(service);
     let cancellation = owner.cancellation.clone();
@@ -124,31 +139,31 @@ pub async fn serve<R, D, S, IO>(
         }) => (stream, socket, policy),
         Ok(EstablishTarget::Blocked) => {
             owner.observer.sessions_blocked();
-            return;
+            return ApplicationOutcome::Failed;
         }
         Ok(EstablishTarget::Connected(_)) => {
             owner
                 .observer
                 .dispatch_failure("UDP job returned a TCP target".to_owned());
-            return;
+            return ApplicationOutcome::Failed;
         }
         Err(RawAsyncEstablishError::Cancelled) => {
             owner.observer.handshakes_cancelled();
-            return;
+            return ApplicationOutcome::Failed;
         }
         Err(RawAsyncEstablishError::Service(error)) if is_network_cancellation(&error) => {
             owner.observer.handshakes_cancelled();
-            return;
+            return ApplicationOutcome::Failed;
         }
         Err(error) => {
             owner
                 .observer
                 .dispatch_failure(format!("VLESS UDP establishment: {error:?}"));
-            return;
+            return ApplicationOutcome::Failed;
         }
     };
     let Some(target) = register_udp_target(target, owner.observer) else {
-        return;
+        return ApplicationOutcome::Failed;
     };
     let Some(stream) = respond_plain(
         request.accepted,
@@ -158,11 +173,11 @@ pub async fn serve<R, D, S, IO>(
     )
     .await
     else {
-        return;
+        return ApplicationOutcome::Failed;
     };
     established();
     owner.observer.sessions_started();
-    record_relay_result(
+    relay_outcome(
         relay(
             stream,
             request.uplink_prefix,
@@ -177,7 +192,7 @@ pub async fn serve<R, D, S, IO>(
         )
         .await,
         owner.observer,
-    );
+    )
 }
 
 struct RelayContext<'a> {

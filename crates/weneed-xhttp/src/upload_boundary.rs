@@ -38,11 +38,20 @@ pub(crate) trait PacketReceipt: Send + Sync {
 #[derive(Debug, Default)]
 struct ResponseEnd {
     queued: AtomicBool,
+    datagrams: OnceLock<DatagramEnd>,
     application: OnceLock<CancellationToken>,
     request: OnceLock<CancellationToken>,
     submitted: OnceLock<u64>,
     failed: AtomicBool,
     aborted: CancellationToken,
+}
+
+#[derive(Debug)]
+enum DatagramEnd {
+    /// A framed terminal may precede the last datagram in the decoder.
+    Framed(CancellationToken),
+    /// The datagram parser reached HTTP EOF between complete packets.
+    Transport,
 }
 
 /// One signal per application, shared with the HTTP request owner. Neither
@@ -51,6 +60,48 @@ struct ResponseEnd {
 pub struct UploadBoundary(Arc<Consumption>);
 
 impl UploadBoundary {
+    /// A datagram association may remain idle after a valid terminal.
+    /// HTTP/1 has no request stream reset on a dedicated connection.
+    pub fn track_datagrams(&self) {
+        self.0.response.datagrams.get_or_init(|| {
+            DatagramEnd::Framed(CancellationToken::new())
+        });
+    }
+
+    /// Signal transport-delimited datagrams only after a successful read of
+    /// the next length prefix returned EOF with no partial prefix or body.
+    /// A framed protocol still requires its own authenticated terminal.
+    pub fn transport_datagrams_drained(&self) {
+        let response = &self.0.response;
+        if response.request.get().is_none() {
+            return;
+        }
+        let end = response.datagrams.get_or_init(|| DatagramEnd::Transport);
+        if matches!(end, DatagramEnd::Transport) {
+            self.finish();
+        }
+    }
+
+    /// A single decoder call can queue payloads and a terminal together.
+    /// Only the receiver of the last payload can release the peer watcher.
+    pub fn datagrams_consumed(&self) {
+        if let Some(DatagramEnd::Framed(receipt)) = self.0.response.datagrams.get() {
+            receipt.cancel();
+        }
+    }
+
+    pub(crate) async fn datagram_terminal(&self) -> bool {
+        self.ended().await;
+        let Some(end) = self.0.response.datagrams.get() else { return false };
+        if let DatagramEnd::Framed(drained) = end {
+            if self.protocol_end().is_none() || self.response_failed() {
+                return false;
+            }
+            drained.cancelled().await;
+        }
+        !self.response_failed()
+    }
+
     pub(crate) fn track_packets(&self, receipt: Weak<dyn PacketReceipt>) {
         self.0.packets.get_or_init(|| receipt);
     }
@@ -112,11 +163,17 @@ impl UploadBoundary {
     /// rejecting a suffix can still deliver its already decoded prefix.
     pub(crate) fn abort_response(&self) {
         self.reject_response();
+        self.withdraw_download();
+    }
+
+    /// The peer no longer accepts replies. An independent, complete POST
+    /// can still be acknowledged after validating its HTTP framing.
+    pub(crate) fn withdraw_download(&self) {
         self.0.response.aborted.cancel();
     }
 
-    /// A session-local notification. Neither protocol EOF nor a normal
-    /// application completion can interrupt the other half with this token.
+    /// A session-local notification. Neither protocol EOF nor successful
+    /// GET completion can interrupt the other half with this token.
     #[must_use]
     pub fn response_aborted(&self) -> &CancellationToken {
         &self.0.response.aborted
@@ -132,6 +189,21 @@ impl UploadBoundary {
                     .submitted
                     .get()
                     .is_some_and(|&n| self.discarded(n))
+    }
+
+    /// Record an HTTP end actually observed by the request owner. A
+    /// cancelled receive loop can return a byte count without seeing FIN.
+    pub(crate) fn record_request_end(&self, submitted: u64) {
+        self.0.response.submitted.get_or_init(|| submitted);
+    }
+
+    /// A withdrawn GET cannot acknowledge an independent POST. Require
+    /// both the HTTP end and delivery to the tracked request consumer.
+    pub(crate) fn unconfirmed_after_withdrawal(&self, submitted: u64) -> bool {
+        let response = &self.0.response;
+        response.aborted.is_cancelled() && !self.response_failed()
+            && (response.submitted.get().copied() != Some(submitted)
+                || self.0.consumed.load(Ordering::Acquire) != submitted)
     }
 
     /// Install the request gate before either direction is first polled.
@@ -154,7 +226,7 @@ impl UploadBoundary {
         async move {
             let result = body.await;
             if let Ok(submitted) = &result {
-                self.0.response.submitted.get_or_init(|| *submitted);
+                self.record_request_end(*submitted);
                 self.request_checked();
             } else {
                 self.reject_response();

@@ -1277,6 +1277,19 @@ impl ShadowsocksUdpWriter {
         }
     }
 
+    /// Gracefully retire an association, preserving the inner owner's
+    /// distinction between a directional finish and a complete request.
+    ///
+    /// # Errors
+    /// Returns a transport or detour error if the association cannot end.
+    pub async fn finish_association(&mut self) -> io::Result<()> {
+        if let Self::DetourNative { writer, failover, .. } = self {
+            *failover = None;
+            return writer.finish_association().await.map_err(tun_udp_error_to_io);
+        }
+        self.close().await
+    }
+
     /// Closes the underlying UDP association or `UoT` stream.
     ///
     /// # Errors
@@ -1314,8 +1327,8 @@ impl ShadowsocksUdpWriter {
             } => {
                 let res = io.uot_close().await;
                 #[cfg(feature = "transport-ws")]
-                if let Some(mut maintenance) = ws_maintenance.take() {
-                    let _ = maintenance.join_retirement().await;
+                if let Some(maintenance) = ws_maintenance {
+                    return res.and(maintenance.join_retirement().await.require_closed());
                 }
                 res
             }
@@ -1555,6 +1568,8 @@ pub async fn open_uot_udp_pair_with_mode(
         ShadowsocksUdpEncoding::Native => return Err(UdpDispatchError::Unsupported),
     };
 
+    #[cfg(feature = "transport-xhttp")]
+    let io = io.with_datagram_shutdown();
     let (read_half, write_half) = tokio::io::split(io);
     let connect = ClientStreamWriter::connect_and_send_header(
         write_half,

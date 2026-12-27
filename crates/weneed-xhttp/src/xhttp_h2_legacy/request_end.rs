@@ -16,6 +16,11 @@ pub(super) async fn finish(
 ) -> Result<(), XhttpH2LegacyError> {
     let marker = control.upload_boundary();
     let Some(ended) = marker.protocol_end() else {
+        // The final DATA can carry END_STREAM itself. Do not wait for an
+        // unfinished, unframed upload after its download has disappeared.
+        if body.is_end_stream() {
+            marker.record_request_end(submitted);
+        }
         return Ok(());
     };
     if process_stop.is_cancelled() || control.error_termination() {
@@ -37,6 +42,7 @@ pub(super) async fn finish(
             tokio::task::consume_budget().await;
         }
         body.trailers().await.map_err(XhttpH2LegacyError::H2)?;
+        marker.record_request_end(submitted);
         Ok(())
     };
     tokio::select! {

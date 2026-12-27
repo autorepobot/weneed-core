@@ -131,6 +131,10 @@ impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
     async fn read_packet(&mut self) -> io::Result<Option<Vec<u8>>> {
         std::future::poll_fn(|cx| self.poll_frames(cx)).await?;
         let Some(mut packet) = self.chunks.pop_front() else {
+            #[cfg(feature = "transport-xhttp")]
+            if let Some(boundary) = &self.upload_boundary {
+                boundary.datagrams_consumed();
+            }
             return Ok(None);
         };
         if self.front_offset > 0 {

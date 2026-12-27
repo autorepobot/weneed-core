@@ -33,6 +33,53 @@ struct Peer {
     server: h3::server::Connection<h3_quinn::Connection, Bytes>,
 }
 
+fn pending_post(upload: super::WriteState) -> super::ClientIo {
+    super::ClientIo {
+        session: crate::vless_raw_io::XhttpSessionMetadata::new(
+            weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp, "exchange", None,
+        ),
+        download: Reader::new(super::ReadState::End),
+        download_finished: false,
+        response_close: super::FinalResponse::default(),
+        upload,
+        post: super::PostResponse::Pending(Box::pin(std::future::pending()), std::sync::Arc::default()),
+        flights: None,
+        _parent: None,
+        download_parent: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_upload_never_changes_into_a_successful_shutdown_or_response_timeout() {
+    use std::io::{Error, ErrorKind};
+    use tokio::io::AsyncWriteExt as _;
+    let mut stream = pending_post(super::WriteState::Busy(Box::pin(async {
+        Err(Error::new(ErrorKind::BrokenPipe, "upload lost before FIN"))
+    })));
+    let first = stream.flush().await.expect_err("upload failure");
+    assert_eq!(first.kind(), ErrorKind::BrokenPipe);
+    let retry = stream.shutdown().await.expect_err("failure must persist");
+    assert_eq!(retry.to_string(), first.to_string());
+    let eof = stream.read(&mut [0]).await.expect_err("no final response deadline after failure");
+    assert_eq!(eof.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(eof.to_string(), first.to_string());
+}
+
+#[cfg(feature = "udp-relay")]
+#[tokio::test(start_paused = true)]
+async fn full_datagram_close_requires_the_split_quic_reply() {
+    use tokio::io::AsyncWriteExt as _;
+    let mut stream = pending_post(super::WriteState::Closed);
+    let end = crate::CancellationToken::new();
+    stream.session.datagram_close = Some(end.clone());
+    stream.shutdown().await.expect("directional finish");
+    end.cancel();
+    for _ in 0..2 {
+        assert_eq!(stream.shutdown().await.expect_err("POST never finished").kind(),
+            std::io::ErrorKind::TimedOut);
+    }
+}
+
 async fn with_peer(test: impl AsyncFnOnce(Peer)) {
     tokio::time::timeout(STEP_TIMEOUT, async {
         let cert = rcgen::generate_simple_self_signed(vec!["h3.test".to_owned()]).unwrap();
@@ -87,6 +134,58 @@ impl Peer {
         }
         (stream, response)
     }
+}
+
+#[cfg(feature = "udp-relay")]
+#[tokio::test]
+async fn a_quic_datagram_close_withdraws_only_get_and_waits_for_post_fin() {
+    use tokio::io::AsyncWriteExt as _;
+    use super::{PostResponse, StreamUpload, Upload, WriteState};
+
+    with_peer(async |mut peer| {
+        let mut sender = peer.sender.clone();
+        let get = sender.send_request(Request::get("https://h3.test/s").body(()).expect("GET"))
+            .await.expect("open GET");
+        let get = finish_get(get).await.expect("submit GET");
+        let (_, mut reply) = peer.server.accept().await.expect("accept GET")
+            .expect("incoming GET").resolve_request().await.expect("read GET");
+        reply.send_response(Response::new(())).await.expect("GET status");
+        let post = sender.send_request(Request::post("https://h3.test/s").body(()).expect("POST"))
+            .await.expect("open POST");
+        let (_, mut ack) = peer.server.accept().await.expect("accept POST")
+            .expect("incoming POST").resolve_request().await.expect("read POST");
+        let (upload, receive) = StreamUpload::split(post, TRACE);
+        let mut io = pending_post(WriteState::Ready(Upload::Stream(Box::new(upload))));
+        io.download = Reader::h3(get, TRACE, "download");
+        io.post = PostResponse::Pending(
+            Box::pin(super::drain_upload_response(receive, TRACE, "stream-post")),
+            std::sync::Arc::default(),
+        );
+        let signal = crate::CancellationToken::new();
+        io.session.datagram_close = Some(signal.clone());
+        io.write_all(b"last").await.expect("payload");
+        io.shutdown().await.expect("directional FIN");
+        let mut request_bytes = Vec::new();
+        while let Some(mut chunk) = ack.recv_data().await.expect("POST data and FIN") {
+            use bytes::Buf as _;
+            request_bytes.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        assert_eq!(request_bytes, b"last");
+        ack.send_response(Response::new(())).await.expect("POST headers");
+        reply.send_data(Bytes::from_static(b"L")).await.expect("late GET data");
+        assert_eq!(io.read_u8().await.expect("GET still open"), b'L');
+        signal.cancel();
+        let mut close = Box::pin(io.shutdown());
+        tokio::select! {
+            biased;
+            result = &mut close => panic!("closed before POST FIN: {result:?}"),
+            result = ack.stopped() => panic!("POST aborted before confirmation: {result:?}"),
+            result = reply.stopped() => assert!(result.expect("GET stream").is_some()),
+        }
+        ack.finish().await.expect("POST FIN still writable");
+        close.await.expect("acknowledgement observed");
+        io.shutdown().await.expect("idempotent close");
+    }).await;
 }
 
 #[tokio::test]

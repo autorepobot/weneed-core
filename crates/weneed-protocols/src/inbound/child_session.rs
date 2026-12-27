@@ -127,6 +127,13 @@ impl AsyncSocksSessionObserver for ChildSession {
             .and_then(|wait| wait.boundary.packet_upload_idle())
     }
 
+    #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
+    fn transport_datagrams_drained(&self) {
+        if let Some(upload) = &self.upload {
+            upload.boundary.transport_datagrams_drained();
+        }
+    }
+
     fn core_session_id(&self) -> Option<usize> {
         Some(self.registration.id())
     }
