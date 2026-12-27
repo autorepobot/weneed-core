@@ -355,7 +355,14 @@ where
     #[cfg(feature = "transport-ws")]
     let whole_close = writer.whole_connection_close();
     let response_terminal = writer.response_end_stops_upload();
-    let stop_download = writer.upload_drain_ends_session().then(CancellationToken::new);
+    let idle_after_response = if policy.and_then(|p| p.timeouts.as_ref())
+        .is_some_and(|t| t.uplink_only.is_some()) {
+        None
+    } else {
+        writer.split_upload_idle_fallback()
+    };
+    let post_drain = writer.packet_upload_without_fin()
+        .then(|| super::directions::PostDrain::new(policy));
     #[cfg(feature = "transport-grpc")]
     let response_drain = writer.response_drain_budget();
     #[cfg(feature = "transport-ws")]
@@ -381,8 +388,10 @@ where
                 UploadRelayControl {
                     observer,
                     stop_reads: &keep_upload_reads,
-                    policy: if drain_owned && stop_download.is_none() {
+                    policy: if drain_owned {
                         UploadStopPolicy::DrainOwned
+                    } else if let Some(limit) = idle_after_response {
+                        UploadStopPolicy::IdleAfterResponse(limit)
                     } else {
                         UploadStopPolicy::StopAdmissions
                     },
@@ -402,7 +411,7 @@ where
                 if let Some(p) = policy {
                     p.record_eof_with_transport_budget(
                         SocksRelayDirection::Uplink,
-                        transport_budget,
+                        transport_budget.or_else(|| post_drain.as_ref().map(super::directions::PostDrain::limit)),
                     );
                 }
             }
@@ -416,8 +425,8 @@ where
                     ),
                 )
             })?);
-            if let Some(stop) = &stop_download {
-                stop.cancel();
+            if let Some(wait) = &post_drain {
+                wait.start();
             }
             Ok::<(), DirectionRelayError>(())
         };
@@ -428,7 +437,7 @@ where
                 &mut counters.downlink,
                 observer,
                 policy,
-                stop_download.as_ref(),
+                post_drain.as_ref(),
                 client_budget,
             )
             .await?;
@@ -453,6 +462,9 @@ where
                 None
             };
             if let Some(at) = downlink_eof_at {
+                if idle_after_response.is_some() {
+                    keep_upload_reads.cancel();
+                }
                 if let Some(p) = policy {
                     p.record_eof_with_transport_budget(SocksRelayDirection::Downlink, transport_budget);
                 }

@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use weneed_xhttp::upload_boundary::UploadBoundary;
 
 use weneed_xhttp::xhttp_h2_legacy::{
     LegacyDownlinkWriter, LegacySessionControl, XhttpH2LegacyApplication,
@@ -19,6 +20,9 @@ use weneed_xhttp::xhttp_h2_legacy::{
 };
 
 const CHUNK_BYTES: usize = 16 * 1024;
+#[cfg(test)]
+#[path = "unit_tests/xhttp_packet_lifetime.rs"]
+mod packet_lifetime;
 type Operation<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type UploadResult = (Upload, Vec<u8>, io::Result<usize>);
 type DownlinkResult = (Option<Downlink>, io::Result<()>);
@@ -78,6 +82,7 @@ impl Downlink {
 }
 
 pub struct XhttpStreamIo {
+    boundary: UploadBoundary,
     upload: Option<Upload>,
     reading: Option<Operation<UploadResult>>,
     buffer: io::Cursor<Vec<u8>>,
@@ -101,10 +106,20 @@ impl XhttpStreamIo {
         peer: Option<SocketAddr>,
         preferred_write_chunk: Option<usize>,
     ) -> Self {
+        Self::tracked_duplex(stream, UploadBoundary::default(), peer, preferred_write_chunk)
+    }
+
+    pub(crate) fn tracked_duplex(
+        stream: DuplexStream,
+        boundary: UploadBoundary,
+        peer: Option<SocketAddr>,
+        preferred_write_chunk: Option<usize>,
+    ) -> Self {
         let (upload, downlink) = tokio::io::split(stream);
         Self::new(
             Upload::Duplex(upload, peer),
             Downlink::Duplex(downlink),
+            boundary,
             None,
             preferred_write_chunk,
         )
@@ -116,6 +131,7 @@ impl XhttpStreamIo {
         Self::new(
             Upload::Legacy(Box::new(upload)),
             Downlink::Legacy(downlink),
+            control.upload_boundary(),
             Some(control),
             preferred_write_chunk,
         )
@@ -124,10 +140,12 @@ impl XhttpStreamIo {
     fn new(
         upload: Upload,
         downlink: Downlink,
+        boundary: UploadBoundary,
         legacy: Option<LegacySessionControl>,
         preferred_write_chunk: Option<usize>,
     ) -> Self {
         Self {
+            boundary,
             upload: Some(upload),
             reading: None,
             buffer: io::Cursor::default(),
@@ -138,6 +156,11 @@ impl XhttpStreamIo {
             first_upload_peer: Arc::default(),
             preferred_write_chunk,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn upload_boundary(&self) -> UploadBoundary {
+        self.boundary.clone()
     }
 
     #[must_use]
@@ -185,22 +208,8 @@ impl AsyncRead for XhttpStreamIo {
             let (upload, mut buffer, result) = ready!(read.as_mut().poll(cx));
             this.reading = None;
             this.upload = Some(upload);
-            let length = match result {
-                Err(error)
-                    if error.kind() == io::ErrorKind::ConnectionAborted
-                        && this.downlink.is_none()
-                        && this.writing.is_none()
-                        && this
-                            .legacy
-                            .as_ref()
-                            .is_some_and(LegacySessionControl::is_cancelled) =>
-                {
-                    // Finishing the ordinary split downlink retires its upload.
-                    // An independent peer reset still reports its original error.
-                    0
-                }
-                result => result?,
-            };
+            // Completing the download cannot turn a genuine upload error into EOF.
+            let length = result?;
             if length == 0 {
                 this.upload_eof = true;
                 return Poll::Ready(Ok(()));
@@ -215,6 +224,7 @@ impl AsyncRead for XhttpStreamIo {
         if let Some(prefix) = self.buffer.chunk().get(..count) {
             output.put_slice(prefix);
             self.buffer.advance(count);
+            self.boundary.consumed(count);
         }
         Poll::Ready(Ok(()))
     }
@@ -273,6 +283,7 @@ impl AsyncWrite for XhttpStreamIo {
 
 impl Drop for XhttpStreamIo {
     fn drop(&mut self) {
+        self.boundary.finish();
         if let Some(control) = &self.legacy {
             control.cancel();
         }

@@ -262,6 +262,49 @@ fn dropping_stream_rejects_pending_confirmed_chunks_and_runs_close_callback() {
     assert!(events.is_closed());
 }
 
+#[tokio::test]
+async fn download_completion_requires_the_final_chunk_to_reach_the_writer() {
+    use super::connection_io::write_server_streaming_body;
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use tokio::sync::oneshot;
+
+    for complete in [false, true] {
+        let (mut wire, mut peer) = tokio::io::duplex(1);
+        let (events, mut stream) = H1ServerResponseStream::channel(2);
+        let (ack, mut result) = oneshot::channel();
+        stream.set_response_end_callback(move |sent| ack.send(sent).expect("receipt"));
+        events.try_send(H1ServerStreamEvent::Ready).expect("ready");
+        events.try_send(H1ServerStreamEvent::Finish).expect("finish");
+        let stop = CancellationToken::new();
+        let mut written = 0;
+        {
+            let finish = write_server_streaming_body(
+                &mut wire, &mut stream,
+                std::time::Instant::now() + Duration::from_secs(30),
+                &stop, &mut written, false, None, None,
+            );
+            tokio::pin!(finish);
+            poll_fn(|cx| {
+                assert!(finish.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            if complete {
+                let mut last = [0; 5];
+                let (sent, received) = tokio::time::timeout(Duration::from_secs(15), async {
+                    tokio::join!(finish, peer.read_exact(&mut last))
+                }).await.expect("last five bytes stalled");
+                sent.expect("flush");
+                received.expect("terminal");
+                assert_eq!(&last, b"0\r\n\r\n");
+            }
+        }
+        drop(stream);
+        assert_eq!(result.await.expect("exactly one outcome"), complete);
+    }
+}
+
 #[test]
 fn endpoint_graceful_drain_finishes_active_handler_and_marks_response_close() {
     let (handler_entered, entered) = std::sync::mpsc::channel();

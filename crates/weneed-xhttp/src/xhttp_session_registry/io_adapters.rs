@@ -198,6 +198,12 @@ impl XhttpH2LegacySessionLease {
         self.session.mark_stream_up_anchored();
     }
 
+    /// A successful response end relinquishes only the download. The
+    /// application's cancellation guard retains authority over the session.
+    pub fn finish_download(&self) {
+        self.session.finish_download();
+    }
+
     pub fn cancel(&self) {
         self.session.close_application();
         if let Some(registry) = self.registry.upgrade() {

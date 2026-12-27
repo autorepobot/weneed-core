@@ -29,6 +29,8 @@ pub enum H1ServerConnectionEnd {
     Cancelled,
     RequestTimeout,
     EarlyClose,
+    /// The upload was incomplete or contained bytes past the application terminal.
+    IncompleteUpload(io::ErrorKind),
     StreamingAborted,
     TlsHandshake,
     AlpnMismatch,

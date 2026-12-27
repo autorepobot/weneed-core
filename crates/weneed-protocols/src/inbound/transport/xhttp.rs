@@ -68,6 +68,7 @@ impl XhttpInbound {
         tag: &str,
         log: &Arc<crate::LogRuntime>,
         stop: &CancellationToken,
+        packet_idle: Option<Duration>,
         #[cfg(feature = "transport-xhttp-h3")] raw_observer: RawServerAsyncObserver,
     ) -> io::Result<tokio::sync::mpsc::Receiver<QueuedApplication>> {
         if self.live.get().is_some() {
@@ -89,7 +90,7 @@ impl XhttpInbound {
             &self.options.plan,
             stop.clone(),
             self.options.h2,
-            registry_policy,
+            registry_policy.with_packet_upload_idle(packet_idle),
         )
         .map_err(io::Error::other)?
         .with_trusted_proxies(
@@ -319,7 +320,7 @@ mod tests {
             let shared_session_stop = CancellationToken::new();
             let raw = RawServerAsyncObserver::new(8, 8);
             let _apps = xhttp
-                .install("trojan-xhttp-h3", &log, &shared_session_stop, raw)
+                .install("trojan-xhttp-h3", &log, &shared_session_stop, None, raw)
                 .expect("install xhttp");
             let (started, transport_stop) = xhttp
                 .build_and_start_h3_listeners(vec![(udp, None)], None, None)

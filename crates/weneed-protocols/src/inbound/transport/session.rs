@@ -25,6 +25,8 @@ pub(crate) struct Negotiation {
 }
 
 pub(crate) struct StreamRequest<'a, IO> {
+    #[cfg(feature = "transport-xhttp")]
+    pub upload_boundary: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
     pub io: IO,
     pub negotiated: Negotiation,
     pub endpoint: InboundEndpointContext,

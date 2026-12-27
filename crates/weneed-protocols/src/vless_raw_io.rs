@@ -44,6 +44,8 @@ pub(crate) struct XhttpSessionMetadata {
     pub(crate) mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
     id: Option<Arc<str>>,
     packet_flights: Option<Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>>,
+    pub(crate) dedicated_h1: bool,
+    framed_response: Option<Arc<termination::FramedResponse>>,
 }
 
 #[cfg(feature = "transport-xhttp")]
@@ -53,7 +55,26 @@ impl XhttpSessionMetadata {
         id: &str,
         packet_flights: Option<Arc<weneed_xhttp::xhttp_packet_pipeline::PacketFlights>>,
     ) -> Self {
-        Self { mode, id: (!id.is_empty()).then(|| Arc::from(id)), packet_flights }
+        Self {
+            mode,
+            id: (!id.is_empty()).then(|| Arc::from(id)),
+            packet_flights,
+            dedicated_h1: false,
+            framed_response: None,
+        }
+    }
+
+    fn prepare_framed_response(&mut self, terminal: bool, h2: bool) {
+        // A dedicated H1 leg needs carrier shutdown. A split H2 upload
+        // must also observe its POST response after both protocol ends.
+        let split_post = h2 && self.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp;
+        if terminal && (self.dedicated_h1 || split_post) {
+            self.framed_response = Some(Arc::default());
+        }
+    }
+
+    fn retirement_deadline(&self) -> Option<Instant> {
+        self.framed_response.as_ref()?.deadline()
     }
 }
 
@@ -378,13 +399,18 @@ impl RawIo {
 
     #[cfg(feature = "transport-ws")]
     pub fn wss_tls_capable(&self) -> bool {
+        self.has_standard_tls()
+    }
+
+    #[cfg(any(feature = "transport-ws", feature = "transport-xhttp"))]
+    pub(crate) fn has_standard_tls(&self) -> bool {
         match self {
             Self::Tls(_) | Self::AntiDpiTls(_) | Self::TfoTls(_) => true,
             #[cfg(unix)]
             Self::UnixTls(_) => true,
-            Self::Prefixed(stream) => stream.io.wss_tls_capable(),
-            Self::Shadowsocks(stream) => stream.get_ref().wss_tls_capable(),
-            Self::Network(network) => network.inner.wss_tls_capable(),
+            Self::Prefixed(stream) => stream.io.has_standard_tls(),
+            Self::Shadowsocks(stream) => stream.get_ref().has_standard_tls(),
+            Self::Network(network) => network.inner.has_standard_tls(),
             _ => false,
         }
     }
@@ -479,16 +505,16 @@ impl RawIo {
     }
 
     #[cfg(feature = "transport-xhttp")]
-    fn xhttp_session(&self) -> Option<&XhttpSessionMetadata> {
+    fn xhttp_session_mut(&mut self) -> Option<&mut XhttpSessionMetadata> {
         match self {
-            Self::XhttpH1(stream) => Some(&stream.session),
-            Self::XhttpH1Packet(stream) => Some(&stream.session),
-            Self::XhttpH2(stream) => Some(&stream.session),
+            Self::XhttpH1(stream) => Some(&mut stream.session),
+            Self::XhttpH1Packet(stream) => Some(&mut stream.session),
+            Self::XhttpH2(stream) => Some(&mut stream.session),
             #[cfg(feature = "transport-xhttp-h3")]
-            Self::XhttpH3(stream) => Some(&stream.session),
-            Self::Network(network) => network.inner.xhttp_session(),
-            Self::Prefixed(stream) => stream.io.xhttp_session(),
-            Self::Shadowsocks(stream) => stream.get_ref().xhttp_session(),
+            Self::XhttpH3(stream) => Some(&mut stream.session),
+            Self::Network(network) => network.inner.xhttp_session_mut(),
+            Self::Prefixed(stream) => stream.io.xhttp_session_mut(),
+            Self::Shadowsocks(stream) => stream.get_mut().xhttp_session_mut(),
             _ => None,
         }
     }
@@ -1400,6 +1426,15 @@ impl AsyncWrite for OwnedRawIo {
         let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
         };
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(deadline) = inner
+            .xhttp_session_mut()
+            .and_then(|session| session.retirement_deadline())
+        {
+            // The request was already submitted. The session owner is now
+            // completing the response, including an independent download leg.
+            return termination::poll_response_end(Pin::new(this), cx, deadline);
+        }
         let result = match &this.establishment {
             Some(admission) => admission.poll(|| Pin::new(&mut *inner).poll_shutdown(cx)),
             None => Pin::new(&mut *inner).poll_shutdown(cx),
@@ -1666,6 +1701,8 @@ pub struct RawReader {
     facts: Arc<RawSessionFacts>,
     counters: Arc<RawCounters>,
     body: RawBodyReader,
+    #[cfg(feature = "transport-xhttp")]
+    framed_response: Option<Arc<termination::FramedResponse>>,
     fill: Vec<u8>,
     /// Sole cross-direction Vision state, held for the session lifetime.
     _vision_classification: Option<TlsClassification>,
@@ -1978,7 +2015,13 @@ pub fn split_body(
         None
     };
     #[cfg(feature = "transport-xhttp")]
-    let xhttp = io.inner.as_ref().and_then(RawIo::xhttp_session).cloned();
+    let h2 = matches!(io.inner, Some(RawIo::XhttpH2(_)));
+    #[cfg(feature = "transport-xhttp")]
+    let xhttp = io.inner.as_mut().and_then(RawIo::xhttp_session_mut).map(|session| {
+        let terminal = matches!(&body_write, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame());
+        session.prepare_framed_response(terminal, h2);
+        session.clone()
+    });
     #[cfg(feature = "transport-xhttp")]
     let xhttp_carrier = xhttp.is_some();
     #[cfg(not(feature = "transport-xhttp"))]
@@ -2034,6 +2077,8 @@ pub fn split_body(
             facts: Arc::clone(&facts),
             counters: Arc::clone(&counters),
             body: body_read,
+            #[cfg(feature = "transport-xhttp")]
+            framed_response: xhttp.as_ref().and_then(|session| session.framed_response.clone()),
             fill,
             _vision_classification: vision_classification,
             direct: direct.clone(),
@@ -2236,6 +2281,12 @@ impl RawReader {
                 _ => unreachable!("VMess body decoder"),
             };
             if let Some(count) = buffered {
+                #[cfg(feature = "transport-xhttp")]
+                if count == 0 && let Some(end) = &self.framed_response {
+                    // All decoded bytes preceding the authenticated terminal
+                    // have been handed to the application.
+                    end.received();
+                }
                 return Ok(count);
             }
             let count = observed(self.io.read(&mut self.fill), &self.counters.reads)
@@ -2793,22 +2844,16 @@ impl NativeSocksWrite for RawWriter {
             && self.facts.snapshot().first_payload_write_at.is_none())
         .then_some(Duration::from_millis(100))
     }
-    #[cfg_attr(
-        not(any(feature = "transport-ws", feature = "transport-mkcp")),
-        allow(
-            clippy::unused_async_trait_impl,
-            reason = "only session-wide carriers need asynchronous retirement"
-        )
-    )]
     async fn close_session(&mut self) -> io::Result<()> {
-        #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
         let result = self.finish_carrier().await;
-        #[cfg(not(any(feature = "transport-ws", feature = "transport-mkcp")))]
-        let result = Ok(());
         drop(self.io.take());
         result
     }
     fn skip_graceful_close(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        if self.xhttp.as_ref().is_some_and(|session| session.framed_response.is_some()) {
+            self.abort_session();
+        }
         #[cfg(feature = "transport-ws")]
         if self.ws_retirement.is_some() {
             self.abort_session();

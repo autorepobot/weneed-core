@@ -13,6 +13,8 @@ use super::wire_and_close::TestChannelClose;
 
 #[derive(Clone, Debug)]
 pub struct LegacySessionControl {
+    #[cfg(feature = "transport-xhttp")]
+    boundary: crate::upload_boundary::UploadBoundary,
     pub(super) cancellation: CancellationToken,
     pub(super) cancellation_signal: watch::Sender<bool>,
     pub(super) error_termination: Arc<AtomicBool>,
@@ -32,6 +34,8 @@ impl LegacySessionControl {
     pub fn new() -> Self {
         let (cancellation_signal, _receiver) = watch::channel(false);
         Self {
+            #[cfg(feature = "transport-xhttp")]
+            boundary: crate::upload_boundary::UploadBoundary::default(),
             cancellation: CancellationToken::new(),
             cancellation_signal,
             error_termination: Arc::new(AtomicBool::new(false)),
@@ -40,7 +44,36 @@ impl LegacySessionControl {
         }
     }
 
+    #[cfg(feature = "transport-xhttp")]
+    #[must_use]
+    pub fn upload_boundary(&self) -> crate::upload_boundary::UploadBoundary {
+        self.boundary.clone()
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn upload_ended(&self) -> bool {
+        self.boundary.ended_at().is_some()
+    }
+
+    /// Either the whole application has gone away or the protocol no
+    /// longer consumes payload. The latter leaves the download usable.
+    pub(super) async fn upload_stopped(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        self.boundary.ended().await;
+        #[cfg(not(feature = "transport-xhttp"))]
+        self.cancelled().await;
+    }
+
+    // A complete HTTP body can already be buffered when the application
+    // consumes its terminal. Check the byte count again before retiring it.
+    #[cfg(feature = "transport-xhttp")]
+    pub(super) fn surplus_after_terminal(&self, submitted: u64) -> bool {
+        self.boundary.protocol_end().is_some() && self.boundary.discarded(submitted)
+    }
+
     pub fn cancel(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        self.boundary.finish();
         #[cfg(any(test, feature = "test-support"))]
         {
             self.test_cancel_from(None);
@@ -73,6 +106,8 @@ impl LegacySessionControl {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn test_cancel_from(&self, proof: Option<PeerResetProof>) {
+        #[cfg(feature = "transport-xhttp")]
+        self.boundary.finish();
         let first = self.test_first_cancel.begin(proof);
         // No test mutex is held during original cancellation or wake callbacks.
         self.cancellation.cancel();

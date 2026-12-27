@@ -39,6 +39,65 @@ fn address() -> SocketAddr {
     "127.0.0.1:443".parse().unwrap()
 }
 
+fn idle_post(entry: &Entry) -> tokio::io::DuplexStream {
+    let (io, peer) = tokio::io::duplex(32);
+    locked(&entry.state).idle_uploads.push(PostSocket {
+        io: RawIo::TestStream(io),
+        requests: Some(3),
+        reusable_until: None,
+    });
+    peer
+}
+
+#[tokio::test]
+async fn only_the_last_uploader_retires_idle_posts_and_cancellation_releases_their_capacity() {
+    for finish in [true, false] {
+        let pool = client(1, 4);
+        let mut first = pool.reserve(address(), None, true).expect("first slot");
+        let mut second = pool.reserve(address(), None, true).expect("second slot");
+        let entry = Arc::clone(&first.entry);
+        assert!(Arc::ptr_eq(&entry, &second.entry));
+        let mut first_peer = idle_post(&entry);
+        let mut second_peer = idle_post(&entry);
+        assert!(first.end_upload().is_none());
+        assert_eq!(locked(&entry.state).idle_uploads.len(), 2);
+        let retirement = second.end_upload().expect("last uploader takes both idle POSTs");
+        assert!(first.end_upload().is_none() && second.end_upload().is_none());
+        assert_eq!(locked(&entry.state).busy_uploads, 2);
+        assert!(locked(&entry.state).idle_uploads.is_empty());
+        if finish {
+            retirement.finish().await.expect("close both sockets");
+        } else {
+            drop(retirement);
+        }
+        assert_eq!(locked(&entry.state).busy_uploads, 0);
+        assert_eq!(locked(&entry.state).flows, 2, "GET ownership is independent");
+        drop((first, second));
+        assert_eq!(locked(&entry.state).flows, 0);
+        tokio::time::timeout(LOOPBACK_TIMEOUT, async {
+            for peer in [&mut first_peer, &mut second_peer] {
+                assert_eq!(peer.read(&mut [0]).await.expect("POST EOF"), 0);
+            }
+        }).await.expect("an idle POST remained open");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_last_slot_hands_completed_posts_to_the_managed_task_set() {
+    let pool = client(1, 4);
+    let tasks = Arc::new(XhttpTcpTasks::new());
+    let mut slot = pool.reserve(address(), None, true).expect("reserve");
+    slot.tasks = Arc::downgrade(&tasks);
+    let entry = Arc::clone(&slot.entry);
+    let mut peer = idle_post(&entry);
+    drop(slot);
+    assert!(tasks.shutdown(LOOPBACK_TIMEOUT).await);
+    let counts = tasks.snapshot();
+    assert_eq!((counts.started, counts.joined), (1, 1));
+    assert_eq!(locked(&entry.state).busy_uploads, 0);
+    assert_eq!(peer.read(&mut [0]).await.expect("POST EOF"), 0);
+}
+
 #[tokio::test]
 async fn dropping_an_unused_upload_releases_its_socket_while_a_sibling_keeps_the_entry() {
     let client = client(1, 4);

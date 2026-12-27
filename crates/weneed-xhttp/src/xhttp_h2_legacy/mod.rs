@@ -56,6 +56,10 @@ const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering
 
 
 mod executor;
+#[cfg(feature = "transport-xhttp")]
+mod request_end;
+#[cfg(all(test, feature = "transport-xhttp"))]
+mod request_end_tests;
 mod session_io;
 mod vision;
 mod wire_and_close;

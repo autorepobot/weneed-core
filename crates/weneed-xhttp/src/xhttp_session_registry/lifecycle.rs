@@ -11,7 +11,6 @@ use super::{
     PacketUpServerInbox, PacketUpServerPolicy, RetiredSessionTombstones,
     XhttpH2ApplicationPolicyError, XhttpH2LegacyApplicationBinding, XhttpH2LegacySessionLease,
     XhttpMtlsRequestAuth, XhttpSessionRegistry, XhttpSessionRegistryError, current_xhttp_mtls_auth,
-    sleep,
 };
 
 impl XhttpSessionRegistry {
@@ -65,9 +64,11 @@ impl XhttpSessionRegistry {
         let sessions = {
             let mut registry = self.inner.lock_registry();
             registry.closed = true;
+            registry.recent = super::recent::Recent::default();
             registry.pending_sessions = 0;
             std::mem::take(&mut registry.sessions)
         };
+        self.inner.stop.cancel();
         for session in sessions.into_values() {
             session.pending_quota_held.store(false, Ordering::Release);
             session.close_application();
@@ -225,8 +226,13 @@ impl XhttpSessionRegistry {
                 Err(err) => return Err(err),
             }
 
-            if self.inner.lock_registry().closed {
-                return Err(SessionAdmissionError::Closed);
+            let generation = req_auth.as_ref().filter(|a| a.has_client_auth_policy)
+                .map_or(0, |a| a.conn_auth_gen);
+            {
+                let mut registry = self.inner.lock_registry();
+                if registry.closed || registry.recent.contains(session_id, generation) {
+                    return Err(SessionAdmissionError::Closed);
+                }
             }
 
             let candidate = self.create_session(req_auth.as_ref())?;
@@ -277,6 +283,13 @@ impl XhttpSessionRegistry {
                     candidate.close_application();
                     return Err(SessionAdmissionError::AuthForbidden);
                 }
+            }
+            // Removal and publication share this lock. A prior identity may
+            // have finished while the candidate was being constructed.
+            if registry.recent.contains(session_id, generation) {
+                drop(registry);
+                candidate.close_application();
+                return Err(SessionAdmissionError::Closed);
             }
             if registry.sessions.len() >= self.inner.registry_policy.max_sessions()
                 || self
@@ -331,7 +344,7 @@ impl XhttpSessionRegistry {
         let packet_reader = packet_upload
             .take_reader()
             .map_err(SessionAdmissionError::PacketUp)?;
-        let pending_deadline = Instant::now()
+        let pending_deadline = tokio::time::Instant::now().into_std()
             .checked_add(
                 self.inner
                     .application_policy
@@ -349,6 +362,8 @@ impl XhttpSessionRegistry {
             _ => (0, None, None),
         };
         Ok(Arc::new(RegistrySession {
+            packet_drain: Arc::new(tokio::sync::Notify::new()),
+            packet_idle: self.inner.registry_policy.packet_upload_idle,
             registry: Arc::downgrade(&self.inner),
             pending_quota_held: AtomicBool::new(false),
             enforce_full_pairing_deadline: self
@@ -362,6 +377,7 @@ impl XhttpSessionRegistry {
             packet_upload,
             transition: Arc::new(RegistryTransition {
                 state: Mutex::new(RegistrySessionState {
+                    download_finished: false,
                     downlink_paired: false,
                     uplink_anchored: false,
                     application: RegistryApplicationState {
@@ -388,31 +404,45 @@ impl XhttpSessionRegistry {
     pub(super) fn monitor_session(&self, session_id: &str, session: &Arc<RegistrySession>) {
         let registry = Arc::downgrade(&self.inner);
         let identity = Arc::downgrade(session);
-        let cancelled_session_id = session_id.to_owned();
+        let session_id = session_id.to_owned();
         let control = session.legacy_control.clone();
+        let pending = session.lock_transition().application.pending_deadline;
+        let packet_drain = Arc::clone(&session.packet_drain);
+        let stop = self.inner.stop.clone();
+        let parent = self.inner.cancellation.clone();
         self.inner.runtime.spawn(async move {
-            control.cancelled().await;
-            let (Some(registry), Some(identity)) = (registry.upgrade(), identity.upgrade()) else {
-                return;
+            // Pending expiry and the application owner share one lifetime. A
+            // finished session must never leave a detached pending timer.
+            let mut pairing = true;
+            let post_idle = async {
+                packet_drain.notified().await;
+                loop {
+                    let deadline = identity.upgrade()
+                        .and_then(|owner| owner.packet_upload.idle_deadline());
+                    let Some(until) = deadline else { return };
+                    tokio::time::sleep_until(until).await;
+                }
             };
-            identity.close_application();
-            registry.remove_if_same(&cancelled_session_id, &identity);
-        });
-
-        let registry = Arc::downgrade(&self.inner);
-        let identity = Arc::downgrade(session);
-        let pending_session_id = session_id.to_owned();
-        let pending_timeout = self
-            .inner
-            .application_policy
-            .application_transition_timeout();
-        self.inner.runtime.spawn(async move {
-            sleep(pending_timeout).await;
-            let (Some(registry), Some(identity)) = (registry.upgrade(), identity.upgrade()) else {
-                return;
-            };
-            if identity.expire_pending_session() {
-                registry.remove_if_same(&pending_session_id, &identity);
+            tokio::pin!(post_idle);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = parent.cancelled() => break,
+                    () = control.cancelled() => break,
+                    () = &mut post_idle => break,
+                    () = tokio::time::sleep_until(pending.into()), if pairing => {
+                        let Some(session) = identity.upgrade() else { return };
+                        if session.expire_pending_session() {
+                            break;
+                        }
+                        pairing = false;
+                    }
+                }
+            }
+            if let (Some(registry), Some(session)) = (registry.upgrade(), identity.upgrade()) {
+                session.close_application();
+                registry.remove_if_same(&session_id, &session);
             }
         });
     }

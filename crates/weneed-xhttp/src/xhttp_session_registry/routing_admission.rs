@@ -56,11 +56,13 @@ impl XhttpSessionRegistry {
         Self {
             inner: Arc::new(RegistryInner {
                 runtime,
+                stop: CancellationToken::new(),
                 cancellation,
                 registry_policy,
                 application_policy,
                 listener_budget,
                 registry: Mutex::new(RegistryState {
+                    recent: super::recent::Recent::default(),
                     closed: false,
                     pending_sessions: 0,
                     sessions: HashMap::new(),

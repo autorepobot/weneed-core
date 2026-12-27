@@ -488,6 +488,7 @@ pub struct BodyDecoder {
     buffer: BytesMut,
     pending: Option<(usize, usize)>,
     terminated: bool,
+    trailing_bytes: bool,
 }
 
 impl BodyDecoder {
@@ -532,6 +533,7 @@ impl BodyDecoder {
             buffer: BytesMut::new(),
             pending: None,
             terminated: false,
+            trailing_bytes: false,
         }
     }
 
@@ -577,6 +579,19 @@ impl BodyDecoder {
         }
     }
 
+    /// Whether a completed terminal and trailing data shared a decoder input.
+    /// Stream owners decide whether their transport permits any such suffix.
+    #[must_use]
+    pub const fn saw_trailing_bytes(&self) -> bool {
+        self.trailing_bytes
+    }
+
+    fn observe_terminal(&mut self) {
+        self.terminated = true;
+        self.trailing_bytes = !self.buffer.is_empty();
+        self.buffer.clear();
+    }
+
     /// Consumes arbitrary transport fragments and returns all newly authenticated frames.
     ///
     /// # Errors
@@ -616,8 +631,7 @@ impl BodyDecoder {
                     return Err(VmessError::AuthenticationFailed);
                 }
                 if overhead == 0 && size == 0 {
-                    self.terminated = true;
-                    self.buffer.clear();
+                    self.observe_terminal();
                     break;
                 }
                 self.pending = Some((size, padding));
@@ -634,8 +648,7 @@ impl BodyDecoder {
                 .ok_or(VmessError::AuthenticationFailed)?;
             if overhead == 0 {
                 if payload.is_empty() {
-                    self.terminated = true;
-                    self.buffer.clear();
+                    self.observe_terminal();
                     break;
                 }
                 frames.push(payload.to_vec());
@@ -649,8 +662,7 @@ impl BodyDecoder {
                     payload,
                 )?;
                 if plaintext.is_empty() {
-                    self.terminated = true;
-                    self.buffer.clear();
+                    self.observe_terminal();
                     break;
                 }
                 frames.push(plaintext);
@@ -699,6 +711,22 @@ mod tests {
         (0..length)
             .map(|index| (index.wrapping_mul(197).wrapping_add(41) & 0xff) as u8)
             .collect()
+    }
+
+    #[test]
+    fn terminal_reports_a_coalesced_suffix_without_releasing_it_as_payload() {
+        for security in [Security::Aes128Gcm, Security::ChaCha20Poly1305, Security::None] {
+            for suffix in [b"".as_slice(), b"unclaimed"] {
+                let mut sender = BodyEncoder::new(security, [7; 16], [9; 16]);
+                let mut receiver = BodyDecoder::new(security, [7; 16], [9; 16]);
+                let mut bytes = sender.encode_stream(b"one").expect("encode payload");
+                bytes.extend(sender.finish().expect("terminal"));
+                bytes.extend_from_slice(suffix);
+                assert_eq!(receiver.decode(&bytes).expect("decode"), [b"one"]);
+                assert!(receiver.is_terminated());
+                assert_eq!(receiver.saw_trailing_bytes(), !suffix.is_empty());
+            }
+        }
     }
 
     #[test]

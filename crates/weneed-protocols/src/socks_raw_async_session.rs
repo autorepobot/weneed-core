@@ -521,9 +521,9 @@ impl RawUploadReady {
         };
         match self {
             Self::Vless(mut ready) => {
-                // Packet-up can retire its GET as soon as the upload drains.
-                // Its reader must observe that stop before each new read.
-                if !ready.writer.upload_drain_ends_session() {
+                // Unframed packet uploads have a separate post-drain idle
+                // budget, observed before every new download read.
+                if !ready.writer.packet_upload_without_fin() {
                     ready.reader.align_relay_reads(
                         client_budget.preferred(),
                         policy.and_then(|monitor| monitor.rate_limiter()),

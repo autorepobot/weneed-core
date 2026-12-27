@@ -213,7 +213,16 @@ impl PreparedVmessInbound {
         })
     }
 
-    const fn outer_encrypted(&self) -> bool {
+    fn outer_encrypted(&self) -> bool {
+        // An H3-only listener has no TCP security wrapper. Its prepared
+        // QUIC endpoint can exist only after TLS has been configured.
+        #[cfg(feature = "transport-xhttp-h3")]
+        if let InboundTransport::Xhttp(http) = &self.transport
+            && !self.transport.is_tcp_transport()
+            && http.supports_h3()
+        {
+            return true;
+        }
         !matches!(self.security, InboundSecurity::None)
     }
 
@@ -242,6 +251,8 @@ pub struct VmessProtocolSessionContext<'a, D: ?Sized, O: ?Sized> {
 }
 
 pub(crate) struct VmessDynSessionContext<'a> {
+    #[cfg(feature = "transport-xhttp")]
+    pub upload_boundary: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
     pub raw_tcp_plain: bool,
     pub response_end: ResponseEnd,
     pub endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
@@ -523,9 +534,12 @@ impl<IO: crate::hooks::BoxedAsyncIo> crate::inbound::transport::StreamHandler<IO
     fn serve<'a>(&'a self, app: crate::inbound::transport::StreamRequest<'a, IO>)
         -> crate::inbound::transport::SessionFuture<'a>
     {
-        serve_vmess_protocol_io(
-            app.io,
-            VmessProtocolSessionContext {
+        Box::pin(serve_vmess_protocol_io_inner(
+            Box::new(app.io),
+            VmessDynSessionContext {
+                #[cfg(feature = "transport-xhttp")]
+                upload_boundary: app.upload_boundary,
+                response_end: ResponseEnd::Stream,
                 raw_tcp_plain: false,
                 endpoint: app.endpoint,
                 local_addr: app.local_addr,
@@ -539,8 +553,8 @@ impl<IO: crate::hooks::BoxedAsyncIo> crate::inbound::transport::StreamHandler<IO
                 streams: &app.services.resource_budgets.streams,
             },
             app.report,
-            app.guard,
-        )
+            app.guard.into_dyn(),
+        ))
     }
 }
 
@@ -552,6 +566,8 @@ impl crate::inbound::transport::MkcpHandler for PreparedVmessInbound {
     ) -> crate::inbound::transport::SessionFuture<'a> {
         let (stream, retirement) = crate::mkcp::framed_tls::Inbound::new(app.io);
         let context = VmessDynSessionContext {
+            #[cfg(feature = "transport-xhttp")]
+            upload_boundary: None,
             raw_tcp_plain: false,
             response_end: ResponseEnd::MkcpTls(retirement),
             endpoint: app.endpoint,
@@ -604,6 +620,8 @@ where
         serve_vmess_protocol_io_inner(
             Box::new(io),
             VmessDynSessionContext {
+                #[cfg(feature = "transport-xhttp")]
+                upload_boundary: None,
                 raw_tcp_plain,
                 response_end: ResponseEnd::Stream,
                 endpoint,
@@ -1004,6 +1022,10 @@ async fn dispatch_vmess_tcp(
     let carrier_chunk = crate::relay_read::payload_goal(&io);
     let (rd, wr) = tokio::io::split(io);
     let mut cr = VmessServerReadHalf::new(rd, decoder);
+    #[cfg(feature = "transport-xhttp")]
+    {
+        cr.upload_boundary.clone_from(&ctx.upload_boundary);
+    }
     let mut cw = VmessServerWriteHalf::new(wr, encoder, response_header, ctx.response_end.clone())
         .with_carrier_chunk(carrier_chunk);
     let response_budget = cw.downlink_budget();
@@ -1409,6 +1431,8 @@ async fn dispatch_vmess_sing_mux(
 
 /// Chunk-boundary-preserving server reader over decrypted `VMess` body chunks.
 struct VmessServerReadHalf<R> {
+    #[cfg(feature = "transport-xhttp")]
+    upload_boundary: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
     inner: R,
     decoder: BodyDecoder,
     chunks: VecDeque<Vec<u8>>,
@@ -1422,6 +1446,8 @@ struct VmessServerReadHalf<R> {
 impl<R: AsyncRead + Unpin> VmessServerReadHalf<R> {
     fn new(inner: R, decoder: BodyDecoder) -> Self {
         Self {
+            #[cfg(feature = "transport-xhttp")]
+            upload_boundary: None,
             inner,
             decoder,
             chunks: VecDeque::new(),
@@ -1534,6 +1560,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for VmessServerReadHalf<R> {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             this.chunks.extend(frames);
             if this.decoder.is_terminated() {
+                #[cfg(feature = "transport-xhttp")]
+                if let Some(boundary) = this.upload_boundary.take() {
+                    if this.decoder.saw_trailing_bytes() {
+                        boundary.reject_trailing();
+                    } else {
+                        boundary.protocol_finished();
+                    }
+                }
                 this.eof = true;
             }
         }
@@ -1546,6 +1580,49 @@ mod ws_response_tests;
 
 #[cfg(test)]
 mod vmess_inbound_edge_tests {
+    #[cfg(feature = "transport-xhttp-h3")]
+    #[tokio::test]
+    async fn h3_only_tls_is_transport_owned_and_does_not_override_an_explicit_cipher_policy() {
+        use base64ct::{Base64, Encoding};
+        use weneed_vmess_wire::Security;
+        let pair = rcgen::generate_simple_self_signed(vec!["http.test".to_owned()])
+            .expect("local server certificate");
+        let pem = |label: &str, der: &[u8]| {
+            let body = Base64::encode_string(der);
+            format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        };
+        let tls = serde_json::json!({"type":"tls","settings":{"certificates":[{
+            "cert":pem("CERTIFICATE", pair.cert.der().as_ref()),
+            "key":pem("PRIVATE KEY", &pair.signing_key.serialize_der())
+        }]}});
+        let plain = serde_json::json!({"type":"none"});
+        let clock = std::sync::Arc::new(super::NtpClock::new(false));
+        for (versions, security, policy, plain_body) in [
+            (vec!["h1"], &plain, "auto", false),
+            (vec!["h2"], &plain, "auto", false),
+            (vec!["h2", "h3"], &tls, "auto", true),
+            (vec!["h3"], &tls, "aeadOnly", false),
+            (vec!["h3"], &tls, "auto", true),
+        ] {
+            let json = serde_json::json!({
+                "general":{"schema":{"major":1,"minor":0}},
+                "inbound":[{"protocol":"vmess","tag":"in","listen":{"address":"127.0.0.1","port":12935},
+                    "settings":{"users":[{"uuid":"00112233-4455-6677-8899-aabbccddeeff"}],"cipherPolicy":policy},
+                    "transport":{"type":"xhttp","settings":{"httpVersions":versions,"path":"/test"}},
+                    "security":security}],
+                "outbound":[{"tag":"direct","protocol":"direct"}],"route":{"final":"direct"}
+            });
+            let configuration = weneed_config_adapter::parse_native_config_json(&json.to_string())
+                .expect("valid XHTTP policy");
+            let ready = super::PreparedVmessInbound::prepare(&configuration.inbounds()[0], &clock)
+                .expect("prepare listener without binding");
+            assert!(ready.cipher_allowed(Security::Aes128Gcm));
+            for cipher in [Security::Zero, Security::None] {
+                assert_eq!(ready.cipher_allowed(cipher), plain_body, "{versions:?} / {policy}");
+            }
+        }
+    }
+
     #[test]
     fn raw_tcp_plain_is_true_only_for_tcp_sockets_not_unix_or_duplex() {
         let rt = tokio::runtime::Builder::new_current_thread()

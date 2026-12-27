@@ -1597,7 +1597,11 @@ async fn public_h1_packet_xmux_path_carries_plain_vless_bidirectionally() {
     let mut response = Vec::new();
     timeout(Duration::from_secs(3), frontend.read_to_end(&mut response)).await.unwrap().unwrap();
     assert_eq!(response, TARGET_PAYLOAD);
-    assert_eq!(relay.await.unwrap(), native_client::AsyncRawSocksSessionTermination::DirectionsClosed);
+    let completed = timeout(Duration::from_secs(30), relay)
+        .await
+        .expect("packet-up frontend without an explicit timeout policy never retired")
+        .expect("join packet-up relay");
+    assert_eq!(completed, native_client::AsyncRawSocksSessionTermination::DirectionsClosed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     target.join().unwrap();
     client.shutdown().await;

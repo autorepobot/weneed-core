@@ -346,9 +346,10 @@ pub fn application_queue(
             })
         })
     };
-    let duplex = Arc::new(move |stream, peer, preferred_write_chunk| {
-        dispatch(XhttpStreamIo::duplex_with_chunk_limit(
+    let duplex = Arc::new(move |stream, boundary, peer, preferred_write_chunk| {
+        dispatch(XhttpStreamIo::tracked_duplex(
             stream,
+            boundary,
             peer,
             preferred_write_chunk,
         ))

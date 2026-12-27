@@ -15,6 +15,9 @@ const WAIT: Duration = Duration::from_secs(8);
 #[path = "xhttp_h2_revocation_tests.rs"]
 mod revocation;
 
+#[path = "xhttp_h2_split_close_tests.rs"]
+mod split_close;
+
 type Incoming = (
     http::Request<h2::RecvStream>,
     h2::server::SendResponse<Bytes>,

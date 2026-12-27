@@ -169,6 +169,58 @@ struct FullReads {
     lengths: Vec<usize>,
 }
 
+#[test]
+fn packet_reply_wait_preserves_the_download_policy_in_both_directions() {
+    let fallback = Duration::from_secs(
+        weneed_config_adapter::NativePolicyValues::default().downlink_only_secs,
+    );
+    assert_eq!(PostDrain::new(None).limit(), fallback);
+    for downlink_only in [None, Some(Duration::from_secs(2)), Some(Duration::from_secs(15))] {
+        let limits = crate::connection_policy::EffectiveStreamTimeouts {
+            conn_idle: None,
+            uplink_only: Some(Duration::from_secs(3)),
+            downlink_only,
+            udp_idle: None,
+            buffer_bytes: 16_384,
+            live_counters: None,
+        };
+        let policy = Arc::new(AsyncPolicyMonitor::new(None, Some(limits)));
+        assert_eq!(PostDrain::new(Some(&policy)).limit(), downlink_only.unwrap_or(fallback));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn packet_upload_idle_only_bounds_a_pending_read_after_the_posts_are_done() {
+    let end = PostDrain::new(None);
+    let before = end.idle();
+    tokio::pin!(before);
+    poll_fn(|cx| {
+        assert!(before.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    poll_fn(|cx| {
+        assert!(before.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    end.start();
+    let remaining = end.limit();
+    for _ in 0..3 {
+        let pending = end.idle();
+        tokio::pin!(pending);
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        tokio::time::advance(remaining / 2).await;
+        poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending(), "progress must retain the GET");
+            Poll::Ready(())
+        }).await;
+    }
+    tokio::time::timeout(remaining * 2, end.idle()).await.expect("idle window did not close");
+}
+
 impl NativeSocksRead for FullReads {
     fn read<'a>(
         &'a mut self,

@@ -73,7 +73,20 @@ impl ReservedDownload<'_> {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<XhttpDownloadStream, VlessRawFailure> {
-        match self {
+        self.open_with_kind(session, deadline, cancel)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    // Report the actual selected leg, including a deferred ALPN negotiation.
+    pub(crate) async fn open_with_kind(
+        self,
+        session: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<(XhttpDownloadStream, bool), VlessRawFailure> {
+        let dedicated = matches!(&self, Self::Http1 { .. });
+        let stream = match self {
             Self::Http1 { plan, io, slot } => plan
                 .open(io, slot, session, deadline, cancel)
                 .await
@@ -102,9 +115,10 @@ impl ReservedDownload<'_> {
                 let reserved =
                     Box::pin(leg.reserve_at(&target, deadline, cancel, &facts, tasks, None))
                         .await?;
-                Box::pin(reserved.open(session, deadline, cancel)).await
+                return Box::pin(reserved.open_with_kind(session, deadline, cancel)).await;
             }
-        }
+        }?;
+        Ok((stream, dedicated))
     }
 }
 

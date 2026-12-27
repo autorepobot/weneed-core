@@ -45,6 +45,8 @@ impl Session {
         report: &'a mut AsyncRawSocksSessionReport,
     ) -> StreamRequest<'a, IO> {
         StreamRequest {
+            #[cfg(feature = "transport-xhttp")]
+            upload_boundary: None,
             io,
             negotiated,
             endpoint: self.endpoint.clone(),

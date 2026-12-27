@@ -57,7 +57,7 @@ impl RegistryInner {
         }
     }
 
-    pub(super) fn remove_if_same(&self, session_id: &str, session: &Arc<RegistrySession>) -> bool {
+    pub(super) fn remove_if_same(self: &Arc<Self>, session_id: &str, session: &Arc<RegistrySession>) -> bool {
         let mut registry = self.lock_registry();
         if registry
             .sessions
@@ -67,6 +67,7 @@ impl RegistryInner {
             if let Some(removed) = registry.sessions.remove(session_id) {
                 removed.release_pending_quota_locked(&mut registry);
                 self.record_retired_tombstone_locked(&mut registry, session_id, &removed);
+                registry.recent.record(self, session_id, removed.slot_auth_gen);
             }
             true
         } else {
@@ -151,7 +152,7 @@ impl RegistrySession {
         let unresolved_legacy =
             state.application.phase == RegistryApplicationPhase::LegacyTaken && unresolved_upload;
         if (pending_application || unresolved_legacy)
-            && Instant::now() >= state.application.pending_deadline
+            && tokio::time::Instant::now().into_std() >= state.application.pending_deadline
         {
             let readers = self.close_transition_locked(&mut state);
             drop(state);
@@ -168,7 +169,7 @@ impl RegistrySession {
         let mut state = self.lock_transition();
         match state.application.phase {
             RegistryApplicationPhase::Pending => {
-                if state.upload.source == RegistryUploadSource::Closed {
+                if state.upload.source == RegistryUploadSource::Closed || self.legacy_control.is_cancelled() {
                     return Err(XhttpSessionRegistryError::ApplicationClosed);
                 }
                 if state.upload.reader_taken {
@@ -195,6 +196,24 @@ impl RegistrySession {
         }
     }
 
+    pub(super) fn finish_download(&self) {
+        let mut state = self.lock_transition();
+        if !state.downlink_paired || state.download_finished {
+            return;
+        }
+        state.download_finished = true;
+        if state.upload.source == RegistryUploadSource::Packet {
+            self.arm_packet_idle();
+        }
+    }
+
+    fn arm_packet_idle(&self) {
+        self.packet_upload.arm_idle(self.packet_idle);
+        // One monitor per logical session. notify_one retains a permit
+        // even before the monitor first polls the download signal.
+        self.packet_drain.notify_one();
+    }
+
     pub(super) fn admit_packet(
         &self,
         sequence: u64,
@@ -218,7 +237,11 @@ impl RegistrySession {
         {
             return Ok(None);
         }
-        if state.application.phase == RegistryApplicationPhase::Closed {
+        if state.application.phase == RegistryApplicationPhase::Closed || self.legacy_control.is_cancelled() {
+            return Err(XhttpSessionRegistryError::ApplicationClosed);
+        }
+        #[cfg(feature = "transport-xhttp")]
+        if self.legacy_control.upload_ended() {
             return Err(XhttpSessionRegistryError::ApplicationClosed);
         }
         match state.upload.source {
@@ -235,6 +258,9 @@ impl RegistrySession {
             .admit_with_authority(sequence, payload, lifetime, peer)?;
         if accepted.is_some() && state.upload.source == RegistryUploadSource::Unresolved {
             state.upload.source = RegistryUploadSource::Packet;
+            if state.download_finished {
+                self.arm_packet_idle();
+            }
             self.transition.notify_readers();
         }
         let mut promote = false;
@@ -360,7 +386,7 @@ impl RegistrySession {
         reader: LegacyUploadReader,
     ) -> Result<(), XhttpSessionRegistryError> {
         let mut state = self.lock_transition();
-        if state.application.phase == RegistryApplicationPhase::Closed {
+        if state.application.phase == RegistryApplicationPhase::Closed || self.legacy_control.is_cancelled() {
             return Err(XhttpSessionRegistryError::ApplicationClosed);
         }
         match state.upload.source {

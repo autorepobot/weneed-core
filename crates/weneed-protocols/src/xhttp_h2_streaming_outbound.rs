@@ -220,6 +220,7 @@ impl UploadPlan {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamOne, "", None),
             download: Box::new(ResponseReader::with_path(response, path.clone())),
             download_finished: false,
+            response_close: None,
             upload: Upload::Stream {
                 stream,
                 _slot: slot,
@@ -351,6 +352,7 @@ impl UploadPlan {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, flights),
             download,
             download_finished: false,
+            response_close: None,
             upload,
             path,
         })
@@ -361,11 +363,54 @@ pub struct StreamingIo {
     pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
     download: XhttpDownloadStream,
     download_finished: bool,
+    response_close: Option<(FinalHalf, Pin<Box<tokio::time::Sleep>>)>,
     upload: Upload,
     path: Option<PathLease>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FinalHalf {
+    Upload,
+    Download,
+}
+
 impl StreamingIo {
+    /// A split POST can outlive both application terminals. Dropping its
+    /// response early queues CANCEL and can discard the request `END_STREAM`.
+    /// Only the last half owns the response waker and bounded deadline.
+    fn poll_final_response(&mut self, cx: &mut Context<'_>, half: FinalHalf) -> Poll<io::Result<()>> {
+        let Upload::Stream { stream, .. } = &mut self.upload else {
+            return Poll::Ready(Ok(()));
+        };
+        stream.response.check()?;
+        if !self.download_finished || !stream.closed || stream.duplex {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some((owner, deadline)) = &mut self.response_close {
+            if *owner != half {
+                return Poll::Ready(Ok(()));
+            }
+            if deadline.as_mut().poll(cx).is_ready() {
+                return stream.response.fail(io::ErrorKind::TimedOut.into());
+            }
+        }
+        match stream.poll_response(cx) {
+            Poll::Ready(result) => {
+                self.response_close = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                if self.response_close.is_none() {
+                    let mut deadline = Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3)));
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        return stream.response.fail(io::ErrorKind::TimedOut.into());
+                    }
+                    self.response_close = Some((half, deadline));
+                }
+                Poll::Pending
+            }
+        }
+    }
     pub(crate) fn abort_upload(&mut self) {
         match &mut self.upload {
             Upload::Stream { stream, .. } => stream.stream.send_reset(h2::Reason::CANCEL),
@@ -410,8 +455,11 @@ impl AsyncRead for StreamingIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 || self.download_finished {
+        if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
+        }
+        if self.download_finished {
+            return self.poll_final_response(cx, FinalHalf::Download);
         }
         if let Upload::Packet(packet) = &self.upload {
             packet.observe_read(cx)?;
@@ -421,7 +469,12 @@ impl AsyncRead for StreamingIo {
         {
             result?;
         }
+        let available = output.remaining();
         let result = Pin::new(self.download.as_mut()).poll_read(cx, output);
+        if matches!(result, Poll::Ready(Ok(()))) && output.remaining() == available {
+            self.download_finished = true;
+            return self.poll_final_response(cx, FinalHalf::Download);
+        }
         if let Poll::Ready(Err(error)) = &result
             && let Upload::Stream { stream, .. } = &self.upload
             && let Some(error) = error
@@ -453,7 +506,8 @@ impl AsyncWrite for StreamingIo {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(self.upload.writer()).poll_shutdown(cx)
+        ready!(Pin::new(self.upload.writer()).poll_shutdown(cx))?;
+        self.poll_final_response(cx, FinalHalf::Upload)
     }
 }
 
@@ -484,6 +538,8 @@ fn peer_finished_response(stream: &SendStream<Bytes>, error: &h2::Error) -> bool
         && error.is_reset()
         && error.reason() == Some(h2::Reason::NO_ERROR)
         && !state.peer_excluded_by_goaway
+        && state.queued_data_bytes == 0
+        && state.codec_pending_data_bytes == 0
         && state.discarded_data_bytes == 0
         && state.remote_reset.is_some_and(|reset| {
             reset.after_end_stream && reset.reason == h2::Reason::NO_ERROR

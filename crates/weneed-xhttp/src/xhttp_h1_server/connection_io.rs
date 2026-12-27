@@ -7,11 +7,15 @@ use super::{
     H1ServerPolicy, H1ServerRequest, H1ServerResponseStream, Instant, SERVER_IO_CHUNK_BYTES,
     SocketAddr, decode_h1_request_head, timeout,
 };
-#[cfg(feature = "transport-xhttp")]
+#[cfg(all(test, feature = "transport-xhttp"))]
 use super::io;
 #[cfg(any(test, feature = "test-support"))]
 use super::{ConnectionDiagnosticGuard, H1ServerConnectionDiagnosticPhase};
 use super::accept_loop::{DynH1ServerHandler, H1ParsedServerRequest, H1ServerIo};
+
+#[cfg(all(test, feature = "transport-xhttp"))]
+#[path = "../unit_tests/xhttp_h1_upload_end.rs"]
+mod upload_end_tests;
 
 pub(super) struct H1ServerReadContext<'a> {
     pub(super) lifetime_deadline: Instant,
@@ -20,7 +24,7 @@ pub(super) struct H1ServerReadContext<'a> {
     pub(super) policy: H1ServerPolicy,
     pub(super) peer: Option<SocketAddr>,
     pub(super) endpoint: Option<&'a weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
-    #[cfg_attr(not(feature = "transport-xhttp"), allow(dead_code))]
+    #[cfg(feature = "transport-xhttp")]
     pub(super) effective_max_plaintext: Option<usize>,
     pub(super) bytes_read: &'a mut u64,
     #[cfg(any(test, feature = "test-support"))]
@@ -189,6 +193,7 @@ pub(super) async fn read_server_body(
 #[cfg(feature = "transport-xhttp")]
 #[derive(Clone, Copy)]
 pub(super) struct H1DuplexIo<'a> {
+    pub(super) boundary: &'a crate::upload_boundary::UploadBoundary,
     pub(super) deadline: Instant,
     pub(super) forced: &'a CancellationToken,
     pub(super) limits: H1CodecLimits,
@@ -197,74 +202,10 @@ pub(super) struct H1DuplexIo<'a> {
 }
 
 #[cfg(feature = "transport-xhttp")]
-pub(super) async fn read_duplex_request(
-    source: &mut (dyn AsyncRead + Unpin + Send),
-    application: &mut (dyn AsyncWrite + Unpin + Send),
-    buffer: &mut Vec<u8>,
-    framing: H1BodyFraming,
-    bytes_read: &mut u64,
-    context: &H1DuplexIo<'_>,
-    mut on_first_payload: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<(), H1ServerConnectionEnd> {
-    let mut remaining = match framing {
-        H1BodyFraming::ContentLength(bytes) => bytes,
-        H1BodyFraming::None | H1BodyFraming::Chunked => 0,
-        H1BodyFraming::CloseDelimited => return Err(H1ServerConnectionEnd::Framing(
-            H1CodecError::UnsupportedTransferEncoding,
-        )),
-    };
-    let mut chunked = (framing == H1BodyFraming::Chunked)
-        .then(|| H1ChunkDecoder::new_streaming(context.limits));
-    let mut decoded = Vec::new();
-    loop {
-        decoded.clear();
-        let (consumed, complete) = if let Some(decoder) = &mut chunked {
-            let step = decoder.decode(buffer, &mut decoded).map_err(H1ServerConnectionEnd::Framing)?;
-            (step.consumed(), step.is_complete())
-        } else {
-            let consumed = remaining.min(buffer.len());
-            decoded.extend_from_slice(buffer.get(..consumed).unwrap_or(buffer));
-            remaining -= consumed;
-            (consumed, remaining == 0)
-        };
-        buffer.drain(..consumed);
-        if !decoded.is_empty() {
-            match application.write_all(&decoded).await {
-                Ok(()) => {
-                    if let Some(cb) = on_first_payload.take() {
-                        cb();
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-                Err(_) => return Err(H1ServerConnectionEnd::StreamingAborted),
-            }
-        }
-        if complete {
-            if let Some(finished) = context.upload_finished {
-                finished.store(true, std::sync::atomic::Ordering::Release);
-            }
-            return application.shutdown().await.map_err(|_| H1ServerConnectionEnd::StreamingAborted);
-        }
-        if read_server_bytes(
-            source,
-            buffer,
-            ServerReadBudget {
-                deadline: context.deadline,
-                timeout_end: H1ServerConnectionEnd::MaxLifetime,
-                draining: None,
-                forced: context.forced,
-            },
-            bytes_read,
-            #[cfg(any(test, feature = "test-support"))]
-            None,
-        )
-        .await?
-            == 0
-        {
-            return Err(H1ServerConnectionEnd::EarlyClose);
-        }
-    }
-}
+#[path = "request_body.rs"]
+mod request_body;
+#[cfg(feature = "transport-xhttp")]
+pub(super) use request_body::read_duplex_request;
 
 #[cfg(feature = "transport-xhttp")]
 pub(super) async fn write_duplex_body(
@@ -541,6 +482,9 @@ pub(super) async fn write_server_streaming_body(
                 && let Some(diagnostic) = diagnostic.as_deref_mut()
             {
                 diagnostic.zero_flushed();
+            }
+            if result.is_ok() {
+                body.response_flushed();
             }
             return result;
         };

@@ -187,15 +187,17 @@ impl XhttpDial<'_> {
         .await?;
         let download =
             Box::pin(self.reserve_xhttp_download(leg, &target, deadline, cancel, facts)).await?;
-        Box::pin(upload.open(
+        let dedicated = matches!(&download, ReservedDownload::Http1 { .. });
+        let mut stream = Box::pin(upload.open(
             slot,
             packet_redial,
             deadline,
             cancel,
             async move |session| Box::pin(download.open(session, deadline, cancel)).await,
         ))
-        .await
-        .map(|io| RawIo::XhttpH2(Box::new(io)))
+        .await?;
+        stream.session.dedicated_h1 = dedicated;
+        Ok(RawIo::XhttpH2(Box::new(stream)))
     }
 
     async fn connect_h1_packet(
@@ -271,10 +273,13 @@ impl XhttpDial<'_> {
                     .await?
             }
             Downlink::Independent(down) => {
-                Box::pin(upload.open(up, redial, async move |session| {
+                let dedicated = matches!(&down, ReservedDownload::Http1 { .. });
+                let mut io = Box::pin(upload.open(up, redial, async move |session| {
                     Box::pin(down.open(session, deadline, cancel)).await
                 }))
-                .await?
+                .await?;
+                io.session.dedicated_h1 = dedicated;
+                io
             }
         };
         Ok(RawIo::XhttpH1Packet(Box::new(io)))
@@ -364,7 +369,8 @@ impl XhttpDial<'_> {
                     let download =
                         Box::pin(self.reserve_xhttp_download(leg, target, deadline, cancel, facts))
                             .await?;
-                    Box::pin(h2.open(
+                    let dedicated = matches!(&download, ReservedDownload::Http1 { .. });
+                    let mut stream = Box::pin(h2.open(
                         slot,
                         packet_redial,
                         deadline,
@@ -373,7 +379,9 @@ impl XhttpDial<'_> {
                             Box::pin(download.open(session, deadline, cancel)).await
                         },
                     ))
-                    .await?
+                    .await?;
+                    stream.session.dedicated_h1 = dedicated;
+                    stream
                 } else if let Some(download) = download {
                     h2.open_shared(slot, download, packet_redial, deadline, cancel)
                         .await?

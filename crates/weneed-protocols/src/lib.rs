@@ -341,6 +341,8 @@ pub mod ws_server_session;
 #[cfg(feature = "transport-ws")]
 pub mod ws_transport;
 #[cfg(feature = "transport-xhttp")]
+mod xhttp_h1_close;
+#[cfg(feature = "transport-xhttp")]
 pub mod xhttp_h1_outbound;
 #[cfg(feature = "transport-xhttp")]
 pub mod xhttp_h1_packet_outbound;

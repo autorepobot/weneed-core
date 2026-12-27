@@ -186,6 +186,7 @@ struct PacketUpServerShared {
 }
 
 struct PacketUpServerState {
+    upload_idle: Option<UploadIdle>,
     inbox: PacketInbox,
     reader_taken: bool,
     termination: PacketUpServerTermination,
@@ -198,7 +199,22 @@ enum PacketUpServerTermination {
     Open,
     Closed,
     Cancelled,
+    Undelivered,
     Failed(PacketInboxError),
+}
+
+#[derive(Clone, Copy)]
+struct UploadIdle {
+    duration: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl PacketUpServerState {
+    fn progress(&mut self) {
+        if let Some(idle) = self.upload_idle.as_mut() {
+            idle.deadline = tokio::time::Instant::now() + idle.duration;
+        }
+    }
 }
 
 impl PacketUpServerInbox {
@@ -229,6 +245,7 @@ impl PacketUpServerInbox {
             listener_budget,
             anchored_first_data: AtomicBool::new(false),
             state: Mutex::new(PacketUpServerState {
+                upload_idle: None,
                 inbox: PacketInbox::new(limits),
                 reader_taken: false,
                 termination: PacketUpServerTermination::Open,
@@ -303,9 +320,14 @@ impl PacketUpServerInbox {
             shared.notify_readers();
             return Err(PacketUpServerError::Cancelled);
         }
+        if shared.expire_upload_idle(&mut state) {
+            drop(state);
+            shared.notify_readers();
+            return Err(PacketUpServerError::Closed);
+        }
         match state.termination {
             PacketUpServerTermination::Open => {}
-            PacketUpServerTermination::Closed => return Err(PacketUpServerError::Closed),
+            PacketUpServerTermination::Closed | PacketUpServerTermination::Undelivered => return Err(PacketUpServerError::Closed),
             PacketUpServerTermination::Cancelled => return Err(PacketUpServerError::Cancelled),
             PacketUpServerTermination::Failed(error) => {
                 return Err(PacketUpServerError::Inbox(error));
@@ -313,6 +335,7 @@ impl PacketUpServerInbox {
         }
 
         let has_data = payload.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let advances = has_data && state.inbox.next_sequence() == sequence;
         let bytes_before = state.inbox.buffered_bytes();
         let mut reserved_bytes = 0usize;
         let result = state.inbox.accept_retaining_with_budget(sequence, payload, |needed| {
@@ -340,6 +363,9 @@ impl PacketUpServerInbox {
         }
         match result {
             Ok(accepted) => {
+                if accepted == PacketUpAccept::New && advances {
+                    state.progress();
+                }
                 if accepted == PacketUpAccept::New && has_data
                     && state.first_data.is_none_or(|(first, _)| sequence < first)
                 {
@@ -384,7 +410,7 @@ impl PacketUpServerInbox {
         }
         match state.termination {
             PacketUpServerTermination::Open => {}
-            PacketUpServerTermination::Closed => return Err(PacketUpServerError::Closed),
+            PacketUpServerTermination::Closed | PacketUpServerTermination::Undelivered => return Err(PacketUpServerError::Closed),
             PacketUpServerTermination::Cancelled => return Err(PacketUpServerError::Cancelled),
             PacketUpServerTermination::Failed(error) => {
                 return Err(PacketUpServerError::Inbox(error));
@@ -397,6 +423,29 @@ impl PacketUpServerInbox {
         Ok(PacketUpServerReader {
             shared: Arc::clone(shared),
         })
+    }
+
+    pub(crate) fn arm_idle(&self, duration: Duration) {
+        let mut state = self.owner.shared.lock_state();
+        if state.termination == PacketUpServerTermination::Open && state.upload_idle.is_none() {
+            state.upload_idle = Some(UploadIdle { duration, deadline: tokio::time::Instant::now() + duration });
+        }
+    }
+
+    /// Recheck progress under the same lock as admission. Neither a stale
+    /// timer nor a late POST may win after the other already committed.
+    pub(crate) fn idle_deadline(&self) -> Option<tokio::time::Instant> {
+        let shared = &self.owner.shared;
+        let mut state = shared.lock_state();
+        if shared.expire_upload_idle(&mut state) {
+            drop(state);
+            shared.notify_readers();
+            return None;
+        }
+        if state.termination != PacketUpServerTermination::Open {
+            return None;
+        }
+        state.upload_idle.map(|idle| idle.deadline)
     }
 
     /// Idempotently closes the application stream and wakes its reader.
@@ -522,6 +571,23 @@ impl Drop for PacketUpServerReader {
 }
 
 impl PacketUpServerShared {
+    fn expire_upload_idle(&self, state: &mut PacketUpServerState) -> bool {
+        if state.termination != PacketUpServerTermination::Open
+            || state.upload_idle.is_none_or(|idle| tokio::time::Instant::now() < idle.deadline)
+        {
+            return false;
+        }
+        state.termination = if state.inbox.buffered_packets() == 0 {
+            PacketUpServerTermination::Closed
+        } else {
+            // A hole in POST sequence numbers is not successful delivery.
+            PacketUpServerTermination::Undelivered
+        };
+        state.inbox.close();
+        self.release_accounted_listener_bytes(state);
+        true
+    }
+
     fn notify_readers(&self) {
         self.ready.notify_all();
         // Includes successful empty-packet advancement and terminal changes.
@@ -537,12 +603,13 @@ impl PacketUpServerShared {
         state: &mut PacketUpServerState,
         output: &mut [u8],
     ) -> io::Result<Option<usize>> {
-        if self.observe_cancellation(state) {
+        if self.observe_cancellation(state) || self.expire_upload_idle(state) {
             self.notify_readers();
         }
         match state.termination {
             PacketUpServerTermination::Open => {}
             PacketUpServerTermination::Closed => return Ok(Some(0)),
+            PacketUpServerTermination::Undelivered => return Err(io::ErrorKind::TimedOut.into()),
             PacketUpServerTermination::Cancelled => {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -570,7 +637,12 @@ impl PacketUpServerShared {
             self.admission_ready.notify_waiters();
         }
         match copied {
-            Ok(PacketDrain::Data(copied)) => Ok(Some(copied)),
+            Ok(PacketDrain::Data(copied)) => {
+                if copied > 0 {
+                    state.progress();
+                }
+                Ok(Some(copied))
+            }
             Ok(PacketDrain::Pending) => Ok(None),
             Err(PacketInboxError::Closed) => {
                 state.termination = PacketUpServerTermination::Closed;

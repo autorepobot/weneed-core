@@ -352,7 +352,7 @@ pub struct H1ServerResponseStream {
     pub(super) events: mpsc::Receiver<H1ServerStreamEvent>,
     pub(super) ready: bool,
     pub(super) ready_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
-    pub(super) close_callback: Option<Box<dyn FnOnce() + Send + 'static>>,
+    pub(super) close_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
 }
 
 impl H1ServerResponseStream {
@@ -390,7 +390,17 @@ impl H1ServerResponseStream {
     }
 
     pub fn set_close_callback(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.set_response_end_callback(move |_| callback());
+    }
+
+    pub(crate) fn set_response_end_callback(&mut self, callback: impl FnOnce(bool) + Send + 'static) {
         self.close_callback = Some(Box::new(callback));
+    }
+
+    pub(super) fn response_flushed(&mut self) {
+        if let Some(callback) = self.close_callback.take() {
+            callback(true);
+        }
     }
 
     /// Consumes the next stream event for the H3 endpoint. Data yields
@@ -468,7 +478,7 @@ impl Drop for H1ServerResponseStream {
             callback(false);
         }
         if let Some(callback) = self.close_callback.take() {
-            callback();
+            callback(false);
         }
     }
 }
@@ -621,7 +631,7 @@ pub enum H1DuplexResponse {
     Accepted {
         headers: Vec<H1Header>,
         connection: tokio::io::DuplexStream,
-        upload_owner: Option<H1UploadOwner>,
+        upload_owner: H1UploadOwner,
     },
     Rejected(H1ServerResponse),
 }
@@ -629,9 +639,10 @@ pub enum H1DuplexResponse {
 #[cfg(feature = "transport-xhttp")]
 #[doc(hidden)]
 pub struct H1UploadOwner {
-    pub upload_finished: Arc<std::sync::atomic::AtomicBool>,
+    pub boundary: crate::upload_boundary::UploadBoundary,
+    pub upload_finished: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub on_first_payload: Option<Box<dyn FnOnce() + Send>>,
-    pub response_owner: std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+    pub response_owner: Option<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
 }
 
 impl<F, Fut> H1ServerHandler for F

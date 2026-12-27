@@ -34,6 +34,14 @@ use crate::{CancellationToken, PathLease};
 
 #[path = "xhttp_h1_entries.rs"]
 mod entries;
+mod dedicated;
+use dedicated::Dedicated;
+
+/// A packet-up GET also owns the entire connection, even if the POSTs
+/// are pooled. Finish both HTTP directions before releasing this reader.
+pub(super) fn dedicated_download(reader: H1ConnectionIo) -> XhttpDownloadStream {
+    Box::new(Dedicated::download(reader))
+}
 use entries::Entries;
 pub use entries::H1StreamLease;
 
@@ -126,7 +134,7 @@ impl Client {
         }
         let session = self.session_id()?;
         let download: Option<XhttpDownloadStream> = match (&self.download, download_io) {
-            (Some(template), Some(io)) => Some(Box::new(
+            (Some(template), Some(io)) => Some(Box::new(Dedicated::download(
                 open_leg(
                     io,
                     template,
@@ -138,7 +146,7 @@ impl Client {
                     self.budget,
                 )
                 .await?,
-            )),
+            ))),
             (None, None) => None,
             _ => {
                 return Err(VlessRawFailure::new(
@@ -159,10 +167,11 @@ impl Client {
         )
         .await?;
         let mode = if download.is_some() { XhttpClientMode::StreamUp } else { XhttpClientMode::StreamOne };
+        let mut metadata = crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, None);
+        metadata.dedicated_h1 = true;
         Ok(ClientIo {
-            session: crate::vless_raw_io::XhttpSessionMetadata::new(mode, &session, None),
-            upload,
-            download,
+            session: metadata,
+            io: Dedicated::exchange(upload, download),
             _lease: lease,
         })
     }
@@ -195,10 +204,13 @@ impl Client {
             self.budget,
         )
         .await?;
+        let mut metadata = crate::vless_raw_io::XhttpSessionMetadata::new(
+            XhttpClientMode::StreamUp, &session, None,
+        );
+        metadata.dedicated_h1 = true;
         Ok(ClientIo {
-            session: crate::vless_raw_io::XhttpSessionMetadata::new(XhttpClientMode::StreamUp, &session, None),
-            upload,
-            download: Some(reader),
+            session: metadata,
+            io: Dedicated::exchange(upload, Some(reader)),
             _lease: lease,
         })
     }
@@ -294,14 +306,14 @@ impl DownloadPlan {
         )
         .await?;
         Ok(DownloadIo {
-            reader,
+            reader: Dedicated::download(reader),
             _lease: lease,
         })
     }
 }
 
 pub struct DownloadIo {
-    reader: H1ConnectionIo,
+    reader: Dedicated,
     _lease: H1StreamLease,
 }
 
@@ -476,41 +488,28 @@ enum ResponseState {
 
 pub struct ClientIo {
     pub(crate) session: crate::vless_raw_io::XhttpSessionMetadata,
-    upload: H1ConnectionIo,
-    download: Option<XhttpDownloadStream>,
+    io: Dedicated,
     _lease: H1StreamLease,
 }
 
 impl ClientIo {
     pub fn network_lease(&self) -> Option<&PathLease> {
-        self.upload.io.network_lease()
+        self.io.network_lease()
     }
 
     #[must_use]
     pub const fn preferred_write_chunk(&self) -> Option<usize> {
-        self.upload.preferred_write_chunk()
+        self.io.preferred_write_chunk()
     }
 }
 
 impl AsyncRead for ClientIo {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         target: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let Some(download) = &mut this.download else {
-            return Pin::new(&mut this.upload).poll_read(cx, target);
-        };
-        let mut padding = [0_u8; 4096];
-        let mut ignored = ReadBuf::new(&mut padding);
-        if let Poll::Ready(result) = Pin::new(&mut this.upload).poll_read(cx, &mut ignored) {
-            result?;
-            if !ignored.filled().is_empty() {
-                cx.waker().wake_by_ref();
-            }
-        }
-        Pin::new(download.as_mut()).poll_read(cx, target)
+        Pin::new(&mut self.io).poll_read(cx, target)
     }
 }
 
@@ -520,15 +519,15 @@ impl AsyncWrite for ClientIo {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.upload).poll_write(cx, input)
+        Pin::new(&mut self.io).poll_write(cx, input)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.upload).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.upload).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -536,7 +535,8 @@ pub(super) struct H1PostResponse<I> {
     pub(super) status: u16,
     /// A sound message boundary allows reuse. A body/drain error retires only
     /// this physical socket after a complete final HTTP response head.
-    pub(super) connection: io::Result<Option<I>>,
+    pub(super) connection: io::Result<I>,
+    pub(super) reusable: bool,
 }
 
 enum StatusPolicy {
@@ -647,7 +647,8 @@ impl<I: AsyncRead + AsyncWrite + Unpin> H1ConnectionIo<I> {
         };
         Ok(H1PostResponse {
             status,
-            connection: drain.map(|()| response.reusable.then_some(response.io)),
+            reusable: drain.is_ok() && response.reusable,
+            connection: drain.map(|()| response.io),
         })
     }
 
@@ -853,6 +854,10 @@ fn invalid_response() -> io::Error {
 #[cfg(test)]
 #[path = "unit_tests/native_xhttp_h1_wire_tests.rs"]
 mod wire_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/xhttp_h1_retirement.rs"]
+pub(crate) mod retirement_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/native_xhttp_h1_server_lifetime.rs"]

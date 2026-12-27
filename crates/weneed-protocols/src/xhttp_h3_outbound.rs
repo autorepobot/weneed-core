@@ -552,27 +552,30 @@ impl ClientPlan {
         external: ReservedDownload<'_>,
         id: &str,
         dial: &Dial<'_>,
-    ) -> Result<ReadState, VlessRawFailure> {
+    ) -> Result<(ReadState, bool), VlessRawFailure> {
         self.carrier.check_parent_identity(parent, None)?;
-        let reader: XhttpDownloadStream = match external {
+        let (reader, dedicated): (XhttpDownloadStream, bool) = match external {
             ReservedDownload::Http3 {
                 plan,
                 registry,
                 dial,
                 candidates,
-            } => Box::new(
-                Box::pin(plan.dial_paired_candidates(
-                    registry,
-                    &dial,
-                    &candidates,
-                    id,
-                    Some(parent),
-                ))
-                .await?,
+            } => (
+                Box::new(
+                    Box::pin(plan.dial_paired_candidates(
+                        registry,
+                        &dial,
+                        &candidates,
+                        id,
+                        Some(parent),
+                    ))
+                    .await?,
+                ),
+                false,
             ),
-            download => Box::pin(download.open(id, dial.deadline, dial.cancel)).await?,
+            download => Box::pin(download.open_with_kind(id, dial.deadline, dial.cancel)).await?,
         };
-        Ok(ReadState::External(reader))
+        Ok((ReadState::External(reader), dedicated))
     }
 
     async fn open(
@@ -601,16 +604,19 @@ impl ClientPlan {
         }
         .map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &io::Error::other(error)))?;
         let packet_preflight = self.stage_packet_preflight(&id, &mut random, &sender)?;
-        let external = match external {
+        let (external, dedicated) = match external {
             Some(download) => {
-                Some(Box::pin(self.open_independent_download(&parent, download, &id, dial)).await?)
+                let (reader, h1) =
+                    Box::pin(self.open_independent_download(&parent, download, &id, dial)).await?;
+                (Some(reader), h1)
             }
-            None => None,
+            None => (None, false),
         };
         let needs_h3_download = external.is_none();
         let same_parent_download = needs_h3_download && download_parent.is_none();
         let flights = (self.mode == XhttpClientMode::PacketUp).then(|| PacketFlights::new(self.packet_depth));
-        let session = crate::vless_raw_io::XhttpSessionMetadata::new(self.mode, &id, flights.clone());
+        let mut session = crate::vless_raw_io::XhttpSessionMetadata::new(self.mode, &id, flights.clone());
+        session.dedicated_h1 = dedicated;
         let inputs = OpenLegInputs {
             id,
             sender,
@@ -1445,6 +1451,7 @@ enum ReadState {
     External(XhttpDownloadStream),
     Headers(Operation<RecvStream>),
     Body(RecvStream),
+    Failed(io::ErrorKind, Option<StatusCode>),
     End,
 }
 
@@ -1624,19 +1631,38 @@ impl AsyncRead for Reader {
                     return Pin::new(reader.as_mut()).poll_read(cx, output);
                 }
                 ReadState::Headers(head) => {
-                    let result = ready!(head.as_mut().poll(cx));
-                    self.response = ReadState::End;
-                    self.response = ReadState::Body(result?);
+                    match ready!(head.as_mut().poll(cx)) {
+                        Ok(stream) => self.response = ReadState::Body(stream),
+                        Err(error) => {
+                            let status = error.get_ref()
+                                .and_then(|cause| cause.downcast_ref::<ResponseStatus>())
+                                .map(|status| status.0);
+                            self.response = ReadState::Failed(error.kind(), status);
+                            return Poll::Ready(Err(error));
+                        }
+                    }
                 }
                 ReadState::Body(stream) => match ready!(stream.poll_recv_data(cx)) {
                     Ok(Some(mut bytes)) => {
                         self.buffered = bytes.copy_to_bytes(bytes.remaining());
                     }
-                    result => {
+                    Ok(None) => {
                         self.response = ReadState::End;
-                        return Poll::Ready(result.map(|_| ()).map_err(stream_error));
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(error) => {
+                        let error = stream_error(error);
+                        self.response = ReadState::Failed(error.kind(), None);
+                        return Poll::Ready(Err(error));
                     }
                 },
+                ReadState::Failed(kind, status) => {
+                    let error = status.map_or_else(
+                        || io::Error::from(*kind),
+                        |code| io::Error::new(*kind, ResponseStatus(code)),
+                    );
+                    return Poll::Ready(Err(error));
+                }
                 ReadState::End => return Poll::Ready(Ok(())),
             }
         }
@@ -1704,6 +1730,10 @@ impl AsyncWrite for ClientIo {
 #[cfg(test)]
 #[path = "unit_tests/xhttp_h3_early_response_tests.rs"]
 mod early_response_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/xhttp_h3_request_end_tests.rs"]
+mod request_end_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/native_xhttp_h3_pool_tests.rs"]

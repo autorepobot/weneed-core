@@ -17,6 +17,8 @@
 //! XHTTP and `SplitHTTP` request routing, session ownership and HTTP carriers.
 
 pub mod hooks;
+#[cfg(feature = "transport-xhttp")]
+pub mod upload_boundary;
 pub mod xhttp_mtls_auth;
 pub use weneed_reality_server_flight::CancellationToken;
 pub use weneed_transport_core::diag_observe as h2_diag_observe;

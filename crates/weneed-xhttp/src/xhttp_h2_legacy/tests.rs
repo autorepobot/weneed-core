@@ -24,6 +24,28 @@ fn stream_one_guard_cancels_an_abandoned_application() {
     assert!(control.is_cancelled());
 }
 
+#[tokio::test]
+async fn response_guard_preserves_only_a_successfully_submitted_download() {
+    use super::wire_and_close::LegacyRequestGuard;
+    use crate::xhttp_session_registry::XhttpSessionRegistry;
+
+    let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");
+    let app = registry.claim_legacy_application("live").expect("get");
+    let guard = LegacyRequestGuard::new(app.lease.clone());
+    registry.admit_packet_up("live", 0, vec![1]).await.expect("pair");
+    guard.download_sent();
+    assert!(!app.control.is_cancelled());
+    registry.admit_packet_up("live", 1, vec![2]).await.expect("still uploading");
+
+    let reset = registry.claim_legacy_application("reset").expect("get");
+    drop(LegacyRequestGuard::new(reset.lease));
+    assert!(reset.control.is_cancelled());
+    assert!(!app.control.is_cancelled());
+    assert_eq!(registry.session_count(), 1);
+    app.lease.cancel();
+    assert_eq!(registry.session_count(), 0);
+}
+
 #[test]
 fn explicit_upload_eof_remains_clean_after_later_cancellation() {
     let control = LegacySessionControl::new();
@@ -63,7 +85,7 @@ async fn cancellation_signal_wakes_without_a_polling_timer() {
     waiter.await.unwrap();
 }
 
-fn native_inbound_xhttp(settings: &str) -> XhttpPlan {
+pub(super) fn native_inbound_xhttp(settings: &str) -> XhttpPlan {
     let json = format!(
         r#"{{
             "general": {{"schema": {{"major": 1, "minor": 0}}}},
@@ -106,7 +128,7 @@ async fn hold_stream_up_response_finishes_cleanly_when_cancelled_before_padding(
     let server_task = tokio::spawn(async move {
         let mut conn = h2::server::handshake(server_io).await.unwrap();
         let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
-        let response_stream = respond
+        let mut response_stream = respond
             .send_response(
                 http::Response::builder()
                     .status(http::StatusCode::OK)
@@ -121,15 +143,17 @@ async fn hold_stream_up_response_finishes_cleanly_when_cancelled_before_padding(
         control.cancel();
         let hold = tokio::spawn(async move {
             hold_stream_up_response(
-                response_stream,
+                &mut response_stream,
                 (true, plan, Duration::from_millis(10)),
                 Arc::new(SystemLegacyEntropy::new()),
-                control,
+                control.clone(),
                 CancellationToken::new(),
                 None,
             )
             .await
-            .unwrap();
+            .expect("hold POST");
+            super::wire_and_close::finish_legacy_response(&mut response_stream, &control)
+                .expect("end POST");
         });
         while let Some(res) = conn.accept().await {
             let _ = res;

@@ -87,6 +87,7 @@ impl std::error::Error for XhttpH2ApplicationPolicyError {}
 /// Internal resource boundary for the XHTTP logical session registry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct XhttpSessionRegistryPolicy {
+    pub(super) packet_upload_idle: Duration,
     pub(super) max_sessions: NonZeroUsize,
     pub(super) max_session_id_bytes: NonZeroUsize,
     pub(super) max_pending_sessions: Option<NonZeroUsize>,
@@ -100,6 +101,7 @@ impl XhttpSessionRegistryPolicy {
     #[must_use]
     pub const fn new(max_sessions: NonZeroUsize, max_session_id_bytes: NonZeroUsize) -> Self {
         Self {
+            packet_upload_idle: Duration::from_secs(5),
             max_sessions,
             max_session_id_bytes,
             max_pending_sessions: None,
@@ -108,6 +110,17 @@ impl XhttpSessionRegistryPolicy {
             max_retired_tombstones: DEFAULT_MAX_RETIRED_SESSION_TOMBSTONES,
             tombstone_ttl: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_packet_upload_idle(mut self, budget: Option<Duration>) -> Self {
+        // A finite POST has no session-level FIN. The application's own
+        // user/route policy still applies if stricter than the listener.
+        self.packet_upload_idle = budget
+            .filter(|value| !value.is_zero())
+            .unwrap_or(Duration::from_secs(5))
+            .min(Duration::from_secs(30));
+        self
     }
 
     #[must_use]
@@ -301,6 +314,7 @@ pub struct XhttpSessionRegistry {
 
 pub(super) struct RegistryInner {
     pub(super) runtime: Handle,
+    pub(super) stop: CancellationToken,
     pub(super) cancellation: CancellationToken,
     pub(super) registry_policy: XhttpSessionRegistryPolicy,
     pub(super) application_policy: XhttpH2ApplicationPolicy,
@@ -308,7 +322,18 @@ pub(super) struct RegistryInner {
     pub(super) registry: Mutex<RegistryState>,
 }
 
+impl Drop for RegistryInner {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        let state = self.registry.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in state.sessions.values() {
+            session.close_application();
+        }
+    }
+}
+
 pub(super) struct RegistryState {
+    pub(super) recent: super::recent::Recent,
     pub(super) closed: bool,
     pub(super) pending_sessions: usize,
     pub(super) sessions: HashMap<String, Arc<RegistrySession>>,
@@ -319,6 +344,8 @@ pub(super) struct RegistryState {
 }
 
 pub(super) struct RegistrySession {
+    pub(super) packet_drain: Arc<tokio::sync::Notify>,
+    pub(super) packet_idle: Duration,
     pub(super) registry: Weak<RegistryInner>,
     pub(super) pending_quota_held: AtomicBool,
     pub(super) enforce_full_pairing_deadline: bool,
@@ -348,6 +375,7 @@ impl RegistryTransition {
 }
 
 pub(super) struct RegistrySessionState {
+    pub(super) download_finished: bool,
     pub(super) downlink_paired: bool,
     pub(super) uplink_anchored: bool,
     pub(super) application: RegistryApplicationState,

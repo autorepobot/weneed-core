@@ -502,7 +502,13 @@ impl XhttpH1PacketApplicationRouter {
                 });
             }
         }
-        body.set_close_callback(move || lease.cancel());
+        body.set_response_end_callback(move |flushed| {
+            if flushed {
+                lease.finish_download();
+            } else {
+                lease.cancel();
+            }
+        });
         if events.try_send(H1ServerStreamEvent::Ready).is_err() {
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR, true);
         }
@@ -752,7 +758,7 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
         if stream_up {
             return Some(match target.stream_upload.h1_stream_up(&metadata.session_id, padding_eligible, peer) {
                 Ok((connection, owner)) => {
-                    H1DuplexResponse::Accepted { headers, connection, upload_owner: Some(owner) }
+                    H1DuplexResponse::Accepted { headers, connection, upload_owner: owner }
                 }
                 Err(error) => reject(legacy_admission_status(&error)),
             });
@@ -762,8 +768,18 @@ impl H1ServerHandler for XhttpH1PacketApplicationRouter {
         let duplex_capacity =
             weneed_platform_net::aligned_read_len(64 * 1024, preferred_write_chunk);
         let (application, connection) = tokio::io::duplex(duplex_capacity);
-        Some(match (target.duplex)(application, peer, preferred_write_chunk) {
-            Ok(()) => H1DuplexResponse::Accepted { headers, connection, upload_owner: None },
+        let boundary = crate::upload_boundary::UploadBoundary::default();
+        Some(match (target.duplex)(application, boundary.clone(), peer, preferred_write_chunk) {
+            Ok(()) => H1DuplexResponse::Accepted {
+                headers,
+                connection,
+                upload_owner: crate::xhttp_h1_server::H1UploadOwner {
+                    boundary,
+                    upload_finished: None,
+                    on_first_payload: None,
+                    response_owner: None,
+                },
+            },
             Err(XhttpH2ApplicationDispatchError::Full | XhttpH2ApplicationDispatchError::Closed) =>
                 reject(StatusCode::SERVICE_UNAVAILABLE),
         })

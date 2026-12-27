@@ -10,10 +10,10 @@ use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::SocksHandshakeIoError;
 use crate::socks_raw_async_session::AsyncRawSocksSessionTermination;
 use crate::socks_session::SocksSessionError;
+use crate::xhttp_h1_close::{PEER_GRACE, Shutdown};
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use std::time::Instant;
 use weneed_platform_net::prefixed_io::PrefixedIo;
 use weneed_reality_server_flight::CancellationToken;
 
@@ -27,11 +27,12 @@ async fn serve_h1(
     live: &XhttpLive,
     endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     cancellation: &CancellationToken,
+    mode: XhttpTcpMode,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let verified_peer = endpoint.verified_client();
     let effective_max_plaintext =
         weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
-    Box::pin(
+    let report = Box::pin(
         weneed_xhttp::xhttp_h1_server::serve_h1_connection_from_endpoint_with_mtls(
             &mut io,
             router,
@@ -55,15 +56,54 @@ async fn serve_h1(
         }
         .into()
     };
-    let closed =
-        tokio::time::timeout(live.drain.min(Duration::from_millis(250)), io.shutdown()).await;
+    let observe = mode == XhttpTcpMode::Tls
+        && report.end() == weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd::ResponseClose;
+    let mut close = Shutdown::new(live.drain.min(PEER_GRACE), observe);
+    let closed = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => {
+            // Keep the original deadline for the local shutdown. Do not
+            // retain a cancelled connection merely to collect a peer alert.
+            close.skip_observation();
+            std::future::poll_fn(|cx| close.poll(cx, io.as_mut())).await
+        }
+        result = std::future::poll_fn(|cx| close.poll(cx, io.as_mut())) => result,
+    };
     if cancellation.is_cancelled() {
         Ok(AsyncRawSocksSessionTermination::Cancelled)
+    } else if let weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd::IncompleteUpload(kind) =
+        report.end()
+    {
+        weneed_transport_core::diag_observe::note_lifecycle_event("h1:incomplete_upload", || {
+            format!("server kind={kind:?}")
+        });
+        Err(SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Uplink,
+            operation: crate::SocksRelayOperation::Read,
+            kind,
+        }
+        .into())
     } else {
         match closed {
-            Ok(Ok(())) => Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
-            Ok(Err(error)) => Err(failed(error.kind())),
-            Err(_) => Err(failed(io::ErrorKind::TimedOut)),
+            Ok(peer) => {
+                peer.observe("server");
+                Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
+            }
+            Err(error) => {
+                let phase = if close.sending() {
+                    "h1:local_shutdown_failure"
+                } else {
+                    "h1:peer_observation_failure"
+                };
+                weneed_transport_core::diag_observe::note_lifecycle_event(phase, || {
+                    format!(
+                        "server response_close={observe} kind={:?} os={:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    )
+                });
+                Err(failed(error.kind()))
+            }
         }
     }
 }
@@ -127,6 +167,7 @@ pub(crate) async fn serve_xhttp_tcp(
                 live,
                 endpoint,
                 cancellation,
+                xhttp.tcp_mode,
             ))
             .await
         }
@@ -168,6 +209,7 @@ pub(crate) async fn serve_xhttp_tcp(
                     live,
                     endpoint,
                     cancellation,
+                    xhttp.tcp_mode,
                 ))
                 .await
             } else {
@@ -185,6 +227,7 @@ pub(crate) async fn serve_xhttp_tcp(
                     live,
                     endpoint,
                     cancellation,
+                    xhttp.tcp_mode,
                 ))
                 .await
             }

@@ -14,6 +14,7 @@ use crate::xhttp_h2_connection::XhttpH2ApplicationDispatchError;
 pub type DuplexDispatcher = Arc<
     dyn Fn(
             tokio::io::DuplexStream,
+            crate::upload_boundary::UploadBoundary,
             Option<SocketAddr>,
             Option<usize>,
         ) -> Result<(), XhttpH2ApplicationDispatchError>

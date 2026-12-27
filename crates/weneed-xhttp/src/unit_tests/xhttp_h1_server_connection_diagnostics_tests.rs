@@ -295,6 +295,7 @@ async fn max_h1_chunk_body_and_single_write_streaming_chunk_preserve_diagnostics
                 forced: &forced,
                 limits: weneed_stream_transport::http1::H1CodecLimits::default(),
                 upload_finished: None,
+                boundary: &crate::upload_boundary::UploadBoundary::default(),
                 max_chunk_body: aligned_h1_chunk,
             },
         )

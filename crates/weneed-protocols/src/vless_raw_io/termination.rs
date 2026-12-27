@@ -13,6 +13,60 @@ use super::{
 };
 use tokio::io::AsyncWriteExt as _;
 
+/// A framed protocol can signal EOF while its streaming HTTP response is
+/// still open. The reader publishes EOF, but only the session owner can start
+/// draining after the independent request has also been submitted.
+#[cfg(feature = "transport-xhttp")]
+#[derive(Default)]
+pub(super) struct FramedResponse {
+    received: std::sync::atomic::AtomicBool,
+    deadline: std::sync::OnceLock<Instant>,
+}
+
+#[cfg(feature = "transport-xhttp")]
+pub(super) fn poll_response_end(
+    io: std::pin::Pin<&mut super::OwnedRawIo>,
+    cx: &mut std::task::Context<'_>,
+    deadline: Instant,
+) -> std::task::Poll<io::Result<()>> {
+    if tokio::time::Instant::now() >= deadline.into() {
+        return std::task::Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+    }
+    let mut byte = [0];
+    let mut trailer = tokio::io::ReadBuf::new(&mut byte);
+    std::task::ready!(tokio::io::AsyncRead::poll_read(io, cx, &mut trailer))?;
+    if !trailer.filled().is_empty() {
+        return std::task::Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP response data after protocol EOF",
+        )));
+    }
+    std::task::Poll::Ready(Ok(()))
+}
+
+#[cfg(feature = "transport-xhttp")]
+impl FramedResponse {
+    pub(super) fn received(&self) {
+        self.received
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn begin(&self) -> Option<Instant> {
+        self.received
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then(|| {
+                *self.deadline.get_or_init(|| {
+                    // Read the same monotonic clock that enforces timeout_at.
+                    (tokio::time::Instant::now() + Duration::from_secs(5)).into_std()
+                })
+            })
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline.get().copied()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Upload {
     Open,
@@ -85,22 +139,30 @@ impl RawWriter {
         Ok(framed)
     }
 
-    #[cfg(any(feature = "transport-ws", feature = "transport-mkcp"))]
+    fn retirement_deadline(&self) -> Option<Instant> {
+        if self.facts.cancellation.is_cancelled() {
+            return None;
+        }
+        match self.upload {
+            Upload::Finished(VlessRawUploadEnd::RequestTerminalFlushed { .. }) => {
+                #[cfg(feature = "transport-ws")]
+                if let Some(budget) = self.whole_close_budget() {
+                    return Some(budget.begin());
+                }
+                Some(Instant::now() + Duration::from_secs(5))
+            }
+            #[cfg(feature = "transport-xhttp")]
+            Upload::Finished(VlessRawUploadEnd::XhttpRequestBodyFinished { .. }
+                | VlessRawUploadEnd::XhttpPacketUploadsDrained { .. }) => {
+                self.xhttp.as_ref()?.framed_response.as_ref()?.begin()
+            }
+            _ => None,
+        }
+    }
+
     pub(super) async fn finish_carrier(&mut self) -> io::Result<()> {
         let mut result = Ok(());
-        if matches!(
-            self.upload,
-            Upload::Finished(VlessRawUploadEnd::RequestTerminalFlushed { .. })
-        ) && !self.facts.cancellation.is_cancelled()
-        {
-            // Only retire a session-wide carrier after both protocol directions end.
-            let default_deadline = Instant::now() + Duration::from_secs(5);
-            #[cfg(feature = "transport-ws")]
-            let deadline = self
-                .whole_close_budget()
-                .map_or(default_deadline, |budget| budget.begin());
-            #[cfg(not(feature = "transport-ws"))]
-            let deadline = default_deadline;
+        if let Some(deadline) = self.retirement_deadline() {
             let io = self.io.as_mut().ok_or(io::ErrorKind::NotConnected)?;
             let shutdown = tokio::select! {
                 biased;
@@ -113,9 +175,9 @@ impl RawWriter {
             if let Some(shutdown) = shutdown {
                 result = shutdown;
                 match &result {
-                    Ok(()) => self
-                        .facts
-                        .update(|state| state.write_shutdown_at = Some(Instant::now())),
+                    Ok(()) => self.facts.update(|state| {
+                        state.write_shutdown_at.get_or_insert_with(Instant::now);
+                    }),
                     Err(error) => io_failure(&self.facts, VlessRawPhase::Shutdown, error),
                 }
             }
@@ -215,12 +277,23 @@ impl NativeStreamingWrite for RawWriter {
             .map(crate::ws_transport::WsMaintenance::upload_stop)
     }
 
-    fn upload_drain_ends_session(&self) -> bool {
+    fn packet_upload_without_fin(&self) -> bool {
         #[cfg(feature = "transport-xhttp")]
         if let Some(session) = &self.xhttp {
-            return session.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp;
+            return session.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp
+                && !matches!(&self.body, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame());
         }
         false
+    }
+
+    fn split_upload_idle_fallback(&self) -> Option<Duration> {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(session) = &self.xhttp
+            && session.mode != weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamOne
+        {
+            return Some(Duration::from_secs(5));
+        }
+        None
     }
 
     fn response_end_stops_upload(&self) -> bool {
@@ -228,7 +301,7 @@ impl NativeStreamingWrite for RawWriter {
         if self.mkcp_peer_close.is_some() {
             return !self.directional_terminal();
         }
-        self.whole_connection_close() || self.grpc || self.upload_drain_ends_session()
+        self.whole_connection_close() || self.grpc
     }
     #[cfg(feature = "transport-grpc")]
     fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
@@ -251,7 +324,10 @@ impl NativeStreamingWrite for RawWriter {
         if let Some(at) = self.facts.snapshot().write_shutdown_at {
             return self.observe_end(at);
         }
-        if self.upload_drain_ends_session() && self.facts.cancellation.is_cancelled() {
+        #[cfg(feature = "transport-xhttp")]
+        if self.xhttp.as_ref().is_some_and(|session| {
+            session.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp
+        }) && self.facts.cancellation.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let deadline = if let Upload::Finishing(at) = self.upload {

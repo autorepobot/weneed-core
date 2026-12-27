@@ -123,7 +123,8 @@ async fn h1_final_status_and_socket_reuse_follow_the_actual_response_boundary() 
     ] {
         let result = post(steps).await.unwrap();
         assert_eq!(result.status, status);
-        assert_eq!(result.connection.unwrap().is_some(), reuse);
+        assert!(result.connection.is_ok(), "a complete POST retains the socket for its owner");
+        assert_eq!(result.reusable, reuse);
     }
 }
 

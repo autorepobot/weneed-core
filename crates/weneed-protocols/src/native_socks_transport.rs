@@ -725,10 +725,15 @@ pub trait NativeStreamingWrite: NativeSocksWrite {
     fn carrier_upload_stop(&self) -> Option<CancellationToken> {
         None
     }
-    /// Packet-up has no upload FIN. After its pending POSTs finish, a frontend
-    /// EOF retires this logical session and releases its bound download GET.
-    fn upload_drain_ends_session(&self) -> bool {
+    /// Finite POSTs cannot signal upload EOF unless the application
+    /// protocol supplies its own terminal.
+    fn packet_upload_without_fin(&self) -> bool {
         false
+    }
+    /// Split HTTP legs may outlive their response. Embedded callers are
+    /// allowed to run without an application timeout monitor.
+    fn split_upload_idle_fallback(&self) -> Option<std::time::Duration> {
+        None
     }
     /// A final RPC response may stop new upload reads while request EOF alone
     /// still allows reverse data. This is separate from WS connection Close.

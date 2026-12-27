@@ -22,6 +22,10 @@ use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 #[path = "vmess_ws_close_tests.rs"]
 mod websocket;
 
+#[cfg(feature = "transport-xhttp")]
+#[path = "vmess_http_end.rs"]
+mod http_end;
+
 const RESPONSE_PLAINTEXT: &[u8] = b"vmess-response-body";
 
 fn material() -> SessionMaterial {

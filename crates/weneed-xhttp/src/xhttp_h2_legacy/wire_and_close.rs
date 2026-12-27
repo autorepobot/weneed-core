@@ -14,20 +14,34 @@ use super::executor::{LegacyEntropy, LegacyRange, LegacyResponsePlan};
 use super::session_io::{LegacyDownlinkCommand, LegacyUploadMessage, LegacyWriteFailure};
 
 pub(super) struct LegacyRequestGuard {
-    pub(super) lease: XhttpH2LegacySessionLease,
+    lease: Option<XhttpH2LegacySessionLease>,
 }
 
 impl LegacyRequestGuard {
     pub(super) fn new(lease: XhttpH2LegacySessionLease) -> Self {
         Self {
-            lease,
+            lease: Some(lease),
+        }
+    }
+
+    /// A committed GET relinquishes the download only. A dropped future,
+    /// peer reset or send failure still cancels the entire application.
+    pub(super) fn download_sent(mut self) {
+        if let Some(lease) = self.lease.take() {
+            if lease.control().is_cancelled() {
+                lease.cancel();
+            } else {
+                lease.finish_download();
+            }
         }
     }
 }
 
 impl Drop for LegacyRequestGuard {
     fn drop(&mut self) {
-        self.lease.cancel();
+        if let Some(lease) = self.lease.take() {
+            lease.cancel();
+        }
     }
 }
 
@@ -135,7 +149,7 @@ pub(super) async fn finish_upload_body(
     let sent = tokio::select! {
         biased;
         result = sender.send(LegacyUploadMessage::End) => result.is_ok(),
-        () = control.cancelled() => false,
+        () = control.upload_stopped() => return,
         () = wait_cancelled(
             process_cancellation.clone(),
             cancellation_poll_interval,
@@ -157,18 +171,26 @@ pub(super) async fn pump_upload_body(
     cancellation_poll_interval: Duration,
     mut first_payload_lease: Option<XhttpH2LegacySessionLease>,
     #[cfg(any(test, feature = "test-support"))] test_trace: Option<Arc<RequestTrace>>,
-) -> Result<(), XhttpH2LegacyError> {
+) -> Result<u64, XhttpH2LegacyError> {
+    let mut submitted = 0_u64;
     loop {
         let next_data = body.data();
 
         tokio::select! {
             biased;
-            () = control.cancelled() => {
-                return Ok(());
+            () = control.upload_stopped() => {
+                #[cfg(feature = "transport-xhttp")]
+                if let Err(error) = super::request_end::finish(
+                    &mut body, &control, &process_cancellation, submitted,
+                ).await {
+                    control.cancel_with_error();
+                    return Err(error);
+                }
+                return Ok(submitted);
             }
             () = wait_cancelled(process_cancellation.clone(), cancellation_poll_interval) => {
                 control.cancel();
-                return Ok(());
+                return Ok(submitted);
             }
             data = next_data => match data {
                 Some(Ok(mut bytes)) => {
@@ -182,7 +204,7 @@ pub(super) async fn pump_upload_body(
                         let chunk = bytes.split_to(length);
                         let sent = tokio::select! {
                             biased;
-                            () = control.cancelled() => false,
+                            () = control.upload_stopped() => false,
                             () = wait_cancelled(
                                 process_cancellation.clone(),
                                 cancellation_poll_interval,
@@ -195,9 +217,15 @@ pub(super) async fn pump_upload_body(
                             },
                         };
                         if !sent {
+                            #[cfg(feature = "transport-xhttp")]
+                            if !process_cancellation.is_cancelled() && control.upload_boundary().protocol_end().is_some() {
+                                control.cancel_with_error();
+                                return Err(XhttpH2LegacyError::Upload("undelivered request data after terminal".into()));
+                            }
                             control.cancel();
-                            return Ok(());
+                            return Ok(submitted);
                         }
+                        submitted = submitted.saturating_add(length as u64);
                         if let Err(error) = body.flow_control().release_capacity(length) {
                             control.cancel();
                             return Err(XhttpH2LegacyError::H2(error));
@@ -217,19 +245,22 @@ pub(super) async fn pump_upload_body(
                 }
                 None => {
                     finish_upload_body(&sender, &control, &process_cancellation, cancellation_poll_interval).await;
-                    return Ok(());
+                    return Ok(submitted);
                 }
             }
         }
     }
 }
 
-pub(super) fn finish_legacy_response(response: &mut h2::SendStream<Bytes>, control: &LegacySessionControl) {
+pub(super) fn finish_legacy_response(
+    response: &mut h2::SendStream<Bytes>,
+    control: &LegacySessionControl,
+) -> Result<(), XhttpH2LegacyError> {
     if control.error_termination() {
         response.send_reset(h2::Reason::CANCEL);
-    } else {
-        let _ = response.send_data(Bytes::new(), true);
+        return Ok(());
     }
+    response.send_data(Bytes::new(), true).map_err(XhttpH2LegacyError::H2)
 }
 
 pub(super) fn finish_cancelled_downlink(response: &mut h2::SendStream<Bytes>, #[cfg(any(test, feature = "test-support"))] receiver: &LegacyDownlinkReceiver, control: &LegacySessionControl) {
@@ -309,9 +340,11 @@ pub(super) async fn pump_downlink_response(
             LegacyDownlinkTurn::Command(None) => {
                 #[cfg(any(test, feature = "test-support"))]
                 receiver.record_close(None);
-                finish_legacy_response(&mut response, &control);
-
-                return Ok(());
+                let end = finish_legacy_response(&mut response, &control);
+                if end.is_err() {
+                    control.cancel();
+                }
+                return end;
             }
             #[cfg(any(test, feature = "test-support"))]
             LegacyDownlinkTurn::Reset(value) => {
@@ -365,21 +398,9 @@ pub(super) async fn hold_stream_up_without_padding(
 ) -> Result<(), XhttpH2LegacyError> {
     tokio::select! {
         biased;
-        () = control.cancelled() => {
-            if control.error_termination() {
-                response.send_reset(h2::Reason::CANCEL);
-            } else {
-                let _ = response.send_data(Bytes::new(), true);
-            }
-            Ok(())
-        }
+        () = control.cancelled() => Ok(()),
         () = wait_cancelled(process_cancellation.clone(), cancellation_poll_interval) => {
             control.cancel();
-            if control.error_termination() {
-                response.send_reset(h2::Reason::CANCEL);
-            } else {
-                let _ = response.send_data(Bytes::new(), true);
-            }
             Ok(())
         }
         value = poll_fn(|context| response.poll_reset(context)) => {
@@ -425,7 +446,7 @@ pub(super) enum StreamUpHoldTurn {
 
 
 pub(super) async fn hold_stream_up_response(
-    mut response: h2::SendStream<Bytes>,
+    response: &mut h2::SendStream<Bytes>,
     settings: (bool, LegacyResponsePlan, Duration),
     entropy: Arc<dyn LegacyEntropy>,
     control: LegacySessionControl,
@@ -436,7 +457,7 @@ pub(super) async fn hold_stream_up_response(
     let padding_enabled = padding_eligible && plan.stream_up_server_secs.to > 0;
     if !padding_enabled {
         return hold_stream_up_without_padding(
-            &mut response, &control, &process_cancellation, cancellation_poll_interval,
+            response, &control, &process_cancellation, cancellation_poll_interval,
             #[cfg(any(test, feature = "test-support"))]
             test_trace.as_ref(),
         ).await;
@@ -445,7 +466,7 @@ pub(super) async fn hold_stream_up_response(
         let length = usize::try_from(sample_range(plan.padding_bytes, entropy.as_ref())?)
             .map_err(|_| XhttpH2LegacyError::InvalidPaddingRange)?;
         match send_h2_padding(
-            &mut response,
+            response,
             length,
             &control,
             &process_cancellation,
@@ -456,7 +477,6 @@ pub(super) async fn hold_stream_up_response(
             Ok(()) => {}
             Err(XhttpH2LegacyError::Cancelled) => {
                 control.cancel();
-                finish_legacy_response(&mut response, &control);
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -480,13 +500,11 @@ pub(super) async fn hold_stream_up_response(
         };
         match turn {
             StreamUpHoldTurn::Cancelled => {
-                finish_legacy_response(&mut response, &control);
-
                 return Ok(());
             }
             #[cfg(any(test, feature = "test-support"))]
             StreamUpHoldTurn::Reset(value) => {
-                record_post_hold_reset(&value, &response, &control, test_trace.as_ref());
+                record_post_hold_reset(&value, response, &control, test_trace.as_ref());
                 return Err(XhttpH2LegacyError::DownlinkReset);
             }
             #[cfg(not(any(test, feature = "test-support")))]

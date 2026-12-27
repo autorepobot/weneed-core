@@ -123,6 +123,11 @@ async fn stopped_get_preserves_early_body_and_typed_http_errors_on_reuse() {
                     VlessRawFailureKind::XhttpH3Status(status.as_u16())
                 );
                 assert_eq!(body, b"");
+                let retry = reader.read(&mut [0; 1]).await.expect_err("failed GET stays failed");
+                assert_eq!(
+                    VlessRawFailure::io(VlessRawPhase::ResponseHeader, &retry).kind,
+                    VlessRawFailureKind::XhttpH3Status(status.as_u16())
+                );
             }
         }
     })
@@ -190,6 +195,10 @@ async fn stopped_get_keeps_response_reset_and_deadline_observable() {
         let mut reader = Reader::h3(finish_get(stream).await.unwrap(), TRACE, "download");
         response.stop_stream(Code::H3_NO_ERROR);
         let error = reader.read_u8().await.unwrap_err();
+        assert_eq!(
+            reader.read(&mut [0; 1]).await.expect_err("reset stays failed").kind(),
+            error.kind()
+        );
         assert!(
             matches!(
                 error

@@ -21,7 +21,7 @@ use super::session_io::{
 #[cfg(feature = "transport-xhttp")]
 use super::session_io::LegacyUploadSource;
 use super::wire_and_close::{
-    LegacyRequestGuard, hold_stream_up_response, pump_downlink_response, pump_upload_body,
+    LegacyRequestGuard, finish_legacy_response, hold_stream_up_response, pump_downlink_response, pump_upload_body,
     reject_admission, reject_dispatch, start_legacy_response,
 };
 #[cfg(feature = "transport-xhttp")]
@@ -280,6 +280,7 @@ impl XhttpH2LegacyExecutor {
         let control = lease.control().clone();
         let lease_for_payload = lease.clone();
         let guard = LegacyRequestGuard::new(lease);
+        let boundary = control.upload_boundary();
         let response = self.response;
         let entropy = Arc::clone(&self.entropy);
         let stop = self.process_cancellation.clone();
@@ -316,9 +317,10 @@ impl XhttpH2LegacyExecutor {
         Ok((
             connection,
             H1UploadOwner {
-                upload_finished,
+                boundary,
+                upload_finished: Some(upload_finished),
                 on_first_payload: Some(Box::new(move || lease_for_payload.mark_stream_up_payload())),
-                response_owner,
+                response_owner: Some(response_owner),
             },
         ))
     }
@@ -385,6 +387,8 @@ impl XhttpH2LegacyExecutor {
                 "downlink"
             });
         }
+        #[cfg(feature = "transport-xhttp")]
+        let upload_result = upload_result.and_then(|n| check_consumption(&control, n));
         upload_result?;
         downlink_result
     }
@@ -411,8 +415,7 @@ impl XhttpH2LegacyExecutor {
         };
         let _guard = LegacyRequestGuard::new(lease.clone());
 
-        let response_stream = start_legacy_response(respond, response_headers, false);
-        let response_stream = response_stream?;
+        let mut response_stream = start_legacy_response(respond, response_headers, false)?;
         let upload = pump_upload_body(
             request.into_body(),
             upload_sender,
@@ -424,7 +427,7 @@ impl XhttpH2LegacyExecutor {
             test_trace.clone(),
         );
         let response = hold_stream_up_response(
-            response_stream,
+            &mut response_stream,
             (padding_eligible, self.response, self.policy.cancellation_poll_interval),
             Arc::clone(&self.entropy),
             lease.control().clone(),
@@ -432,7 +435,17 @@ impl XhttpH2LegacyExecutor {
             #[cfg(any(test, feature = "test-support"))]
             test_trace.clone(),
         );
-        let (upload_result, response_result) = tokio::join!(upload, response);
+        // A split POST's own response can finish only after its request
+        // has been checked. The GET uses a separate response owner.
+        let (upload_result, response_result) = tokio::join!(upload, async {
+            let held = response.await;
+            if held.is_err() {
+                lease.control().cancel_with_error();
+            }
+            held
+        });
+        #[cfg(feature = "transport-xhttp")]
+        let upload_result = upload_result.and_then(|n| check_consumption(lease.control(), n));
         #[cfg(any(test, feature = "test-support"))]
         if let Some(trace) = &test_trace {
             trace.select_failure(if upload_result.is_err() {
@@ -441,8 +454,12 @@ impl XhttpH2LegacyExecutor {
                 "post_hold"
             });
         }
-        upload_result?;
-        response_result
+        if let Err(error) = upload_result {
+            response_stream.send_reset(h2::Reason::CANCEL);
+            return Err(error);
+        }
+        response_result?;
+        finish_legacy_response(&mut response_stream, lease.control())
     }
 
     pub(super) async fn handle_stream_down(
@@ -462,7 +479,7 @@ impl XhttpH2LegacyExecutor {
             legacy_downlink_channel(self.policy.channel_capacity, &control);
         downlink.set_preferred_write_chunk(aligned_data_frame);
         let lease = binding.lease;
-        let _guard = LegacyRequestGuard::new(lease.clone());
+        let download = LegacyRequestGuard::new(lease.clone());
         let application =
             XhttpH2LegacyApplication::new_unified(binding.upload, downlink, control.clone());
         if let Err(error) = self.applications.try_dispatch(application) {
@@ -490,8 +507,21 @@ impl XhttpH2LegacyExecutor {
         if let Some(trace) = &test_trace {
             trace.select_failure("downlink");
         }
-        result
+        result?;
+        download.download_sent();
+        Ok(())
     }
+}
+
+#[cfg(feature = "transport-xhttp")]
+fn check_consumption(
+    control: &LegacySessionControl,
+    submitted: u64,
+) -> Result<(), XhttpH2LegacyError> {
+    if control.surplus_after_terminal(submitted) {
+        return Err(XhttpH2LegacyError::Upload("payload beyond request terminal".into()));
+    }
+    Ok(())
 }
 
 impl fmt::Debug for XhttpH2LegacyExecutor {

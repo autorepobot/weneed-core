@@ -41,10 +41,14 @@ impl Applications {
         accept_stop: CancellationToken,
         sessions: CancellationToken,
     ) -> io::Result<impl Future<Output = io::Result<()>> + Send + 'static + use<>> {
+        let packet_idle = self.services.tcp_dispatcher
+            .effective_stream_timeouts(Some(tag), None, None)
+            .and_then(|limits| limits.uplink_only);
         let queue = self.transport.install(
             tag,
             &self.services.log_runtime,
             &self.stop,
+            packet_idle,
             #[cfg(feature = "transport-xhttp-h3")]
             self.observer.clone(),
         )?;
@@ -155,6 +159,7 @@ impl Applications {
         };
         let mut report = AsyncRawSocksSessionReport::new_report();
         let session = StreamRequest {
+            upload_boundary: Some(io.upload_boundary()),
             negotiated: super::session::Negotiation::default(),
             io: PrefixedIo {
                 io,

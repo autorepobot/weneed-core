@@ -92,6 +92,8 @@ impl<'a> VmessDynCarrierContext<'a> {
         endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> VmessDynSessionContext<'a> {
         VmessDynSessionContext {
+            #[cfg(feature = "transport-xhttp")]
+            upload_boundary: None,
             raw_tcp_plain,
             response_end: crate::vmess_inbound::ResponseEnd::Stream,
             endpoint: endpoint.unwrap_or(self.endpoint),

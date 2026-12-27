@@ -734,6 +734,7 @@ impl H1ConnectionExecution<'_> {
                     policy: self.policy,
                     peer: self.peer,
                     endpoint: self.endpoint.as_ref(),
+                    #[cfg(feature = "transport-xhttp")]
                     effective_max_plaintext: self.effective_max_plaintext,
                     bytes_read: &mut self.bytes_read,
                     #[cfg(any(test, feature = "test-support"))]
@@ -926,7 +927,7 @@ impl H1ConnectionExecution<'_> {
         &mut self,
         headers: Vec<H1Header>,
         connection: tokio::io::DuplexStream,
-        upload_owner: Option<H1UploadOwner>,
+        upload_owner: H1UploadOwner,
         framing: H1BodyFraming,
         deadline: Instant,
         timeout_end: H1ServerConnectionEnd,
@@ -944,19 +945,13 @@ impl H1ConnectionExecution<'_> {
         let (mut download, mut upload) = tokio::io::split(connection);
         let lifetime = self.lifetime_deadline;
         let stop = &self.forced;
-        let (finished, on_first_payload, response_owner) = match upload_owner {
-            Some(owner) => (
-                Some(owner.upload_finished),
-                owner.on_first_payload,
-                Some(owner.response_owner),
-            ),
-            None => (None, None, None),
-        };
+        let H1UploadOwner { boundary, upload_finished, on_first_payload, response_owner } = upload_owner;
         let context = H1DuplexIo {
             deadline: lifetime,
             forced: stop,
             limits: self.policy.codec,
-            upload_finished: finished.as_deref(),
+            upload_finished: upload_finished.as_deref(),
+            boundary: &boundary,
             max_chunk_body: self
                 .effective_max_plaintext
                 .map_or(super::SERVER_IO_CHUNK_BYTES, super::max_h1_chunk_body_for_record),
@@ -968,7 +963,7 @@ impl H1ConnectionExecution<'_> {
                 }
                 Ok(())
             };
-            tokio::try_join!(
+            let (submitted, (), ()) = tokio::try_join!(
                 read_duplex_request(
                     &mut read,
                     &mut upload,
@@ -981,6 +976,9 @@ impl H1ConnectionExecution<'_> {
                 write_duplex_body(&mut download, &mut write, &mut self.bytes_written, context),
                 hold,
             )?;
+            if boundary.discarded(submitted) {
+                return Err(H1ServerConnectionEnd::IncompleteUpload(std::io::ErrorKind::InvalidData));
+            }
             Ok(())
         };
         tokio::select! {

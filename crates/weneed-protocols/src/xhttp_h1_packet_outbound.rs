@@ -44,6 +44,8 @@ use weneed_xhttp::xhttp_packet_request::{
 use crate::xhttp_tcp_tasks::XhttpTcpTasks;
 use crate::{CancellationToken, PathLease, ResolverScope};
 
+mod retirement;
+
 type DialPost = Arc<
     dyn Fn(Instant) -> Pin<Box<dyn Future<Output = Result<RawIo, VlessRawFailure>> + Send>>
         + Send
@@ -170,7 +172,7 @@ impl Client {
     /// Returns a failure if cancelled, timed out, or dialing the upload connection fails.
     pub async fn prepare_upload(
         &self,
-        slot: Slot,
+        mut slot: Slot,
         deadline: Instant,
         cancel: &CancellationToken,
         connect: impl Future<Output = Result<RawIo, VlessRawFailure>>,
@@ -179,7 +181,12 @@ impl Client {
             biased;
             () = cancel.cancelled() => return Err(failure(Kind::Cancelled)),
             () = tokio::time::sleep_until(deadline.into()) => return Err(failure(Kind::Deadline)),
-            result = slot.entry.checkout(self.pool.xmux, connect) => result?,
+            result = async {
+                if let Some(excess) = slot.evicted.take() {
+                    excess.finish().await.map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+                }
+                slot.entry.checkout(self.pool.xmux, connect).await
+            } => result?,
         };
         let path = post.socket().and_then(|socket| socket.io.network_lease().cloned());
         Ok(PreparedUpload { slot, post, path })
@@ -202,7 +209,7 @@ impl Client {
             .head_budget
             .application
             .map(|limit| (self.head_budget.codec, limit));
-        self.open(prepared, redial, async move |session| {
+        let mut io = self.open(prepared, redial, async move |session| {
             open_leg(
                 downlink,
                 &self.download,
@@ -214,9 +221,11 @@ impl Client {
                 budget,
             )
             .await
-            .map(|reader| Box::new(reader) as XhttpDownloadStream)
+            .map(crate::xhttp_h1_outbound::dedicated_download)
         })
-        .await
+        .await?;
+        io.session.dedicated_h1 = true;
+        Ok(io)
     }
 
     /// Opens an HTTP/1.1 packet-up session paired with a caller-provided download opener.
@@ -234,6 +243,7 @@ impl Client {
             .generate_session_id(&mut SystemPacketRequestRandom::new())
             .map_err(|error| VlessRawFailure::io(Phase::Connect, &io::Error::other(error)))?;
         let PreparedUpload { mut slot, post, path } = prepared;
+        slot.tasks = redial.tasks.clone();
         let mut sender = Sender {
             entry: Arc::clone(&slot.entry),
             xmux: self.pool.xmux,
@@ -267,7 +277,9 @@ impl Client {
             max_payload: self.max_payload,
             path,
             flights,
-            _slot: slot,
+            retirement: None,
+            download_finished: false,
+            slot,
         })
     }
 }
@@ -321,8 +333,9 @@ impl Pool {
             return Err(failure(Kind::Io(io::ErrorKind::WouldBlock)));
         }
         state.flows += 1;
+        state.uploaders += 1;
         let spare = entry.upload_capacity(state.flows).saturating_sub(state.busy_uploads);
-        state.idle_uploads.truncate(spare);
+        let evicted = retirement::Batch::detach(&entry, &mut state, spare);
         if let Some(uses) = &mut state.uses {
             *uses -= 1;
         }
@@ -330,6 +343,9 @@ impl Pool {
         Ok(Slot {
             entry,
             committed: false,
+            upload_ended: false,
+            evicted,
+            tasks: Weak::new(),
         })
     }
 }
@@ -346,6 +362,7 @@ struct Entry {
 
 struct EntryState {
     flows: u32,
+    uploaders: u32,
     uses: Option<u32>,
     idle_uploads: Vec<PostSocket>,
     busy_uploads: usize,
@@ -357,6 +374,7 @@ impl Entry {
             peer,
             state: Mutex::new(EntryState {
                 flows: 0,
+                uploaders: 0,
                 uses: sample(xmux.max_reuse_times)?,
                 idle_uploads: Vec::new(),
                 busy_uploads: 0,
@@ -402,7 +420,6 @@ impl Entry {
             changed.as_mut().enable();
             let checkout = {
                 let mut state = locked(&self.state);
-                state.idle_uploads.retain(PostSocket::is_reusable);
                 let idle = state.idle_uploads.pop();
                 if idle.is_some()
                     || (connect.is_some() && state.busy_uploads < self.upload_capacity(state.flows))
@@ -420,8 +437,19 @@ impl Entry {
                 continue;
             };
             drop(turn);
-            if checkout.socket.is_some() {
-                return Ok(checkout);
+            if let Some(link) = checkout.socket.as_ref() {
+                if link.is_reusable() {
+                    return Ok(checkout);
+                }
+                if let Some(expired) = checkout.socket.take()
+                    && !expired.revoked()
+                {
+                    retirement::finish_post(expired.io).await
+                        .map_err(|error| VlessRawFailure::io(Phase::Connect, &error))?;
+                }
+                drop(checkout);
+                turn = self.checkout_turn.lock().await;
+                continue;
             }
             let Some(dial) = connect.take() else {
                 return Err(failure(Kind::Internal));
@@ -445,10 +473,14 @@ impl Entry {
 pub struct Slot {
     entry: Arc<Entry>,
     committed: bool,
+    upload_ended: bool,
+    evicted: Option<retirement::Batch>,
+    tasks: Weak<XhttpTcpTasks>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        let remaining = self.end_upload();
         let mut state = locked(&self.entry.state);
         state.flows -= 1;
         if !self.committed
@@ -456,11 +488,11 @@ impl Drop for Slot {
         {
             *uses += 1;
         }
-        if state.flows == 0 {
-            state.idle_uploads.clear();
-        }
         drop(state);
         self.entry.changed.notify_waiters();
+        if let Some(batch) = remaining {
+            batch.release_after_cancel(&self.tasks);
+        }
     }
 }
 
@@ -491,16 +523,17 @@ impl PostSocket {
         })
     }
 
+    fn revoked(&self) -> bool {
+        self.io.network_lease().is_some_and(PathLease::is_revoked)
+            || self.io.is_tls_session_stale()
+    }
+
     fn is_reusable(&self) -> bool {
         self.requests != Some(0)
             && self
                 .reusable_until
                 .is_none_or(|until| Instant::now() < until)
-            && self
-                .io
-                .network_lease()
-                .is_none_or(|lease| !lease.is_revoked())
-            && !self.io.is_tls_session_stale()
+            && !self.revoked()
     }
 }
 
@@ -524,25 +557,29 @@ impl CheckedPost {
             return Err(io::Error::other("H1 upload socket missing"));
         };
         let response = H1ConnectionIo::finish_post(link.io, method, timeout).await?;
+        let mut shutdown = Ok(());
         match response.connection {
-            Ok(Some(io)) if !closes => {
+            Ok(io) => {
                 link.io = io;
                 if let Some(requests) = &mut link.requests { *requests -= 1; }
-                self.socket = Some(link);
-                self.recycle();
+                if !closes && response.reusable && link.is_reusable() {
+                    self.socket = Some(link);
+                    self.recycle();
+                } else if !link.revoked() {
+                    shutdown = retirement::finish_post(link.io).await;
+                }
             }
             Err(error) => {
                 weneed_transport_core::diag_observe::note_lifecycle_event("xhttp:h1_post_connection_retired", || {
                     format!("status={} drain={:?}", response.status, error.kind())
                 });
             }
-            Ok(_) => {}
         }
         if response.status != 200 {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 weneed_transport_core::PacketSendError::BadStatus(response.status)));
         }
-        Ok(())
+        shutdown
     }
 }
 
@@ -550,7 +587,7 @@ impl Drop for CheckedPost {
     fn drop(&mut self) {
         let mut state = locked(&self.entry.state);
         if let Some(socket) = self.socket.take() {
-            if self.reusable && state.flows != 0 && socket.is_reusable() {
+            if self.reusable && state.uploaders != 0 && socket.is_reusable() {
                 state.idle_uploads.push(socket);
             } else {
                 drop(socket);
@@ -569,10 +606,37 @@ pub struct PacketIo {
     max_payload: usize,
     path: Option<PathLease>,
     flights: Arc<PacketFlights>,
-    _slot: Slot,
+    slot: Slot,
+    download_finished: bool,
+    retirement: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
 }
 
 impl PacketIo {
+    // A drained upload can still be holding a live GET. Let concurrent
+    // callers use its warm pool until the logical flow has really ended.
+    fn poll_release(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !matches!(self.state, SendState::Closed) {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.download_finished && !self.slot.upload_ended {
+            let entry = &self.slot.entry;
+            if entry.can_reuse(&locked(&entry.state), Instant::now()) {
+                return Poll::Ready(Ok(()));
+            }
+            // An expired entry cannot accept a sibling. Return its socket
+            // reservation before reporting the upload as drained.
+        }
+        if let Some(batch) = self.slot.end_upload() {
+            self.retirement = Some(Box::pin(batch.finish()));
+        }
+        if let Some(closing) = self.retirement.as_mut() {
+            let result = ready!(closing.as_mut().poll(cx));
+            self.retirement = None;
+            result.map_err(|error| self.flights.fail(error))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     #[must_use]
     pub fn network_lease(&self) -> Option<&PathLease> {
         self.path.as_ref()
@@ -594,7 +658,18 @@ impl AsyncRead for PacketIo {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.flights.observe(Direction::Read, cx)?;
-        Pin::new(self.reader.as_mut()).poll_read(cx, output)
+        if output.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.download_finished {
+            let before = output.remaining();
+            ready!(Pin::new(self.reader.as_mut()).poll_read(cx, output))?;
+            if output.remaining() != before {
+                return Poll::Ready(Ok(()));
+            }
+            self.download_finished = true;
+        }
+        self.poll_release(cx)
     }
 }
 
@@ -646,7 +721,7 @@ impl AsyncWrite for PacketIo {
         ready!(self.as_mut().poll_flush(cx))?;
         ready!(self.flights.drained(cx))?;
         self.state = SendState::Closed;
-        Poll::Ready(Ok(()))
+        self.poll_release(cx)
     }
 }
 

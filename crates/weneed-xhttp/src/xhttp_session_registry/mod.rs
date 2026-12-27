@@ -11,7 +11,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
-use tokio::time::sleep;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_tls_certs::tls_client_auth::ClientPrincipalIdentity;
 use weneed_transport_core::{PacketInboxError, PacketInboxLimits, PacketUpAccept};
@@ -37,8 +36,13 @@ const DEFAULT_APPLICATION_TRANSITION_TIMEOUT: Duration = Duration::from_secs(30)
 mod io_adapters;
 mod lifecycle;
 mod policy_types;
+mod recent;
 mod routing_admission;
 mod session_state;
+
+#[cfg(test)]
+#[path = "../unit_tests/xhttp_registration.rs"]
+mod registration_tests;
 
 pub use policy_types::{
     XhttpH2ApplicationPolicy, XhttpH2ApplicationPolicyError, XhttpH2LegacyApplicationBinding,

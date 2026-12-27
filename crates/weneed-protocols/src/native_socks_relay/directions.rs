@@ -27,10 +27,52 @@ mod flush_tests;
 #[cfg(test)]
 mod ready_tests;
 
+/// A packet carrier without request FIN cannot complete a remote TCP
+/// half-close. After all POSTs settle, keep reading responses while they
+/// make progress. Bound an idle wait independently of a long-lived GET.
+pub(super) struct PostDrain {
+    start: CancellationToken,
+    limit: std::time::Duration,
+}
+
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+impl PostDrain {
+    pub(super) fn new(policy: Option<&Arc<AsyncPolicyMonitor>>) -> Self {
+        // A local write EOF says nothing about the remote reply. Use the
+        // effective download policy after the last POST, independently of
+        // the server's limit for POSTs arriving after the GET has ended.
+        let limit = policy
+            .and_then(|p| p.timeouts.as_ref())
+            .and_then(|timeouts| timeouts.downlink_only)
+            .unwrap_or_else(|| {
+                std::time::Duration::from_secs(
+                    weneed_config_adapter::NativePolicyValues::default().downlink_only_secs,
+                )
+            });
+        Self { start: CancellationToken::new(), limit }
+    }
+
+    pub(super) const fn limit(&self) -> std::time::Duration {
+        self.limit
+    }
+
+    pub(super) fn start(&self) {
+        self.start.cancel();
+    }
+}
+
+impl PostDrain {
+    async fn idle(&self) {
+        self.start.cancelled().await;
+        tokio::time::sleep(self.limit).await;
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum UploadStopPolicy {
     StopAdmissions,
     DrainOwned,
+    IdleAfterResponse(std::time::Duration),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -123,12 +165,22 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
     #[cfg(not(feature = "transport-mkcp"))]
     let peer_stop: Option<CancellationToken> = None;
     let peer_stopped = || peer_stop.as_ref().is_some_and(CancellationToken::is_cancelled);
-    let stop_additional = || peer_stopped() || stop_reads.is_cancelled();
+    let stop_additional = || peer_stopped() || (stop_reads.is_cancelled()
+        && !matches!(policy, UploadStopPolicy::IdleAfterResponse(_)));
     let stop_admission = || {
         peer_stopped() || (stop_reads.is_cancelled() && policy == UploadStopPolicy::StopAdmissions)
     };
-    let wait_for_upload_stop = || async {
-        if let Some(peer_stop) = &peer_stop {
+    let peer_signal = peer_stop.as_ref();
+    let wait_for_upload_stop = |waiting_for_input: bool| async move {
+        if let UploadStopPolicy::IdleAfterResponse(limit) = policy {
+            if !waiting_for_input {
+                return std::future::pending().await;
+            }
+            stop_reads.cancelled().await;
+            tokio::time::sleep(limit).await;
+            return;
+        }
+        if let Some(peer_stop) = peer_signal {
             tokio::select! {
                 () = stop_reads.cancelled() => {}
                 () = peer_stop.cancelled() => {}
@@ -198,7 +250,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         let count = if let Some(wait) = first_payload_wait.take() {
             tokio::select! {
                 biased;
-                () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
+                () = wait_for_upload_stop(true) => return Ok(UploadReadEnd::Stopped),
                 result = read_socket(
                     client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
                 ) => result,
@@ -220,7 +272,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         } else {
             tokio::select! {
                 biased;
-                () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
+                () = wait_for_upload_stop(true) => return Ok(UploadReadEnd::Stopped),
                 result = read_socket(
                     client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
                 ) => result,
@@ -246,7 +298,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
                 let no_cancel = CancellationToken::new();
                 tokio::select! {
                     biased;
-                    () = wait_for_upload_stop() => return Ok(UploadReadEnd::Stopped),
+                    () = wait_for_upload_stop(false) => return Ok(UploadReadEnd::Stopped),
                     r = rl.consume_upload_bytes(count, &no_cancel) => {
                         if r.is_err() {
                             return Ok(UploadReadEnd::Stopped);
@@ -366,7 +418,7 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     counters: &mut AsyncSocksDirectionCounters,
     observer: &dyn AsyncSocksSessionObserver,
     monitor: Option<&Arc<AsyncPolicyMonitor>>,
-    stop_reads: Option<&CancellationToken>,
+    post_drain: Option<&PostDrain>,
     mut client_budget: DownlinkBudget,
 ) -> Result<Option<Instant>, DirectionRelayError> {
     let buf_len = monitor.map_or(ASYNC_SOCKS_RELAY_BUFFER_BYTES, |m| m.relay_buffer_bytes());
@@ -377,16 +429,16 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
     let rate_limited = monitor.is_some_and(|m| m.rate_limiter().is_some());
     let mut dirty = false;
     loop {
-        // A local packet-up close stops the next GET read. Bytes from a read
-        // that already completed must finish writing to the frontend.
+        // Only an idle GET read can expire. Already received bytes still
+        // have to reach the frontend, including on a backpressured writer.
         let limit = client_budget.next_limit(read_cap);
         let (dst, _) = buffer.split_at_mut(limit);
         let next = async {
-            match stop_reads {
-                Some(stop) => tokio::select! {
+            match post_drain {
+                Some(wait) => tokio::select! {
                     biased;
-                    () = stop.cancelled() => None,
                     read = reader.read(dst) => Some(read),
+                    () = wait.idle() => None,
                 },
                 None => Some(reader.read(dst).await),
             }
