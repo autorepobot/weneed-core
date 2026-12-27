@@ -9,8 +9,11 @@ use std::time::{Duration, Instant};
 
 use super::{
     NativeStreamingWrite, RawBodyWriter, RawWriter, RealityDirectControl, VlessRawFailure,
-    VlessRawFailureKind, VlessRawPhase, VlessRawSecurity, VlessRawUploadEnd, io_failure, observed,
+    VlessRawFailureKind, VlessRawPhase, VlessRawSecurity, io_failure, observed,
 };
+use crate::native_socks_transport::{StreamEndPolicy, StreamUploadEnd};
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+use crate::native_socks_transport::ResponseRetirement;
 use tokio::io::AsyncWriteExt as _;
 
 /// A framed protocol can signal EOF while its streaming HTTP response is
@@ -108,7 +111,7 @@ impl FramedResponse {
 pub(super) enum Upload {
     Open,
     Finishing(Instant),
-    Finished(VlessRawUploadEnd),
+    Finished(StreamUploadEnd),
 }
 
 impl Upload {
@@ -212,16 +215,16 @@ impl RawWriter {
             return None;
         }
         match self.upload {
-            Upload::Finished(VlessRawUploadEnd::RequestTerminalFlushed { .. }) => {
+            Upload::Finished(StreamUploadEnd::RequestTerminalFlushed { .. }) => {
                 #[cfg(feature = "transport-ws")]
-                if let Some(budget) = self.whole_close_budget() {
+                if let Some(budget) = self.ws_close_budget() {
                     return Some(budget.begin());
                 }
                 Some(Instant::now() + Duration::from_secs(5))
             }
             #[cfg(feature = "transport-xhttp")]
-            Upload::Finished(VlessRawUploadEnd::XhttpRequestBodyFinished { .. }
-                | VlessRawUploadEnd::XhttpPacketUploadsDrained { .. }) => {
+            Upload::Finished(StreamUploadEnd::XhttpRequestBodyFinished { .. }
+                | StreamUploadEnd::XhttpPacketUploadsDrained { .. }) => {
                 self.xhttp.as_ref()?.framed_response.as_ref()?.begin()
             }
             _ => None,
@@ -281,16 +284,16 @@ impl RawWriter {
         result
     }
 
-    fn observe_end(&self, at: Instant) -> io::Result<VlessRawUploadEnd> {
+    fn observe_end(&self, at: Instant) -> io::Result<StreamUploadEnd> {
         if self.http2 == super::Http2Carrier::Grpc {
             return match self.facts.snapshot().grpc_request_end {
                 Some(crate::GrpcRequestEnd::LocalEndSubmitted { at }) => {
                     self.facts
                         .update(|state| state.write_shutdown_at = Some(at));
-                    Ok(VlessRawUploadEnd::GrpcRequestEndStream { at })
+                    Ok(StreamUploadEnd::GrpcRequestEndStream { at })
                 }
                 Some(crate::GrpcRequestEnd::PeerStoppedAfterCompleteResponse { at }) => {
-                    Ok(VlessRawUploadEnd::GrpcPeerStopped { at })
+                    Ok(StreamUploadEnd::GrpcPeerStopped { at })
                 }
                 None => {
                     self.facts.fail(VlessRawFailure::new(
@@ -308,115 +311,139 @@ impl RawWriter {
         Ok(self.end_observation(at))
     }
 
-    fn end_observation(&self, at: Instant) -> VlessRawUploadEnd {
+    fn end_observation(&self, at: Instant) -> StreamUploadEnd {
         if self.http2 == super::Http2Carrier::Legacy {
-            return VlessRawUploadEnd::Http2UploadClosed { at };
+            return StreamUploadEnd::Http2UploadClosed { at };
         }
         #[cfg(feature = "transport-xhttp")]
         if let Some(session) = &self.xhttp {
             return match session.mode {
                 weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp => {
-                    VlessRawUploadEnd::XhttpPacketUploadsDrained { at }
+                    StreamUploadEnd::XhttpPacketUploadsDrained { at }
                 }
-                _ => VlessRawUploadEnd::XhttpRequestBodyFinished { at },
+                _ => StreamUploadEnd::XhttpRequestBodyFinished { at },
             };
         }
         #[cfg(feature = "transport-mkcp")]
         if self.mkcp_peer_close.is_some() {
-            return VlessRawUploadEnd::MkcpUploadClosed { at };
+            return StreamUploadEnd::MkcpUploadClosed { at };
         }
         if self.whole_connection_close {
-            return VlessRawUploadEnd::WebSocketConnectionClosed { at };
+            return StreamUploadEnd::WebSocketConnectionClosed { at };
         }
         if self
             .direct
             .as_ref()
             .is_some_and(RealityDirectControl::write_requested)
         {
-            return VlessRawUploadEnd::TcpWriteShutdown { at };
+            return StreamUploadEnd::TcpWriteShutdown { at };
         }
         match self.security {
-            VlessRawSecurity::Plain => VlessRawUploadEnd::TcpWriteShutdown { at },
+            VlessRawSecurity::Plain => StreamUploadEnd::TcpWriteShutdown { at },
             VlessRawSecurity::Reality | VlessRawSecurity::Tls => {
-                VlessRawUploadEnd::TlsCloseNotifyFlushed { at }
+                StreamUploadEnd::TlsCloseNotifyFlushed { at }
             }
         }
+    }
+
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    fn response_retirement(&self) -> ResponseRetirement {
+        match &self.body {
+            RawBodyWriter::Vmess(codec) if codec.has_terminal_frame() && codec.response_end.is_some() => {
+                ResponseRetirement::AfterResponseFraming
+            }
+            _ => ResponseRetirement::AfterUpload,
+        }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    fn request_end_policy(
+        &self,
+        mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
+    ) -> StreamEndPolicy {
+        use crate::native_socks_transport::PacketEnd;
+        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+
+        let retirement = self.response_retirement();
+        let fallback = Duration::from_secs(5);
+        match mode {
+            XhttpClientMode::StreamOne | XhttpClientMode::StreamUp => StreamEndPolicy::RequestBody {
+                suffix_limit: weneed_xhttp::upload_boundary::UPLOAD_SUFFIX_LIMIT,
+                unmonitored_idle: (mode == XhttpClientMode::StreamUp).then_some(fallback),
+                retirement,
+            },
+            XhttpClientMode::PacketUp => StreamEndPolicy::Packets {
+                idle_after_response: fallback,
+                end: match &self.body {
+                    RawBodyWriter::Vmess(codec) if codec.has_terminal_frame() => {
+                        PacketEnd::Protocol(retirement)
+                    }
+                    _ => PacketEnd::NoMarker,
+                },
+            },
+        }
+    }
+
+    #[cfg(feature = "transport-ws")]
+    fn ws_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
+        self.ws_retirement.as_ref().and_then(
+            crate::ws_transport::WsMaintenance::<
+                crate::ws_transport::WsClientIo<super::RawIo>,
+            >::close_budget,
+        )
     }
 }
 
 impl NativeStreamingWrite for RawWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
-    fn whole_connection_close(&self) -> bool {
-        self.whole_connection_close && !self.directional_terminal()
-    }
-
-    #[cfg(feature = "transport-ws")]
-    fn carrier_upload_stop(&self) -> Option<weneed_reality_server_flight::CancellationToken> {
-        if !self.directional_terminal() {
-            return None;
-        }
-        self.ws_retirement
-            .as_ref()
-            .map(crate::ws_transport::WsMaintenance::upload_stop)
-    }
-
-    fn packet_upload_without_fin(&self) -> bool {
+    fn end_policy(&self) -> StreamEndPolicy {
         #[cfg(feature = "transport-xhttp")]
         if let Some(session) = &self.xhttp {
-            return session.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp
-                && !matches!(&self.body, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame());
+            return self.request_end_policy(session.mode);
         }
-        false
-    }
-
-    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
-    fn close_after_framed_response(&self) -> bool {
-        matches!(&self.body, RawBodyWriter::Vmess(codec)
-            if codec.has_terminal_frame() && codec.response_end.is_some())
-    }
-
-    #[cfg(feature = "transport-xhttp")]
-    fn split_upload_idle_fallback(&self, explicit_unbounded: bool) -> Option<Duration> {
-        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
-        match self.xhttp.as_ref()?.mode {
-            XhttpClientMode::StreamOne => None,
-            XhttpClientMode::StreamUp if explicit_unbounded => None,
-            // Even an unbounded application must not orphan a packet
-            // upload without an HTTP request end.
-            XhttpClientMode::StreamUp | XhttpClientMode::PacketUp => Some(Duration::from_secs(5)),
+        #[cfg(feature = "transport-legacy-http")]
+        if self.response_retirement() == ResponseRetirement::AfterResponseFraming {
+            return StreamEndPolicy::FramedResponse;
         }
-    }
-
-    #[cfg(feature = "transport-xhttp")]
-    fn idle_request_end_budget(&self) -> Option<Duration> {
-        use weneed_xhttp::xhttp_client_request::XhttpClientMode;
-        matches!(self.xhttp.as_ref()?.mode, XhttpClientMode::StreamOne | XhttpClientMode::StreamUp)
-            .then_some(weneed_xhttp::upload_boundary::UPLOAD_SUFFIX_LIMIT)
-    }
-
-    fn response_end_stops_upload(&self) -> bool {
         #[cfg(feature = "transport-mkcp")]
         if self.mkcp_peer_close.is_some() {
-            return !self.directional_terminal();
+            return if self.directional_terminal() {
+                StreamEndPolicy::Duplex
+            } else {
+                StreamEndPolicy::FinalResponse
+            };
         }
-        self.whole_connection_close() || self.http2 == super::Http2Carrier::Grpc
+        if self.whole_connection_close && !self.directional_terminal() {
+            StreamEndPolicy::WholeSession
+        } else if self.http2 == super::Http2Carrier::Grpc {
+            StreamEndPolicy::FinalResponse
+        } else {
+            StreamEndPolicy::Duplex
+        }
     }
-    #[cfg(feature = "transport-grpc")]
-    fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
-        self.response_drain.clone()
+
+    #[cfg(any(feature = "transport-grpc", feature = "transport-ws"))]
+    fn end_watch(&self) -> crate::native_socks_transport::StreamEndWatch {
+        use crate::native_socks_transport::StreamEndWatch;
+
+        #[cfg(feature = "transport-grpc")]
+        if let Some(budget) = &self.response_drain {
+            return StreamEndWatch::GrpcResponse(budget.clone());
+        }
+        #[cfg(feature = "transport-ws")]
+        if let Some(ws) = &self.ws_retirement {
+            if self.directional_terminal() {
+                return StreamEndWatch::CarrierClose(ws.upload_stop());
+            }
+            if let Some(budget) = self.ws_close_budget() {
+                return StreamEndWatch::WebSocket(budget);
+            }
+        }
+        StreamEndWatch::None
     }
-    #[cfg(feature = "transport-ws")]
-    fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-        self.ws_retirement
-            .as_ref()
-            .and_then(
-                crate::ws_transport::WsMaintenance::<
-                    crate::ws_transport::WsClientIo<super::RawIo>,
-                >::close_budget,
-            )
-    }
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
+
+    async fn finish_upload(&mut self) -> io::Result<StreamUploadEnd> {
         if let Upload::Finished(end) = self.upload {
             return Ok(end);
         }
@@ -435,8 +462,8 @@ impl NativeStreamingWrite for RawWriter {
             Instant::now() + Duration::from_secs(5)
         };
         #[cfg(feature = "transport-ws")]
-        let deadline = if self.whole_connection_close()
-            && let Some(budget) = self.whole_close_budget()
+        let deadline = if self.end_policy() == StreamEndPolicy::WholeSession
+            && let Some(budget) = self.ws_close_budget()
         {
             deadline.min(budget.begin())
         } else {
@@ -447,7 +474,7 @@ impl NativeStreamingWrite for RawWriter {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let end = match tokio::time::timeout_at(deadline.into(), self.submit_end()).await {
-            Ok(Ok(true)) => VlessRawUploadEnd::RequestTerminalFlushed { at: Instant::now() },
+            Ok(Ok(true)) => StreamUploadEnd::RequestTerminalFlushed { at: Instant::now() },
             Ok(Ok(false)) => self.observe_end(Instant::now())?,
             Ok(Err(error)) => {
                 io_failure(&self.facts, VlessRawPhase::Shutdown, &error);

@@ -4,7 +4,7 @@
 //! Cancellable full-duplex I/O for a forward Mux.Cool carrier.
 
 use super::super::{
-    MUX_CARRIER_KEEPALIVE, encode_forward_mux_frame, mux_end_msg, read_forward_mux_frame,
+    MUX_CARRIER_KEEPALIVE, encode_forward_mux_frame, mux_end_msg, read_next_forward_mux_frame,
 };
 use super::substreams::{Control, Substreams};
 use super::{CancellationToken, MuxCoolSubstreamTx, MuxFrame, MuxStatus, MuxWireMsg, QueuedFrame};
@@ -102,8 +102,15 @@ pub(super) fn writer(
     })
 }
 
-async fn read_loop(mut input: impl AsyncRead + Unpin, subs: &Substreams) {
-    while let Ok((frame, _)) = read_forward_mux_frame(&mut input).await {
+async fn read_loop(mut input: impl AsyncRead + Unpin, subs: &Substreams) -> Result<(), io::ErrorKind> {
+    while let Some((frame, _)) = read_next_forward_mux_frame(&mut input)
+        .await
+        .map_err(|error| super::reply_drain::wire_error(&error))?
+    {
+        if subs.replies.consume_control(&frame)? {
+            tokio::task::consume_budget().await;
+            continue;
+        }
         let target = match frame.status {
             MuxStatus::KeepAlive | MuxStatus::New => continue,
             MuxStatus::End => subs.lock().await.remove(&frame.session_id),
@@ -129,6 +136,7 @@ async fn read_loop(mut input: impl AsyncRead + Unpin, subs: &Substreams) {
             subs.lock().await.remove(&frame.session_id);
         }
     }
+    Ok(())
 }
 
 pub(super) fn reader(
@@ -138,11 +146,12 @@ pub(super) fn reader(
     closed: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
-            () = cancel.cancelled() => {}
-            () = read_loop(input, &subs) => {}
-        }
+            () = cancel.cancelled() => Err(io::ErrorKind::Interrupted),
+            result = read_loop(input, &subs) => result,
+        };
+        subs.replies.complete(result);
         closed.store(true, Ordering::Release);
         subs.lock().await.clear();
     })

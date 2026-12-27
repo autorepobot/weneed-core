@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::native_socks_transport::NativeSocksWrite;
 use serde_json::json;
 use weneed_config_adapter::OutboundProtocolPlan;
 use weneed_routing_core::Network;

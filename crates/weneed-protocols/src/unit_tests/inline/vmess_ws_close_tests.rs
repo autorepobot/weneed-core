@@ -4,7 +4,9 @@
 //! Close ordering for authenticated `VMess` streams over WebSocket.
 
 use super::{RESPONSE_PLAINTEXT, response_wire, session};
-use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
+use crate::native_socks_transport::{
+    NativeSocksRead, NativeSocksWrite, NativeStreamingWrite, StreamEndPolicy, StreamEndWatch,
+};
 use crate::vless_raw_io::{OwnedRawIo, RawIo, split_vmess};
 use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 use crate::ws_transport::{WsClientIo, WsOptions, server_upgrade, shared_with_maintenance};
@@ -102,9 +104,11 @@ async fn run_client(socket: TcpStream, closing: Closing) {
         Arc::clone(&facts),
         Arc::clone(&counters),
     );
-    let stop = writer.carrier_upload_stop().expect("physical close signal");
-    assert!(!writer.whole_connection_close());
-    assert!(!writer.response_end_stops_upload());
+    let StreamEndWatch::CarrierClose(stop) = writer.end_watch() else {
+        panic!("expected a physical close signal");
+    };
+    assert_eq!(writer.end_policy(), StreamEndPolicy::Duplex);
+    assert!(!writer.end_policy().response_stops_upload());
     let mut bytes = [0; 64];
     let n = reader
         .read(&mut bytes)

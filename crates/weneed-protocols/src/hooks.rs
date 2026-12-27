@@ -42,18 +42,13 @@ use weneed_stream_transport::vision_transforms::{
 use crate::{PathLease, PlatformNetwork, PlatformNetworkPurpose, ResolverScope};
 
 #[cfg(feature = "experimental-vless-raw-async")]
-use crate::native_socks_transport::{
-    NativeFuture, NativeTcpDispatcher, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite,
-};
+use crate::native_socks_transport::{NativeFuture, NativeTcpDispatcher};
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_async_session::{
     AsyncSocksSessionEvent, AsyncSocksSessionObserver,
 };
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, RawUploadReady};
-#[cfg(feature = "experimental-vless-raw-async")]
-use crate::vless_raw_io::VlessRawUploadEnd;
 #[cfg(feature = "experimental-vless-raw-async")]
 use crate::vless_raw_state::{RawRegistry, VlessRawFailure};
 #[cfg(feature = "udp-relay")]
@@ -91,100 +86,10 @@ impl<
 {
 }
 
-/// Object-safe async reader for `RawUploadReady::External` outbounds.
 #[cfg(feature = "experimental-vless-raw-async")]
-pub trait DynNativeRead: Send + 'static {
-    fn read_boxed<'a>(&'a mut self, output: &'a mut [u8]) -> NativeFuture<'a, io::Result<usize>>;
-}
-
-/// Object-safe async writer for `RawUploadReady::External` outbounds.
+mod native_io;
 #[cfg(feature = "experimental-vless-raw-async")]
-pub trait DynNativeWrite: Send + 'static {
-    fn session_id(&self) -> Option<&str>;
-    fn preferred_write_chunk(&self) -> Option<usize> {
-        None
-    }
-    fn write_boxed<'a>(&'a mut self, input: &'a [u8]) -> NativeFuture<'a, io::Result<usize>>;
-    fn close_session_boxed(&mut self) -> NativeFuture<'_, io::Result<()>>;
-    fn abort_session(&self);
-    fn finish_upload_boxed(&mut self) -> NativeFuture<'_, io::Result<VlessRawUploadEnd>>;
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub struct BoxedNativeRead(pub Box<dyn DynNativeRead>);
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl NativeSocksRead for BoxedNativeRead {
-    async fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.0.read_boxed(output).await
-    }
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-pub struct BoxedNativeWrite(pub Box<dyn DynNativeWrite>);
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl NativeSocksWrite for BoxedNativeWrite {
-    fn session_id(&self) -> Option<&str> {
-        self.0.session_id()
-    }
-
-    fn preferred_write_chunk(&self) -> Option<usize> {
-        self.0.preferred_write_chunk()
-    }
-
-    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        self.0.write_boxed(input).await
-    }
-
-
-    async fn close_session(&mut self) -> io::Result<()> {
-        self.0.close_session_boxed().await
-    }
-
-    fn abort_session(&self) {
-        self.0.abort_session();
-    }
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl NativeStreamingWrite for BoxedNativeWrite {
-    type EndObservation = VlessRawUploadEnd;
-
-    async fn finish_upload(&mut self) -> io::Result<Self::EndObservation> {
-        self.0.finish_upload_boxed().await
-    }
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl crate::native_socks_transport::CaptureNativeWrite<BoxedNativeWrite>
-    for AsyncRawSocksSessionReport
-{
-    fn capture_write(
-        &mut self,
-        _writer: &BoxedNativeWrite,
-        _admitted_at: Instant,
-    ) -> Option<Instant> {
-        None
-    }
-}
-
-#[cfg(feature = "experimental-vless-raw-async")]
-impl crate::native_socks_transport::StreamingRelayReport<BoxedNativeWrite>
-    for AsyncRawSocksSessionReport
-{
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
-    }
-}
+pub use native_io::{BoxedNativeRead, BoxedNativeWrite, DynNativeRead, DynNativeWrite, box_native_stream};
 
 /// Object-safe upload-ready outbound stream owned by `weneed-runtime` (`Proxy`, `Mux`)
 /// and carried transparently inside `RawUploadReady::External`.

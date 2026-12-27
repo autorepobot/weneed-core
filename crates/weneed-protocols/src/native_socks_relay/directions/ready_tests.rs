@@ -121,7 +121,7 @@ async fn upload_groups_ready_reads_under_the_writer_budget() {
                 &mut pipeline,
                 UploadRelayControl {
                     observer: &(),
-                    stop_reads: &stop,
+                    stop_reads: Some(&stop),
                     policy: UploadStopPolicy::StopAdmissions,
                     monitor: None,
                 },
@@ -174,7 +174,7 @@ fn packet_reply_wait_preserves_the_download_policy_in_both_directions() {
     let fallback = Duration::from_secs(
         weneed_config_adapter::NativePolicyValues::default().downlink_only_secs,
     );
-    assert_eq!(PostDrain::new(None).limit(), fallback);
+    assert_eq!(PostDrain::new(None).limit, fallback);
     for downlink_only in [None, Some(Duration::from_secs(2)), Some(Duration::from_secs(15))] {
         let limits = crate::connection_policy::EffectiveStreamTimeouts {
             conn_idle: None,
@@ -185,7 +185,7 @@ fn packet_reply_wait_preserves_the_download_policy_in_both_directions() {
             live_counters: None,
         };
         let policy = Arc::new(AsyncPolicyMonitor::new(None, Some(limits)));
-        assert_eq!(PostDrain::new(Some(&policy)).limit(), downlink_only.unwrap_or(fallback));
+        assert_eq!(PostDrain::new(Some(&policy)).limit, downlink_only.unwrap_or(fallback));
     }
 }
 
@@ -204,7 +204,7 @@ async fn packet_upload_idle_only_bounds_a_pending_read_after_the_posts_are_done(
         Poll::Ready(())
     }).await;
     end.start();
-    let remaining = end.limit();
+    let remaining = end.limit;
     for _ in 0..3 {
         let pending = end.idle();
         tokio::pin!(pending);
@@ -351,7 +351,7 @@ async fn an_account_bucket_only_blocks_batching_in_the_limited_direction() {
                 &mut pipeline,
                 UploadRelayControl {
                     observer: &(),
-                    stop_reads: &stop,
+                    stop_reads: Some(&stop),
                     policy: UploadStopPolicy::StopAdmissions,
                     monitor: Some(&policy),
                 },
@@ -390,6 +390,59 @@ impl AsyncRead for StopAfterPrefix {
 }
 
 #[tokio::test]
+async fn a_rate_bucket_cannot_discard_a_prefix_already_owned_by_the_uploader() {
+    use crate::connection_policy::PolicyRateLimiter;
+    use weneed_config_adapter::NativeRateLimitPlan;
+
+    for rate in [0, 1_000_000] {
+        let mut monitor = AsyncPolicyMonitor::new(None, None);
+        monitor.rate_limiter = Some(Arc::new(PolicyRateLimiter::new(NativeRateLimitPlan {
+            upload_bytes_per_sec: rate,
+            ..NativeRateLimitPlan::default()
+        })));
+        let monitor = Arc::new(monitor);
+        for policy in [UploadStopPolicy::StopAdmissions, UploadStopPolicy::DrainOwned] {
+            let stop = CancellationToken::new();
+            let mut source = StopAfterPrefix { stop: stop.clone(), calls: 0 };
+            let mut writer = Sink {
+                limit: Some(16_375),
+                ..Sink::default()
+            };
+            let mut counts = AsyncSocksDirectionCounters::default();
+            let mut pipeline = 0;
+            let end = tokio::time::timeout(
+                Duration::from_secs(20),
+                relay_upload_with_policy_and_monitor(
+                    &mut source,
+                    &mut writer,
+                    &[],
+                    &mut counts,
+                    &mut pipeline,
+                    UploadRelayControl {
+                        observer: &(),
+                        stop_reads: Some(&stop),
+                        policy,
+                        monitor: Some(&monitor),
+                    },
+                ),
+            )
+            .await
+            .expect("upload must stop")
+            .expect("stop after the first read");
+            assert!(matches!(end, UploadReadEnd::Stopped));
+            assert_eq!((source.calls, counts.read_bytes), (1, 4));
+            let expected: &[u8] = if policy == UploadStopPolicy::DrainOwned {
+                b"held"
+            } else {
+                b""
+            };
+            assert_eq!(writer.accepted, expected, "upload rate {rate}");
+            assert_eq!(counts.committed_bytes, expected.len() as u64);
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_upload_stop_fences_every_additional_poll_of_a_ready_batch() {
     for policy in [
         UploadStopPolicy::StopAdmissions,
@@ -414,7 +467,7 @@ async fn an_upload_stop_fences_every_additional_poll_of_a_ready_batch() {
             &mut pipeline,
             UploadRelayControl {
                 observer: &(),
-                stop_reads: &stop,
+                stop_reads: Some(&stop),
                 policy,
                 monitor: None,
             },

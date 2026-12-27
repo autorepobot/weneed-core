@@ -112,6 +112,10 @@ impl<T> Returned<T> {
         self.end.is_cancelled()
     }
 
+    pub(super) fn expects_response_end(&self) -> bool {
+        !self.packet_without_fin
+    }
+
     pub(super) fn driver_error(&self) -> Option<EndFailure> {
         self.driver_error.get().copied()
     }

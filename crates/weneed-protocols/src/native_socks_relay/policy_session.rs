@@ -163,6 +163,14 @@ impl AsyncPolicyMonitor {
     }
 
     pub(super) async fn wait_with_reader(&self, reader: &dyn AsyncSocksSessionObserver) -> PolicyStop {
+        self.wait_for_relay(reader, || false).await
+    }
+
+    pub(super) async fn wait_for_relay(
+        &self,
+        reader: &dyn AsyncSocksSessionObserver,
+        response_wait_owns_idle: impl Fn() -> bool,
+    ) -> PolicyStop {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -205,7 +213,12 @@ impl AsyncPolicyMonitor {
                 if ul_eof != Self::EOF_NONE {
                     // Refreshing post-EOF idle budget: continuing downlink activity extends the
                     // deadline while keeping the full window from the observed uplink EOF.
-                    check(ul_eof.max(last_activity), timeouts.downlink_only);
+                    let since = if response_wait_owns_idle() {
+                        now
+                    } else {
+                        ul_eof.max(last_activity)
+                    };
+                    check(since, timeouts.downlink_only);
                 }
             }
             if next_sleep.is_some_and(|d| d.is_zero()) {

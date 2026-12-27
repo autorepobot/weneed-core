@@ -10,7 +10,8 @@ use tokio::sync::mpsc;
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
-use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
+use crate::native_socks_transport::StreamUploadEnd;
+use crate::vless_raw_io::{RawReader, RawWriter};
 use weneed_stream_transport::vision_transforms::{VisionDownlink, VisionUplink};
 
 use super::super::wire::{
@@ -501,14 +502,14 @@ impl NativeSocksWrite for ReverseStreamWriter {
 }
 
 impl NativeStreamingWrite for ReverseStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
     fn finish_upload(
         &mut self,
     ) -> impl Future<Output = io::Result<Self::EndObservation>> + Send + '_ {
         self.closer.emit_end();
         let at = *self.end_at.get_or_insert_with(Instant::now);
-        std::future::ready(Ok(VlessRawUploadEnd::TcpWriteShutdown { at }))
+        std::future::ready(Ok(StreamUploadEnd::TcpWriteShutdown { at }))
     }
 }
 

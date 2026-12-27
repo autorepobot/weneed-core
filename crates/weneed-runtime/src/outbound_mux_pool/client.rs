@@ -21,7 +21,7 @@ use weneed_vless_wire::Destination;
 use crate::TcpDispatchError;
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 use crate::sing_mux::{SingMuxClientStream, TrackedMuxStream};
-use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::native_socks_transport::StreamUploadEnd;
 #[cfg(feature = "udp-relay")]
 use crate::vless_reverse::MAX_MUX_UDP_PAYLOAD;
 use crate::vless_reverse::{
@@ -48,6 +48,7 @@ mod close_tests;
 mod datagram_writer;
 #[cfg(all(test, feature = "udp-relay"))]
 mod empty_packets;
+mod reply_drain;
 mod substreams;
 mod workers;
 
@@ -161,6 +162,15 @@ impl MuxCoolClientSession {
 
     pub(super) async fn drain_writer(&self) {
         self.substreams.drain_writer().await;
+    }
+
+    pub(super) fn seal_replies(&self) {
+        // Publication is closed and the last stream lease has left.
+        self.substreams.replies.seal(self.next_sid.load(Ordering::Acquire));
+    }
+
+    pub(super) async fn finish_replies(&self) -> Result<(), io::ErrorKind> {
+        self.substreams.replies.wait().await
     }
 
     async fn publish(
@@ -510,7 +520,7 @@ impl NativeSocksWrite for MuxTcpStreamWriter {
 }
 
 impl NativeStreamingWrite for MuxTcpStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
     async fn finish_upload(&mut self) -> io::Result<Self::EndObservation> {
         match self {
@@ -518,14 +528,23 @@ impl NativeStreamingWrite for MuxTcpStreamWriter {
                 wr.flush().await?;
                 wr.shutdown().await?;
                 let at = *end_at.get_or_insert_with(Instant::now);
-                Ok(VlessRawUploadEnd::TcpWriteShutdown { at })
+                Ok(StreamUploadEnd::TcpWriteShutdown { at })
             }
             Self::MuxCool { closer, end_at, .. } => {
                 closer.finish_end().await?;
                 let at = *end_at.get_or_insert_with(Instant::now);
-                Ok(VlessRawUploadEnd::TcpWriteShutdown { at })
+                Ok(StreamUploadEnd::TcpWriteShutdown { at })
             }
         }
+    }
+}
+
+impl crate::native_socks_transport::CaptureNativeWrite<MuxTcpStreamWriter>
+    for crate::socks_raw_async_session::AsyncRawSocksSessionReport
+{
+    fn capture_write(&mut self, _: &MuxTcpStreamWriter, _: Instant) -> Option<Instant> {
+        // The parent connection's first write is not this substream's submission.
+        None
     }
 }
 

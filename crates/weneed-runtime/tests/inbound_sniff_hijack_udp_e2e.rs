@@ -1468,8 +1468,10 @@ fn proxy_and_mux_inbounds_udp_hijack_dns_e2e() {
         );
     }
 
-    assert!(client.shutdown().unwrap().is_clean());
-    assert!(server.shutdown().unwrap().is_clean());
+    let client_report = client.shutdown().expect("join UDP client");
+    let server_report = server.shutdown().expect("join UDP server");
+    assert!(client_report.is_clean(), "UDP client shutdown: {client_report:#?}");
+    assert!(server_report.is_clean(), "UDP server shutdown: {server_report:#?}");
 }
 
 fn wg_key_pair(seed: u8) -> (String, String) {

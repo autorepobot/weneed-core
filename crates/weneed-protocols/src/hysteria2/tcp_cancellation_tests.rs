@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::native_socks_transport::NativeStreamingWrite;
 use crate::hysteria2::protocol::{
     FRAME_TYPE_TCP_REQUEST, read_tcp_request_after_type, read_varint, write_tcp_response,
 };

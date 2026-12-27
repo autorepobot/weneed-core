@@ -19,11 +19,13 @@ use super::bind_handshake::{SocksReplyContext, commit_reply_io_dyn};
 use super::directions::{UploadReadEnd, classify_upstream_error, relay_error};
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
 use super::directions::{
-    DirectionRelayError, UploadRelayControl, UploadStopPolicy, relay_download_with_policy_dyn,
+    DirectionRelayError, UploadRelayControl, relay_download_with_policy_dyn,
     relay_upload_with_policy_and_monitor,
 };
 use super::directions::{is_typed_transport_cancellation, observe_cancellation_at};
 use super::policy_session::AsyncPolicyMonitor;
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+use super::supervision::{RelayExit, supervise};
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
     StreamingRelayReport,
@@ -348,37 +350,14 @@ where
         observer,
         policy,
     } = ctx;
-    let mut cancelled_at = None;
     let mut upload_eof_at = None;
     let mut upload_end = None;
     let mut downlink_eof_at = None;
     let mut upload_finishing = false;
-    let mut idle_end = None;
-    let request_end_budget = writer.idle_request_end_budget();
-    #[cfg(feature = "transport-ws")]
-    let whole_close = writer.whole_connection_close();
-    let response_terminal = writer.response_end_stops_upload();
-    let idle_after_response = match policy.and_then(|p| p.timeouts.as_ref()) {
-        Some(limits) if limits.uplink_only.is_some() => None,
-        limits => writer.split_upload_idle_fallback(limits.is_some()),
-    };
-    let post_drain = writer.packet_upload_without_fin()
-        .then(|| super::directions::PostDrain::new(policy));
-    #[cfg(feature = "transport-grpc")]
-    let response_drain = writer.response_drain_budget();
-    #[cfg(feature = "transport-ws")]
-    let close_budget = if whole_close {
-        writer.whole_close_budget()
-    } else {
-        None
-    };
-    let mut result = {
+    let completion = super::completion::Completion::new(writer, policy);
+    let (mut result, mut cancelled_at, idle_end) = {
         let counters = report.counters_mut();
-        // A final response/WS peer Close stops new frontend reads. It never cancels the
-        // current upload future or discards bytes already owned by that future.
-        let carrier_stop = writer.carrier_upload_stop();
-        let drain_owned = response_terminal || carrier_stop.is_some();
-        let keep_upload_reads = carrier_stop.unwrap_or_default();
+        let (stop_reads, upload_policy) = completion.upload_control();
         let upload = async {
             let end = relay_upload_with_policy_and_monitor(
                 client_reader,
@@ -388,14 +367,8 @@ where
                 &mut counters.pipeline_committed,
                 UploadRelayControl {
                     observer,
-                    stop_reads: &keep_upload_reads,
-                    policy: if drain_owned {
-                        UploadStopPolicy::DrainOwned
-                    } else if let Some(limit) = idle_after_response {
-                        UploadStopPolicy::IdleAfterResponse(limit)
-                    } else {
-                        UploadStopPolicy::StopAdmissions
-                    },
+                    stop_reads,
+                    policy: upload_policy,
                     monitor: policy,
                 },
             )
@@ -403,18 +376,9 @@ where
             upload_finishing = true;
             if end == UploadReadEnd::FrontendEof {
                 upload_eof_at = Some(Instant::now());
-                #[cfg(feature = "transport-ws")]
-                let transport_budget = close_budget.as_ref().map(|budget| {
-                    budget.begin();
-                    budget.timeout()
-                });
-                #[cfg(not(feature = "transport-ws"))]
-                let transport_budget = None;
-                if let Some(p) = policy {
-                    p.record_eof_with_transport_budget(
-                        SocksRelayDirection::Uplink,
-                        transport_budget.or_else(|| post_drain.as_ref().map(super::directions::PostDrain::limit)),
-                    );
+                let limit = completion.upload_eof();
+                if let Some(p) = policy && completion.post_drain().is_none() {
+                    p.record_eof_with_transport_budget(SocksRelayDirection::Uplink, limit);
                 }
             }
             upload_end = Some(writer.finish_upload().await.map_err(|error| {
@@ -427,8 +391,12 @@ where
                     ),
                 )
             })?);
-            if let Some(wait) = &post_drain {
+            if let Some(wait) = completion.post_drain() {
                 wait.start();
+                if let Some(monitor) = policy && upload_eof_at.is_some() {
+                    // The response-only interval starts after the last POST settles.
+                    monitor.record_eof(SocksRelayDirection::Uplink);
+                }
             }
             Ok::<(), DirectionRelayError>(())
         };
@@ -439,34 +407,12 @@ where
                 &mut counters.downlink,
                 observer,
                 policy,
-                post_drain.as_ref(),
+                completion.post_drain(),
                 client_budget,
             )
             .await?;
-            let transport_budget = if response_terminal && downlink_eof_at.is_some() {
-                #[cfg(feature = "transport-grpc")]
-                let grpc_budget = response_drain.as_ref().map(|budget| {
-                    budget.begin();
-                    crate::grpc_response_drain::GrpcResponseDrainBudget::TIMEOUT
-                });
-                #[cfg(not(feature = "transport-grpc"))]
-                let grpc_budget: Option<std::time::Duration> = None;
-                #[cfg(feature = "transport-ws")]
-                let ws_budget = close_budget.as_ref().map(|budget| {
-                    budget.begin();
-                    budget.timeout()
-                });
-                #[cfg(not(feature = "transport-ws"))]
-                let ws_budget: Option<std::time::Duration> = None;
-                keep_upload_reads.cancel();
-                grpc_budget.or(ws_budget)
-            } else {
-                None
-            };
             if let Some(at) = downlink_eof_at {
-                if idle_after_response.is_some() {
-                    keep_upload_reads.cancel();
-                }
+                let transport_budget = completion.response_eof();
                 if let Some(p) = policy {
                     p.record_eof_with_transport_budget(SocksRelayDirection::Downlink, transport_budget);
                 }
@@ -483,105 +429,30 @@ where
         };
         let policy_expired = async {
             if let Some(p) = policy {
-                p.wait_with_reader(observer).await
+                p.wait_for_relay(observer, || completion.waiting_for_response()).await
             } else {
                 std::future::pending().await
             }
         };
-        let close_expired = async {
-            #[cfg(feature = "transport-grpc")]
-            if let Some(budget) = &response_drain {
-                budget.expired().await;
-                return;
+        // Keep the concrete transfer state in this frame. Moving both
+        // large futures into a nested async function duplicates storage.
+        let deadline = completion.expired();
+        tokio::pin!(deadline, policy_expired, upload, download);
+        // Read the suffix permission while the pending upload guard still
+        // owns it. Both pinned futures then drop before the final read.
+        match supervise(cancellation, deadline, policy_expired, upload, download).await {
+            RelayExit::Closed => (Ok(P::streaming_closed()), None, None),
+            RelayExit::Failed(error) => (Err(error), None, None),
+            RelayExit::DrainExpired => (Err(streaming_close_timeout()), None, None),
+            RelayExit::Cancelled(at) => (Ok(P::cancelled()), Some(at), None),
+            RelayExit::UploadIdleAfterResponse(at) => {
+                let suffix = super::idle_end::IdleEnd::new(
+                    observer.pending_request_end_budget(), completion.suffix_limit(),
+                );
+                (Ok(P::cancelled()), Some(at), suffix)
             }
-            #[cfg(feature = "transport-ws")]
-            if let Some(budget) = &close_budget {
-                budget.expired().await;
-                return;
-            }
-            std::future::pending::<()>().await;
-        };
-        let close_error = || {
-            #[cfg(feature = "transport-grpc")]
-            if let Some(budget) = &response_drain {
-                budget.record_expired();
-            }
-            streaming_close_timeout()
-        };
-        tokio::pin!(upload, download, policy_expired, close_expired);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => {
-                cancelled_at = Some(Instant::now());
-                Ok(P::cancelled())
-            }
-            () = &mut close_expired => Err(close_error()),
-            _ = &mut policy_expired => {
-                cancelled_at = Some(Instant::now());
-                Ok(P::cancelled())
-            }
-            result = &mut upload => match result {
-                Err(DirectionRelayError::Cancelled(_)) => {
-                    cancelled_at = Some(Instant::now());
-                    Ok(P::cancelled())
-                }
-                Err(DirectionRelayError::Session(error)) => Err(error),
-                Ok(()) => tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => {
-                        cancelled_at = Some(Instant::now());
-                        Ok(P::cancelled())
-                    }
-                    () = &mut close_expired => Err(close_error()),
-                    _ = &mut policy_expired => {
-                        cancelled_at = Some(Instant::now());
-                        Ok(P::cancelled())
-                    }
-                    result = &mut download => match result {
-                        Ok(()) => Ok(P::streaming_closed()),
-                        Err(DirectionRelayError::Cancelled(_)) => {
-                            cancelled_at = Some(Instant::now());
-                            Ok(P::cancelled())
-                        }
-                        Err(DirectionRelayError::Session(error)) => Err(error),
-                    },
-                },
-            },
-            result = &mut download => match result {
-                Err(DirectionRelayError::Cancelled(_)) => {
-                    cancelled_at = Some(Instant::now());
-                    Ok(P::cancelled())
-                }
-                Err(DirectionRelayError::Session(error)) => Err(error),
-                Ok(()) => tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => {
-                        cancelled_at = Some(Instant::now());
-                        Ok(P::cancelled())
-                    }
-                    () = &mut close_expired => Err(close_error()),
-                    cause = &mut policy_expired => {
-                        if cause == super::policy_session::PolicyStop::Idle {
-                            idle_end = super::idle_end::IdleEnd::new(
-                                observer.pending_request_end_budget(), request_end_budget,
-                            );
-                        }
-                        cancelled_at = Some(Instant::now());
-                        Ok(P::cancelled())
-                    }
-                    result = &mut upload => match result {
-                        Ok(()) => Ok(P::streaming_closed()),
-                        Err(DirectionRelayError::Cancelled(_)) => {
-                            cancelled_at = Some(Instant::now());
-                            Ok(P::cancelled())
-                        }
-                        Err(DirectionRelayError::Session(error)) => Err(error),
-                    },
-                },
-            },
         }
     };
-    // Both borrowed futures are gone before report capture or final close.
     if let Some(ending) = idle_end
         && downlink_eof_at.is_some()
         && !upload_finishing

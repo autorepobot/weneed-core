@@ -58,8 +58,13 @@ impl NativeSocksWrite for TestWriter {
 impl NativeStreamingWrite for TestWriter {
     type EndObservation = ();
 
-    fn close_after_framed_response(&self) -> bool {
-        self.deferred
+    fn end_policy(&self) -> crate::native_socks_transport::StreamEndPolicy {
+        use crate::native_socks_transport::StreamEndPolicy;
+        if self.deferred {
+            StreamEndPolicy::FramedResponse
+        } else {
+            StreamEndPolicy::Duplex
+        }
     }
 
     fn finish_upload(&mut self) -> impl Future<Output = io::Result<()>> {

@@ -55,10 +55,8 @@ use super::protocol::{
 };
 use weneed_tls_certs::ech_client::PreparedClientEch;
 use weneed_tls_certs::live_reload::GenerationClientSessionStore;
-use crate::native_socks_transport::{
-    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite, StreamingRelayReport,
-};
+use crate::native_socks_transport::NativeSocksRead;
+pub use crate::quic_endpoint::QuicStreamWriter as Hysteria2ClientWriter;
 use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use weneed_platform_net::platform_network::PreparedUdpSocket;
 use weneed_quic_transport::{
@@ -69,14 +67,13 @@ use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_ide
 use crate::tls_bridge::{
     RemoteTlsClientOptions, build_remote_ech_outer_verifier, build_remote_tls_client_config,
 };
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(feature = "udp-relay")]
 use crate::udp_hooks::{UdpConnection, UdpDispatchError};
 use weneed_quic_transport::runtime::{
     STOP_BUDGET, SessionIo, SessionPool, SessionResources, SocketTracker, Tasks as SessionTasks,
 };
 use crate::QuicTransportSnapshot;
-use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::native_socks_transport::StreamUploadEnd;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -1759,7 +1756,7 @@ impl Hysteria2OutboundEndpoint {
             let req_wire = encode_tcp_request(&target_str)
                 .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
             let session = self.get_or_connect(deadline, cancel, scope).await?;
-            let budget = tcp_establishment::Budget {
+            let budget = crate::quic_endpoint::opening::Budget {
                 deadline,
                 caller: cancel,
                 stopping: self.inner.pool.stop_signal(),
@@ -1779,10 +1776,10 @@ impl Hysteria2OutboundEndpoint {
                     .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
                 (retry_session, retry, pair)
             };
-            let request = tcp_establishment::PendingRequest::new(&mut send);
-            let established = request
-                .submit(&budget, &mut recv, &req_wire, self.inner.plan.fast_open())
-                .await?;
+            let established = tcp_establishment::submit(
+                &mut send, &budget, &mut recv, &req_wire, self.inner.plan.fast_open(),
+            )
+            .await?;
 
             let sid = send.id().index();
             let flow = Arc::new(self.inner.pool.retain_stream(session).with_activity(activity));
@@ -1794,15 +1791,14 @@ impl Hysteria2OutboundEndpoint {
                     facts: Arc::clone(&facts),
                     counters: Arc::clone(&self.inner.counters),
                 },
-                writer: Hysteria2ClientWriter {
-                    _flow: flow,
+                writer: Hysteria2ClientWriter::new(
                     send,
-                    session_id: format!("hy2-{sid}"),
+                    format!("hy2-{sid}"),
                     facts,
-                    counters: Arc::clone(&self.inner.counters),
-                    finished_upload: None,
-                    closed: false,
-                },
+                    Arc::clone(&self.inner.counters),
+                    flow,
+                    |at| StreamUploadEnd::Hysteria2StreamClosed { at },
+                ),
                 network_lease_id: None,
             })
         }
@@ -2097,120 +2093,6 @@ impl NativeSocksRead for Hysteria2ClientReader {
             Ok(None) => Ok(0),
             Err(err) => Err(io::Error::other(format!("QUIC recv error: {err}"))),
         }
-    }
-}
-
-pub struct Hysteria2ClientWriter {
-    _flow: Arc<ActiveFlow>,
-    send: quinn::SendStream,
-    session_id: String,
-    facts: Arc<RawSessionFacts>,
-    counters: Arc<RawCounters>,
-    finished_upload: Option<VlessRawUploadEnd>,
-    closed: bool,
-}
-
-impl Hysteria2ClientWriter {
-    fn send_fin(&mut self) -> VlessRawUploadEnd {
-        if let Some(obs) = self.finished_upload {
-            return obs;
-        }
-        let _ = self.send.finish();
-        let at = Instant::now();
-        self.facts.update(|s| s.write_shutdown_at = Some(at));
-        let obs = VlessRawUploadEnd::Hysteria2StreamClosed { at };
-        self.finished_upload = Some(obs);
-        obs
-    }
-}
-
-impl NativeSocksWrite for Hysteria2ClientWriter {
-    fn session_id(&self) -> Option<&str> {
-        Some(&self.session_id)
-    }
-
-    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.is_empty() {
-            return Ok(0);
-        }
-        if self.closed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        let n = crate::vless_raw_io::observed(self.send.write(input), &self.counters.writes)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-        self.facts.update(|s| {
-            s.payload_write_accepted_bytes += n as u64;
-            s.payload_write_uncertain_bytes = None;
-            if s.first_payload_write_at.is_none() {
-                s.first_payload_write_at = Some(Instant::now());
-            }
-        });
-        Ok(n)
-    }
-
-
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "NativeSocksWrite trait requires async close_session; QUIC stream finish is synchronous"
-    )]
-    async fn close_session(&mut self) -> io::Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
-        let _ = self.send_fin();
-        Ok(())
-    }
-
-    fn abort_session(&self) {
-        self.facts.cancellation.cancel();
-    }
-}
-
-impl NativeStreamingWrite for Hysteria2ClientWriter {
-    type EndObservation = VlessRawUploadEnd;
-
-    fn whole_connection_close(&self) -> bool {
-        false
-    }
-
-    fn response_end_stops_upload(&self) -> bool {
-        false
-    }
-
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "NativeStreamingWrite trait requires async finish_upload; QUIC stream finish is synchronous"
-    )]
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
-        Ok(self.send_fin())
-    }
-}
-
-impl CaptureNativeWrite<Hysteria2ClientWriter> for AsyncRawSocksSessionReport {
-    fn capture_write(
-        &mut self,
-        writer: &Hysteria2ClientWriter,
-        admitted_at: Instant,
-    ) -> Option<Instant> {
-        self.capture_writer_facts(&writer.facts, admitted_at)
-    }
-}
-
-impl StreamingRelayReport<Hysteria2ClientWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }
 

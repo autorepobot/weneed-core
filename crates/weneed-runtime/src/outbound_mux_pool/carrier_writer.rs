@@ -154,12 +154,12 @@ impl<W: NativeStreamingWrite + Send + Unpin + 'static> AsyncWrite for CarrierWri
         ready!(self.output.poll_drain(cx))?;
         if let Some(mut writer) = self.output.take_idle() {
             self.shutdown = Shutdown::Submitting(Box::pin(async move {
-                let deferred = writer.close_after_framed_response();
+                let retirement = writer.end_policy().retirement();
                 if let Err(error) = writer.finish_upload().await {
                     writer.abort_session();
                     return Err(error);
                 }
-                if deferred {
+                if retirement == crate::native_socks_transport::ResponseRetirement::AfterResponseFraming {
                     return Ok(Some(Box::new(writer)));
                 }
                 writer.close_session().await?;

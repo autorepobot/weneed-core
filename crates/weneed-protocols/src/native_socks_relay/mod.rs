@@ -28,11 +28,15 @@ use crate::socks_async_session::{
 use crate::SocksSessionError;
 
 mod bind_handshake;
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+mod completion;
 mod directions;
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
 mod idle_end;
 mod policy_session;
 mod streaming;
+#[cfg(any(test, feature = "experimental-vless-raw-async"))]
+mod supervision;
 mod udp_associate;
 
 pub use policy_session::{

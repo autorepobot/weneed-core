@@ -5,9 +5,9 @@
 //!
 //! For `NowhereCarrier::Tls`, `finish_upload_boxed` calls `shutdown()` to send and
 //! flush TLS `close_notify` (plus TCP FIN) immediately and returns
-//! [`VlessRawUploadEnd::TlsCloseNotifyFlushed`] without blocking on peer `close_notify`.
+//! [`StreamUploadEnd::TlsCloseNotifyFlushed`] without blocking on peer `close_notify`.
 //! For `NowhereCarrier::Quic`, `shutdown()` finishes the QUIC send stream (`FIN`) and
-//! returns [`VlessRawUploadEnd::RequestTerminalFlushed`].
+//! returns [`StreamUploadEnd::RequestTerminalFlushed`].
 
 use std::any::Any;
 use std::io;
@@ -22,7 +22,7 @@ use crate::hooks::{
 };
 use crate::native_socks_transport::NativeFuture;
 use crate::socks_raw_async_session::{RawUploadReady, StreamOperation};
-use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::native_socks_transport::StreamUploadEnd;
 
 struct ReadyStream {
     read: BoxedNativeRead,
@@ -40,7 +40,7 @@ struct StreamWriter<W, G> {
     inner: W,
     abort: CancellationToken,
     carrier: NowhereCarrier,
-    finished: Option<VlessRawUploadEnd>,
+    finished: Option<StreamUploadEnd>,
     _guard: G,
 }
 
@@ -101,7 +101,7 @@ impl<R: AsyncRead + Unpin + Send + 'static, G: Send + 'static> DynNativeRead
 }
 
 impl<W: AsyncWrite + Unpin, G> StreamWriter<W, G> {
-    async fn finish(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn finish(&mut self) -> io::Result<StreamUploadEnd> {
         if let Some(end) = self.finished {
             return Ok(end);
         }
@@ -112,8 +112,8 @@ impl<W: AsyncWrite + Unpin, G> StreamWriter<W, G> {
         }
         let at = Instant::now();
         let end = match self.carrier {
-            NowhereCarrier::Tls => VlessRawUploadEnd::TlsCloseNotifyFlushed { at },
-            NowhereCarrier::Quic => VlessRawUploadEnd::RequestTerminalFlushed { at },
+            NowhereCarrier::Tls => StreamUploadEnd::TlsCloseNotifyFlushed { at },
+            NowhereCarrier::Quic => StreamUploadEnd::RequestTerminalFlushed { at },
         };
         self.finished = Some(end);
         Ok(end)
@@ -145,7 +145,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static, G: Send + 'static> DynNativeWrite
         self.abort.cancel();
     }
 
-    fn finish_upload_boxed(&mut self) -> NativeFuture<'_, io::Result<VlessRawUploadEnd>> {
+    fn finish_upload_boxed(&mut self) -> NativeFuture<'_, io::Result<StreamUploadEnd>> {
         Box::pin(self.finish())
     }
 }

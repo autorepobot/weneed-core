@@ -60,6 +60,9 @@ impl Pending {
             outcome = timeout_at(deadline.into(), self.entry.drain_writer())
                 .await
                 .unwrap_or(Err(EndFailure::Write(std::io::ErrorKind::TimedOut)));
+            if outcome.is_ok() {
+                outcome = self.entry.drain_replies(deadline).await;
+            }
         }
         // Even when the write budget is exhausted, cancellation and joining
         // remain owned. Any outer shutdown still has its own absolute bound.

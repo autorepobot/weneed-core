@@ -393,6 +393,7 @@ fn parse_forward_global_id(meta: &[u8], off: &mut usize) -> Result<Option<[u8; 8
     Err(ReverseWireError::TrailingMetadata)
 }
 
+#[cfg(test)]
 pub(crate) async fn read_forward_mux_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<(MuxFrame, Option<[u8; 8]>), ReverseWireError> {

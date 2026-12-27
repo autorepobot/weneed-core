@@ -15,17 +15,14 @@ use tokio::net::TcpStream;
 
 use weneed_config_adapter::{NativeOutboundMultiplexPlan, VlessUdpEncoding};
 use weneed_protocols::hooks::{
-    BoxedAsyncIo, BoxedNativeRead, BoxedNativeWrite, DynNativeRead, DynNativeWrite,
+    BoxedAsyncIo, BoxedNativeRead, BoxedNativeWrite, box_native_stream,
     ExternalUploadReady, InboundMuxDispatchContext, OutboundMuxPoolHandle, RuntimeDialHooks,
     RuntimeMuxHooks, register_runtime_dial_hooks,
     register_runtime_mux_hooks,
 };
-use weneed_protocols::native_socks_transport::{
-    NativeFuture, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
-};
+use weneed_protocols::native_socks_transport::{NativeFuture, NativeSocksWrite};
 use weneed_protocols::plain_tcp::map_dispatch_error_to_vless;
 use weneed_protocols::socks_raw_async_session::RawUploadReady;
-use weneed_protocols::vless_raw_io::VlessRawUploadEnd;
 use weneed_protocols::vless_raw_native::RawEndpoint;
 use weneed_protocols::vless_raw_state::VlessRawFailure;
 use weneed_reality_server_flight::CancellationToken;
@@ -72,46 +69,6 @@ pub(crate) fn ensure_protocols_runtime_hooks_installed() {
 // 2. External `RawUploadReady` Adapters (`ProxyUploadReady` & `MuxUploadReady`)
 // =========================================================================
 
-struct NativeReadAdapter<R>(R);
-
-impl<R: NativeSocksRead + Send + 'static> DynNativeRead for NativeReadAdapter<R> {
-    fn read_boxed<'a>(&'a mut self, output: &'a mut [u8]) -> NativeFuture<'a, io::Result<usize>> {
-        Box::pin(self.0.read(output))
-    }
-}
-
-struct NativeWriteAdapter<W>(W);
-
-impl<W> DynNativeWrite for NativeWriteAdapter<W>
-where
-    W: NativeSocksWrite + NativeStreamingWrite<EndObservation = VlessRawUploadEnd> + Send + 'static,
-{
-    fn session_id(&self) -> Option<&str> {
-        self.0.session_id()
-    }
-
-    fn preferred_write_chunk(&self) -> Option<usize> {
-        self.0.preferred_write_chunk()
-    }
-
-    fn write_boxed<'a>(&'a mut self, input: &'a [u8]) -> NativeFuture<'a, io::Result<usize>> {
-        Box::pin(self.0.write(input))
-    }
-
-
-    fn close_session_boxed(&mut self) -> NativeFuture<'_, io::Result<()>> {
-        Box::pin(self.0.close_session())
-    }
-
-    fn abort_session(&self) {
-        self.0.abort_session();
-    }
-
-    fn finish_upload_boxed(&mut self) -> NativeFuture<'_, io::Result<VlessRawUploadEnd>> {
-        Box::pin(self.0.finish_upload())
-    }
-}
-
 impl ExternalUploadReady for ProxyUploadReady {
     fn session_id(&self) -> Option<&str> {
         self.writer.session_id()
@@ -130,10 +87,7 @@ impl ExternalUploadReady for ProxyUploadReady {
 
     fn into_split_boxed(self: Box<Self>) -> (BoxedNativeRead, BoxedNativeWrite) {
         let ready = *self;
-        (
-            BoxedNativeRead(Box::new(NativeReadAdapter(ready.reader))),
-            BoxedNativeWrite(Box::new(NativeWriteAdapter(ready.writer))),
-        )
+        box_native_stream(ready.reader, ready.writer)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
@@ -159,10 +113,7 @@ impl ExternalUploadReady for MuxUploadReady {
 
     fn into_split_boxed(self: Box<Self>) -> (BoxedNativeRead, BoxedNativeWrite) {
         let ready = *self;
-        (
-            BoxedNativeRead(Box::new(NativeReadAdapter(ready.reader))),
-            BoxedNativeWrite(Box::new(NativeWriteAdapter(ready.writer))),
-        )
+        box_native_stream(ready.reader, ready.writer)
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {

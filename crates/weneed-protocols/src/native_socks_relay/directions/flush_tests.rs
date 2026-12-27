@@ -83,7 +83,7 @@ async fn idle_flush_does_not_poll_the_same_pending_read_twice() {
             .map(|ready| Some(Ok(ready.expect("release input"))))
     });
     {
-        let next = next_download(read, &mut client, &mut counters, &Observer, true, false);
+        let next = next_download(read, &mut client, &mut counters, &Observer, true, false, None);
         tokio::pin!(next);
         poll_fn(|cx| {
             assert!(next.as_mut().poll(cx).is_pending());
@@ -124,7 +124,7 @@ async fn blocked_idle_flush_cannot_lose_read_progress_or_repoll_eof() {
         });
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            next_download(read, &mut client, &mut counts, &Observer, true, false),
+            next_download(read, &mut client, &mut counts, &Observer, true, false, None),
         )
         .await
         .expect("flush resumes the retained read")

@@ -26,6 +26,7 @@ use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 mod flush_tests;
 #[cfg(test)]
 mod ready_tests;
+mod stop;
 
 /// A packet carrier without request FIN cannot complete a remote TCP
 /// half-close. After all POSTs settle, keep reading responses while they
@@ -33,6 +34,7 @@ mod ready_tests;
 pub(super) struct PostDrain {
     start: CancellationToken,
     limit: std::time::Duration,
+    reading: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "experimental-vless-raw-async"))]
@@ -49,11 +51,11 @@ impl PostDrain {
                     weneed_config_adapter::NativePolicyValues::default().downlink_only_secs,
                 )
             });
-        Self { start: CancellationToken::new(), limit }
+        Self { start: CancellationToken::new(), limit, reading: false.into() }
     }
 
-    pub(super) const fn limit(&self) -> std::time::Duration {
-        self.limit
+    pub(super) fn waiting_for_response(&self) -> bool {
+        self.reading.load(std::sync::atomic::Ordering::Acquire) && self.start.is_cancelled()
     }
 
     pub(super) fn start(&self) {
@@ -62,9 +64,24 @@ impl PostDrain {
 }
 
 impl PostDrain {
+    fn reading(&self) -> WaitingForGet<'_> {
+        self.reading.store(true, std::sync::atomic::Ordering::Release);
+        WaitingForGet(self)
+    }
+
     async fn idle(&self) {
         self.start.cancelled().await;
         tokio::time::sleep(self.limit).await;
+    }
+}
+
+// Only an idle response read owns the transport timeout. Pacing, writes,
+// flushing and shutdown are still bounded by the host policy.
+struct WaitingForGet<'a>(&'a PostDrain);
+
+impl Drop for WaitingForGet<'_> {
+    fn drop(&mut self) {
+        self.0.reading.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -137,7 +154,7 @@ pub(super) fn classify_upstream_error(
 #[derive(Clone, Copy)]
 pub(super) struct UploadRelayControl<'a> {
     pub observer: &'a dyn AsyncSocksSessionObserver,
-    pub stop_reads: &'a CancellationToken,
+    pub stop_reads: Option<&'a CancellationToken>,
     pub policy: UploadStopPolicy,
     pub monitor: Option<&'a Arc<AsyncPolicyMonitor>>,
 }
@@ -164,35 +181,16 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
     let peer_stop = writer.peer_upload_stop();
     #[cfg(not(feature = "transport-mkcp"))]
     let peer_stop: Option<CancellationToken> = None;
-    let peer_stopped = || peer_stop.as_ref().is_some_and(CancellationToken::is_cancelled);
-    let stop_additional = || peer_stopped() || (stop_reads.is_cancelled()
-        && !matches!(policy, UploadStopPolicy::IdleAfterResponse(_)));
-    let stop_admission = || {
-        peer_stopped() || (stop_reads.is_cancelled() && policy == UploadStopPolicy::StopAdmissions)
+    let stop = stop::UploadStop {
+        response: stop_reads,
+        peer: peer_stop.as_ref(),
+        policy,
     };
-    let peer_signal = peer_stop.as_ref();
-    let wait_for_upload_stop = |waiting_for_input: bool| async move {
-        if let UploadStopPolicy::IdleAfterResponse(limit) = policy {
-            if !waiting_for_input {
-                return std::future::pending().await;
-            }
-            stop_reads.cancelled().await;
-            tokio::time::sleep(limit).await;
-            return;
-        }
-        if let Some(peer_stop) = peer_signal {
-            tokio::select! {
-                () = stop_reads.cancelled() => {}
-                () = peer_stop.cancelled() => {}
-            }
-        } else {
-            stop_reads.cancelled().await;
-        }
-    };
+    let stop_additional = || stop.stop_additional_reads();
     counters.read_bytes = initial_payload.len() as u64;
     counters.buffered_bytes_peak = initial_payload.len();
     while *pipeline_committed < initial_payload.len() {
-        if stop_admission() {
+        if stop.write_withdrawn() {
             return Ok(UploadReadEnd::Stopped);
         }
         let Some(remaining) = initial_payload.get(*pipeline_committed..) else {
@@ -250,7 +248,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         let count = if let Some(wait) = first_payload_wait.take() {
             tokio::select! {
                 biased;
-                () = wait_for_upload_stop(true) => return Ok(UploadReadEnd::Stopped),
+                () = stop.wait_for_input_stop() => return Ok(UploadReadEnd::Stopped),
                 result = read_socket(
                     client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
                 ) => result,
@@ -272,7 +270,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         } else {
             tokio::select! {
                 biased;
-                () = wait_for_upload_stop(true) => return Ok(UploadReadEnd::Stopped),
+                () = stop.wait_for_input_stop() => return Ok(UploadReadEnd::Stopped),
                 result = read_socket(
                     client, read_buf, &mut reads, &mut counters.pending_reads, observer, &stop_additional,
                 ) => result,
@@ -298,7 +296,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
                 let no_cancel = CancellationToken::new();
                 tokio::select! {
                     biased;
-                    () = wait_for_upload_stop(false) => return Ok(UploadReadEnd::Stopped),
+                    () = stop.wait_for_write_stop() => return Ok(UploadReadEnd::Stopped),
                     r = rl.consume_upload_bytes(count, &no_cancel) => {
                         if r.is_err() {
                             return Ok(UploadReadEnd::Stopped);
@@ -309,7 +307,7 @@ pub(super) async fn relay_upload_with_policy_and_monitor<W: NativeSocksWrite>(
         }
         let mut committed = 0;
         while committed < count {
-            if stop_admission() {
+            if stop.write_withdrawn() {
                 return Ok(UploadReadEnd::Stopped);
             }
             let Some(chunk) = buffer.get(committed..count) else {
@@ -444,7 +442,7 @@ pub(super) async fn relay_download_with_policy_dyn<R: NativeSocksRead>(
             }
         };
         let Some(read) =
-            next_download(next, client, counters, observer, dirty, rate_limited).await?
+            next_download(next, client, counters, observer, dirty, rate_limited, post_drain).await?
         else {
             return Ok(None);
         };
@@ -530,12 +528,15 @@ async fn next_download(
     observer: &dyn AsyncSocksSessionObserver,
     dirty: bool,
     rate_limited: bool,
+    post_drain: Option<&PostDrain>,
 ) -> Result<Option<io::Result<usize>>, DirectionRelayError> {
     if !dirty {
+        let _reading = post_drain.map(PostDrain::reading);
         return Ok(read.await);
     }
     tokio::pin!(read);
     let mut terminal = None;
+    let mut reading = None;
     let mut guard = Some(SocketPending {
         observer,
         write: true,
@@ -573,6 +574,9 @@ async fn next_download(
         drop(guard.take());
         if let Some(done) = terminal.take() {
             return Poll::Ready(Ok(done));
+        }
+        if let Some(wait) = post_drain {
+            reading.get_or_insert_with(|| wait.reading());
         }
         if check_input {
             // An immediate flush leaves the initial read notification armed.

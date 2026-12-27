@@ -55,7 +55,8 @@ impl OutboundMuxPool {
         .await?;
         slot.brutal_tcp = handle;
         let tls_guard = facts.tls_session_guard();
-        let without_fin = crate::native_socks_transport::NativeStreamingWrite::packet_upload_without_fin(&ready.writer);
+        let without_fin = crate::native_socks_transport::NativeStreamingWrite::end_policy(&ready.writer)
+            .needs_post_drain();
         let carrier = RawMuxCarrierIo::new(ready.reader, ready.writer);
         if let Some(proto) = proto {
             // The immediate carrier can impose a tighter record budget than TLS.

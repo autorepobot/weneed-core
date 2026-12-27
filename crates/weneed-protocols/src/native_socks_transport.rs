@@ -3,6 +3,11 @@
 
 //! Static transport seams for the shared SOCKS transaction and direction I/O.
 
+mod end_policy;
+mod upload_end;
+pub use end_policy::{PacketEnd, ResponseRetirement, StreamEndPolicy, StreamEndWatch};
+pub use upload_end::StreamUploadEnd;
+
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -717,49 +722,17 @@ pub enum UploadEndObservation {
 
 pub trait NativeStreamingWrite: NativeSocksWrite {
     type EndObservation: Send;
-    fn whole_connection_close(&self) -> bool {
-        false
-    }
-    /// A framed stream can carry one-direction EOF while its carrier remains
-    /// open. An actual carrier close must still stop new upload reads.
-    fn carrier_upload_stop(&self) -> Option<CancellationToken> {
-        None
-    }
-    /// Finite POSTs cannot signal upload EOF unless the application
-    /// protocol supplies its own terminal.
-    fn packet_upload_without_fin(&self) -> bool {
-        false
-    }
-    /// An inner response end must be consumed before the transport owner
-    /// can verify the remaining HTTP framing and release its two halves.
-    fn close_after_framed_response(&self) -> bool {
-        false
-    }
-    /// Split HTTP legs may outlive their response. Embedded callers are
-    /// allowed to run without an application timeout monitor. An explicit
-    /// unbounded policy is distinct from a missing policy.
-    fn split_upload_idle_fallback(&self, _explicit_unbounded: bool) -> Option<std::time::Duration> {
-        None
+    /// Static rules are safe to query before splitting or reserving a stream.
+    fn end_policy(&self) -> StreamEndPolicy {
+        StreamEndPolicy::Duplex
     }
 
-    /// Limit for ending an otherwise idle request after the response has
-    /// completed. Revocation and interrupted application writes never use it.
-    fn idle_request_end_budget(&self) -> Option<Duration> {
-        None
+    /// Acquire a signal only when starting a relay. A capability query must
+    /// not create a deadline or retain another stream owner.
+    fn end_watch(&self) -> StreamEndWatch {
+        StreamEndWatch::None
     }
-    /// A final RPC response may stop new upload reads while request EOF alone
-    /// still allows reverse data. This is separate from WS connection Close.
-    fn response_end_stops_upload(&self) -> bool {
-        self.whole_connection_close()
-    }
-    #[cfg(feature = "transport-grpc")]
-    fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
-        None
-    }
-    #[cfg(feature = "transport-ws")]
-    fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-        None
-    }
+
     fn finish_upload(
         &mut self,
     ) -> impl Future<Output = io::Result<Self::EndObservation>> + Send + '_;

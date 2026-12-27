@@ -19,6 +19,7 @@ pub(super) enum Control {
 }
 
 pub(in crate::outbound_mux_pool) struct Substreams {
+    pub(super) replies: super::reply_drain::ReplyDrain,
     entries: Mutex<HashMap<u16, MuxCoolSubstreamTx>>,
     active: AtomicUsize,
     idle: Notify,
@@ -29,6 +30,7 @@ pub(in crate::outbound_mux_pool) struct Substreams {
 impl Substreams {
     pub(super) fn new(control: mpsc::Sender<Control>, cancel: CancellationToken) -> Self {
         Self {
+            replies: super::reply_drain::ReplyDrain::default(),
             entries: Mutex::default(),
             active: AtomicUsize::new(0),
             idle: Notify::new(),

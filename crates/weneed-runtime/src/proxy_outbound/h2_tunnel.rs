@@ -7,7 +7,8 @@
 use super::{
     H2DriverHandle, ProxyStreamReader, ProxyStreamWriter, ProxyUploadReady, h2_to_io_error,
 };
-use crate::vless_raw_io::{VlessRawUploadEnd, observed};
+use crate::native_socks_transport::StreamUploadEnd;
+use crate::vless_raw_io::observed;
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawPhase as Phase,
 };
@@ -38,7 +39,7 @@ enum EndSource {
 enum Upload {
     Open,
     Draining(tokio::time::Instant),
-    Finished(VlessRawUploadEnd),
+    Finished(StreamUploadEnd),
     Failed(io::ErrorKind),
     Aborted,
 }
@@ -242,7 +243,7 @@ impl ProxyH2Writer {
         result
     }
 
-    pub(super) async fn finish(&mut self) -> io::Result<VlessRawUploadEnd> {
+    pub(super) async fn finish(&mut self) -> io::Result<StreamUploadEnd> {
         let deadline = match self.upload {
             Upload::Finished(end) => return Ok(end),
             Upload::Failed(kind) => return Err(kind.into()),
@@ -263,7 +264,7 @@ impl ProxyH2Writer {
             self.facts
                 .update(|state| state.write_shutdown_at = Some(at));
         }
-        let end = VlessRawUploadEnd::Http2UploadClosed { at };
+        let end = StreamUploadEnd::Http2UploadClosed { at };
         self.upload = Upload::Finished(end);
         Ok(end)
     }

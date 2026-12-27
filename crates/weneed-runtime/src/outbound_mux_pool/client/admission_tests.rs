@@ -90,6 +90,9 @@ async fn cancelled_carrier_fences_a_reserved_but_unpublished_stream() {
     assert!(session.shutdown_bounded(Instant::now() + LIMIT).await);
 }
 
+#[path = "reply_drain_tests.rs"]
+mod reply_drain_tests;
+
 async fn next_frame(peer: &mut tokio::io::DuplexStream) -> MuxFrame {
     tokio::time::timeout(LIMIT, read_forward_mux_frame(peer))
         .await

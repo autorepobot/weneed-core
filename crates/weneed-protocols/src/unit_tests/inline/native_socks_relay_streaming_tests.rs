@@ -132,6 +132,7 @@ struct FixtureData {
 struct Fixture {
     data: Mutex<FixtureData>,
     upload_finished: Notify,
+    end_policy: crate::native_socks_transport::StreamEndPolicy,
 }
 
 struct TestWriter(Arc<Fixture>);
@@ -212,6 +213,11 @@ impl NativeSocksWrite for TestWriter {
 
 impl NativeStreamingWrite for TestWriter {
     type EndObservation = UploadEndObservation;
+
+    fn end_policy(&self) -> crate::native_socks_transport::StreamEndPolicy {
+        self.0.end_policy
+    }
+
     fn finish_upload(
         &mut self,
     ) -> impl std::future::Future<Output = io::Result<UploadEndObservation>> + Send + '_ {
@@ -260,6 +266,9 @@ enum TestEnd {
 #[cfg(feature = "transport-xhttp")]
 #[path = "../xhttp_upload_idle.rs"]
 mod xhttp_upload_idle;
+
+#[path = "../relay_pending_limits.rs"]
+mod relay_pending_limits;
 
 #[derive(Default)]
 struct TestReport {
@@ -578,7 +587,7 @@ async fn exercise_first_payload_wait(delay: Duration) -> Vec<Vec<u8>> {
         &mut pipeline,
         UploadRelayControl {
             observer: &(),
-            stop_reads: &stop,
+            stop_reads: Some(&stop),
             policy: UploadStopPolicy::StopAdmissions,
             monitor: None,
         },
@@ -674,7 +683,7 @@ async fn whole_close_stop_drains_owned_pipeline_and_read_buffer_without_fake_fro
                 &mut pipeline,
                 UploadRelayControl {
                     observer: &(),
-                    stop_reads: &stop,
+                    stop_reads: Some(&stop),
                     policy,
                     monitor: None,
                 },
@@ -747,11 +756,11 @@ mod ws_budget_tests {
 
     impl NativeStreamingWrite for BudgetWriter {
         type EndObservation = UploadEndObservation;
-        fn whole_connection_close(&self) -> bool {
-            true
+        fn end_policy(&self) -> crate::native_socks_transport::StreamEndPolicy {
+            crate::native_socks_transport::StreamEndPolicy::WholeSession
         }
-        fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-            Some(self.budget.clone())
+        fn end_watch(&self) -> crate::native_socks_transport::StreamEndWatch {
+            crate::native_socks_transport::StreamEndWatch::WebSocket(self.budget.clone())
         }
         fn finish_upload(
             &mut self,
@@ -934,8 +943,8 @@ mod ws_budget_tests {
 
     impl NativeStreamingWrite for IdleWsWriter {
         type EndObservation = UploadEndObservation;
-        fn whole_connection_close(&self) -> bool {
-            true
+        fn end_policy(&self) -> crate::native_socks_transport::StreamEndPolicy {
+            crate::native_socks_transport::StreamEndPolicy::WholeSession
         }
         fn finish_upload(
             &mut self,
@@ -1113,14 +1122,11 @@ mod ws_budget_tests {
 
     impl NativeStreamingWrite for TerminalCloseBudgetWriter {
         type EndObservation = UploadEndObservation;
-        fn whole_connection_close(&self) -> bool {
-            true
+        fn end_policy(&self) -> crate::native_socks_transport::StreamEndPolicy {
+            crate::native_socks_transport::StreamEndPolicy::WholeSession
         }
-        fn response_end_stops_upload(&self) -> bool {
-            true
-        }
-        fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-            Some(self.budget.clone())
+        fn end_watch(&self) -> crate::native_socks_transport::StreamEndWatch {
+            crate::native_socks_transport::StreamEndWatch::WebSocket(self.budget.clone())
         }
         fn finish_upload(
             &mut self,
@@ -1280,7 +1286,7 @@ async fn terminal_download_stops_a_prefix_or_socket_buffer_before_the_next_uploa
             &mut committed,
             UploadRelayControl {
                 observer: &(),
-                stop_reads: &stop,
+                stop_reads: Some(&stop),
                 policy: UploadStopPolicy::StopAdmissions,
                 monitor: None,
             },

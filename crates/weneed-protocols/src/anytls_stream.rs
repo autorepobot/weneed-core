@@ -12,10 +12,10 @@ use tokio::sync::mpsc;
 use crate::anytls_client::{AnyTlsSessionInner, UploadFin, io_error};
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite, StreamingRelayReport,
+    NativeStreamingWrite, StreamEndPolicy,
 };
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::native_socks_transport::StreamUploadEnd;
 use crate::vless_raw_state::{RawCounters, RawSessionFacts};
 
 #[derive(Clone, Copy)]
@@ -224,7 +224,7 @@ impl NativeSocksRead for AnyTlsStreamReader {
 pub struct AnyTlsStreamWriter {
     control: Arc<AnyTlsStreamControl>,
     session_id: String,
-    finished_upload: Option<VlessRawUploadEnd>,
+    finished_upload: Option<StreamUploadEnd>,
     half_close: bool,
     closed: bool,
 }
@@ -235,13 +235,13 @@ impl AnyTlsStreamWriter {
         self.half_close = true;
     }
 
-    fn closed_observation(&mut self) -> VlessRawUploadEnd {
+    fn closed_observation(&mut self) -> StreamUploadEnd {
         *self
             .finished_upload
-            .get_or_insert_with(|| VlessRawUploadEnd::AnyTlsStreamClosed { at: Instant::now() })
+            .get_or_insert_with(|| StreamUploadEnd::AnyTlsStreamClosed { at: Instant::now() })
     }
 
-    async fn send_fin(&mut self, keep_receiving: bool) -> io::Result<VlessRawUploadEnd> {
+    async fn send_fin(&mut self, keep_receiving: bool) -> io::Result<StreamUploadEnd> {
         if let Some(observation) = self.finished_upload {
             return Ok(observation);
         }
@@ -265,9 +265,9 @@ impl AnyTlsStreamWriter {
             }
             Ok(UploadFin::Flushed(at)) => {
                 let observation = if keep_receiving {
-                    VlessRawUploadEnd::RequestTerminalFlushed { at }
+                    StreamUploadEnd::RequestTerminalFlushed { at }
                 } else {
-                    VlessRawUploadEnd::AnyTlsStreamClosed { at }
+                    StreamUploadEnd::AnyTlsStreamClosed { at }
                 };
                 self.finished_upload = Some(observation);
                 Ok(observation)
@@ -349,24 +349,24 @@ impl NativeSocksWrite for AnyTlsStreamWriter {
 }
 
 impl NativeStreamingWrite for AnyTlsStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
-    fn whole_connection_close(&self) -> bool {
-        !self.half_close
+    fn end_policy(&self) -> StreamEndPolicy {
+        if self.half_close {
+            StreamEndPolicy::FinalResponse
+        } else {
+            StreamEndPolicy::WholeSession
+        }
     }
 
-    fn response_end_stops_upload(&self) -> bool {
-        true
-    }
-
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn finish_upload(&mut self) -> io::Result<StreamUploadEnd> {
         if self.finished_upload.is_none() && !self.control.is_closed()
             && let Some(failure) = self.control.session.terminal_failure()
         {
             self.control.facts.fail(failure);
         }
         let end = self.send_fin(self.half_close).await?;
-        if matches!(end, VlessRawUploadEnd::AnyTlsStreamClosed { .. })
+        if matches!(end, StreamUploadEnd::AnyTlsStreamClosed { .. })
             && let Some(failure) = self.control.facts.inspect_io(|state| state.first_failure)
         {
             return Err(io_error(failure));
@@ -391,19 +391,5 @@ impl CaptureNativeWrite<AnyTlsStreamWriter> for AsyncRawSocksSessionReport {
         admitted_at: Instant,
     ) -> Option<Instant> {
         self.capture_writer_facts(&writer.control.facts, admitted_at)
-    }
-}
-
-impl StreamingRelayReport<AnyTlsStreamWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }

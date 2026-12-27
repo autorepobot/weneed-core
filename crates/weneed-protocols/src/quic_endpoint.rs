@@ -15,6 +15,11 @@ use crate::vless_raw_state::RawCounters;
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
 pub(crate) mod opening;
 
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+mod upload;
+#[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]
+pub use upload::QuicStreamWriter;
+
 /// A remote close must retire the whole session, including workers without any
 /// outstanding transport I/O. Keep polling their cleanup before releasing admission.
 #[cfg(any(feature = "transport-hysteria2", feature = "transport-tuic"))]

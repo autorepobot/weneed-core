@@ -191,6 +191,30 @@ impl SendStream {
         }
     }
 
+    /// Submit FIN only while the same stream still accepts writes.
+    ///
+    /// Unlike [`Self::finish`], a previously received STOP_SENDING remains
+    /// observable. This is a local admission receipt, not an acknowledgement.
+    /// No waiter or additional stream reference is installed.
+    pub fn finish_checked(&mut self) -> Result<(), WriteError> {
+        let mut conn = self.conn.state.lock("SendStream::finish_checked");
+        if self.is_0rtt {
+            conn.check_0rtt()
+                .map_err(|()| WriteError::ZeroRttRejected)?;
+        }
+        if let Some(error) = &conn.error {
+            return Err(WriteError::ConnectionLost(error.clone()));
+        }
+        match conn.inner.send_stream(self.stream).finish() {
+            Ok(()) => {
+                conn.wake();
+                Ok(())
+            }
+            Err(FinishError::ClosedStream) => Err(WriteError::ClosedStream),
+            Err(FinishError::Stopped(code)) => Err(WriteError::Stopped(code)),
+        }
+    }
+
     /// Close the send stream immediately.
     ///
     /// No new data can be written after calling this method. Locally buffered data is dropped, and

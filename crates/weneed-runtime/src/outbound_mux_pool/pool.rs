@@ -93,9 +93,30 @@ impl CarrierEntry {
                     return Err(carrier_end::EndFailure::Write(error.kind()));
                 }
             }
-            CarrierBackend::MuxCool(session) => session.drain_writer().await,
+            CarrierBackend::MuxCool(session) => {
+                if self.returned.as_ref().is_some_and(|io| io.expects_response_end()) {
+                    session.seal_replies();
+                }
+                session.drain_writer().await;
+            }
         }
         Ok(())
+    }
+
+    async fn drain_replies(&self, deadline: Instant) -> Result<(), carrier_end::EndFailure> {
+        use carrier_end::EndFailure;
+        let (CarrierBackend::MuxCool(session), Some(io)) = (&self.backend, &self.returned) else {
+            return Ok(());
+        };
+        if !io.expects_response_end() {
+            return Ok(());
+        }
+        // Keep the original decoder and its partially read frame alive.
+        // Do not grant a fresh deadline after the writer has finished.
+        tokio::time::timeout_at(deadline.into(), session.finish_replies())
+            .await
+            .map_err(|_| EndFailure::Read(std::io::ErrorKind::TimedOut))?
+            .map_err(|kind| io.driver_error().unwrap_or(EndFailure::Read(kind)))
     }
 
     async fn retire(&self, deadline: Instant) -> bool {

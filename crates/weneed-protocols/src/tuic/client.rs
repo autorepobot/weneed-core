@@ -60,10 +60,8 @@ use super::uot::{
 use crate::anytls_uot::{TokioUotIo, UotLengthReader, UotMultiReader};
 use weneed_tls_certs::ech_client::PreparedClientEch;
 use weneed_tls_certs::live_reload::{GenerationClientSessionStore, LiveClientCertResolver};
-use crate::native_socks_transport::{
-    CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite, StreamingRelayReport,
-};
+use crate::native_socks_transport::NativeSocksRead;
+pub use crate::quic_endpoint::QuicStreamWriter as TuicClientWriter;
 use weneed_platform_net::ntp_clock::{NtpClock, system_now_unix_ms};
 use weneed_platform_net::platform_network::PreparedUdpSocket;
 use weneed_quic_transport::{
@@ -74,14 +72,13 @@ use weneed_tls_certs::raw_tls_config::{cert_not_after_unix_secs, load_client_ide
 use crate::tls_bridge::{
     RemoteTlsClientOptions, build_remote_ech_outer_verifier, build_remote_tls_client_config,
 };
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(feature = "udp-relay")]
 use crate::udp_hooks::{UdpConnection, UdpDispatchError};
 use weneed_quic_transport::runtime::{
     STOP_BUDGET, SessionIo, SessionPool, SessionResources, SocketTracker, Tasks as SessionTasks,
 };
 use crate::QuicTransportSnapshot;
-use crate::vless_raw_io::VlessRawUploadEnd;
+use crate::native_socks_transport::StreamUploadEnd;
 use crate::vless_raw_native::VlessRawPrepareError;
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -2044,15 +2041,14 @@ impl TuicOutboundEndpoint {
                     counters: Arc::clone(&self.inner.counters),
                     _op_guard: Arc::clone(&op_guard),
                 },
-                writer: TuicClientWriter {
+                writer: TuicClientWriter::new(
                     send,
-                    session_id: format!("tuic-{sid}"),
+                    format!("tuic-{sid}"),
                     facts,
-                    counters: Arc::clone(&self.inner.counters),
-                    finished_upload: None,
-                    closed: false,
-                    _op_guard: op_guard,
-                },
+                    Arc::clone(&self.inner.counters),
+                    op_guard,
+                    |at| StreamUploadEnd::TuicStreamClosed { at },
+                ),
                 network_lease_id: None,
             })
         }
@@ -2445,120 +2441,6 @@ impl NativeSocksRead for TuicClientReader {
             Ok(None) => Ok(0),
             Err(err) => Err(io::Error::other(format!("TUIC QUIC recv error: {err}"))),
         }
-    }
-}
-
-pub struct TuicClientWriter {
-    send: quinn::SendStream,
-    session_id: String,
-    facts: Arc<RawSessionFacts>,
-    counters: Arc<RawCounters>,
-    finished_upload: Option<VlessRawUploadEnd>,
-    closed: bool,
-    _op_guard: Arc<ActiveOpGuard>,
-}
-
-impl TuicClientWriter {
-    fn send_fin(&mut self) -> VlessRawUploadEnd {
-        if let Some(obs) = self.finished_upload {
-            return obs;
-        }
-        let _ = self.send.finish();
-        let at = Instant::now();
-        self.facts.update(|s| s.write_shutdown_at = Some(at));
-        let obs = VlessRawUploadEnd::TuicStreamClosed { at };
-        self.finished_upload = Some(obs);
-        obs
-    }
-}
-
-impl NativeSocksWrite for TuicClientWriter {
-    fn session_id(&self) -> Option<&str> {
-        Some(&self.session_id)
-    }
-
-    async fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.is_empty() {
-            return Ok(0);
-        }
-        if self.closed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        let n = crate::vless_raw_io::observed(self.send.write(input), &self.counters.writes)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-        self.facts.update(|s| {
-            s.payload_write_accepted_bytes += n as u64;
-            s.payload_write_uncertain_bytes = None;
-            if s.first_payload_write_at.is_none() {
-                s.first_payload_write_at = Some(Instant::now());
-            }
-        });
-        Ok(n)
-    }
-
-
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "NativeSocksWrite trait requires async fn; closing a QUIC send stream is synchronous"
-    )]
-    async fn close_session(&mut self) -> io::Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        self.closed = true;
-        let _ = self.send_fin();
-        Ok(())
-    }
-
-    fn abort_session(&self) {
-        self.facts.cancellation.cancel();
-    }
-}
-
-impl NativeStreamingWrite for TuicClientWriter {
-    type EndObservation = VlessRawUploadEnd;
-
-    fn whole_connection_close(&self) -> bool {
-        false
-    }
-
-    fn response_end_stops_upload(&self) -> bool {
-        false
-    }
-
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "NativeStreamingWrite trait requires async fn; finishing a QUIC send stream is synchronous"
-    )]
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
-        Ok(self.send_fin())
-    }
-}
-
-impl CaptureNativeWrite<TuicClientWriter> for AsyncRawSocksSessionReport {
-    fn capture_write(
-        &mut self,
-        writer: &TuicClientWriter,
-        admitted_at: Instant,
-    ) -> Option<Instant> {
-        self.capture_writer_facts(&writer.facts, admitted_at)
-    }
-}
-
-impl StreamingRelayReport<TuicClientWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }
 

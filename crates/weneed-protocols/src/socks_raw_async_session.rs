@@ -30,7 +30,8 @@ use crate::socks_async_session::{
     AsyncSocksSessionCounters, AsyncSocksSessionError, AsyncSocksSessionEvent,
     AsyncSocksSessionObserver, AsyncSocksSessionTimings,
 };
-use crate::vless_raw_io::{RawReader, RawWriter, VlessRawUploadEnd};
+use crate::native_socks_transport::StreamUploadEnd;
+use crate::vless_raw_io::{RawReader, RawWriter};
 use crate::vless_raw_state::{
     RawSessionFacts, VlessRawFailure, VlessRawFailureKind, VlessRawIoSnapshot,
 };
@@ -65,7 +66,7 @@ pub struct AsyncRawSocksSessionReport {
     pub connect_reply: Option<SocksReplyCode>,
     pub close_error: Option<io::ErrorKind>,
     pub upload_eof: Option<Duration>,
-    pub upload_end: Option<VlessRawUploadEnd>,
+    pub upload_end: Option<StreamUploadEnd>,
     pub acknowledgement: RawAcknowledgement,
     pub io: VlessRawIoSnapshot,
 }
@@ -231,17 +232,23 @@ impl CaptureNativeWrite<RawWriter> for AsyncRawSocksSessionReport {
         self.capture_writer_facts(writer.facts(), admitted_at)
     }
 }
-impl StreamingRelayReport<RawWriter> for AsyncRawSocksSessionReport {
+
+impl<W> StreamingRelayReport<W> for AsyncRawSocksSessionReport
+where
+    W: NativeStreamingWrite<EndObservation = StreamUploadEnd>,
+    Self: CaptureNativeWrite<W>,
+{
     fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
         self.upload_eof = Some(at.saturating_duration_since(admitted_at));
     }
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
+    fn upload_finished(&mut self, observation: StreamUploadEnd, _admitted_at: Instant) {
         self.upload_end = Some(observation);
     }
     fn streaming_closed() -> Self::End {
         Self::End::DirectionsClosed
     }
 }
+
 impl CaptureNativeWrite<crate::vless_reverse::ReverseStreamWriter>
     for AsyncRawSocksSessionReport
 {
@@ -253,19 +260,7 @@ impl CaptureNativeWrite<crate::vless_reverse::ReverseStreamWriter>
         None
     }
 }
-impl StreamingRelayReport<crate::vless_reverse::ReverseStreamWriter>
-    for AsyncRawSocksSessionReport
-{
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
-    }
-}
+
 impl CaptureNativeWrite<DetourStreamWriter> for AsyncRawSocksSessionReport {
     fn capture_write(
         &mut self,
@@ -273,17 +268,6 @@ impl CaptureNativeWrite<DetourStreamWriter> for AsyncRawSocksSessionReport {
         _admitted_at: Instant,
     ) -> Option<Instant> {
         None
-    }
-}
-impl StreamingRelayReport<DetourStreamWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }
 
@@ -310,7 +294,7 @@ impl NativeSocksRead for DetourStreamReader {
 
 pub struct DetourStreamWriter {
     inner: Option<tokio::io::WriteHalf<tokio::io::DuplexStream>>,
-    finished: Option<VlessRawUploadEnd>,
+    finished: Option<StreamUploadEnd>,
     cancel: CancellationToken,
 }
 
@@ -340,7 +324,7 @@ impl NativeSocksWrite for DetourStreamWriter {
 }
 
 impl NativeStreamingWrite for DetourStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
     async fn finish_upload(&mut self) -> io::Result<Self::EndObservation> {
         if let Some(end) = self.finished {
@@ -349,7 +333,7 @@ impl NativeStreamingWrite for DetourStreamWriter {
         if let Some(mut writer) = self.inner.take() {
             tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
         }
-        let end = VlessRawUploadEnd::TcpWriteShutdown { at: Instant::now() };
+        let end = StreamUploadEnd::TcpWriteShutdown { at: Instant::now() };
         self.finished = Some(end);
         Ok(end)
     }
@@ -523,7 +507,7 @@ impl RawUploadReady {
             Self::Vless(mut ready) => {
                 // Unframed packet uploads have a separate post-drain idle
                 // budget, observed before every new download read.
-                if !ready.writer.packet_upload_without_fin() {
+                if !ready.writer.end_policy().needs_post_drain() {
                     ready.reader.align_relay_reads(
                         client_budget.preferred(),
                         policy.and_then(|monitor| monitor.rate_limiter()),

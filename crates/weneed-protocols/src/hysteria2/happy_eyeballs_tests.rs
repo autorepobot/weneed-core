@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::native_socks_transport::NativeSocksWrite;
 use crate::hysteria2::protocol::{AUTH_RESPONSE_STATUS, HEADER_AUTH, HEADER_UDP};
 use serde_json::json;
 use weneed_config_adapter::{OutboundProtocolPlan, parse_native_config_json};

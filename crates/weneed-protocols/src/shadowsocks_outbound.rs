@@ -33,7 +33,7 @@ use crate::anytls_uot::{
 };
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
-    NativeStreamingWrite, StreamingRelayReport,
+    NativeStreamingWrite, StreamEndPolicy,
 };
 use weneed_platform_net::ntp_clock::NtpClock;
 #[cfg(feature = "udp-relay")]
@@ -45,7 +45,8 @@ use crate::shadowsocks_stream::{
 #[cfg(feature = "udp-relay")]
 use crate::shadowsocks_udp::ShadowsocksUdpClientState;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-use crate::vless_raw_io::{EstablishmentAdmission, Http2Carrier, OwnedRawIo, VlessRawUploadEnd};
+use crate::native_socks_transport::StreamUploadEnd;
+use crate::vless_raw_io::{EstablishmentAdmission, Http2Carrier, OwnedRawIo};
 use crate::vless_raw_state::{RawSessionFacts, VlessRawFailure, VlessRawFailureKind, VlessRawPhase};
 use weneed_reality_server_flight::CancellationToken;
 
@@ -263,7 +264,7 @@ pub struct ShadowsocksClientStreamWriter {
     ws_retirement: Option<ShadowsocksWsRetirement>,
     #[cfg(feature = "transport-mkcp")]
     mkcp_peer_close: Option<CancellationToken>,
-    finished_upload: Option<VlessRawUploadEnd>,
+    finished_upload: Option<StreamUploadEnd>,
     closed: bool,
     state: ClientWriterState,
 }
@@ -325,31 +326,31 @@ impl ShadowsocksClientStreamWriter {
         }
     }
 
-    fn end_observation(&self, at: Instant) -> VlessRawUploadEnd {
+    fn end_observation(&self, at: Instant) -> StreamUploadEnd {
         #[cfg(feature = "transport-mkcp")]
         if self.mkcp_peer_close.is_some() {
-            return VlessRawUploadEnd::MkcpUploadClosed { at };
+            return StreamUploadEnd::MkcpUploadClosed { at };
         }
         if self.http2 == Http2Carrier::Legacy {
-            return VlessRawUploadEnd::Http2UploadClosed { at };
+            return StreamUploadEnd::Http2UploadClosed { at };
         }
         if self.http2 == Http2Carrier::Grpc {
-            return VlessRawUploadEnd::GrpcRequestEndStream { at };
+            return StreamUploadEnd::GrpcRequestEndStream { at };
         }
         if self.whole_connection_close {
-            return VlessRawUploadEnd::WebSocketConnectionClosed { at };
+            return StreamUploadEnd::WebSocketConnectionClosed { at };
         }
         if matches!(
             self.facts.snapshot().security,
             Some(crate::VlessRawSecurity::Tls | crate::VlessRawSecurity::Reality)
         ) {
-            VlessRawUploadEnd::TlsCloseNotifyFlushed { at }
+            StreamUploadEnd::TlsCloseNotifyFlushed { at }
         } else {
-            VlessRawUploadEnd::TcpWriteShutdown { at }
+            StreamUploadEnd::TcpWriteShutdown { at }
         }
     }
 
-    async fn finish_upload_inner(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn finish_upload_inner(&mut self) -> io::Result<StreamUploadEnd> {
         if let Some(obs) = self.finished_upload {
             return Ok(obs);
         }
@@ -468,33 +469,40 @@ impl NativeSocksWrite for ShadowsocksClientStreamWriter {
 }
 
 impl NativeStreamingWrite for ShadowsocksClientStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
-    fn whole_connection_close(&self) -> bool {
-        self.whole_connection_close
+    fn end_policy(&self) -> StreamEndPolicy {
+        if self.whole_connection_close {
+            StreamEndPolicy::WholeSession
+        } else if self.http2 == Http2Carrier::Grpc {
+            StreamEndPolicy::FinalResponse
+        } else {
+            StreamEndPolicy::Duplex
+        }
     }
 
-    fn response_end_stops_upload(&self) -> bool {
-        self.whole_connection_close || self.http2 == Http2Carrier::Grpc
-    }
+    #[cfg(any(feature = "transport-grpc", feature = "transport-ws"))]
+    fn end_watch(&self) -> crate::native_socks_transport::StreamEndWatch {
+        use crate::native_socks_transport::StreamEndWatch;
 
-    #[cfg(feature = "transport-grpc")]
-    fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
-        (self.http2 == Http2Carrier::Grpc).then(|| {
-            crate::grpc_response_drain::GrpcResponseDrainBudget::new(Arc::clone(&self.facts))
-        })
-    }
-
-    #[cfg(feature = "transport-ws")]
-    fn whole_close_budget(&self) -> Option<crate::ws_transport::WsCloseBudget> {
-        self.ws_retirement.as_ref().and_then(
+        #[cfg(feature = "transport-grpc")]
+        if self.http2 == Http2Carrier::Grpc {
+            return StreamEndWatch::GrpcResponse(
+                crate::grpc_response_drain::GrpcResponseDrainBudget::new(Arc::clone(&self.facts))
+            );
+        }
+        #[cfg(feature = "transport-ws")]
+        if let Some(budget) = self.ws_retirement.as_ref().and_then(
             crate::ws_transport::WsMaintenance::<
                 crate::ws_transport::WsClientIo<crate::vless_raw_io::RawIo>,
             >::close_budget,
-        )
+        ) {
+            return StreamEndWatch::WebSocket(budget);
+        }
+        StreamEndWatch::None
     }
 
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn finish_upload(&mut self) -> io::Result<StreamUploadEnd> {
         self.finish_upload_inner().await
     }
 }
@@ -506,20 +514,6 @@ impl CaptureNativeWrite<ShadowsocksClientStreamWriter> for AsyncRawSocksSessionR
         admitted_at: Instant,
     ) -> Option<Instant> {
         self.capture_writer_facts(&writer.facts, admitted_at)
-    }
-}
-
-impl StreamingRelayReport<ShadowsocksClientStreamWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }
 

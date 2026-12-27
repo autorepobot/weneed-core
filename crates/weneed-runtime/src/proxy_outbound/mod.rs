@@ -22,13 +22,13 @@ use weneed_routing_core::{
 
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite, NativeStreamingWrite,
-    StreamingRelayReport,
 };
 use crate::server_resolution::ServerResolutionBackend;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 #[cfg(unix)]
 use crate::unix_outbound::UnixDialBuffers;
-use crate::vless_raw_io::{RawIo, RawReader, RawWriter, VlessRawUploadEnd};
+use crate::native_socks_transport::StreamUploadEnd;
+use crate::vless_raw_io::{RawIo, RawReader, RawWriter};
 use crate::vless_raw_native::{RawTransportDialContext, StreamSecurity, VlessRawPrepareError};
 use crate::vless_raw_state::{
     RawCounters, RawSessionFacts, VlessRawFailure, VlessRawFailureKind as Kind,
@@ -525,20 +525,9 @@ impl NativeSocksWrite for ProxyStreamWriter {
 }
 
 impl NativeStreamingWrite for ProxyStreamWriter {
-    type EndObservation = VlessRawUploadEnd;
+    type EndObservation = StreamUploadEnd;
 
-    fn whole_connection_close(&self) -> bool {
-        match self {
-            Self::Raw(writer) => writer.whole_connection_close(),
-            Self::H2(_) => false,
-        }
-    }
-
-    fn response_end_stops_upload(&self) -> bool {
-        false
-    }
-
-    async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn finish_upload(&mut self) -> io::Result<StreamUploadEnd> {
         match self {
             Self::Raw(writer) => writer.finish_upload().await,
             Self::H2(writer) => writer.finish().await,
@@ -558,20 +547,6 @@ impl CaptureNativeWrite<ProxyStreamWriter> for AsyncRawSocksSessionReport {
                 self.capture_writer_facts(&h2_writer.facts, admitted_at)
             }
         }
-    }
-}
-
-impl StreamingRelayReport<ProxyStreamWriter> for AsyncRawSocksSessionReport {
-    fn upload_eof(&mut self, at: Instant, admitted_at: Instant) {
-        self.upload_eof = Some(at.saturating_duration_since(admitted_at));
-    }
-
-    fn upload_finished(&mut self, observation: VlessRawUploadEnd, _admitted_at: Instant) {
-        self.upload_end = Some(observation);
-    }
-
-    fn streaming_closed() -> Self::End {
-        Self::End::DirectionsClosed
     }
 }
 
