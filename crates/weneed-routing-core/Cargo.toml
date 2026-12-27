@@ -20,5 +20,8 @@ weneed-vless-wire = { path = "../weneed-vless-wire" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "android")'.dependencies]
+weneed-network-source = { path = "../weneed-network-source" }
+
 [lints]
 workspace = true

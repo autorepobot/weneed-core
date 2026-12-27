@@ -90,6 +90,11 @@ impl TzifZone {
         if !self.covers(posix) {
             return None;
         }
+        self.offset_in_coverage(posix)
+    }
+
+    // Used only for an unbounded zone or after selecting a covering table.
+    pub(super) fn offset_in_coverage(&self, posix: i64) -> Option<i32> {
         let index = self.transitions.partition_point(|&time| time <= posix);
         if index == self.transitions.len()
             && let Footer::Rule(rule) = &self.footer

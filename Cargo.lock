@@ -2289,6 +2289,7 @@ dependencies = [
  "memmap2",
  "regex",
  "serde",
+ "weneed-network-source",
  "weneed-vless-wire",
 ]
 

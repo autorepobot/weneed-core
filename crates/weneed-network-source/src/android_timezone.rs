@@ -3,7 +3,7 @@
 
 //! Read Android's timezone without a child process or a hard API-26 import.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 
 type Callback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32);
@@ -11,6 +11,11 @@ type ReadProperty = unsafe extern "C" fn(*const c_void, Callback, *mut c_void);
 
 unsafe extern "C" {
     fn __system_property_find(name: *const c_char) -> *const c_void;
+    fn __system_property_read(
+        property: *const c_void,
+        name: *mut c_char,
+        value: *mut c_char,
+    ) -> c_int;
 }
 
 #[link(name = "dl")]
@@ -32,10 +37,24 @@ unsafe extern "C" fn copy_property(
     }
 }
 
+/// Return the device SDK, independent of the application's target or minimum SDK.
+#[must_use]
+pub fn device_api_level() -> Option<u32> {
+    property_value(c"ro.build.version.sdk").ok()?.parse().ok()
+}
+
 /// # Errors
-/// Reports missing API support or an unavailable property. Hosts may supply
-/// their own timezone even on releases older than Android O.
+/// Reports an unavailable or invalid system timezone property.
 pub fn time_zone_id() -> io::Result<String> {
+    property_value(c"persist.sys.timezone")
+}
+
+fn property_value(name: &CStr) -> io::Result<String> {
+    // SAFETY: The name is NUL-terminated and Bionic owns the returned property.
+    let property = unsafe { __system_property_find(name.as_ptr()) };
+    if property.is_null() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     // Android's RTLD_DEFAULT is NULL on LP64 and (void*)-1 on LP32.
     #[cfg(target_pointer_width = "64")]
     let default_handle = std::ptr::null_mut();
@@ -44,16 +63,25 @@ pub fn time_zone_id() -> io::Result<String> {
     // SAFETY: The symbol is static and the pseudo-handle is RTLD_DEFAULT for this ABI.
     let symbol = unsafe { dlsym(default_handle, c"__system_property_read_callback".as_ptr()) };
     if symbol.is_null() {
-        return Err(io::ErrorKind::Unsupported.into());
+        // Pre-O Bionic has no callback. Its public reader accepts a null name
+        // output and writes at most PROP_VALUE_MAX bytes including the NUL.
+        let mut value = [0_u8; 92];
+        // SAFETY: The live property came from Bionic and the buffer covers
+        // the full legacy value limit, regardless of c_char signedness.
+        let count = unsafe {
+            __system_property_read(property, std::ptr::null_mut(), value.as_mut_ptr().cast())
+        };
+        let length = usize::try_from(count).map_err(|_| io::ErrorKind::InvalidData)?;
+        if length == 0 || value.get(length) != Some(&0) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return std::str::from_utf8(&value[..length])
+            .map(str::to_owned)
+            .map_err(|_| io::ErrorKind::InvalidData.into());
     }
     // SAFETY: dlsym returned the Bionic function with this exact NDK signature.
     // A runtime lookup keeps the binary loadable on Android before API 26.
     let read = unsafe { std::mem::transmute::<*mut c_void, ReadProperty>(symbol) };
-    // SAFETY: This C string is static and Bionic owns the returned property.
-    let property = unsafe { __system_property_find(c"persist.sys.timezone".as_ptr()) };
-    if property.is_null() {
-        return Err(io::ErrorKind::NotFound.into());
-    }
     let mut value: Option<String> = None;
     // SAFETY: The callback is synchronous and receives the same exclusive output pointer.
     unsafe { read(property, copy_property, (&raw mut value).cast()) };
