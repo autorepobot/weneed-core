@@ -15,8 +15,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, dup
 
 use super::*;
 
+#[path = "binary_frames.rs"]
+mod binary_frames;
 #[path = "closure_observation_tests.rs"]
 mod closure_observation_tests;
+#[path = "extension_offers.rs"]
+mod extension_offers;
+#[path = "gathered_writes.rs"]
+mod gathered_writes;
+#[path = "shared_writes.rs"]
+mod shared_writes;
 #[path = "terminal_order_tests.rs"]
 mod terminal_order_tests;
 

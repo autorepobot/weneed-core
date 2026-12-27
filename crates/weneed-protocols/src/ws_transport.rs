@@ -314,6 +314,14 @@ impl WsOptions {
             return Err(handshake::invalid("invalid WS Host"));
         }
         if self.headers.len() > 64
+            || self.early_data_header.as_ref().is_some_and(|name| {
+                !handshake::valid_header_name(name) || handshake::native_forbidden_custom_header(name)
+            })
+            || self.response_headers.iter().any(|(name, value)| {
+                !handshake::valid_header_name(name)
+                    || !handshake::valid_header_value(value)
+                    || handshake::native_forbidden_custom_header(name)
+            })
             || self.headers.iter().any(|(name, value)| {
                 let forbidden = if self.strict_native_wire_budget {
                     handshake::native_forbidden_custom_header(name)
@@ -450,7 +458,7 @@ pub struct WsStream<IO> {
     xff_headers: Vec<String>,
     read_flags: WsReadFlags,
     fatal: Option<StoredError>,
-    pending_data: Option<Vec<u8>>,
+    pending_data: Option<EncodedFrame>,
     active: Option<EncodedFrame>,
     controls: VecDeque<Control>,
     control_burst: usize,
@@ -933,7 +941,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
                     ))
                 } else if let Some(data) = self.pending_data.take() {
                     self.control_burst = 0;
-                    Some(EncodedFrame::new(self.role, 2, &data))
+                    Some(Ok(data))
                 } else {
                     None
                 };
@@ -1057,16 +1065,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let initial = output.filled().len();
-        let had_application = !self.application.is_empty();
-        while output.remaining() > 0 {
-            let Some(byte) = self.application.pop_front() else {
-                break;
-            };
-            output.put_slice(&[byte]);
-        }
-        if output.filled().len() > initial {
-            if had_application && self.application.is_empty() {
+        if !self.application.is_empty() {
+            let count = self.application.len().min(output.remaining());
+            let (front, back) = self.application.as_slices();
+            let head = front.len().min(count);
+            output.put_slice(&front[..head]);
+            output.put_slice(&back[..count - head]);
+            drop(self.application.drain(..count));
+            if self.application.is_empty() {
                 self.deadlines.wake_waiters();
             }
             return Poll::Ready(Ok(()));
@@ -1666,14 +1672,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<IO> {
     }
 }
 
-impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
-    fn poll_write(
-        self: Pin<&mut Self>,
+impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
+    fn poll_binary<'a>(
+        &mut self,
         cx: &mut Context<'_>,
-        input: &[u8],
+        parts: impl Iterator<Item = &'a [u8]> + Clone,
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if input.is_empty() {
+        let this = self;
+        let count = frame::prefix_len(parts.clone(), this.max_data_frame);
+        if count == 0 {
             return Poll::Ready(Ok(0));
         }
         if this.write_flags.shutdown_done {
@@ -1712,13 +1719,35 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
             this.poll_background_read(cx);
             return Poll::Pending;
         }
-        let count = input.len().min(this.max_data_frame);
-        let Some(chunk) = input.get(..count) else {
-            return Poll::Ready(Ok(0));
-        };
-        this.pending_data = Some(chunk.to_vec());
+        // Commit only the accepted prefix. The encoded frame owns one mask
+        // across partial writes and stays ahead of a subsequent Close.
+        let frame = EncodedFrame::binary(this.role, parts, count)
+            .map_err(|error| this.terminate_error(error))?;
+        this.pending_data = Some(frame);
         this.deadlines.wake_waiters();
         Poll::Ready(Ok(count))
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<IO> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        input: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_binary(cx, std::iter::once(input))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_binary(cx, bufs.iter().map(|part| &**part))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

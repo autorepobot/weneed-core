@@ -39,6 +39,10 @@ use crate::{CancellationToken, PathLease};
 mod packet;
 
 #[cfg(test)]
+#[path = "unit_tests/xhttp_packet_data_tests.rs"]
+mod packet_data_tests;
+
+#[cfg(test)]
 #[path = "unit_tests/xhttp_upload_reset_tests.rs"]
 mod upload_reset_tests;
 
@@ -609,10 +613,9 @@ impl AsyncWrite for StreamingUpload {
         poll_h2_send(
             &mut this.stream,
             cx,
-            data,
+            UploadData::Stream(data),
             this.path.as_ref(),
             this.max_frame,
-            false,
         )
     }
 
@@ -650,19 +653,33 @@ impl AsyncWrite for StreamingUpload {
     }
 }
 
+// A stream borrows a caller buffer for this poll only. A finite packet
+// already owns its retryable body and can lend a shared view to H2.
+#[derive(Clone, Copy)]
+enum UploadData<'a> {
+    Stream(&'a [u8]),
+    Packet(&'a Bytes),
+}
+
 fn poll_h2_send(
     stream: &mut SendStream<Bytes>,
     cx: &mut Context<'_>,
-    data: &[u8],
+    data: UploadData<'_>,
     path: Option<&PathLease>,
     max_frame: Option<usize>,
-    end_on_complete: bool,
 ) -> Poll<io::Result<usize>> {
     if let Some(error) = stream.send_error() {
         return Poll::Ready(Err(map_h2_io_error(path, error)));
     }
     let chunk_limit = max_frame.map_or(UPLOAD_CHUNK, |limit| limit.min(UPLOAD_CHUNK));
-    let requested = data.len().min(chunk_limit);
+    let available = match data {
+        UploadData::Stream(bytes) => bytes.len(),
+        UploadData::Packet(bytes) => bytes.len(),
+    };
+    let requested = available.min(chunk_limit);
+    if requested == 0 {
+        return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+    }
     stream.reserve_capacity(requested);
     let mut capacity = stream.capacity();
     if capacity == 0 {
@@ -677,12 +694,13 @@ fn poll_h2_send(
         }
     }
     let written = requested.min(capacity);
-    let Some(chunk) = data.get(..written) else {
-        return Poll::Ready(Ok(0));
+    // Both slices are bounded by the source length and granted capacity.
+    let (chunk, end_of_stream) = match data {
+        UploadData::Stream(buf) => (Bytes::copy_from_slice(&buf[..written]), false),
+        UploadData::Packet(buf) => (buf.slice(..written), written == available),
     };
-    let end_of_stream = end_on_complete && written == data.len();
     stream
-        .send_data(Bytes::copy_from_slice(chunk), end_of_stream)
+        .send_data(chunk, end_of_stream)
         .map_err(|error| map_h2_io_error(path, error))?;
     Poll::Ready(Ok(written))
 }

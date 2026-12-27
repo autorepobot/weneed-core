@@ -1,48 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+use super::opening::{Opening, Response};
 use super::{
-    AsyncRead, AsyncWrite, StreamRequest, io, Pin, Context, ReadBuf, Poll, STREAM_STATUS_SUCCESS,
-    STREAM_STATUS_ERROR, MAX_STREAM_ERROR_LEN, AsyncWriteExt, encode_stream_error_response,
-    Destination, BytesMut, encode_socks_addr, AsyncReadExt, decode_socks_addr_slice, Buf,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Buf, BytesMut, Context, Destination, Pin,
+    Poll, ReadBuf, STREAM_STATUS_SUCCESS, StreamRequest, decode_socks_addr_slice,
+    encode_socks_addr, encode_stream_error_response, io,
 };
+use bytes::Bytes;
+use std::task::ready;
 
 pub trait MuxSubStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> MuxSubStream for T {}
 
-/// Wraps a raw sub-stream on the client side: coalesces `StreamRequest` onto the first write
-/// (or flushes it before reading if server-speaks-first) and validates `StreamResponse` on read.
+/// A client substream with an ordered request prefix and response status.
 pub struct SingMuxClientStream<S> {
     pub(super) inner: S,
-    pub(super) pending_request: Vec<u8>,
-    pub(super) req_pos: usize,
-    pub(super) resp_state: ClientRespState,
-    pub(super) resp_len: usize,
-    pub(super) resp_shift: u32,
-    pub(super) resp_err: Vec<u8>,
-    pub(super) flushing_req_in_read: bool,
-    pub(super) preferred_write_chunk: Option<usize>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ClientRespState {
-    AwaitingStatus,
-    ReadingErrorLen,
-    ReadingErrorMsg,
-    Ready,
+    opening: Opening,
+    response: Response,
 }
 
 impl<S> SingMuxClientStream<S> {
     /// # Errors
-    ///
-    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    /// Returns an error if the stream request cannot be encoded.
     pub fn new(inner: S, request: &StreamRequest) -> io::Result<Self> {
         Self::new_with_preferred_write_chunk(inner, request, None)
     }
 
     /// # Errors
-    ///
-    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    /// Returns an error if the stream request cannot be encoded.
     pub fn new_with_preferred_write_chunk(
         inner: S,
         request: &StreamRequest,
@@ -50,238 +36,62 @@ impl<S> SingMuxClientStream<S> {
     ) -> io::Result<Self> {
         Ok(Self {
             inner,
-            pending_request: request.encode()?,
-            req_pos: 0,
-            resp_state: ClientRespState::AwaitingStatus,
-            resp_len: 0,
-            resp_shift: 0,
-            resp_err: Vec::new(),
-            flushing_req_in_read: false,
-            preferred_write_chunk,
+            opening: Opening::new(request.encode()?.into(), preferred_write_chunk),
+            response: Response::default(),
         })
     }
 
+    /// Steady-state hint. A split relay may cache it for the whole session.
     #[must_use]
     pub const fn preferred_write_chunk(&self) -> Option<usize> {
-        self.preferred_write_chunk
+        self.opening.preferred()
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SingMuxClientStream<S> {
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep client stream status-header decoding, buffered drain, and inner read state machine in one poll"
-    )]
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if this.req_pos < this.pending_request.len() {
-            this.flushing_req_in_read = true;
-            while let Some(pending) = this.pending_request.get(this.req_pos..)
-                && !pending.is_empty()
-            {
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                    }
-                    Poll::Ready(Ok(n)) => this.req_pos += n,
-                }
-            }
-            if let Poll::Ready(res) = Pin::new(&mut this.inner).poll_flush(cx) {
-                res?;
-            } else {
-                return Poll::Pending;
-            }
-            this.flushing_req_in_read = false;
-        } else if this.flushing_req_in_read {
-            if let Poll::Ready(res) = Pin::new(&mut this.inner).poll_flush(cx) {
-                res?;
-            } else {
-                return Poll::Pending;
-            }
-            this.flushing_req_in_read = false;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-
-        loop {
-            match this.resp_state {
-                ClientRespState::Ready => return Pin::new(&mut this.inner).poll_read(cx, buf),
-                ClientRespState::AwaitingStatus => {
-                    let mut one = [0u8; 1];
-                    let mut sub = ReadBuf::new(&mut one);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            if sub.filled().is_empty() {
-                                return Poll::Ready(Err(io::Error::from(
-                                    io::ErrorKind::UnexpectedEof,
-                                )));
-                            }
-                            match one[0] {
-                                STREAM_STATUS_SUCCESS => {
-                                    this.resp_state = ClientRespState::Ready;
-                                }
-                                STREAM_STATUS_ERROR => {
-                                    this.resp_state = ClientRespState::ReadingErrorLen;
-                                    this.resp_len = 0;
-                                    this.resp_shift = 0;
-                                }
-                                _ => {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "unknown sing-mux stream response status",
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
-                ClientRespState::ReadingErrorLen => {
-                    let mut one = [0u8; 1];
-                    let mut sub = ReadBuf::new(&mut one);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            if sub.filled().is_empty() {
-                                return Poll::Ready(Err(io::Error::from(
-                                    io::ErrorKind::UnexpectedEof,
-                                )));
-                            }
-                            let b = one[0];
-                            if this.resp_shift >= 14 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "sing-mux error length exceeds bound",
-                                )));
-                            }
-                            this.resp_len |= usize::from(b & 0x7f) << this.resp_shift;
-                            this.resp_shift += 7;
-                            if b & 0x80 == 0 {
-                                if this.resp_len > MAX_STREAM_ERROR_LEN {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "sing-mux error message too long",
-                                    )));
-                                }
-                                this.resp_err.clear();
-                                this.resp_state = ClientRespState::ReadingErrorMsg;
-                            }
-                        }
-                    }
-                }
-                ClientRespState::ReadingErrorMsg => {
-                    if this.resp_err.len() == this.resp_len {
-                        let msg = String::from_utf8_lossy(&this.resp_err).into_owned();
-                        return Poll::Ready(Err(io::Error::other(format!(
-                            "sing-mux remote error: {msg}"
-                        ))));
-                    }
-                    let rem = this.resp_len - this.resp_err.len();
-                    let mut tmp = [0u8; 512];
-                    let take = rem.min(tmp.len());
-                    let Some(slice) = tmp.get_mut(..take) else {
-                        return Poll::Ready(Ok(()));
-                    };
-                    let mut sub = ReadBuf::new(slice);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            let filled = sub.filled();
-                            if filled.is_empty() {
-                                return Poll::Ready(Err(io::Error::from(
-                                    io::ErrorKind::UnexpectedEof,
-                                )));
-                            }
-                            this.resp_err.extend_from_slice(filled);
-                        }
-                    }
-                }
-            }
+        let this = self.get_mut();
+        if this.opening.awaiting_flush() {
+            ready!(this.opening.poll_flush(Pin::new(&mut this.inner), cx))?;
         }
+        ready!(this.response.poll(&mut this.inner, cx))?;
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxClientStream<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if let Some(pending) = this.pending_request.get(this.req_pos..)
-            && !pending.is_empty()
-        {
-            let mut combined = Vec::with_capacity(pending.len() + buf.len());
-            combined.extend_from_slice(pending);
-            combined.extend_from_slice(buf);
-            let req_rem = pending.len();
-            return match Pin::new(&mut this.inner).poll_write(cx, &combined) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero))),
-                Poll::Ready(Ok(n)) => {
-                    if n <= req_rem {
-                        this.req_pos += n;
-                        // Ensure we drive until at least 1 payload byte enters if buf wasn't empty.
-                        if buf.is_empty() {
-                            return Poll::Ready(Ok(0));
-                        }
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    } else {
-                        this.req_pos = this.pending_request.len();
-                        Poll::Ready(Ok(n - req_rem))
-                    }
-                }
-            };
-        }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.response.check()?;
+        this.opening.poll_write(&mut this.inner, cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        while let Some(pending) = this.pending_request.get(this.req_pos..)
-            && !pending.is_empty()
-        {
-            match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                }
-                Poll::Ready(Ok(n)) => this.req_pos += n,
-            }
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.opening.poll_flush(Pin::new(&mut this.inner), cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(res) = self.as_mut().poll_flush(cx) {
-            if res.is_err() {
-                return Poll::Ready(res);
-            }
-        } else {
-            return Poll::Pending;
-        }
+        ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
-/// Server sub-stream wrapper that sends `STATUS_SUCCESS` (`[0x00]`) before or coalesced with
-/// the first outbound write, or sends a typed error before closing.
+/// A server substream starts with one success status or a terminal refusal.
 pub struct SingMuxServerStream<S> {
     pub(super) inner: S,
-    pub(super) status_sent: bool,
-    pub(super) status_pos: usize,
-    pub(super) pending_status: Vec<u8>,
-    pub(super) preferred_write_chunk: Option<usize>,
+    opening: Opening,
 }
 
 impl<S: AsyncWrite + Unpin> SingMuxServerStream<S> {
@@ -292,50 +102,47 @@ impl<S: AsyncWrite + Unpin> SingMuxServerStream<S> {
     pub fn new_with_preferred_write_chunk(inner: S, preferred_write_chunk: Option<usize>) -> Self {
         Self {
             inner,
-            status_sent: false,
-            status_pos: 0,
-            pending_status: vec![STREAM_STATUS_SUCCESS],
-            preferred_write_chunk,
+            opening: Opening::new(
+                Bytes::from_static(&[STREAM_STATUS_SUCCESS]),
+                preferred_write_chunk,
+            ),
         }
     }
 
     #[must_use]
     pub const fn preferred_write_chunk(&self) -> Option<usize> {
-        self.preferred_write_chunk
+        self.opening.preferred()
     }
 
     /// # Errors
-    ///
-    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    /// Returns any error while writing or flushing the status.
     pub async fn send_success(&mut self) -> io::Result<()> {
-        if !self.status_sent {
-            if let Some(pending) = self.pending_status.get(self.status_pos..) {
-                self.inner.write_all(pending).await?;
-            }
-            self.status_pos = self.pending_status.len();
-            self.status_sent = true;
-            self.inner.flush().await?;
+        if self.opening.awaiting_flush() {
+            self.flush().await?;
         }
         Ok(())
     }
 
     /// # Errors
-    ///
-    /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
+    /// Finishes shutdown even on rejection failure and returns the first error.
     pub async fn send_error_and_close(mut self, message: &str) -> io::Result<()> {
-        if !self.status_sent {
-            let err_bytes = encode_stream_error_response(message);
-            let _ = self.inner.write_all(&err_bytes).await;
-            let _ = self.inner.flush().await;
-            self.status_sent = true;
-        }
-        self.inner.shutdown().await
+        let result = if self.opening.unsent() {
+            let bytes = encode_stream_error_response(message);
+            match self.inner.write_all(&bytes).await {
+                Ok(()) => self.inner.flush().await,
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        let closed = self.inner.shutdown().await;
+        result.and(closed)
     }
 }
 
 impl<S: AsyncWrite + Unpin> weneed_platform_net::RecordPlaintextBudget for SingMuxServerStream<S> {
     fn preferred_write_chunk(&self) -> Option<usize> {
-        self.preferred_write_chunk
+        self.opening.preferred()
     }
 }
 
@@ -351,68 +158,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for SingMuxServerStream<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for SingMuxServerStream<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if !this.status_sent {
-            let pending = this.pending_status.get(this.status_pos..).unwrap_or(&[]);
-            let mut combined = Vec::with_capacity(pending.len() + buf.len());
-            combined.extend_from_slice(pending);
-            combined.extend_from_slice(buf);
-            let rem = pending.len();
-            return match Pin::new(&mut this.inner).poll_write(cx, &combined) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero))),
-                Poll::Ready(Ok(n)) => {
-                    if n <= rem {
-                        this.status_pos += n;
-                        if buf.is_empty() {
-                            return Poll::Ready(Ok(0));
-                        }
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    } else {
-                        this.status_pos = this.pending_status.len();
-                        this.status_sent = true;
-                        Poll::Ready(Ok(n - rem))
-                    }
-                }
-            };
-        }
-        Pin::new(&mut this.inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.opening.poll_write(&mut this.inner, cx, buf)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if !this.status_sent {
-            while let Some(pending) = this.pending_status.get(this.status_pos..)
-                && !pending.is_empty()
-            {
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-                    }
-                    Poll::Ready(Ok(n)) => this.status_pos += n,
-                }
-            }
-            this.status_sent = true;
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.opening.poll_flush(Pin::new(&mut this.inner), cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(res) = self.as_mut().poll_flush(cx) {
-            if res.is_err() {
-                return Poll::Ready(res);
-            }
-        } else {
-            return Poll::Pending;
-        }
+        ready!(self.as_mut().poll_flush(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

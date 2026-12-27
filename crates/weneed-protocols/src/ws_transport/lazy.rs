@@ -11,6 +11,7 @@ use weneed_reality_server_flight::CancellationToken;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::deadline::DeadlineTimer;
+use super::frame::{extend_prefix, prefix_len};
 use super::handshake::upgrade_with_handle;
 use super::{
     StoredError, WsClosureSnapshot, WsDeadlineHandle, WsOptions, WsRetirementJoin, WsRole, WsStream,
@@ -255,15 +256,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
         }
     }
 
-    fn start(&mut self, early: Option<&[u8]>) -> io::Result<()> {
+    fn start(&mut self, early: Vec<u8>) -> io::Result<()> {
         self.check_establishment_budget()?;
         let State::New(new_state) = std::mem::replace(&mut self.state, State::Closed) else {
             return Err(io::Error::other("lazy WS upgrade started in invalid state"));
         };
         let (io, mut options) = *new_state;
-        if let Some(bytes) = early {
-            options.early_data = bytes.to_vec();
-        }
+        options.early_data = early;
         self.state = State::Upgrading(Box::pin(upgrade_with_handle(
             io,
             options,
@@ -325,7 +324,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
             return Poll::Ready(Err(error));
         }
         if matches!(self.state, State::New(..))
-            && let Err(error) = self.start(None)
+            && let Err(error) = self.start(Vec::new())
         {
             return Poll::Ready(Err(error));
         }
@@ -390,44 +389,65 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncRead for WsClient
     }
 }
 
+impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
+    fn poll_offer<'a>(
+        &mut self,
+        cx: &mut Context<'_>,
+        parts: impl Iterator<Item = &'a [u8]> + Clone,
+    ) -> Poll<io::Result<usize>> {
+        if parts.clone().all(<[u8]>::is_empty) {
+            return Poll::Ready(Ok(0));
+        }
+        self.deadlines.register(true, cx);
+        self.check_establishment_budget()?;
+        if matches!(self.state, State::New(..)) && self.local_deadline_expired(true) {
+            let error = local_timeout(true);
+            observe_failure(&mut self.closure, &error);
+            return Poll::Ready(Err(error));
+        }
+        if let State::New(new_state) = &self.state {
+            let options = &new_state.1;
+            let limit = options.max_early_data;
+            if limit != 0 {
+                // The compatibility rule applies to the concatenated offer.
+                // One lookahead byte distinguishes an exact fit from overflow.
+                let offered = prefix_len(parts.clone(), limit.saturating_add(1));
+                if offered <= limit || options.strict_native_wire_budget {
+                    let accepted = offered.min(limit);
+                    let mut early = Vec::with_capacity(accepted);
+                    extend_prefix(&mut early, parts, accepted)?;
+                    self.start(early)?;
+                    return Poll::Ready(Ok(accepted));
+                }
+            }
+        }
+        match self.poll_open(true) {
+            Poll::Ready(Ok(stream)) => stream.poll_binary(cx, parts),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsClientIo<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let this = self.get_mut();
-        this.deadlines.register(true, cx);
-        if let Err(error) = this.check_establishment_budget() {
-            return Poll::Ready(Err(error));
-        }
-        if matches!(this.state, State::New(..)) && this.local_deadline_expired(true) {
-            let error = local_timeout(true);
-            observe_failure(&mut this.closure, &error);
-            return Poll::Ready(Err(error));
-        }
-        if let State::New(new_state) = &this.state {
-            let options = &new_state.1;
-            if input.len() <= options.max_early_data
-                || (options.strict_native_wire_budget && options.max_early_data > 0)
-            {
-                let accepted_len = input.len().min(options.max_early_data);
-                if let Some(prefix) = input.get(..accepted_len) {
-                    if let Err(error) = this.start(Some(prefix)) {
-                        return Poll::Ready(Err(error));
-                    }
-                    return Poll::Ready(Ok(accepted_len));
-                }
-            }
-        }
-        match this.poll_open(true) {
-            Poll::Ready(Ok(stream)) => Pin::new(stream).poll_write(cx, input),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        self.get_mut().poll_offer(cx, std::iter::once(input))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().poll_offer(cx, bufs.iter().map(|part| &**part))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

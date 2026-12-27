@@ -4,9 +4,8 @@
 //! Async I/O for smux and yamux substreams. The session driver owns the
 //! carrier. A stream owns its application-facing halves and its FIN.
 use super::driver::FramedSession;
+use super::feedback::ReadCredit;
 use super::flow::Flow;
-use super::frames::Framing;
-use super::wire::{SMUX_DEFAULT_WINDOW, YAMUX_INITIAL_WINDOW};
 use super::write_queue::CapacityWait;
 use super::{
     Arc, AsyncRead, AsyncWrite, AtomicUsize, Context, MuxSubStream, Ordering, Pin, Poll, ReadBuf,
@@ -19,9 +18,7 @@ pub(super) struct FramedStream {
     session: Arc<FramedSession>,
     flow: Arc<Flow>,
     capacity: CapacityWait,
-    consumed: u32,
-    unreported: u32,
-    advertised: bool,
+    feedback: ReadCredit,
     dirty: bool,
     flush: Option<oneshot::Receiver<()>>,
     sent_fin: bool,
@@ -30,12 +27,10 @@ pub(super) struct FramedStream {
 impl FramedStream {
     pub(super) fn new(session: Arc<FramedSession>, flow: Arc<Flow>) -> Self {
         Self {
+            feedback: ReadCredit::new(flow.framing),
             session,
             flow,
             capacity: CapacityWait::default(),
-            consumed: 0,
-            unreported: 0,
-            advertised: false,
             dirty: false,
             flush: None,
             sent_fin: false,
@@ -43,29 +38,12 @@ impl FramedStream {
     }
 
     fn consumed(&mut self, count: u32) {
-        let kind = self.flow.framing;
-        let threshold = match kind {
-            Framing::SmuxV1 => return,
-            Framing::SmuxV2 => SMUX_DEFAULT_WINDOW / 2,
-            Framing::Yamux => YAMUX_INITIAL_WINDOW / 2,
-        };
-        self.consumed = self.consumed.wrapping_add(count);
-        self.unreported = self.unreported.saturating_add(count);
-        if self.unreported >= threshold || (kind == Framing::SmuxV2 && !self.advertised) {
-            let credit = if kind == Framing::Yamux {
-                self.unreported
-            } else {
-                self.consumed
-            };
-            match self.flow.return_credit(&self.session.output, credit) {
-                Ok(()) => {
-                    self.advertised = true;
-                    self.unreported = 0;
-                }
-                // Bytes were already returned to the caller. Surface a failed
-                // credit update on the next I/O rather than undoing the read.
-                Err(error) => self.flow.stop(error.kind()),
-            }
+        if let Some(credit) = self.feedback.consumed(count, self.session.max_send_payload)
+            && let Err(error) = self.flow.return_credit(&self.session.output, credit)
+        {
+            // The application already owns this read. Preserve it and fail
+            // the next operation if publishing the grant failed.
+            self.flow.stop(error.kind());
         }
     }
 
@@ -133,12 +111,12 @@ impl AsyncWrite for FramedStream {
             return Poll::Ready(Ok(0));
         }
         ready!(this.poll_completion(cx))?;
-        let len = data.len().min(this.session.max_send_payload);
         let accepted = ready!(this.flow.poll_write(
             cx,
             &this.session.output,
             &mut this.capacity,
-            &data[..len]
+            this.session.max_send_payload,
+            data
         ))?;
         this.dirty = true;
         Poll::Ready(Ok(accepted))

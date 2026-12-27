@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use http::{
     Request, StatusCode, Uri,
     header::{HeaderName, HeaderValue},
@@ -20,14 +20,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use weneed_config_adapter::LegacyHttpPlan;
 
 use weneed_stream_transport::grpc_activity::{H2ActivityIo, H2Keepalive, H2ReadRole};
+use weneed_stream_transport::h2_body::H2BodyReader;
 use crate::vless_raw_io::RawIo;
 
 const MAX_DATA: usize = 16 * 1024;
 
 pub struct BodyIo {
-    recv: h2::RecvStream,
+    recv: H2BodyReader,
     send: h2::SendStream<Bytes>,
-    current: Bytes,
     recv_closed: bool,
     send_closed: bool,
     reads_response: bool,
@@ -63,9 +63,8 @@ impl BodyIo {
         max_data_frame: Option<usize>,
     ) -> Self {
         Self {
-            recv,
+            recv: H2BodyReader::new(recv),
             send,
-            current: Bytes::new(),
             recv_closed: false,
             send_closed: false,
             reads_response,
@@ -109,35 +108,16 @@ impl AsyncRead for BodyIo {
         if output.remaining() == 0 || self.recv_closed {
             return Poll::Ready(Ok(()));
         }
-        // Empty DATA is legal and independent of END_STREAM.
-        for _ in 0..8 {
-            if !self.current.is_empty() {
-                let n = self.current.len().min(output.remaining());
-                if self.current.len() >= n {
-                    self.recv
-                        .flow_control()
-                        .release_capacity(n)
-                        .map_err(|error| self.map_h2_error(error))?;
-                    if let Some(prefix) = self.current.get(..n) {
-                        output.put_slice(prefix);
-                    }
-                    self.current.advance(n);
-                    return Poll::Ready(Ok(()));
-                }
+        match ready!(self.recv.poll_data(cx, output)) {
+            Ok(n) if n != 0 => Poll::Ready(Ok(())),
+            Err(error) if !self.peer_finished_response(&error) => {
+                Poll::Ready(Err(self.map_h2_error(error)))
             }
-            match ready!(self.recv.poll_data(cx)) {
-                Some(Ok(data)) => self.current = data,
-                Some(Err(error)) if !self.peer_finished_response(&error) => {
-                    return Poll::Ready(Err(self.map_h2_error(error)));
-                }
-                Some(Err(_)) | None => {
-                    self.recv_closed = true;
-                    return Poll::Ready(Ok(()));
-                }
+            Ok(_) | Err(_) => {
+                self.recv_closed = true;
+                Poll::Ready(Ok(()))
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 

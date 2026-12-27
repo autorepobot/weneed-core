@@ -237,8 +237,15 @@ async fn packet_post_sets_end_stream_on_last_data_frame_without_empty_tail() {
             .body(())
             .expect("request");
         let (resp_fut, mut stream) = sender.send_request(req, false).expect("send headers");
+        let body = Bytes::from(vec![0x5a_u8; 1_024]);
         let sent = poll_fn(|cx| {
-            super::poll_h2_send(&mut stream, cx, &vec![0x5a_u8; 1_024], None, Some(16_375), true)
+            super::poll_h2_send(
+                &mut stream,
+                cx,
+                super::UploadData::Packet(&body),
+                None,
+                Some(16_375),
+            )
         })
         .await
         .expect("send finite packet");

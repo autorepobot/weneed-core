@@ -4,7 +4,8 @@
 //! Shared `H2Mux` stream IO. Request and response halves share a driver,
 //! but only a completed response can be followed by a clean `NO_ERROR` reset.
 use super::wire::H2_MAX_FRAME_SIZE;
-use bytes::{Buf, Bytes};
+use crate::h2_body::H2BodyReader;
+use bytes::Bytes;
 use h2::{RecvStream, SendState, SendStream};
 use std::io;
 use std::pin::Pin;
@@ -13,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 enum Receive {
     Headers(h2::client::ResponseFuture),
-    Body(RecvStream),
+    Body(H2BodyReader),
     Done,
     Failed(io::ErrorKind),
 }
@@ -27,7 +28,6 @@ enum SendHalf {
 pub(super) struct H2StreamIo {
     pub(super) send: SendStream<Bytes>,
     recv: Receive,
-    current: Bytes,
     reads_response: bool,
     write: SendHalf,
 }
@@ -37,7 +37,6 @@ impl H2StreamIo {
         Self {
             send,
             recv: Receive::Headers(response),
-            current: Bytes::new(),
             reads_response: true,
             write: SendHalf::Open,
         }
@@ -46,8 +45,7 @@ impl H2StreamIo {
     pub(super) fn server(send: SendStream<Bytes>, recv: RecvStream) -> Self {
         Self {
             send,
-            recv: Receive::Body(recv),
-            current: Bytes::new(),
+            recv: Receive::Body(H2BodyReader::new(recv)),
             reads_response: false,
             write: SendHalf::Open,
         }
@@ -161,13 +159,7 @@ impl AsyncRead for H2StreamIo {
 impl H2StreamIo {
     fn poll_input(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self;
-        for _ in 0..16 {
-            if !this.current.is_empty() {
-                let count = this.current.len().min(buf.remaining());
-                buf.put_slice(&this.current[..count]);
-                this.current.advance(count);
-                return Poll::Ready(Ok(()));
-            }
+        loop {
             match &mut this.recv {
                 Receive::Done => return Poll::Ready(Ok(())),
                 Receive::Failed(kind) => return Poll::Ready(Err((*kind).into())),
@@ -180,29 +172,22 @@ impl H2StreamIo {
                             format!("h2mux rejected stream status {}", response.status()),
                         )));
                     }
-                    this.recv = Receive::Body(response.into_body());
+                    this.recv = Receive::Body(H2BodyReader::new(response.into_body()));
                 }
-                Receive::Body(body) => match ready!(body.poll_data(cx)) {
-                    Some(Ok(bytes)) => {
-                        body.flow_control()
-                            .release_capacity(bytes.len())
-                            .map_err(|err| map_h2_error(&err))?;
-                        this.current = bytes;
+                Receive::Body(body) => match ready!(body.poll_data(cx, buf)) {
+                    Ok(n) if n != 0 => return Poll::Ready(Ok(())),
+                    Err(error)
+                        if !this.completed_response(&error, &this.send.send_state(), "read") =>
+                    {
+                        return Poll::Ready(Err(map_h2_error(&error)));
                     }
-                    result => {
-                        if let Some(Err(error)) = result
-                            && !this.completed_response(&error, &this.send.send_state(), "read")
-                        {
-                            return Poll::Ready(Err(map_h2_error(&error)));
-                        }
+                    Ok(_) | Err(_) => {
                         this.recv = Receive::Done;
                         return Poll::Ready(Ok(()));
                     }
                 },
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn poll_payload(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {

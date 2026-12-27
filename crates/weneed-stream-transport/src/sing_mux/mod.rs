@@ -25,9 +25,11 @@ use weneed_vless_wire::{Address, Destination};
 
 mod admission;
 mod driver;
+mod feedback;
 mod flow;
 mod frames;
 mod h2_stream;
+mod opening;
 mod sessions;
 mod smux_yamux;
 mod streams;
@@ -35,7 +37,7 @@ mod wire;
 mod write_queue;
 
 use h2_stream::{H2StreamIo, map_h2_error};
-use wire::{MAX_STREAM_ERROR_LEN, STREAM_STATUS_ERROR, STREAM_STATUS_SUCCESS};
+use wire::STREAM_STATUS_SUCCESS;
 
 /// Maximum number of incomplete logical stream headers held by one carrier.
 pub const MAX_PENDING_REQUESTS: usize = wire::ACCEPT_QUEUE_CAPACITY;

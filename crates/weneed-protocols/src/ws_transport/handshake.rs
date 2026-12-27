@@ -15,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use super::deadline::{HandshakeIo, WsDeadlineHandle};
 use super::{StoredError, WsOptions, WsRole, WsStream};
 
+mod extension;
+
 const MAX_HEADERS: usize = 128;
 pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024;
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -243,9 +245,7 @@ async fn server_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     if base64_decode(key, false)?.len() != 16 {
         return Err(invalid("WS Upgrade key must decode to 16 bytes"));
     }
-    if header.one("sec-websocket-extensions")?.is_some() {
-        return Err(invalid("WS extensions are unsupported"));
-    }
+    extension::validate_offers(&header)?;
     let (early_data, echo_protocol) = negotiate_server_early_data(&header, options, target)?;
     let xff_headers = header
         .fields
@@ -492,10 +492,11 @@ fn validate_upgrade(header: &Header<'_>) -> io::Result<()> {
 }
 
 pub(super) fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    !name.is_empty() && name.bytes().all(token_byte)
+}
+
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 pub(super) fn valid_header_value(value: &str) -> bool {

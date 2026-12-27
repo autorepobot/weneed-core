@@ -13,6 +13,9 @@ use bytes::{BufMut, Bytes, BytesMut};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[cfg(test)]
+mod queued_payload_tests;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Framing {
     SmuxV1,
@@ -29,7 +32,11 @@ impl Framing {
     }
 
     fn smux(self, cmd: u8, sid: u32, payload: &[u8]) -> Bytes {
-        let mut bytes = BytesMut::with_capacity(SMUX_HEADER_LEN + payload.len());
+        self.smux_buffer(cmd, sid, payload).into()
+    }
+
+    fn smux_buffer(self, cmd: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(SMUX_HEADER_LEN + payload.len());
         bytes.put_u8(if self == Self::SmuxV2 {
             SMUX_VERSION_2
         } else {
@@ -40,7 +47,7 @@ impl Framing {
         bytes.put_u16_le(u16::try_from(payload.len()).unwrap_or(u16::MAX));
         bytes.put_u32_le(sid);
         bytes.extend_from_slice(payload);
-        bytes.freeze()
+        bytes
     }
 
     pub(super) fn open(self, sid: u32) -> Bytes {
@@ -86,6 +93,63 @@ impl Framing {
             payload[4..].copy_from_slice(&SMUX_DEFAULT_WINDOW.to_le_bytes());
             self.smux(SMUX_CMD_UPD, sid, &payload)
         }
+    }
+}
+
+/// A complete Smux PSH whose bytes are still wholly owned by the queue.
+pub(super) struct QueuedPsh {
+    framing: Framing,
+    bytes: Vec<u8>,
+}
+
+impl QueuedPsh {
+    pub(super) fn new(framing: Framing, sid: u32, body: &[u8]) -> Self {
+        Self {
+            framing,
+            bytes: framing.smux_buffer(SMUX_CMD_PSH, sid, body),
+        }
+    }
+
+    pub(super) fn append<'a>(
+        &mut self,
+        framing: Framing,
+        limit: usize,
+        incoming: &'a [u8],
+    ) -> &'a [u8] {
+        if self.framing != framing || limit > SMUX_MAX_FRAME_SIZE {
+            return incoming;
+        }
+        let current = self.bytes.len().saturating_sub(SMUX_HEADER_LEN);
+        let remaining = limit.saturating_sub(current);
+        let take = remaining.min(incoming.len());
+        if take == 0 {
+            return incoming;
+        }
+        let Ok(size) = u16::try_from(current + take) else {
+            return incoming;
+        };
+        let Some(field) = self.bytes.get_mut(2..4) else {
+            return incoming;
+        };
+        field.copy_from_slice(&size.to_le_bytes());
+        let (prefix, tail) = incoming.split_at(take);
+        let needed = self.bytes.len() + take;
+        if self.bytes.capacity() < needed {
+            // Grow proportionally for small writes, but never request more
+            // than the complete frame. Other streams may own queued tails.
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .clamp(needed, SMUX_HEADER_LEN + limit);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(prefix);
+        tail
+    }
+
+    pub(super) fn encoded(&self) -> &[u8] {
+        &self.bytes
     }
 }
 

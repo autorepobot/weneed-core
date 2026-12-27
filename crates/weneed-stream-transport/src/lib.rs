@@ -47,6 +47,7 @@ pub mod tcp;
 pub mod reality_direct;
 pub mod vision_direct;
 pub mod http1;
+pub mod h2_body;
 #[cfg(feature = "experimental-vless-raw-async")]
 pub mod native_frontend_owner;
 pub mod http_authority;

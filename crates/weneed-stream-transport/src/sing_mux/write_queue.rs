@@ -3,7 +3,10 @@
 
 //! Ordered writes for a framed mux session. The socket reader can publish
 //! bounded control responses without waiting for application queue space.
-use super::{frames::Framing, wire::WRITER_QUEUE_CAPACITY};
+use super::{
+    frames::{Framing, QueuedPsh},
+    wire::WRITER_QUEUE_CAPACITY,
+};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -14,6 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, futures::OwnedNotified, oneshot};
+
+#[cfg(test)]
+mod queued_data_tests;
 
 // The SID is a wire address, not a lifetime. Queued work retains only its
 // cancellation identity, never the flow's receive buffers or wakers.
@@ -54,6 +60,7 @@ impl WriteOwner {
 
 enum Write {
     Frame(WriteOwner, Bytes),
+    PartialPsh(WriteOwner, QueuedPsh),
     Reply(WriteOwner, Bytes),
     Credit {
         framing: Framing,
@@ -67,6 +74,7 @@ impl Write {
     fn owner(&self) -> &WriteOwner {
         match self {
             Self::Frame(owner, _)
+            | Self::PartialPsh(owner, _)
             | Self::Reply(owner, _)
             | Self::Credit { owner, .. }
             | Self::Flush(owner, _) => owner,
@@ -124,11 +132,11 @@ impl WriteQueue {
 
     /// Register under the same lock as the capacity check. A parked writer
     /// never retains a data slot or bytes from a cancelled `poll_write`.
-    pub(super) fn poll_frame(
+    fn poll_insert(
         &self,
         cx: &mut Context<'_>,
         wait: &mut CapacityWait,
-        build: impl FnOnce() -> io::Result<Option<(WriteOwner, Bytes)>>,
+        insert: impl FnOnce(&mut VecDeque<Write>) -> io::Result<bool>,
     ) -> Poll<io::Result<()>> {
         loop {
             {
@@ -138,8 +146,7 @@ impl WriteQueue {
                 }
                 if state.pending.len() < WRITER_QUEUE_CAPACITY {
                     wait.0 = None;
-                    if let Some((owner, bytes)) = build()? {
-                        state.pending.push_back(Write::Frame(owner, bytes));
+                    if insert(&mut state.pending)? {
                         drop(state);
                         self.data.notify_one();
                     }
@@ -155,12 +162,57 @@ impl WriteQueue {
         }
     }
 
+    /// Reuse only the unsubmitted tail of this owner. A control message,
+    /// a flush receipt, or a different owner is always a queue boundary.
+    pub(super) fn poll_data<'a>(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut CapacityWait,
+        framing: Framing,
+        limit: usize,
+        admit: impl FnOnce() -> io::Result<(&'a WriteOwner, &'a [u8])>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_insert(cx, wait, |pending| {
+            let (owner, mut bytes) = admit()?;
+            if framing != Framing::Yamux && limit < framing.max_payload() {
+                if let Some(Write::PartialPsh(previous, payload)) = pending.back_mut()
+                    && previous.matches(owner)
+                {
+                    let tail = payload.append(framing, limit, bytes);
+                    if tail.is_empty() {
+                        // A partial frame already in the queue owns a
+                        // notification. No new item or owner is needed.
+                        return Ok(false);
+                    }
+                    bytes = tail;
+                }
+                if bytes.len() < limit {
+                    let encoded = QueuedPsh::new(framing, owner.sid, bytes);
+                    pending.push_back(Write::PartialPsh(owner.clone(), encoded));
+                    return Ok(true);
+                }
+            }
+            let frame = framing.data(owner.sid, bytes);
+            pending.push_back(Write::Frame(owner.clone(), frame));
+            Ok(true)
+        })
+    }
+
     pub(super) async fn enqueue(
         &self,
         mut build: impl FnMut() -> io::Result<Option<(WriteOwner, Bytes)>>,
     ) -> io::Result<()> {
         let mut wait = CapacityWait::default();
-        poll_fn(|cx| self.poll_frame(cx, &mut wait, &mut build)).await
+        poll_fn(|cx| {
+            self.poll_insert(cx, &mut wait, |pending| {
+                let Some((owner, bytes)) = build()? else {
+                    return Ok(false);
+                };
+                pending.push_back(Write::Frame(owner, bytes));
+                Ok(true)
+            })
+        })
+        .await
     }
 
     pub(super) fn accepts_open(&self, sid: u32) -> bool {
@@ -327,6 +379,9 @@ impl WriteQueue {
             match item {
                 Write::Frame(owner, bytes) | Write::Reply(owner, bytes) => {
                     write_frame(&mut writer, &owner, &bytes).await?;
+                }
+                Write::PartialPsh(owner, payload) => {
+                    write_frame(&mut writer, &owner, payload.encoded()).await?;
                 }
                 Write::Credit {
                     framing,

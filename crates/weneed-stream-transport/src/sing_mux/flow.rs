@@ -364,24 +364,26 @@ impl Flow {
         cx: &mut Context<'_>,
         output: &WriteQueue,
         pending: &mut CapacityWait,
+        limit: usize,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut state = self.state();
         if let Some(error) = state.error {
             return Poll::Ready(Err(error.into()));
         }
-        let take = buf.len().min(state.outbound.available() as usize);
+        let take = buf
+            .len()
+            .min(limit)
+            .min(state.outbound.available() as usize);
         if take == 0 {
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        let queued = output.poll_frame(cx, pending, || {
+        let queued = output.poll_data(cx, pending, self.framing, limit, || {
+            let prefix = buf.get(..take).ok_or(io::ErrorKind::InvalidInput)?;
             let count = u32::try_from(take).map_err(|_| io::ErrorKind::InvalidInput)?;
             state.outbound.charge(count);
-            Ok(Some((
-                self.writes.clone(),
-                self.framing.data(self.id, &buf[..take]),
-            )))
+            Ok((&self.writes, prefix))
         });
         if queued.is_pending() {
             // A reset must also wake a writer parked on a full output queue.

@@ -12,6 +12,36 @@ pub(super) const MAX_DATA_FRAME: usize = 16 * 1024;
 pub(super) const CONTROL_CAPACITY: usize = 8;
 pub(super) const POLL_STEPS: usize = 64;
 
+pub(super) fn prefix_len<'a>(parts: impl Iterator<Item = &'a [u8]>, limit: usize) -> usize {
+    let mut count = 0;
+    for part in parts {
+        count += part.len().min(limit - count);
+        if count == limit {
+            break;
+        }
+    }
+    count
+}
+
+pub(super) fn extend_prefix<'a>(
+    output: &mut Vec<u8>,
+    parts: impl Iterator<Item = &'a [u8]>,
+    mut left: usize,
+) -> io::Result<()> {
+    for part in parts {
+        let take = part.len().min(left);
+        output.extend_from_slice(&part[..take]);
+        left -= take;
+        if left == 0 {
+            break;
+        }
+    }
+    if left != 0 {
+        return Err(invalid("WS source shorter than its declared length"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Control {
     pub(super) opcode: u8,
@@ -38,33 +68,65 @@ pub(super) struct EncodedFrame {
 
 impl EncodedFrame {
     pub(super) fn new(role: WsRole, opcode: u8, payload: &[u8]) -> io::Result<Self> {
-        let mut bytes = Vec::with_capacity(payload.len() + 8);
+        Self::from_parts(role, opcode, std::iter::once(payload), payload.len())
+    }
+
+    pub(super) fn binary<'a>(
+        role: WsRole,
+        parts: impl Iterator<Item = &'a [u8]>,
+        length: usize,
+    ) -> io::Result<Self> {
+        Self::from_parts(role, 2, parts, length)
+    }
+
+    fn from_parts<'a>(
+        role: WsRole,
+        opcode: u8,
+        parts: impl Iterator<Item = &'a [u8]>,
+        length: usize,
+    ) -> io::Result<Self> {
+        let size = u16::try_from(length)
+            .map_err(|_| invalid("WS encoder payload exceeds u16 frame length"))?;
+        let mut bytes = Vec::with_capacity(length + 8);
         bytes.push(0x80 | opcode);
         let masked = role == WsRole::Client;
         let mask_bit = if masked { 0x80 } else { 0 };
-        if let Ok(short_len) = u8::try_from(payload.len())
+        if let Ok(short_len) = u8::try_from(size)
             && short_len < 126
         {
             bytes.push(mask_bit | short_len);
-        } else if let Ok(length) = u16::try_from(payload.len()) {
-            bytes.push(mask_bit | 0x7e);
-            bytes.extend_from_slice(&length.to_be_bytes());
         } else {
-            return Err(invalid("WS encoder payload exceeds u16 frame length"));
+            bytes.push(mask_bit | 0x7e);
+            bytes.extend_from_slice(&size.to_be_bytes());
         }
         let mut mask = [0_u8; 4];
         if masked {
             random(&mut mask)?;
             bytes.extend_from_slice(&mask);
         }
-        for (&byte, &mask_byte) in payload.iter().zip(mask.iter().cycle()) {
-            bytes.push(byte ^ mask_byte);
+        let offset = bytes.len();
+        extend_prefix(&mut bytes, parts, length)?;
+        if masked {
+            apply_mask(&mut bytes[offset..], mask);
         }
         Ok(Self {
             bytes,
             position: 0,
             opcode,
         })
+    }
+}
+
+// The four mask octets repeat in wire order. Explicit conversion on both
+// operands keeps the operation independent of host byte order.
+fn apply_mask(data: &mut [u8], mask: [u8; 4]) {
+    let (blocks, tail) = data.as_chunks_mut::<4>();
+    let key = u32::from_le_bytes(mask);
+    for block in blocks {
+        *block = (u32::from_le_bytes(*block) ^ key).to_le_bytes();
+    }
+    for (byte, key) in tail.iter_mut().zip(mask) {
+        *byte ^= key;
     }
 }
 
@@ -91,7 +153,7 @@ pub(super) struct Parser {
     header_need: usize,
     payload_active: bool,
     remaining: u64,
-    offset: u64,
+    mask_offset: usize,
     mask: [u8; 4],
     opcode: u8,
     fin: bool,
@@ -109,7 +171,7 @@ impl Parser {
             header_need: 2,
             payload_active: false,
             remaining: 0,
-            offset: 0,
+            mask_offset: 0,
             mask: [0; 4],
             opcode: 0,
             fin: false,
@@ -189,15 +251,24 @@ impl Parser {
         let Some(chunk) = input.get(..count) else {
             return Err(invalid("WS frame payload slice out of bounds"));
         };
-        let [m0, m1, m2, m3] = self.mask;
+        if self.opcode <= 2 && self.message == Some(DataKind::Binary) {
+            let consumed = u64::try_from(count)
+                .map_err(|_| invalid("WS data size exceeds its frame length"))?;
+            let start = output.filled().len();
+            output.put_slice(chunk);
+            if self.role == WsRole::Server {
+                let mut mask = self.mask;
+                mask.rotate_left(self.mask_offset);
+                apply_mask(&mut output.filled_mut()[start..], mask);
+                self.mask_offset = (self.mask_offset + (count & 3)) & 3;
+            }
+            self.remaining -= consumed;
+            return Ok((count, ReadEvent::Data));
+        }
+        // Text validation can fail mid-fragment. Deliver its valid prefix
+        // before the error. Control payloads stay private to the parser.
         for &byte in chunk {
-            let mask_byte = match self.offset & 3 {
-                0 => m0,
-                1 => m1,
-                2 => m2,
-                _ => m3,
-            };
-            let value = byte ^ mask_byte;
+            let value = byte ^ self.mask[self.mask_offset];
             if self.opcode <= 2 {
                 if self.message == Some(DataKind::Text) {
                     self.utf8.byte(value)?;
@@ -206,7 +277,7 @@ impl Parser {
             } else {
                 self.control.push(value);
             }
-            self.offset += 1;
+            self.mask_offset = (self.mask_offset + 1) & 3;
             self.remaining -= 1;
         }
         Ok((
@@ -287,7 +358,7 @@ impl Parser {
             [0; 4]
         };
         self.remaining = remaining;
-        self.offset = 0;
+        self.mask_offset = 0;
         self.control.clear();
         self.payload_active = true;
         Ok(())

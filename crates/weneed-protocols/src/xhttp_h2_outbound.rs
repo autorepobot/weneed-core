@@ -10,13 +10,13 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h2::SendStream;
 use h2::client::{ResponseFuture, SendRequest};
-use http::{HeaderValue, Request, StatusCode, Version, header::ACCEPT_ENCODING};
+use http::{HeaderValue, Request, Version, header::ACCEPT_ENCODING};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{Mutex, watch};
 use weneed_config_adapter::{
@@ -42,6 +42,10 @@ pub use crate::xhttp_tcp_tasks::XhttpTcpTasks as DriverRegistry;
 
 const IDLE_GRACE: Duration = Duration::from_secs(2);
 const PARENT_CLOSE_GRACE: Duration = Duration::from_secs(3);
+
+#[path = "xhttp_h2_response.rs"]
+mod response;
+use response::ResponseReader;
 
 #[path = "xhttp_h2_streaming_outbound.rs"]
 mod streaming;
@@ -1205,14 +1209,6 @@ impl Drop for Reservation {
     }
 }
 
-enum ReadState {
-    Headers(ResponseFuture),
-    Body(h2::RecvStream),
-    End,
-    Revoked,
-    Failed(io::ErrorKind),
-}
-
 pub struct DownloadIo {
     reader: ResponseReader,
     _slot: Reservation,
@@ -1225,113 +1221,6 @@ impl AsyncRead for DownloadIo {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.reader).poll_read(cx, output)
-    }
-}
-
-struct ResponseReader {
-    state: ReadState,
-    buffered: Bytes,
-    path: Option<PathLease>,
-    #[cfg(test)]
-    trailers: Option<http::HeaderMap>,
-}
-
-impl ResponseReader {
-    #[cfg(test)]
-    fn new(response: ResponseFuture) -> Self {
-        Self::with_path(response, None)
-    }
-
-    fn with_path(response: ResponseFuture, path: Option<PathLease>) -> Self {
-        Self {
-            state: ReadState::Headers(response),
-            buffered: Bytes::new(),
-            path,
-            #[cfg(test)]
-            trailers: None,
-        }
-    }
-}
-
-impl ResponseReader {
-    fn poll_response(
-        &mut self,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self;
-        while this.buffered.is_empty() {
-            let path = this.path.as_ref();
-            match &mut this.state {
-                ReadState::Headers(headers) => {
-                    let result = ready!(Pin::new(headers).poll(cx))
-                        .map_err(|error| map_h2_io_error(path, error));
-                    let response = result?;
-                    if response.status() != StatusCode::OK {
-                        return Poll::Ready(Err(io::Error::other(
-                            weneed_transport_core::PacketSendError::BadStatus(
-                                response.status().as_u16(),
-                            ),
-                        )));
-                    }
-                    this.state = ReadState::Body(response.into_body());
-                }
-                ReadState::Body(body) => match ready!(body.poll_data(cx)) {
-                    Some(Ok(bytes)) => {
-                        body.flow_control()
-                            .release_capacity(bytes.len())
-                            .map_err(|error| map_h2_io_error(path, error))?;
-                        this.buffered = bytes;
-                    }
-                    Some(Err(error)) => {
-                        return Poll::Ready(Err(map_h2_io_error(path, error)));
-                    }
-                    None => {
-                        let trailers = ready!(body.poll_trailers(cx));
-                        let trailers = trailers.map_err(|error| map_h2_io_error(path, error))?;
-                        this.state = ReadState::End;
-                        #[cfg(test)]
-                        {
-                            this.trailers = trailers;
-                        }
-                        #[cfg(not(test))]
-                        {
-                            drop(trailers);
-                        }
-                    }
-                },
-                ReadState::End => return Poll::Ready(Ok(())),
-                ReadState::Revoked => return Poll::Ready(Err(invalidated_path())),
-                ReadState::Failed(kind) => return Poll::Ready(Err((*kind).into())),
-            }
-        }
-        let count = output.remaining().min(this.buffered.len());
-        output.put_slice(&this.buffered.split_to(count));
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncRead for ResponseReader {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        output: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let result = self.poll_response(cx, output);
-        if let Poll::Ready(Err(error)) = &result {
-            // Keep the original error (including a peer RST) on first
-            // delivery. Repeated reads must never synthesize clean EOF.
-            self.state = match error.get_ref() {
-                Some(cause) if cause.is::<crate::vless_raw_state::NetworkPathLeaseInvalidated>() => {
-                    ReadState::Revoked
-                }
-                _ => ReadState::Failed(error.kind()),
-            };
-        }
-        result
     }
 }
 

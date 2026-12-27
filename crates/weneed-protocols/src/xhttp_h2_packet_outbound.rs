@@ -16,7 +16,7 @@ use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 use weneed_config_adapter::{Int32Range, NativeXhttpHeaderLimits};
 
-use super::{PacketRedial, PostResponse, Reservation, poll_h2_send};
+use super::{PacketRedial, PostResponse, Reservation, UploadData, poll_h2_send};
 use weneed_xhttp::xhttp_packet_encode::{PreparedRequest, prepare_native_packet, request_fits_header_budget};
 use weneed_xhttp::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing, PostStart};
 use weneed_xhttp::xhttp_packet_request::{
@@ -380,7 +380,13 @@ async fn submit_packet(
             let mut body = Bytes::from_owner(Arc::clone(body));
             while !body.is_empty() {
                 let sent = poll_fn(|cx| {
-                    poll_h2_send(&mut stream, cx, &body, path.as_ref(), max_frame, true)
+                    poll_h2_send(
+                        &mut stream,
+                        cx,
+                        UploadData::Packet(&body),
+                        path.as_ref(),
+                        max_frame,
+                    )
                 })
                 .await?;
                 body.advance(sent);

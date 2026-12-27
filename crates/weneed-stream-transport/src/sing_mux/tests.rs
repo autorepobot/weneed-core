@@ -8,9 +8,12 @@ use super::wire::{YAMUX_FLAG_ACK, YAMUX_FLAG_SYN, YAMUX_HEADER_LEN, YAMUX_INITIA
 mod carrier_progress;
 mod flow_control;
 mod h2_close;
+mod h2_consumption;
+mod opening;
 mod padding_io;
 mod smux_credit;
 mod writer_pressure;
+mod yamux_replenishment;
 
 #[tokio::test]
 async fn sing_mux_all_protocols_and_padding_roundtrip() {
