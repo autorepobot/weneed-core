@@ -386,7 +386,7 @@ pub fn parse_mac_address(raw: &str) -> Option<[u8; 6]> {
         let mut parts = trimmed.split(char::from(sep));
         for slot in &mut out {
             let part = parts.next()?;
-            if part.len() != 2 {
+            if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return None;
             }
             *slot = u8::from_str_radix(part, 16).ok()?;
@@ -935,7 +935,7 @@ fn extract_mac_from_duid(duid_hex: &str) -> Option<[u8; 6]> {
 }
 
 fn parse_hex_mac12(hex: &str) -> Option<[u8; 6]> {
-    if hex.len() != 12 {
+    if hex.len() != 12 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0_u8; 6];
@@ -1293,3 +1293,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/mac_address_hex_format_tests.rs"]
+mod mac_address_hex_format_tests;

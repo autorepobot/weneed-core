@@ -1637,8 +1637,11 @@ pub(super) fn parse_name_impl(message: &[u8], cursor: &mut usize, allow_root: bo
     let mut position = *cursor;
     let mut jumped = false;
     let mut labels = Vec::new();
-    let mut seen = HashSet::new();
-    for _ in 0..=MAX_DNS_RECORDS {
+    let mut bound = message.len();
+    let mut expanded = 1usize;
+    // Pointers refer to prior occurrences (RFC 1035 section 4.1.4).
+    // Narrow the readable prefix on every jump to exclude cycles.
+    while position < bound {
         let length = *message
             .get(position)
             .ok_or(LookupFailure::MalformedResponse)?;
@@ -1647,13 +1650,14 @@ pub(super) fn parse_name_impl(message: &[u8], cursor: &mut usize, allow_root: bo
                 .get(position + 1)
                 .ok_or(LookupFailure::MalformedResponse)?;
             let pointer = usize::from(u16::from(length & 0x3f) << 8 | u16::from(second));
-            if pointer >= message.len() || !seen.insert(pointer) {
+            if pointer < 12 || pointer >= position || position + 2 > bound {
                 return Err(LookupFailure::MalformedResponse);
             }
             if !jumped {
                 *cursor = position + 2;
                 jumped = true;
             }
+            bound = position;
             position = pointer;
             continue;
         }
@@ -1682,10 +1686,11 @@ pub(super) fn parse_name_impl(message: &[u8], cursor: &mut usize, allow_root: bo
             .ok()
             .filter(|label| label.is_ascii())
             .ok_or(LookupFailure::MalformedResponse)?;
-        labels.push(label.to_ascii_lowercase());
-        if labels.iter().map(String::len).sum::<usize>() + labels.len() > 254 {
+        expanded += 1 + label.len();
+        if expanded > 255 {
             return Err(LookupFailure::MalformedResponse);
         }
+        labels.push(label.to_ascii_lowercase());
         position = end;
         if !jumped {
             *cursor = position;
@@ -1719,3 +1724,6 @@ pub(super) fn take_u32(message: &[u8], cursor: &mut usize) -> Result<u32, Lookup
     Ok(u32::from_be_bytes(bytes))
 }
 
+#[cfg(test)]
+#[path = "../unit_tests/transport_name_pointer_chain_tests.rs"]
+mod transport_name_pointer_chain_tests;

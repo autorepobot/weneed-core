@@ -238,6 +238,9 @@ pub struct NetworkAuthoritySnapshot {
     pub last_confirmed_binding_loss: Option<ConfirmedBindingLoss>,
     pub last_confirmed_binding_losses: Vec<ConfirmedBindingLoss>,
     pub active_leases: usize,
+    /// True only after stop has fenced new admissions and signalled the
+    /// cancellation tokens of all leases registered before the stop began.
+    /// New admissions are fenced earlier through the admission watch channel.
     pub stopped: bool,
 }
 
@@ -676,6 +679,7 @@ struct AuthorityState {
     next_lease: u64,
     leases: BTreeMap<u64, Weak<LeaseInner>>,
     stopped: bool,
+    lease_signals_complete: bool,
     follow_system: bool,
     selection_error: Option<NetworkSourceError>,
     last_confirmed_binding_loss: Option<ConfirmedBindingLoss>,
@@ -1634,7 +1638,7 @@ impl NetworkAuthority {
             last_confirmed_binding_loss: state.last_confirmed_binding_loss.clone(),
             last_confirmed_binding_losses: state.last_confirmed_binding_losses.clone(),
             active_leases: state.leases.len(),
-            stopped: state.stopped,
+            stopped: state.stopped && state.lease_signals_complete,
         }
     }
 
@@ -1670,7 +1674,19 @@ impl NetworkAuthority {
                 stopped,
             )
         };
-        cancel_leases(leases);
+        let pending = signal_lease_cancellations(leases);
+        {
+            // Publish snapshot completion only after every lease cancellation
+            // token is signalled, and before user abort callbacks run so an
+            // abort callback can safely query snapshot() without deadlocking.
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.lease_signals_complete = true;
+        }
+        run_lease_aborts(pending);
         if let Some(source) = &self.inner.source {
             source.stop();
         }
@@ -1810,22 +1826,45 @@ fn select_leases_for_cancellation(
         .collect()
 }
 
+struct PendingLeaseAbort {
+    observation: NetworkCausalRecorder,
+    scope: ResolverScope,
+    lease_id: u64,
+    cancellation: LeaseCancellation,
+}
+
 fn cancel_leases(leases: Vec<(Arc<LeaseInner>, CancellationOrigin)>) {
-    let cancellations = leases
+    let pending = signal_lease_cancellations(leases);
+    run_lease_aborts(pending);
+}
+
+fn signal_lease_cancellations(
+    leases: Vec<(Arc<LeaseInner>, CancellationOrigin)>,
+) -> Vec<PendingLeaseAbort> {
+    leases
         .into_iter()
         .map(|(lease, origin)| {
             let cancellation = lease.cancel(origin);
             // Retain log-only context, not an additional business lease Arc,
             // while invoking callbacks. Preserve the pre-observation lifetime.
-            (
-                lease.observation.clone(),
-                lease.scope,
-                lease.id,
+            PendingLeaseAbort {
+                observation: lease.observation.clone(),
+                scope: lease.scope,
+                lease_id: lease.id,
                 cancellation,
-            )
+            }
         })
-        .collect::<Vec<_>>();
-    for (observation, scope, lease_id, cancellation) in cancellations {
+        .collect()
+}
+
+fn run_lease_aborts(pending: Vec<PendingLeaseAbort>) {
+    for PendingLeaseAbort {
+        observation,
+        scope,
+        lease_id,
+        cancellation,
+    } in pending
+    {
         let LeaseCancellation {
             abort,
             signal_event,

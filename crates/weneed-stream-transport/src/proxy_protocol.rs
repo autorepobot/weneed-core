@@ -785,12 +785,19 @@ fn parse_v2_payload(cmd: u8, fam_proto: u8, payload: &[u8]) -> io::Result<Parsed
         return Ok(ParsedProxyHeader::UnverifiedLocal);
     }
     match fam_proto {
-        // AF_UNSPEC or AF_UNIX (STREAM/DGRAM): accepted as addressless local/unverified assertion.
-        0x00 | 0x31 | 0x32 => {
-            if fam_proto != 0x00 && payload.len() < 216 {
+        // AF_UNSPEC, AF_UNIX (STREAM/DGRAM), and unimplemented DGRAM over IPv4/IPv6
+        // combinations fall back to UNSPEC mode (PROXY protocol v2 section 2.2).
+        0x00 | 0x12 | 0x22 | 0x31 | 0x32 => {
+            let min_addr_len: usize = match fam_proto {
+                0x12 => 12,
+                0x22 => 36,
+                0x31 | 0x32 => 216,
+                _ => 0,
+            };
+            if payload.len() < min_addr_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "truncated PROXY v2 AF_UNIX header",
+                    "truncated PROXY v2 address block",
                 ));
             }
             Ok(ParsedProxyHeader::UnverifiedLocal)
@@ -1192,3 +1199,7 @@ mod tests {
         drop(unverified_guard);
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/proxy_v2_dgram_unspec_fallback_tests.rs"]
+mod proxy_v2_dgram_unspec_fallback_tests;

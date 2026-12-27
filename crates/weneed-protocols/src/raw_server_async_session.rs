@@ -108,6 +108,10 @@ pub fn is_raw_async_cancellation(mut error: &(dyn Error + 'static)) -> bool {
             .downcast_ref::<io::Error>()
             .and_then(io::Error::get_ref)
             .map(|source| source as &(dyn Error + 'static))
+            .or_else(|| {
+                error.downcast_ref::<Arc<io::Error>>()
+                    .map(|inner| inner.as_ref() as &(dyn Error + 'static))
+            })
             .or_else(|| error.source())
         else {
             return false;
@@ -1523,3 +1527,7 @@ mod raw_tls_session_edge_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/arc_cancel_chain_tests.rs"]
+mod arc_cancel_chain_tests;

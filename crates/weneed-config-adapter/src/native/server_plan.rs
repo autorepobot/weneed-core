@@ -41,7 +41,13 @@ pub(super) fn parse_discovery_object(
 
     let record_name = if let Some(raw_record) = optional_string(&mut disc, "recordName")? {
         let record_path = disc.field_path("recordName");
-        super::security::hostname(&raw_record, &record_path)?.into_boxed_str()
+        if kind == ServerDiscoveryType::Srv {
+            weneed_routing_core::DomainName::from_service_name(&raw_record)
+                .map_err(|_| invalid(&record_path, "invalid SRV record name"))?
+                .as_str().into()
+        } else {
+            super::security::hostname(&raw_record, &record_path)?.into_boxed_str()
+        }
     } else {
         base_domain.to_owned().into_boxed_str()
     };
@@ -219,4 +225,108 @@ pub(super) fn parse_outbound_server_endpoint(
     }
 
     Err(missing(object, "server"))
+}
+
+#[cfg(test)]
+mod srv_record_underscore_qname_tests {
+    use super::*;
+    use crate::parse_native_config_json;
+    use serde_json::json;
+
+    const RECORD_MARKER: &str = "srv_record_name_underscore_rejected";
+
+    fn build_doc(disc: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "local-in",
+                "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 1080},
+                "settings": {"udpRelay": false}
+            }],
+            "outbound": [{
+                "tag": "vless-out",
+                "protocol": "vless",
+                "server": {
+                    "address": "origin.example",
+                    "port": 1443,
+                    "discovery": disc
+                },
+                "settings": {"uuid": "11111111-1111-4111-8111-111111111111", "udpRelay": false}
+            }],
+            "route": {"final": "vless-out"}
+        })
+    }
+
+    fn parse_plan(disc: &serde_json::Value) -> ServerDiscoveryPlan {
+        let doc = build_doc(disc);
+        let parsed = parse_native_config_json(&doc.to_string())
+            .expect("srv_record_name_underscore_rejected");
+        let server = parsed.outbounds()[0]
+            .protocol()
+            .stream_server()
+            .expect("srv_record_name_underscore_rejected");
+        server
+            .endpoint
+            .discovery()
+            .cloned()
+            .expect("srv_record_name_underscore_rejected")
+    }
+
+    fn expect_reject(disc: &serde_json::Value) {
+        let doc = build_doc(disc);
+        assert!(
+            parse_native_config_json(&doc.to_string()).is_err(),
+            "{RECORD_MARKER}"
+        );
+    }
+
+    #[test]
+    fn srv_underscore_owner_names_compile_into_discovery_plan() {
+        let cases = [
+            (
+                json!({"type": "srv", "recordName": "_vless._tcp.example.com", "override": "address"}),
+                "_vless._tcp.example.com",
+                ServerDiscoveryOverride::Address,
+            ),
+            (
+                json!({"type": "srv", "recordName": "_https._tcp.example.com"}),
+                "_https._tcp.example.com",
+                ServerDiscoveryOverride::Both,
+            ),
+        ];
+        for (input, qname_txt, mode_kind) in cases {
+            let item = parse_plan(&input);
+            assert_eq!(item.kind, ServerDiscoveryType::Srv, "{RECORD_MARKER}");
+            assert_eq!(item.kind.qtype(), 33, "{RECORD_MARKER}");
+            assert_eq!(item.record_name.as_ref(), qname_txt, "{RECORD_MARKER}");
+            assert_eq!(item.override_mode, mode_kind, "{RECORD_MARKER}");
+        }
+    }
+
+    #[test]
+    fn plain_default_and_malformed_record_names_hold() {
+        let simple = parse_plan(&json!({"type": "srv", "recordName": "service.example"}));
+        assert_eq!(simple.record_name.as_ref(), "service.example");
+        let dotted = parse_plan(&json!({"type": "srv", "recordName": "origin.example."}));
+        assert_eq!(dotted.record_name.as_ref(), "origin.example");
+        let omitted = parse_plan(&json!({"type": "srv"}));
+        assert_eq!(omitted.record_name.as_ref(), "origin.example");
+        assert_eq!(omitted.override_mode, ServerDiscoveryOverride::Both);
+
+        let idn = parse_plan(&json!({"type": "srv", "recordName": "b\u{fc}cher.example"}));
+        assert_eq!(idn.record_name.as_ref(), "xn--bcher-kva.example");
+        for bad in [
+            "_srv..example",
+            "_tcp.test..",
+            "bad name.example",
+            "a..example",
+            "exa/mple.com",
+            "",
+        ] {
+            expect_reject(&json!({"type": "srv", "recordName": bad}));
+        }
+        expect_reject(&json!({"type": "srv", "recordName": format!("{}.example", "a".repeat(64))}));
+        expect_reject(&json!({"type": "ip4p", "override": "address"}));
+    }
 }

@@ -232,64 +232,60 @@ pub(super) async fn run_acme_provider_worker(
                     {
                         cached_dir = Some(d);
                     }
-                    let mut ari_poll_attempted = false;
                     let mut ari_poll_succeeded = false;
-                    if let Some(ref dir) = cached_dir {
-                        if let Some(ref ari_base) = dir.renewal_info {
-                            ari_poll_attempted = true;
-                            let ari_url = format!("{}/{}", ari_base.trim_end_matches('/'), cid);
-                            if let Ok(resp) = http
-                                .request(
-                                    "GET",
-                                    &ari_url,
-                                    &[("Accept", "application/json")],
-                                    None,
-                                    CERT_HTTP_TIMEOUT,
-                                    &stop,
-                                )
-                                .await
-                                && resp.status == 200
-                                && let Ok(body_str) = resp.body_str()
-                                && let Ok(ari) = parse_acme_renewal_info_json(body_str)
-                                && let (Ok(ws), Ok(we)) = (
-                                    parse_rfc3339_secs(&ari.suggested_window.start),
-                                    parse_rfc3339_secs(&ari.suggested_window.end),
-                                )
-                            {
-                                let chosen = pick_uniform_window(ws, we);
-                                let retry_secs = resp
-                                    .header_first("retry-after")
-                                    .and_then(|v| parse_retry_after_secs(v, now))
-                                    .unwrap_or(ARI_DEFAULT_POLL_SECS)
-                                    .clamp(5, 86_400);
-                                ari_backoff_secs = 60;
-                                ari_poll_succeeded = true;
-                                m.ari_window_start_unix = Some(ws);
-                                m.ari_window_end_unix = Some(we);
-                                m.ari_selected_renew_unix = Some(chosen);
-                                m.ari_next_check_unix = Some(now.saturating_add(retry_secs));
-                                if let Ok(txt) = serialize_persisted_cert_metadata_json(&m) {
-                                    let _ = atomic_write_bytes(
-                                        &acme.plan.data_dir.join("cert.meta.json"),
-                                        txt.as_bytes(),
-                                    );
-                                }
-                                *acme
-                                    .slot
-                                    .meta
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(m.clone());
-                                if now >= chosen {
-                                    continue;
-                                }
+                    if let Some(ari_base) =
+                        cached_dir.as_ref().and_then(|d| d.renewal_info.as_ref())
+                    {
+                        let ari_url = format!("{}/{}", ari_base.trim_end_matches('/'), cid);
+                        if let Ok(resp) = http
+                            .request(
+                                "GET",
+                                &ari_url,
+                                &[("Accept", "application/json")],
+                                None,
+                                CERT_HTTP_TIMEOUT,
+                                &stop,
+                            )
+                            .await
+                            && resp.status == 200
+                            && let Ok(body_str) = resp.body_str()
+                            && let Ok(ari) = parse_acme_renewal_info_json(body_str)
+                            && let (Ok(ws), Ok(we)) = (
+                                parse_rfc3339_secs(&ari.suggested_window.start),
+                                parse_rfc3339_secs(&ari.suggested_window.end),
+                            )
+                        {
+                            let chosen = pick_uniform_window(ws, we);
+                            let retry_secs = resp
+                                .header_first("retry-after")
+                                .and_then(|v| parse_retry_after_secs(v, now))
+                                .unwrap_or(ARI_DEFAULT_POLL_SECS)
+                                .clamp(5, 86_400);
+                            ari_backoff_secs = 60;
+                            ari_poll_succeeded = true;
+                            m.ari_window_start_unix = Some(ws);
+                            m.ari_window_end_unix = Some(we);
+                            m.ari_selected_renew_unix = Some(chosen);
+                            m.ari_next_check_unix = Some(now.saturating_add(retry_secs));
+                            if let Ok(txt) = serialize_persisted_cert_metadata_json(&m) {
+                                let _ = atomic_write_bytes(
+                                    &acme.plan.data_dir.join("cert.meta.json"),
+                                    txt.as_bytes(),
+                                );
+                            }
+                            *acme
+                                .slot
+                                .meta
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m.clone());
+                            if now >= chosen {
+                                continue;
                             }
                         }
-                    } else {
-                        // Directory fetch failed; apply bounded backoff before retrying ARI
-                        ari_poll_attempted = true;
                     }
-                    if ari_poll_attempted && !ari_poll_succeeded {
+                    // Apply bounded backoff on any non-progress path (directory fetch failed, ARI poll
+                    // failed, or directory omits renewalInfo) so an overdue next check never loops at 1s.
+                    if !ari_poll_succeeded {
                         // Preserve any existing valid ARI schedule (`ari_selected_renew_unix`)
                         m.ari_next_check_unix = Some(now.saturating_add(ari_backoff_secs));
                         ari_backoff_secs = (ari_backoff_secs * 2).min(3600);
@@ -304,6 +300,8 @@ pub(super) async fn run_acme_provider_worker(
                             .meta
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
+                        #[cfg(test)]
+                        acme_renewal_backoff_tests::observe_backoff(now, cached_dir.as_ref());
                     }
                 }
             }
@@ -1039,3 +1037,7 @@ async fn trigger_and_poll_authz(
     }
     Err("timed out polling ACME authorization validity".to_owned())
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/acme_renewal_backoff_tests.rs"]
+mod acme_renewal_backoff_tests;

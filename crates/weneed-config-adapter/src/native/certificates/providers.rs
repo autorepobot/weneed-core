@@ -585,8 +585,7 @@ fn parse_acme_challenge(
                             "overrideDomain must be a valid DNS domain without wildcards or IPs",
                         ));
                     }
-                    let stripped = raw.strip_suffix('.').unwrap_or(&raw);
-                    let norm = super::super::security::hostname(stripped, &override_path)?;
+                    let norm = super::super::security::hostname(raw.as_str(), &override_path)?;
                     Some(norm.into_boxed_str())
                 }
                 None => None,
@@ -685,12 +684,11 @@ fn parse_domain_pattern(raw: &str, path: &str) -> Result<DomainPatternPlan, Conf
     if raw.is_empty() || raw.starts_with('[') || raw.ends_with(']') || raw.parse::<IpAddr>().is_ok() {
         return Err(invalid(path, "expected a DNS domain (not empty or IP literal)"));
     }
-    let stripped = raw.strip_suffix('.').unwrap_or(raw);
-    if stripped.is_empty() {
-        return Err(invalid(path, "domain must be non-empty"));
-    }
-    if let Some(rest) = stripped.strip_prefix("*.") {
-        if rest.is_empty() || rest.contains('*') || !rest.contains('.') {
+    if let Some(rest) = raw.strip_prefix("*.") {
+        if rest.is_empty()
+            || rest.contains('*')
+            || !rest.trim_end_matches('.').contains('.')
+        {
             return Err(invalid(
                 path,
                 "wildcard domain must be single-label *.example.com with at least two labels",
@@ -698,13 +696,13 @@ fn parse_domain_pattern(raw: &str, path: &str) -> Result<DomainPatternPlan, Conf
         }
         let normalized = super::super::security::hostname(rest, path)?;
         Ok(DomainPatternPlan::WildcardSuffix(normalized))
-    } else if stripped.contains('*') {
+    } else if raw.contains('*') {
         Err(invalid(
             path,
             "wildcard is only supported as leading single-label *.",
         ))
     } else {
-        let normalized = super::super::security::hostname(stripped, path)?;
+        let normalized = super::super::security::hostname(raw, path)?;
         Ok(DomainPatternPlan::Exact(normalized))
     }
 }
@@ -1001,3 +999,7 @@ pub(in crate::native) fn format_hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../../unit_tests/dns_domain_root_dot_canonicalization_tests.rs"]
+mod dns_domain_root_dot_canonicalization_tests;

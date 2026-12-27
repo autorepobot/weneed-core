@@ -25,6 +25,14 @@ enum RuleOutcome {
     MalformedDomain,
 }
 
+// Strip comments before looking for cosmetic markers in domain and hosts
+// rules. A hash adjacent to the domain is part of the rule itself.
+fn strip_inline_comment(line: &str) -> &str {
+    let start = line.as_bytes().windows(2)
+        .position(|pair| matches!(pair, [b' ' | b'\t', b'#']));
+    start.and_then(|i| line.get(..i)).map_or(line, str::trim_end)
+}
+
 pub(super) fn parse(text: &str, path: &str) -> Result<AdguardList, ConfigError> {
     let mut normal = Vec::new();
     let mut exclude = Vec::new();
@@ -34,14 +42,18 @@ pub(super) fn parse(text: &str, path: &str) -> Result<AdguardList, ConfigError> 
     let mut skipped_domains = SkippedDomains::default();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
-        let cosmetic = ["##", "#@#", "#?#", "#$#"];
+        let is_regex = line.strip_prefix("@@").unwrap_or(line).starts_with('/');
+        let line = if is_regex { line } else { strip_inline_comment(line) };
+        let cosmetic = ["##", "#@#", "#?#", "#@?#", "#$#", "#@$#", "#$?#", "#@$?#", "#%#", "#@%#", "$$", "$@$"];
         if line.is_empty()
             || line.starts_with('!')
             || (line.starts_with('#') && !cosmetic.iter().any(|marker| line.starts_with(marker)))
         {
             continue;
         }
-        if line.starts_with("[Adblock") || cosmetic.iter().any(|marker| line.contains(marker)) {
+        if line.starts_with("[Adblock")
+            || (!is_regex && cosmetic.iter().any(|marker| line.contains(marker)))
+        {
             skipped += 1;
             continue;
         }
@@ -274,4 +286,125 @@ fn domain_regex(expression: &str, path: &str) -> Result<Condition, ConfigError> 
 
 fn any(rules: Vec<Condition>) -> Condition {
     Condition::Any(rules.into_boxed_slice())
+}
+
+#[cfg(test)]
+mod adguard_cosmetic_markers_tests {
+    use super::*;
+    use weneed_routing_core::{DomainName, MatchTarget, Truth};
+
+    #[test]
+    fn extended_css_and_js_cosmetic_rules_skip_cleanly() {
+        let text = "||good.example^\nexample.com#@?#.ad-banner\nexample.com#%#window.__ad=1\n";
+        let parsed = parse(text, "$.cosmetic").expect("adguard_cosmetic_skip_rejected");
+        assert_eq!(parsed.skipped, 2, "adguard_cosmetic_skip_rejected");
+        let good = DomainName::from_hostname("good.example").expect("valid good domain");
+        let cosmetic_domain =
+            DomainName::from_hostname("example.com").expect("valid example domain");
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&good)),
+            Truth::True,
+            "adguard_cosmetic_skip_rejected",
+        );
+        assert_eq!(
+            parsed
+                .condition
+                .evaluate(&MatchTarget::query(&cosmetic_domain)),
+            Truth::False,
+            "adguard_cosmetic_skip_rejected",
+        );
+    }
+
+    #[test]
+    fn basic_cosmetic_and_malformed_mask_controls_hold() {
+        let parsed = parse("||keep.example^\nexample.com##.ad\n", "$.control")
+            .expect("control basic cosmetic list must parse");
+        assert_eq!(parsed.skipped, 1, "control skipped count must be one");
+        let keep = DomainName::from_hostname("keep.example").expect("valid keep domain");
+        let other = DomainName::from_hostname("other.example").expect("valid other domain");
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&keep)),
+            Truth::True,
+            "control keep domain must match",
+        );
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&other)),
+            Truth::False,
+            "control other domain must not match",
+        );
+        assert!(
+            parse("||^\n", "$.bad-control").is_err(),
+            "control empty hostname mask must fail closed",
+        );
+    }
+}
+
+#[cfg(test)]
+mod adguard_inline_comment_tests {
+    use super::*;
+    use weneed_routing_core::{DomainName, MatchTarget, Truth};
+
+    #[test]
+    fn adguard_comment_boundaries_precede_cosmetic_detection() {
+        let list = concat!(
+            "tab.example\t# plain comment\n",
+            "plain.example # mentions ## and #@#\n",
+            "0.0.0.0 one.example two.example\t## comment\n",
+            "cosmetic.example##.banner\n",
+            "other.example#@#.banner\n",
+            "/^regex[.]example$| ##/\n",
+            "@@/^except[.]example$| ##/\n",
+        );
+        let parsed = parse(list, "$.list").expect("domains, hosts, and regex rules");
+        assert_eq!(parsed.skipped, 2);
+        for name in ["tab.example", "plain.example", "one.example", "two.example", "regex.example"] {
+            let domain = DomainName::from_hostname(name).expect("valid domain");
+            assert_eq!(parsed.condition.evaluate(&MatchTarget::query(&domain)), Truth::True, "{name}");
+        }
+        let cosmetic = DomainName::from_hostname("cosmetic.example").expect("valid domain");
+        assert_eq!(parsed.condition.evaluate(&MatchTarget::query(&cosmetic)), Truth::False);
+    }
+
+    #[test]
+    fn official_domain_only_inline_comment_example_parses() {
+        let text =
+            "# This is a comment\nexample.com\nexample.org\nexample.net # this is also a comment\n";
+        let parsed = parse(text, "$.domains-only").expect("adguard_inline_comment_rejected");
+        assert_eq!(parsed.skipped, 0, "adguard_inline_comment_rejected");
+        let domain = DomainName::from_hostname("example.net").expect("valid domain");
+        let sub = DomainName::from_hostname("www.example.net").expect("valid subdomain");
+        let other = DomainName::from_hostname("example.com").expect("valid sibling domain");
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&domain)),
+            Truth::True,
+            "adguard_inline_comment_rejected",
+        );
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&other)),
+            Truth::True,
+            "adguard_inline_comment_rejected",
+        );
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&sub)),
+            Truth::False,
+            "adguard_inline_comment_rejected",
+        );
+    }
+
+    #[test]
+    fn plain_mask_and_hash_comment_controls_hold() {
+        let parsed = parse("||keep.example^\nexample.com##.ad\n", "$.control")
+            .expect("control mask list must parse");
+        assert_eq!(parsed.skipped, 1, "control skipped count must be one");
+        let keep = DomainName::from_hostname("keep.example").expect("valid keep domain");
+        assert_eq!(
+            parsed.condition.evaluate(&MatchTarget::query(&keep)),
+            Truth::True,
+            "control keep domain must match",
+        );
+        assert!(
+            parse("||^\n", "$.bad-control").is_err(),
+            "control empty hostname mask must fail closed",
+        );
+    }
 }

@@ -1019,6 +1019,11 @@ impl PreparedTunCore {
             };
             let SpawnedTunStacks { stacks, tcp_receivers, udp_channels, icmp_channels, active_devices } = spawned;
             let bundle = &owner_services.bundle;
+            #[cfg(any(
+                feature = "transport-anytls",
+                feature = "transport-grpc",
+                feature = "transport-mkcp"
+            ))]
             let transports = &owner_services.transports;
             let monitor_observer = monitor.as_ref().map(NetworkMonitor::observer);
             let configured_dns_observer = owner_services.configured_owner

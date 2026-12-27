@@ -891,6 +891,20 @@ pub fn parse_rfc3339_unix_ms(input: &str) -> Result<i64, &'static str> {
     }
 
     let days = days_from_civil(year, i64::from(month), i64::from(day));
+    if second == 60 {
+        let leap_base_secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + 59
+            - offset_secs;
+        let utc_day = leap_base_secs.div_euclid(86_400);
+        let utc_tod = leap_base_secs.rem_euclid(86_400);
+        // RFC 3339 section 5.7 specifies UTC month ends. This checks
+        // placement only, independently of announced leap-second dates.
+        let is_leap_day = (year - 1..=year + 1).any(|y| {
+            (1..=12).any(|m| utc_day + 1 == days_from_civil(y, m, 1))
+        });
+        if utc_tod != 86_399 || !is_leap_day {
+            return Err("RFC 3339 leap second is only valid at a month-end UTC leap second point");
+        }
+    }
     let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + effective_sec
         - offset_secs;
     Ok(secs * 1000 + millis)
@@ -1057,3 +1071,7 @@ pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/rfc3339_leap_instant_validation_tests.rs"]
+mod rfc3339_leap_instant_validation_tests;

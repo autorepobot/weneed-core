@@ -500,7 +500,7 @@ pub(super) fn parse_probe_url(raw: &str) -> Option<ParsedProbeUrl> {
     let (host, port) = parse_probe_authority(auth, default_port)?;
     let path_and_query = uri
         .path_and_query()
-        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
+        .map_or_else(|| "/".to_owned(), |pq| { let s = pq.as_str(); if s.starts_with('/') { s.to_owned() } else { format!("/{s}") } });
     let host_header = auth.as_str().to_owned();
     Some(ParsedProbeUrl {
         https,
@@ -1534,3 +1534,7 @@ pub(super) async fn resolve_direct_probe_addrs(
     }
     Ok(addrs)
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/probe_origin_form_target_tests.rs"]
+mod probe_origin_form_target_tests;

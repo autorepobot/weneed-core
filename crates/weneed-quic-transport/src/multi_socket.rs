@@ -85,11 +85,19 @@ struct TagRoute {
     last_peer: SocketAddr,
 }
 
+// Initial keys are selected by the client. A rotated server DCID with
+// identical bytes must not take ownership of that route.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PeerCid {
+    Initial(CidKey),
+    ShortDestination(CidKey),
+}
+
 #[derive(Debug, Default)]
 struct MultiSocketRoutes {
     next_tag: u32,
     tags: HashMap<u32, TagRoute>,
-    init_cid_tag: HashMap<(SocketAddr, CidKey), u32>,
+    peer_cid_tag: HashMap<(SocketAddr, PeerCid), u32>,
     server_cid_tag: HashMap<CidKey, u32>,
     tag_server_cid_len_mask: u32,
     peer_last_socket: HashMap<SocketAddr, (usize, Option<IpAddr>)>,
@@ -102,11 +110,11 @@ struct MultiSocketRoutes {
 impl MultiSocketRoutes {
     fn bound_tables(&mut self) {
         if self.tags.len() >= MAX_MULTI_SOCKET_PEER_ROUTES
-            || self.init_cid_tag.len() >= MAX_MULTI_SOCKET_PEER_ROUTES
+            || self.peer_cid_tag.len() >= MAX_MULTI_SOCKET_PEER_ROUTES
             || self.server_cid_tag.len() >= MAX_MULTI_SOCKET_PEER_ROUTES
         {
             self.tags.clear();
-            self.init_cid_tag.clear();
+            self.peer_cid_tag.clear();
             self.server_cid_tag.clear();
             self.tag_server_cid_len_mask = 0;
         }
@@ -146,6 +154,31 @@ impl MultiSocketRoutes {
         None
     }
 
+    fn peer_tag(&mut self, peer: SocketAddr, key: PeerCid) -> u32 {
+        if let Some(&tag) = self.peer_cid_tag.get(&(peer, key)) {
+            return tag;
+        }
+        let tag = self.allocate_tag();
+        self.peer_cid_tag.insert((peer, key), tag);
+        tag
+    }
+
+    fn short_header_tag(&mut self, peer: SocketAddr, packet: &[u8]) -> u32 {
+        if let Some(tag) = self.lookup_tag_by_server_cid(packet) {
+            return tag;
+        }
+        // RFC 9000 section 17.3.1 omits the length. Only infer it when
+        // all observed server CIDs agree. Never guess a common prefix.
+        let lengths = self.server_cid_len_mask | self.tag_server_cid_len_mask;
+        if lengths.is_power_of_two()
+            && let Ok(len) = usize::try_from(lengths.trailing_zeros())
+            && let Some(cid) = packet.get(1..=len).and_then(CidKey::from_slice)
+        {
+            return self.peer_tag(peer, PeerCid::ShortDestination(cid));
+        }
+        self.allocate_tag()
+    }
+
     fn resolve_incoming_tag(
         &mut self,
         peer: SocketAddr,
@@ -162,13 +195,7 @@ impl MultiSocketRoutes {
                     {
                         tag
                     } else if let Some(key_cid) = rx_scid.or(rx_dcid) {
-                        if let Some(&tag) = self.init_cid_tag.get(&(peer, key_cid)) {
-                            tag
-                        } else {
-                            let tag = self.allocate_tag();
-                            self.init_cid_tag.insert((peer, key_cid), tag);
-                            tag
-                        }
+                        self.peer_tag(peer, PeerCid::Initial(key_cid))
                     } else {
                         self.allocate_tag()
                     }
@@ -176,9 +203,7 @@ impl MultiSocketRoutes {
                     self.allocate_tag()
                 }
             }
-            Some(_) => self
-                .lookup_tag_by_server_cid(first_pkt)
-                .unwrap_or_else(|| self.allocate_tag()),
+            Some(_) => self.short_header_tag(peer, first_pkt),
             None => self.allocate_tag(),
         };
 
@@ -575,3 +600,6 @@ impl UdpPoller for MultiUdpPoller {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod short_header_tag_stability_tests;

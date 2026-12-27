@@ -593,7 +593,7 @@ impl ShadowsocksInboundRuntime {
             entry.eih_id = eih;
             entry.account_id = aid;
         }
-        let should_kick = (was_active && !is_now_active) || key_changed;
+        let should_kick = (was_active && !is_now_active) || key_changed || entry.control.policy != old_control.policy;
         if should_kick {
             entry.cancel.cancel();
             entry.cancel = CancellationToken::new();
@@ -867,3 +867,7 @@ fn apply_control_patch(
     }
     Ok(next_control)
 }
+
+#[cfg(test)]
+#[path = "unit_tests/shadowsocks_policy_revoke_tests.rs"]
+mod shadowsocks_policy_revoke_tests;

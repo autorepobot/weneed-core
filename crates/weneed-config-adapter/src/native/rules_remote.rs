@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +50,17 @@ pub struct RemoteOrigin {
 }
 
 impl RemoteOrigin {
+    /// Checks a literal remote host after IPv4-mapped address normalization.
+    /// Initial URLs and redirects must reject the same non-unicast literals.
+    #[must_use]
+    pub fn canonical_literal(ip: IpAddr) -> Option<IpAddr> {
+        let ip = ip.to_canonical();
+        if ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+            return None;
+        }
+        Some(ip)
+    }
+
     /// Parses a URL origin tuple for cross-Origin redirect comparison.
     #[must_use]
     pub fn same_origin(&self, other: &Self) -> bool {
@@ -681,13 +692,19 @@ fn parse_authority(authority: &str, path: &str) -> Result<(String, String, Optio
         let ip = ip_text
             .parse::<Ipv6Addr>()
             .map_err(|_| invalid(path, "invalid IPv6 literal in URL"))?;
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err(invalid(path, "URL IPv6 host cannot be unspecified or multicast"));
-        }
+        let canonical = RemoteOrigin::canonical_literal(IpAddr::V6(ip))
+            .ok_or_else(|| invalid(path, "remote URL requires a unicast IP literal"))?;
         let port = parse_optional_port(tail, path)?;
-        let bare = ip.to_string();
-        let bracketed = format!("[{bare}]");
-        return Ok((bare, bracketed, port, ip == Ipv6Addr::LOCALHOST));
+        return Ok(match canonical {
+            IpAddr::V6(v6) => {
+                let s = v6.to_string();
+                (s.clone(), format!("[{s}]"), port, v6 == Ipv6Addr::LOCALHOST)
+            }
+            IpAddr::V4(v4) => {
+                let s = v4.to_string();
+                (s.clone(), s, port, v4 == Ipv4Addr::LOCALHOST)
+            }
+        });
     }
     if authority.matches(':').count() > 1 {
         return Err(invalid(path, "IPv6 URL host must be enclosed in brackets"));
@@ -701,8 +718,8 @@ fn parse_authority(authority: &str, path: &str) -> Result<(String, String, Optio
         return Err(invalid(path, "remote rule set url requires a host"));
     }
     if let Ok(ip) = host_text.parse::<Ipv4Addr>() {
-        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
-            return Err(invalid(path, "URL IPv4 host cannot be unspecified or broadcast"));
+        if RemoteOrigin::canonical_literal(IpAddr::V4(ip)).is_none() {
+            return Err(invalid(path, "remote URL requires a unicast IP literal"));
         }
         let s = ip.to_string();
         return Ok((s.clone(), s, port, ip == Ipv4Addr::LOCALHOST));
@@ -1362,3 +1379,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/remote_mapped_host_tests.rs"]
+mod remote_mapped_host_tests;

@@ -1508,7 +1508,7 @@ fn platform_network_err_to_io(err: PlatformNetworkError) -> io::Error {
         PlatformNetworkError::Cancelled => io::ErrorKind::Interrupted,
         _ => io::ErrorKind::Other,
     };
-    io::Error::new(kind, format!("WireGuard UDP bind failed: {err:?}"))
+    io::Error::new(kind, err)
 }
 
 #[cfg(feature = "udp-relay")]
@@ -1677,3 +1677,7 @@ impl crate::udp_hooks::ProtocolUdpConnection for WgOutboundUdpConnection {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit_tests/wg_bind_identity_tests.rs"]
+mod wg_bind_identity_tests;

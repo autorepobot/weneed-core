@@ -122,7 +122,7 @@ async fn dispatch_unary_grpc_rpc(
 
 fn unwrap_single_grpc_frame(raw: &[u8]) -> Result<&[u8], (&'static str, &'static str)> {
     if raw.is_empty() {
-        return Ok(&[]);
+        return Err((GRPC_INVALID_ARGUMENT, "missing gRPC message frame"));
     }
     let Some((&[compressed, b0, b1, b2, b3], rest)) = raw.split_first_chunk::<5>() else {
         return Err((GRPC_INVALID_ARGUMENT, "truncated gRPC length prefix"));
@@ -873,5 +873,58 @@ async fn handle_grpc_stream_events(
     trailers.insert("grpc-status", HeaderValue::from_static(status));
     if send.send_trailers(trailers).is_err() {
         send.send_reset(h2::Reason::CANCEL);
+    }
+}
+
+#[cfg(test)]
+mod grpc_unary_unframed_body_tests {
+    use super::{GRPC_INVALID_ARGUMENT, GRPC_UNIMPLEMENTED, unwrap_single_grpc_frame};
+
+    fn make_frame(flag_byte: u8, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(flag_byte);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn empty_body_without_length_prefix_is_rejected() {
+        let short_input = [0u8; 4];
+        for cut in 0..5 {
+            let rejected = matches!(
+                unwrap_single_grpc_frame(&short_input[..cut]),
+                Err(err) if err.0 == GRPC_INVALID_ARGUMENT
+            );
+            assert!(rejected, "grpc_unary_unframed_body_shared_marker");
+        }
+        let framed_empty = make_frame(0, b"");
+        assert_eq!(framed_empty.len(), 5);
+        assert!(
+            matches!(unwrap_single_grpc_frame(&framed_empty), Ok(payload) if payload.is_empty()),
+            "grpc_unary_unframed_body_shared_marker"
+        );
+    }
+
+    #[test]
+    fn framed_messages_and_malformed_bodies_keep_contract() {
+        let greeting = make_frame(0, b"hello");
+        assert_eq!(unwrap_single_grpc_frame(&greeting), Ok(&b"hello"[..]));
+
+        let mut joined = make_frame(0, b"one");
+        joined.extend_from_slice(&make_frame(0, b"two"));
+        for bad in [&greeting[..4], &greeting[..7], joined.as_slice()] {
+            assert!(matches!(
+                unwrap_single_grpc_frame(bad),
+                Err(err) if err.0 == GRPC_INVALID_ARGUMENT
+            ));
+        }
+
+        let compressed = make_frame(1, b"abc");
+        assert!(matches!(
+            unwrap_single_grpc_frame(&compressed),
+            Err(err) if err.0 == GRPC_UNIMPLEMENTED
+        ));
     }
 }

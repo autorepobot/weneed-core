@@ -699,6 +699,8 @@ impl ServerShared {
     }
 
     fn max_connections(&self) -> usize {
+        #[cfg(not(feature = "transport-xhttp-h3"))]
+        let _ = self;
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(core) = &self.core {
             return core.max_connections;
@@ -707,6 +709,8 @@ impl ServerShared {
     }
 
     fn max_pending_admissions(&self) -> usize {
+        #[cfg(not(feature = "transport-xhttp-h3"))]
+        let _ = self;
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(core) = &self.core {
             return core.max_pending_admissions;
@@ -723,6 +727,8 @@ impl ServerShared {
     }
 
     fn max_requests_per_connection(&self) -> usize {
+        #[cfg(not(feature = "transport-xhttp-h3"))]
+        let _ = self;
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(core) = &self.core {
             return core.max_requests_per_connection;
@@ -731,6 +737,8 @@ impl ServerShared {
     }
 
     fn admission_limits(&self) -> (Option<u64>, Option<Duration>) {
+        #[cfg(not(feature = "transport-xhttp-h3"))]
+        let _ = self;
         #[cfg(feature = "transport-xhttp-h3")]
         if let Some(core) = &self.core {
             return (Some(core.header_limit), Some(core.establishment_timeout));

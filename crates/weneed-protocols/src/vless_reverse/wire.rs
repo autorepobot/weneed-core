@@ -621,6 +621,9 @@ pub(super) fn decode_varint(bytes: &[u8], off: &mut usize) -> Result<u64, Revers
     let mut shift = 0u32;
     while let Some(&b) = bytes.get(*off) {
         *off += 1;
+        if shift == 63 && b > 1 {
+            return Err(ReverseWireError::MalformedProtobuf("varint overflow"));
+        }
         val |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Ok(val);
@@ -722,3 +725,104 @@ mod source_local_endpoint_tests {
     }
 }
 
+#[cfg(test)]
+mod control_varint_overflow_tests {
+    use super::{decode_control_message, decode_varint};
+
+    #[test]
+    fn rejects_tenth_byte_varint_overflow() {
+        let state_frame: [u8; 11] = [
+            0x08, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+        ];
+        assert!(
+            decode_control_message(&state_frame).is_err(),
+            "protobuf varint must reject tenth byte overflow"
+        );
+        {
+            let mut offset: usize = 0;
+            let overflow_zero: [u8; 10] =
+                [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+            assert!(
+                decode_varint(&overflow_zero, &mut offset).is_err(),
+                "protobuf varint must reject tenth byte overflow"
+            );
+        }
+        let random_len_frame: [u8; 13] = [
+            0x9A, 0x06, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0xAA,
+        ];
+        assert!(
+            decode_control_message(&random_len_frame).is_err(),
+            "protobuf varint must reject tenth byte overflow"
+        );
+    }
+
+    #[test]
+    fn accepts_valid_varints_and_rejects_invalid_frames() {
+        {
+            let mut offset: usize = 0;
+            let max_wire: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+            assert!(
+                decode_varint(&max_wire, &mut offset) == Ok(u64::MAX),
+                "max u64 varint value check"
+            );
+            assert!(offset == 10, "max u64 varint length check");
+        }
+        {
+            let mut offset: usize = 0;
+            let canonical_value: [u8; 2] = [0x96, 0x01];
+            assert!(
+                decode_varint(&canonical_value, &mut offset) == Ok(150),
+                "canonical 150 varint value check"
+            );
+            assert!(offset == 2, "canonical 150 varint length check");
+        }
+        {
+            let mut offset: usize = 0;
+            let overlong_zero: [u8; 10] =
+                [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+            assert!(
+                decode_varint(&overlong_zero, &mut offset) == Ok(0),
+                "non-minimal zero varint value check"
+            );
+            assert!(offset == 10, "non-minimal zero varint length check");
+        }
+        {
+            let mut offset: usize = 0;
+            let long_chain: [u8; 11] = [
+                0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+            ];
+            assert!(
+                decode_varint(&long_chain, &mut offset).is_err(),
+                "eleven byte chain rejection check"
+            );
+        }
+        {
+            let mut offset: usize = 0;
+            let partial_byte: [u8; 1] = [0x80];
+            assert!(
+                decode_varint(&partial_byte, &mut offset).is_err(),
+                "truncated continuation rejection check"
+            );
+        }
+        assert!(
+            decode_control_message(&[0x08, 0x00]).is_ok(),
+            "active control decode check"
+        );
+        assert!(
+            decode_control_message(&[0x08, 0x01]).is_ok(),
+            "drain control decode check"
+        );
+        assert!(
+            decode_control_message(&[0x08, 0x02]).is_err(),
+            "unknown state rejection check"
+        );
+        assert!(
+            decode_control_message(&[0x0F, 0x00]).is_err(),
+            "wire type rejection check"
+        );
+        assert!(
+            decode_control_message(&[0x9A, 0x06, 0x05, 0x01]).is_err(),
+            "truncated field 99 rejection check"
+        );
+    }
+}

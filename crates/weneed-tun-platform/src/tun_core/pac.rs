@@ -15,6 +15,8 @@ fn pac_domain_condition(pattern: &str) -> String {
             '\\' => esc.push_str("\\\\"),
             '"' => esc.push_str("\\\""),
             '\r' | '\n' => {}
+            '\u{2028}' => esc.push_str("\\u2028"),
+            '\u{2029}' => esc.push_str("\\u2029"),
             c => esc.push(c),
         }
     }
@@ -267,5 +269,91 @@ mod tests {
             assert!(server.thread.is_none());
             server.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod pac_js_line_escape_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_line_separators_escaped_in_pac_literals() {
+        let ls_scalar = '\u{2028}';
+        let paragraph_char = '\u{2029}';
+        let nonwild_input = String::from("corp\u{2028}.example");
+        let star_pattern = String::from("*.intra\u{2029}.test");
+        let wanted_apex_rule =
+            "(host === \"corp\\u2028.example\" || dnsDomainIs(host, \".corp\\u2028.example\"))";
+        let oracle_glob_js = "shExpMatch(host, \"*.intra\\u2029.test\")";
+        assert!(
+            pac_domain_condition(&nonwild_input) == wanted_apex_rule,
+            "PAC script must escape Unicode line separators inside string literals"
+        );
+        assert!(
+            pac_domain_condition(&star_pattern) == oracle_glob_js,
+            "PAC script must escape Unicode line separators inside string literals"
+        );
+        let proxy_endpoint = SocketAddr::from(([192, 0, 2, 55], 8443_u16));
+        let match_slice = [nonwild_input, star_pattern];
+        let bypass_rule = ["direct.internal".to_owned()];
+        let full_pac_script =
+            build_tun_http_proxy_pac_script(proxy_endpoint, &match_slice, &bypass_rule);
+        assert!(
+            !full_pac_script.contains(ls_scalar) && !full_pac_script.contains(paragraph_char),
+            "PAC script must escape Unicode line separators inside string literals"
+        );
+        assert!(
+            full_pac_script.contains("shExpMatch(host, \"*.intra\\u2029.test\")"),
+            "PAC script must escape Unicode line separators inside string literals"
+        );
+        assert!(
+            full_pac_script.contains("PROXY 192.0.2.55:8443"),
+            "PAC script must escape Unicode line separators inside string literals"
+        );
+    }
+
+    #[test]
+    fn ascii_domain_conditions_and_routing_controls_hold() {
+        assert!(
+            pac_domain_condition("Example.COM")
+                == "(host === \"example.com\" || dnsDomainIs(host, \".example.com\"))",
+            "case folded apex and subdomain condition holds"
+        );
+        assert!(
+            pac_domain_condition(".Example.ORG")
+                == "(host === \"example.org\" || dnsDomainIs(host, \".example.org\"))",
+            "leading dot stripped before building suffix matcher"
+        );
+        assert!(
+            pac_domain_condition("*.Corp.Local") == "shExpMatch(host, \"*.corp.local\")",
+            "wildcard pattern lowercases and uses glob match"
+        );
+        assert!(
+            !pac_domain_condition("example.com").contains("dnsDomainIs(host, \"example.com\")"),
+            "unanchored suffix matcher negative control rejected"
+        );
+        assert!(
+            pac_domain_condition(".") == "false" && pac_domain_condition(" . ") == "false",
+            "empty cleaned pattern never emits empty host comparison"
+        );
+        let combined_pat = String::from("\u{2028}trimmed.example\u{2028}");
+        assert!(
+            pac_domain_condition(&combined_pat)
+                == "(host === \"trimmed.example\" || dnsDomainIs(host, \".trimmed.example\"))",
+            "leading and trailing line separator trim control holds"
+        );
+        let crlf_source = String::from("bad\r\nname.example");
+        let cleaned_value = pac_domain_condition(&crlf_source);
+        assert!(
+            !cleaned_value.as_bytes().contains(&13_u8)
+                && !cleaned_value.as_bytes().contains(&10_u8),
+            "carriage return and line feed negative control stripped"
+        );
+        let ascii_proxy = SocketAddr::from(([192, 0, 2, 55], 8443_u16));
+        let match_pats = ["corp.internal".to_owned()];
+        let bypass_pats = ["direct.corp.internal".to_owned()];
+        let route_script = build_tun_http_proxy_pac_script(ascii_proxy, &match_pats, &bypass_pats);
+        assert!(route_script.contains("\n  if ((host === \"direct.corp.internal\" || dnsDomainIs(host, \".direct.corp.internal\"))) return \"DIRECT\";\n"), "bypass domain condition line emitted verbatim before routing");
+        assert!(route_script.contains("\n  if ((host === \"corp.internal\" || dnsDomainIs(host, \".corp.internal\"))) return \"PROXY 192.0.2.55:8443\";\n  return \"DIRECT\";\n"), "match domain proxy line and fallback direct line emitted verbatim");
     }
 }

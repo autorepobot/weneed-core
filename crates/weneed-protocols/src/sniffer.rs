@@ -158,7 +158,10 @@ impl QuicCryptoAssembler {
             self.drain_queued();
             return true;
         }
-        self.chunks.entry(offset).or_insert_with(|| data.to_vec());
+        let queued = self.chunks.entry(offset).or_default();
+        if let Some(tail) = data.get(queued.len()..) {
+            queued.extend_from_slice(tail);
+        }
         true
     }
 
@@ -706,3 +709,7 @@ pub fn apply_sniff_result(
 #[cfg(test)]
 #[path = "unit_tests/inline/sniffer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit_tests/quic_crypto_overlap_reassembly_tests.rs"]
+mod quic_crypto_overlap_reassembly_tests;

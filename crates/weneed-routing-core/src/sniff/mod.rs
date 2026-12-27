@@ -564,27 +564,43 @@ pub fn parse_client_hello_sni(body: &[u8]) -> Option<Option<Box<str>>> {
             return None;
         }
         if ext_type == 0x0000 {
+            // RFC 6066 section 3: ServerNameList (1..2^16-1) and HostName (1..2^16-1)
+            // must be non-empty, extension_data must contain exactly ServerNameList,
+            // and no name_type may appear twice. Scan the whole list before returning.
             let ext_data = body.get(cursor..item_end)?;
             let list_len = usize::from(read_be_u16(ext_data, 0)?);
             let list_end = 2usize.checked_add(list_len)?;
-            if list_end > ext_data.len() {
+            if list_len == 0 || list_end != ext_data.len() {
                 return None;
             }
             let mut sni_cur = 2_usize;
-            while sni_cur + 3 <= list_end {
+            let mut seen_types = [false; 256];
+            let mut host_name: Option<&[u8]> = None;
+            while sni_cur < list_end {
+                if sni_cur + 3 > list_end {
+                    return None;
+                }
                 let name_type = *ext_data.get(sni_cur)?;
                 let name_len = usize::from(read_be_u16(ext_data, sni_cur + 1)?);
                 sni_cur += 3;
                 let name_end = sni_cur.checked_add(name_len)?;
-                if name_end > list_end {
+                if name_end > list_end || seen_types[usize::from(name_type)] {
                     return None;
                 }
+                seen_types[usize::from(name_type)] = true;
                 if name_type == 0x00 {
-                    let sni_raw = std::str::from_utf8(ext_data.get(sni_cur..name_end)?).ok()?;
-                    return Some(sanitize_sniffed_domain(sni_raw));
+                    if name_len == 0 {
+                        return None;
+                    }
+                    host_name = Some(ext_data.get(sni_cur..name_end)?);
                 }
                 sni_cur = name_end;
             }
+            let Some(bytes) = host_name else {
+                return Some(None);
+            };
+            let sni_raw = std::str::from_utf8(bytes).ok()?;
+            return Some(sanitize_sniffed_domain(sni_raw));
         }
         cursor = item_end;
     }
@@ -1644,3 +1660,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/tls_sni_list_framing_tests.rs"]
+mod tls_sni_list_framing_tests;

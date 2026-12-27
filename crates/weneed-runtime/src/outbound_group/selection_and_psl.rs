@@ -318,6 +318,10 @@ pub(super) fn select_weighted_by_u64(eligible: &[usize], weights: &[u32], rng: u
     first_pos
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "weighted Rendezvous score maps a 53-bit SHA-256 prefix into (0, 1] for -ln(u)/weight scaling"
+)]
 pub(super) fn select_hrw_consistent(
     eligible: &[usize],
     members: &[String],
@@ -328,7 +332,7 @@ pub(super) fn select_hrw_consistent(
         return 0;
     };
     let mut best_pos = first_pos;
-    let mut best_score = u128::MAX;
+    let mut best_score = f64::INFINITY;
     for &pos in eligible {
         let Some(member) = members.get(pos) else {
             continue;
@@ -339,9 +343,11 @@ pub(super) fn select_hrw_consistent(
         ctx.update(member.as_bytes());
         let d = ctx.finish();
         let h = digest_prefix_u64(d.as_ref());
-        // Smaller scaled distance wins: H / weight (avoid zero with (h | 1))
-        let w = u128::from(weights.get(pos).copied().unwrap_or(1).max(1));
-        let score = u128::from(h | 1) / w;
+        // Complement the hash so equal weights still favor smaller hashes.
+        // Exponential scores give each member a share proportional to its weight.
+        let u = ((!h >> 11) as f64 + 1.0) * (1.0 / 9_007_199_254_740_992.0);
+        let w = f64::from(weights.get(pos).copied().unwrap_or(1).max(1));
+        let score = -u.ln() / w;
         if score < best_score {
             best_score = score;
             best_pos = pos;
@@ -525,4 +531,85 @@ pub(super) fn take_string(cursor: &mut &[u8]) -> Option<String> {
     let s = std::str::from_utf8(head).ok()?.to_owned();
     *cursor = rest;
     Some(s)
+}
+
+#[cfg(test)]
+mod weighted_hrw_distribution_tests {
+    use super::select_hrw_consistent;
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "computes empirical member selection shares for tolerance-based assertions"
+    )]
+    fn measured_shares(weights: &[u32], samples: usize) -> Vec<f64> {
+        let members: Vec<String> = (0..weights.len()).map(|i| format!("member-{i}")).collect();
+        let eligible: Vec<usize> = (0..weights.len()).collect();
+        let mut counts = vec![0_usize; weights.len()];
+        for i in 0..samples {
+            let key = format!("probe-key-{i}.example");
+            let chosen = select_hrw_consistent(&eligible, &members, weights, &key);
+            counts[chosen] += 1;
+        }
+        counts.iter().map(|&c| c as f64 / samples as f64).collect()
+    }
+
+    #[test]
+    fn weighted_consistent_hashing_matches_configured_weight_ratios() {
+        let n = 60_000;
+        let mut failures = Vec::new();
+
+        let eq = measured_shares(&[1, 1], n);
+        if (eq[0] - 0.5).abs() > 0.02 {
+            failures.push(format!("equal weights [1,1] expected ~0.5 got {}", eq[0]));
+        }
+
+        for (weights, expected) in [
+            (&[2_u32, 1][..], 2.0_f64 / 3.0),
+            (&[10_u32, 1][..], 10.0_f64 / 11.0),
+        ] {
+            let shares = measured_shares(weights, n);
+            if (shares[0] - expected).abs() > 0.02 {
+                failures.push(format!(
+                    "weights {weights:?} expected pos0 share ~{expected:.4} got {:.4}",
+                    shares[0]
+                ));
+            }
+        }
+
+        let s321 = measured_shares(&[3, 2, 1], n);
+        let expected321 = [0.5, 1.0 / 3.0, 1.0 / 6.0];
+        for i in 0..3 {
+            if (s321[i] - expected321[i]).abs() > 0.02 {
+                failures.push(format!(
+                    "weights [3,2,1] member {i} expected share ~{:.4} got {:.4}",
+                    expected321[i], s321[i]
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "weighted consistent hashing distorted configured weights:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn weighted_consistent_hashing_is_deterministic_and_respects_eligibility() {
+        let members: Vec<String> = (0..4).map(|i| format!("m{i}")).collect();
+        let weights = [4, 2, 2, 1];
+        for i in 0..2_000 {
+            let key = format!("deterministic-key-{i}");
+            let all_eligible = select_hrw_consistent(&[0, 1, 2, 3], &members, &weights, &key);
+            assert_eq!(
+                all_eligible,
+                select_hrw_consistent(&[0, 1, 2, 3], &members, &weights, &key)
+            );
+            let restricted = select_hrw_consistent(&[1, 3], &members, &weights, &key);
+            assert!(
+                restricted == 1 || restricted == 3,
+                "ineligible member selected: {restricted}"
+            );
+        }
+    }
 }

@@ -22,6 +22,11 @@ const MAGIC: &[u8; 8] = b"WNFIP\x01\x00\x00";
 const MAX_DRAINING: usize = 4096;
 const DRAINING_CAP: Duration = Duration::from_secs(30);
 const MAX_DISK_BYTES: u64 = 16 * 1024 * 1024;
+// At most one address per mapping can block a probe. One additional
+// distinct address must be free unless the entire range was visited.
+fn probe_limit(active: usize, draining: usize) -> u64 {
+    u64::try_from(active.saturating_add(draining).saturating_add(1)).unwrap_or(u64::MAX)
+}
 
 fn read_bounded<R: std::io::Read>(reader: &mut R, maximum: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -155,7 +160,7 @@ impl FakeIpPoolState {
     fn alloc_v4(&mut self, now: Instant) -> Option<Ipv4Addr> {
         let (start, end) = self.v4_bounds?;
         let span = u64::from(end.saturating_sub(start)).saturating_add(1);
-        let probes = span.min(4096) as u32;
+        let probes = span.min(probe_limit(self.v4_to_domain.len(), self.draining.len()));
         let mut cursor = if self.cursor_v4 < start || self.cursor_v4 > end {
             start
         } else {
@@ -168,6 +173,7 @@ impl FakeIpPoolState {
             }
             cursor = if cursor == end { start } else { cursor + 1 };
         }
+        self.cursor_v4 = cursor;
         if let Some((Some(recycled), _)) = self.evict_one_expired(now, true, false) {
             return Some(Ipv4Addr::from(recycled));
         }
@@ -177,7 +183,7 @@ impl FakeIpPoolState {
     fn alloc_v6(&mut self, now: Instant) -> Option<Ipv6Addr> {
         let (start, end) = self.v6_bounds?;
         let span = end.saturating_sub(start).saturating_add(1);
-        let probes = span.min(4096) as usize;
+        let probes = span.min(u128::from(probe_limit(self.v6_to_domain.len(), self.draining.len())));
         let mut cursor = if self.cursor_v6 < start || self.cursor_v6 > end {
             start
         } else {
@@ -190,6 +196,7 @@ impl FakeIpPoolState {
             }
             cursor = if cursor == end { start } else { cursor + 1 };
         }
+        self.cursor_v6 = cursor;
         if let Some((_, Some(recycled))) = self.evict_one_expired(now, false, true) {
             return Some(Ipv6Addr::from(recycled));
         }
@@ -380,6 +387,9 @@ impl FakeIpPoolState {
 
     fn inherit_from(&mut self, prev: &FakeIpPoolState, now: Instant) {
         self.inherited = true;
+        // The allocators validate inherited cursors against the new bounds.
+        self.cursor_v4 = prev.cursor_v4;
+        self.cursor_v6 = prev.cursor_v6;
         let max_entries = self.plan.max_entries.get();
         let mut active: Vec<&FakeIpEntry> = prev.entries.values().collect();
         active.sort_by_key(|entry| std::cmp::Reverse(entry.lru_tick));
@@ -965,3 +975,7 @@ mod bounded_read_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/allocation_ring_tests.rs"]
+mod allocation_ring_tests;

@@ -49,6 +49,7 @@ impl<'a> DnsSvcbRecord<'a> {
                 4 if length > 0 && length % 4 == 0 => ipv4_hint = Some(offset..end),
                 6 if length > 0 && length % 16 == 0 => ipv6_hint = Some(offset..end),
                 5 if validate_ech && !valid_ech_config_list(value) => return None,
+                8 if validate_ech && !value.is_empty() => return None,
                 0..=4 | 6 => return None,
                 _ => {}
             }
@@ -251,5 +252,62 @@ mod tests {
             assert!(DnsSvcbRecord::parse_predefined(&wire).is_none(), "{wire:?}");
             assert!(DnsSvcbRecord::parse(&wire).is_some(), "{wire:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod svcb_ohttp_empty_value_tests {
+    use super::super::dns_predefined::parse_record;
+    use super::DnsSvcbRecord;
+    use serde_json::Value;
+
+    fn record_wire(key_code: u16, value_bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 1, 0];
+        out.extend_from_slice(&key_code.to_be_bytes());
+        if let Ok(len_bytes) = u16::try_from(value_bytes.len()) {
+            out.extend_from_slice(&len_bytes.to_be_bytes());
+            out.extend_from_slice(value_bytes);
+        }
+        out
+    }
+
+    fn zone_https(params_text: &str) -> Value {
+        let mut buf = String::from("example.test. 60 IN HTTPS 1 . ");
+        buf.push_str(params_text);
+        Value::String(buf)
+    }
+
+    #[test]
+    fn nonempty_ohttp_rejected_in_predefined_paths() {
+        for payload in [&b"1"[..], &b"true"[..]] {
+            assert!(
+                DnsSvcbRecord::parse_predefined(&record_wire(8, payload)).is_none(),
+                "svcb_ohttp_predefined_empty_value_marker"
+            );
+        }
+        for text in ["ohttp=1", "ohttp=true", "ohttp=x", r"key8=\001"] {
+            assert!(
+                parse_record(zone_https(text), "$").is_err(),
+                "svcb_ohttp_predefined_empty_value_marker"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_ohttp_accepted_and_plain_parse_unchanged() {
+        assert!(
+            DnsSvcbRecord::parse_predefined(&record_wire(8, &[])).is_some(),
+            "svcb_ohttp_predefined_empty_value_marker"
+        );
+        for text in ["ohttp", "ohttp=", "key8", "key8="] {
+            assert!(
+                parse_record(zone_https(text), "$").is_ok(),
+                "svcb_ohttp_predefined_empty_value_marker"
+            );
+        }
+        assert!(
+            DnsSvcbRecord::parse(&record_wire(8, b"1")).is_some(),
+            "svcb_ohttp_predefined_empty_value_marker"
+        );
     }
 }

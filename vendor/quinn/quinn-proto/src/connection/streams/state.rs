@@ -910,10 +910,15 @@ impl StreamsState {
     pub(crate) fn queue_max_stream_id(&mut self, pending: &mut Retransmits) -> bool {
         let mut queued = false;
         for dir in Dir::iter() {
-            let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
-            // To reduce traffic, only announce updates if at least 1/8 of the flow control window
-            // has been consumed.
-            if diff > self.max_concurrent_remote_count[dir as usize] / 8 {
+            let index = dir as usize;
+            let diff = self.max_remote[index] - self.sent_max_remote[index];
+            // Batch updates unless the peer has used its last advertised
+            // unidirectional stream. A protocol control stream may need
+            // the sole returned credit before the others can finish.
+            let uni_exhausted =
+                dir == Dir::Uni && self.next_remote[index] >= self.sent_max_remote[index];
+            if diff > self.max_concurrent_remote_count[index] / 8 || (diff > 0 && uni_exhausted)
+            {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }

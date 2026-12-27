@@ -598,52 +598,47 @@ impl AsyncUdpSocket for ObfsUdpSocket {
             if count == 0 {
                 continue;
             }
-            let mut out_idx = 0usize;
+            // Snapshot all inner inputs before writing outputs so de-aggregated coalesced
+            // (GRO/URO) frames cannot overwrite unread meta or buffers slots in place.
             let max_in = count.min(buffers.len()).min(meta.len());
-            for i in 0..max_in {
-                let Some(&item) = meta.get(i) else {
-                    break;
-                };
-                let Some(in_buf) = buffers.get(i) else {
-                    break;
-                };
-                let valid_len = item.len.min(in_buf.len());
-                let raw = in_buf.get(..valid_len).unwrap_or(&in_buf[..]).to_vec();
-                let stride = if item.stride > 0 && item.stride < raw.len() {
-                    item.stride
-                } else {
-                    raw.len()
-                };
+            let mut snapshots: Vec<(RecvMeta, Vec<u8>)> = Vec::with_capacity(max_in);
+            for (m_ref, byte_slice_buf) in meta.iter().zip(buffers.iter()).take(max_in) {
+                let item_snapshot = *m_ref;
+                let valid_len = item_snapshot.len.min(byte_slice_buf.len());
+                let chunk_bytes = byte_slice_buf.get(..valid_len).unwrap_or(&byte_slice_buf[..]).to_vec();
+                snapshots.push((item_snapshot, chunk_bytes));
+            }
+
+            let mut out_idx = 0usize;
+            'deliver: for (src_meta, packet_data) in &snapshots {
+                let stride = if src_meta.stride > 0 && src_meta.stride < packet_data.len() { src_meta.stride } else { packet_data.len() };
                 if stride == 0 {
                     continue;
                 }
-                for chunk in raw.chunks(stride) {
-                    if let Some(plain) = self.mode.deobfuscate_packet(item.addr, chunk) {
+                for chunk in packet_data.chunks(stride) {
+                    if let Some(plain) = self.mode.deobfuscate_packet(src_meta.addr, chunk) {
+                        if out_idx >= buffers.len() || out_idx >= meta.len() {
+                            break 'deliver;
+                        }
                         let Some(dst_buf) = buffers.get_mut(out_idx) else {
-                            break;
+                            break 'deliver;
                         };
                         let Some(dst_slice) = dst_buf.get_mut(..plain.len()) else {
                             continue;
                         };
                         let Some(dst_meta) = meta.get_mut(out_idx) else {
-                            break;
+                            break 'deliver;
                         };
                         dst_slice.copy_from_slice(&plain);
                         *dst_meta = RecvMeta {
-                            addr: item.addr,
+                            addr: src_meta.addr,
                             len: plain.len(),
                             stride: plain.len(),
-                            ecn: item.ecn,
-                            dst_ip: item.dst_ip,
+                            ecn: src_meta.ecn,
+                            dst_ip: src_meta.dst_ip,
                         };
                         out_idx += 1;
-                        if out_idx == buffers.len() || out_idx == meta.len() {
-                            break;
-                        }
                     }
-                }
-                if out_idx == buffers.len() || out_idx == meta.len() {
-                    break;
                 }
             }
             if out_idx > 0 {
@@ -719,3 +714,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/obfs_gro_poll_recv_tests.rs"]
+mod obfs_gro_poll_recv_tests;

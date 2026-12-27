@@ -1285,6 +1285,7 @@ async fn run_weneed_supervisor(mut args: SupervisorArgs) -> TunTcpReport {
                             unreach.source,
                             unreach.destination,
                             &unreach.payload,
+                            unreach.original_len,
                             args.mtu,
                         )
                         .and_then(|(msg_type, code, quoted)| {

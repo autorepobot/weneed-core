@@ -66,6 +66,7 @@ pub struct TunUdpPort {
 }
 
 pub(crate) struct UdpPortUnreachable {
+    pub(crate) original_len: usize,
     pub(crate) source: SocketAddr,
     pub(crate) destination: SocketAddr,
     pub(crate) payload: Vec<u8>,
@@ -127,15 +128,19 @@ impl TunUdpSender {
         original_payload: &[u8],
     ) -> io::Result<()> {
         validate_port_unreachable(original_source, original_destination, self.mtu)?;
+        // Retain only the ICMP quote budget and carry the wire length separately.
+        let max_orig_payload = if original_source.is_ipv6() { 65_487 } else { 65_507 };
+        let original_len = original_payload.len().min(max_orig_payload);
         let cap = max_quoted_udp_payload_len(original_source.is_ipv6(), self.mtu);
         let quoted_payload = original_payload
-            .get(..original_payload.len().min(cap))
+            .get(..original_len.min(cap))
             .unwrap_or_default()
             .to_vec();
         self.sender
             .try_send(TunUdpEgress::PortUnreachable(UdpPortUnreachable {
                 source: original_source,
                 destination: original_destination,
+                original_len,
                 payload: quoted_payload,
             }))
             .map_err(|error| match error {
@@ -243,6 +248,7 @@ impl Channels {
                     unreach.source,
                     unreach.destination,
                     &unreach.payload,
+                    unreach.original_len,
                     device.mtu,
                 ),
             };
@@ -562,6 +568,7 @@ pub(crate) fn encode_port_unreachable_icmp_payload(
     original_source: SocketAddr,
     original_destination: SocketAddr,
     original_payload: &[u8],
+    original_len: usize,
     mtu: usize,
 ) -> io::Result<(u8, u8, Vec<u8>)> {
     validate_port_unreachable(original_source, original_destination, mtu)?;
@@ -572,7 +579,7 @@ pub(crate) fn encode_port_unreachable_icmp_payload(
     match (original_source, original_destination) {
         (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
             let quoted_len = 28 + quoted_payload.len();
-            let orig_total_len = u16::try_from(28 + original_payload.len().min(65_507))
+            let orig_total_len = u16::try_from(28 + original_len.min(65_507))
                 .map_err(|_| io::ErrorKind::InvalidInput)?;
             let mut quoted = vec![0u8; quoted_len];
             {
@@ -601,7 +608,7 @@ pub(crate) fn encode_port_unreachable_icmp_payload(
             let src_wire = Ipv6Address::from_bits(u128::from(*src.ip()));
             let dst_wire = Ipv6Address::from_bits(u128::from(*dst.ip()));
             let quoted_len = 48 + quoted_payload.len();
-            let orig_udp_len = u16::try_from(8 + original_payload.len().min(65_487))
+            let orig_udp_len = u16::try_from(8 + original_len.min(65_487))
                 .map_err(|_| io::ErrorKind::InvalidInput)?;
             let mut quoted = vec![0u8; quoted_len];
             {
@@ -631,12 +638,14 @@ fn encode_port_unreachable(
     original_source: SocketAddr,
     original_destination: SocketAddr,
     original_payload: &[u8],
+    original_len: usize,
     mtu: usize,
 ) -> io::Result<Vec<u8>> {
     let (_, _, quoted) = encode_port_unreachable_icmp_payload(
         original_source,
         original_destination,
         original_payload,
+        original_len,
         mtu,
     )?;
     let quoted_len = quoted.len();
@@ -712,7 +721,7 @@ pub fn encode_udp_port_unreachable_packet(
     original_payload: &[u8],
     mtu: usize,
 ) -> io::Result<Vec<u8>> {
-    encode_port_unreachable(original_source, original_destination, original_payload, mtu)
+    encode_port_unreachable(original_source, original_destination, original_payload, original_payload.len(), mtu)
 }
 
 /// Validate and copy one complete IPv4/UDP or IPv6/UDP packet, preserving an empty payload.
@@ -725,3 +734,7 @@ pub fn decode_udp_packet(packet: &[u8], mtu: usize) -> io::Result<UdpDatagram> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit_tests/port_unreachable_quote_tests.rs"]
+mod port_unreachable_quote_tests;

@@ -358,18 +358,28 @@ pub(super) fn parse_anti_smuggling_framing(
         return Ok(HttpBodyFraming::Chunked);
     }
     if !cl_vals.is_empty() {
-        if cl_vals.len() > 1 {
-            return Err(StatusCode::BAD_REQUEST);
+        // RFC 9112 section 6.3 item 5 + RFC 9110 section 5.6.1.2: comma-separated identical values,
+        // OWS and ignored empty list elements are valid; any differing/invalid value is rejected.
+        let mut value: Option<u64> = None;
+        for val in cl_vals {
+            let text = val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            for item in text.split(',').map(|part| part.trim_matches([' ', '\t'])) {
+                if item.is_empty() {
+                    continue;
+                }
+                if !item.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let n: u64 = item.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+                if value.is_some_and(|prev| prev != n) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                value = Some(n);
+            }
         }
-        let Some(first_cl) = cl_vals.first() else {
-            return Err(StatusCode::BAD_REQUEST);
-        };
-        let s = first_cl.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let n: u64 = s.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-        return Ok(HttpBodyFraming::ContentLength(n));
+        return value
+            .map(HttpBodyFraming::ContentLength)
+            .ok_or(StatusCode::BAD_REQUEST);
     }
     Ok(HttpBodyFraming::None)
 }
@@ -787,7 +797,11 @@ pub(super) async fn read_crlf_line_from_socks<R: NativeSocksRead>(
 pub(super) fn parse_chunk_size_bytes(line: &[u8]) -> io::Result<u64> {
     let s = std::str::from_utf8(line)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 chunk size"))?;
-    let hex = s.split(';').next().unwrap_or("");
+    // RFC 9112 section 7.1.1: chunk-ext allows BWS before ';' (Appendix B). Trim only that BWS.
+    let hex = match s.split_once(';') {
+        Some((before_ext, _)) => before_ext.trim_end_matches([' ', '\t']),
+        None => s,
+    };
     if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk hex size"));
     }
@@ -918,3 +932,10 @@ pub(super) fn is_valid_tchar_token(bytes: &[u8]) -> bool {
         })
 }
 
+#[cfg(test)]
+#[path = "../unit_tests/chunk_ext_bws_tests.rs"]
+mod chunk_ext_bws_tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/content_length_list_tests.rs"]
+mod content_length_list_tests;

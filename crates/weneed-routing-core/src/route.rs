@@ -82,7 +82,7 @@ impl DomainPattern {
     ///
     /// Rejects an invalid domain-shaped value.
     pub fn full(value: impl Into<String>) -> Result<Self, RouteError> {
-        Ok(Self::Full(pattern_value(value)?))
+        Ok(Self::Full(domain_pattern_value(value)?))
     }
 
     /// Creates a suffix-domain condition.
@@ -91,7 +91,7 @@ impl DomainPattern {
     ///
     /// Rejects an invalid domain-shaped value.
     pub fn suffix(value: impl Into<String>) -> Result<Self, RouteError> {
-        Ok(Self::Suffix(pattern_value(value)?))
+        Ok(Self::Suffix(domain_pattern_value(value)?))
     }
 
     /// Creates a substring condition.
@@ -104,10 +104,8 @@ impl DomainPattern {
     }
 
     pub(crate) fn matches(&self, domain: &DomainName) -> bool {
-        self.matches_canonical(domain.canonical())
-    }
-
-    pub(crate) fn matches_canonical(&self, domain: &str) -> bool {
+        let text = domain.canonical();
+        let domain = domain_match_key(text);
         match self {
             Self::Full(expected) => domain == expected.as_ref(),
             Self::Suffix(expected) => {
@@ -116,9 +114,22 @@ impl DomainPattern {
                         .strip_suffix(expected.as_ref())
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
-            Self::Substring(expected) => domain.contains(expected.as_ref()),
+            Self::Substring(expected) => text.contains(expected.as_ref()),
         }
     }
+}
+
+fn domain_match_key(name: &str) -> &str {
+    match name {
+        "." => ".",
+        _ => name.strip_suffix('.').unwrap_or(name),
+    }
+}
+
+fn domain_pattern_value(value: impl Into<String>) -> Result<Box<str>, RouteError> {
+    DomainName::new(value)
+        .map(|domain| domain_match_key(domain.canonical()).into())
+        .map_err(RouteError::InvalidDomainPattern)
 }
 
 fn pattern_value(value: impl Into<String>) -> Result<Box<str>, RouteError> {
@@ -2167,3 +2178,7 @@ mod routing_core_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/domain_pattern_trailing_dot_tests.rs"]
+mod domain_pattern_trailing_dot_tests;

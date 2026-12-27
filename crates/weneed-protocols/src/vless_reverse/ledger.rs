@@ -343,7 +343,7 @@ impl WorkerPoolLedger {
 
     pub fn request_scale_up(&mut self, max_workers: usize, scale_up_streams: u32) -> bool {
         let (connecting, active, _, _) = self.counts();
-        if connecting > 0 || self.scale_up_credits > 0 {
+        if connecting > 0 || active < self.target_workers || self.scale_up_credits > 0 {
             return false;
         }
         if max_workers > 0 && connecting + active + self.scale_up_credits >= max_workers {
@@ -605,5 +605,156 @@ mod tests {
         // Ending the last substream flips is_draining_idle to true.
         assert!(ledger.substream_ended(busy));
         assert!(ledger.is_draining_idle(busy));
+    }
+}
+
+#[cfg(test)]
+mod reverse_below_min_scale_credit_tests {
+    use super::*;
+
+    #[test]
+    fn below_min_replenishment_does_not_store_stale_scale_credit() {
+        let mut ledger = WorkerPoolLedger::new(2, 4);
+        let survivor = ledger.register_connecting();
+        assert!(ledger.mark_active(survivor), "anchor worker activates");
+        let departed = ledger.register_connecting();
+        assert!(ledger.mark_active(departed), "second worker activates");
+        assert_eq!(
+            ledger.counts(),
+            (0, 2, 0, 0),
+            "two active workers reach minimum"
+        );
+        assert!(
+            ledger.remove_worker(departed).is_some(),
+            "disconnect removes second worker"
+        );
+        assert_eq!(
+            ledger.counts(),
+            (0, 1, 0, 0),
+            "one active worker below minimum"
+        );
+        assert_eq!(ledger.deficit(), 1, "one base replacement owed before load");
+
+        assert!(
+            ledger.record_incoming_substream(survivor),
+            "first substream load unit"
+        );
+        assert!(
+            ledger.record_incoming_substream(survivor),
+            "second substream load unit"
+        );
+        assert_eq!(
+            ledger.deficit(),
+            1,
+            "base deficit unchanged before scale request"
+        );
+
+        let owed_before = ledger.deficit();
+        let _ = ledger.request_scale_up(2, 2);
+        let mut spawned = Vec::new();
+        while ledger.deficit() > 0 {
+            spawned.push(ledger.register_connecting());
+        }
+        assert_eq!(
+            spawned.len(),
+            owed_before,
+            "supervisor reserves exact owed count"
+        );
+        for member in spawned {
+            assert!(ledger.mark_active(member), "replacement worker activates");
+        }
+
+        assert_eq!(
+            ledger.counts(),
+            (0, 2, 0, 0),
+            "pool back at configured minimum workers"
+        );
+        assert!(
+            !ledger.should_scale_up(2, 2),
+            "scale condition false at worker ceiling"
+        );
+        assert!(
+            ledger.deficit() == 0,
+            "below minimum scale credit lingers past worker minimum"
+        );
+    }
+
+    #[test]
+    fn staffed_minimum_and_ceiling_scale_guards_stay_unchanged() {
+        let mut staffed = WorkerPoolLedger::new(1, 4);
+        let primary = staffed.register_connecting();
+        assert!(staffed.mark_active(primary), "staffed worker activates");
+        assert!(
+            staffed.record_incoming_substream(primary),
+            "staffed first load unit"
+        );
+        assert!(
+            staffed.record_incoming_substream(primary),
+            "staffed second load unit"
+        );
+        assert!(
+            staffed.should_scale_up(3, 2),
+            "load above threshold at minimum"
+        );
+        assert!(
+            staffed.request_scale_up(3, 2),
+            "scale credit granted at staffed minimum"
+        );
+        assert_eq!(staffed.deficit(), 1, "one scale worker owed above minimum");
+        let secondary = staffed.register_connecting();
+        assert_eq!(
+            staffed.deficit(),
+            0,
+            "scale credit consumed on registration"
+        );
+        assert!(staffed.mark_active(secondary), "extra worker activates");
+
+        assert!(
+            !staffed.should_scale_up(2, 1),
+            "at maximum workers load check rejected"
+        );
+        assert!(
+            !staffed.request_scale_up(2, 1),
+            "at maximum workers scale request rejected"
+        );
+        assert_eq!(staffed.deficit(), 0, "at maximum workers no deficit owed");
+
+        let mut quiet = WorkerPoolLedger::new(2, 4);
+        let alpha = quiet.register_connecting();
+        assert!(quiet.mark_active(alpha), "quiet first worker activates");
+        let omega = quiet.register_connecting();
+        assert!(quiet.mark_active(omega), "quiet second worker activates");
+        assert!(
+            quiet.record_incoming_substream(alpha),
+            "quiet load recorded"
+        );
+        assert!(
+            !quiet.should_scale_up(4, 4),
+            "below scale stream threshold rejected"
+        );
+        assert!(
+            !quiet.request_scale_up(4, 4),
+            "below scale stream request rejected"
+        );
+        assert_eq!(quiet.deficit(), 0, "quiet pool at minimum owes no deficit");
+
+        let mut dialing = WorkerPoolLedger::new(1, 4);
+        let active_unit = dialing.register_connecting();
+        assert!(
+            dialing.mark_active(active_unit),
+            "dialing pool active worker up"
+        );
+        for _ in 0..4 {
+            assert!(
+                dialing.record_incoming_substream(active_unit),
+                "heavy load recorded"
+            );
+        }
+        let waiter = dialing.register_connecting();
+        assert!(dialing.state_of(waiter).is_some(), "pending worker tracked");
+        assert!(
+            !dialing.request_scale_up(4, 2),
+            "in-flight connecting dial rejects scale credit"
+        );
     }
 }

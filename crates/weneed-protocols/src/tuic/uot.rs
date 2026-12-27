@@ -35,7 +35,7 @@ pub fn classify_tuic_magic_domain(domain: &str) -> Option<UotMagicKind> {
 
 #[must_use]
 pub fn is_forbidden_sing_mux_domain(domain: &str) -> bool {
-    domain.eq_ignore_ascii_case(SING_MUX_MAGIC_DOMAIN)
+    domain.trim_end_matches('.').eq_ignore_ascii_case(SING_MUX_MAGIC_DOMAIN)
 }
 
 /// Combined QUIC `(RecvStream, SendStream)` adapter implementing Tokio `AsyncRead + AsyncWrite`.
@@ -290,4 +290,43 @@ pub async fn write_uot_multi_packet<W: AsyncWrite + Unpin>(
     buf.extend_from_slice(payload);
     writer.write_all(&buf).await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod sing_mux_root_dot_tests {
+    use super::*;
+
+    #[test]
+    fn sing_mux_root_dot_variants_rejected() {
+        assert!(
+            is_forbidden_sing_mux_domain("sp.mux.sing-box.arpa."),
+            "trailing root dot sing mux magic target must be rejected"
+        );
+        assert!(
+            is_forbidden_sing_mux_domain("SP.MUX.SING-BOX.ARPA."),
+            "trailing root dot sing mux magic target must be rejected"
+        );
+        assert!(
+            is_forbidden_sing_mux_domain("Sp.Mux.Sing-Box.Arpa."),
+            "trailing root dot sing mux magic target must be rejected"
+        );
+        assert!(is_forbidden_sing_mux_domain("sp.mux.sing-box.arpa"));
+        assert!(is_forbidden_sing_mux_domain("SP.MUX.SING-BOX.ARPA"));
+    }
+
+    #[test]
+    fn baseline_magic_and_ordinary_domains_preserved() {
+        assert!(is_forbidden_sing_mux_domain("sp.mux.sing-box.arpa"));
+        assert!(is_forbidden_sing_mux_domain("SP.MUX.SING-BOX.ARPA"));
+        assert!(!is_forbidden_sing_mux_domain("example.com"));
+        assert!(!is_forbidden_sing_mux_domain("example.com."));
+        assert!(!is_forbidden_sing_mux_domain(
+            "sp.mux.sing-box.arpa.example"
+        ));
+        assert!(!is_forbidden_sing_mux_domain("xsp.mux.sing-box.arpa"));
+        assert!(!is_forbidden_sing_mux_domain("sp.mux.sing-box.arp"));
+        assert!(!is_forbidden_sing_mux_domain("sp.mux.sing-box.arpa "));
+        assert!(!is_forbidden_sing_mux_domain("sp.udp-over-tcp.arpa"));
+        assert!(!is_forbidden_sing_mux_domain("sp.v2.udp-over-tcp.arpa"));
+    }
 }

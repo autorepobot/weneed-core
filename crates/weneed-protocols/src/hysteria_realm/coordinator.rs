@@ -1664,17 +1664,14 @@ fn parse_h1_request_head(head_bytes: &[u8]) -> io::Result<(Method, String, bool,
     let method = Method::from_bytes(method_str.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid method"))?;
     let is_http11 = version == "HTTP/1.1";
-
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP header line");
     let mut headers = HeaderMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && let (Ok(name), Ok(val)) = (
-                http::HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_bytes(v.trim().as_bytes()),
-            )
-        {
-            headers.append(name, val);
-        }
+        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        let name = http::HeaderName::from_bytes(key.as_bytes()).map_err(|_| invalid())?;
+        let val = HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes())
+            .map_err(|_| invalid())?;
+        headers.try_append(name, val).map_err(|_| invalid())?;
     }
     Ok((method, target.to_owned(), is_http11, headers))
 }
@@ -2357,3 +2354,7 @@ mod alpn_tests {
         assert_eq!(realm_tls_local_ip(&endpoint), socket_local.ip());
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/h1_field_line_strict_tests.rs"]
+mod h1_field_line_strict_tests;

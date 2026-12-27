@@ -43,7 +43,7 @@ pub use userspace::{
 use userspace::{MAX_TLS_PLAINTEXT_LEN, aead_kind_for_secret, classify_protocol_cipher};
 #[cfg(target_os = "linux")]
 use userspace::{
-    ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_FATAL, ALERT_LEVEL_WARNING, CONTENT_ALERT,
+    ALERT_DESC_CLOSE_NOTIFY, ALERT_LEVEL_WARNING, CONTENT_ALERT,
     CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE,
     HANDSHAKE_NEW_SESSION_TICKET, MAX_TLS13_NST_BUFFER,
     validate_tls13_new_session_ticket_body,
@@ -109,6 +109,7 @@ pub fn ktls_fallback_warning_count() -> usize {
 pub enum RxBackend {
     #[cfg(target_os = "linux")]
     Kernel {
+        version: TlsProtoVersion,
         plain_buf: Vec<u8>,
         plain_pos: usize,
         scratch: Vec<u8>,
@@ -294,6 +295,7 @@ impl ActiveKtlsState {
             }
             #[cfg(target_os = "linux")]
             RxBackend::Kernel {
+                version,
                 plain_buf,
                 plain_pos,
                 scratch,
@@ -303,6 +305,7 @@ impl ActiveKtlsState {
                 io,
                 tcp_probe,
                 KernelRxBuffers {
+                    version: *version,
                     plain_buf,
                     plain_pos,
                     scratch,
@@ -435,6 +438,7 @@ impl ActiveKtlsState {
 
 #[cfg(target_os = "linux")]
 struct KernelRxBuffers<'a> {
+    version: TlsProtoVersion,
     plain_buf: &'a mut Vec<u8>,
     plain_pos: &'a mut usize,
     scratch: &'a mut [u8],
@@ -451,6 +455,7 @@ fn poll_kernel_rx_read<IO: AsyncRead + Unpin>(
     out: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<bool>> {
     let KernelRxBuffers {
+        version,
         plain_buf,
         plain_pos,
         scratch,
@@ -495,11 +500,14 @@ fn poll_kernel_rx_read<IO: AsyncRead + Unpin>(
             }
             Ok((n, record_type)) => {
                 let rtype = record_type.unwrap_or(CONTENT_APPLICATION_DATA);
+                let payload = scratch.get_mut(..n).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "kTLS record length out of range")
+                })?;
                 if let Some(done) = handle_kernel_rx_record(
+                    version,
                     rtype,
-                    n,
                     plain_buf,
-                    scratch,
+                    payload,
                     hs_frag_buf,
                     peer_close_notify,
                     out,
@@ -515,17 +523,15 @@ fn poll_kernel_rx_read<IO: AsyncRead + Unpin>(
 
 #[cfg(target_os = "linux")]
 fn handle_kernel_rx_record(
+    version: TlsProtoVersion,
     rtype: u8,
-    n: usize,
     plain_buf: &mut Vec<u8>,
-    scratch: &mut [u8],
+    payload: &mut [u8],
     hs_frag_buf: &mut Vec<u8>,
     peer_close_notify: &mut bool,
     out: &mut ReadBuf<'_>,
 ) -> io::Result<Option<bool>> {
-    let payload = scratch
-        .get_mut(..n)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "kTLS record length out of range"))?;
+    let n = payload.len();
     match rtype {
         CONTENT_APPLICATION_DATA => {
             let direct_n = n.min(out.remaining());
@@ -539,24 +545,11 @@ fn handle_kernel_rx_record(
             Ok(Some(false))
         }
         CONTENT_ALERT => {
-            let alert = match payload {
-                [level, desc] => Ok((*level, *desc)),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "malformed kTLS alert record",
-                )),
-            };
+            let closes = userspace::alert_closes_stream(version, payload, "kTLS");
             payload.zeroize();
-            let (level, desc) = alert?;
-            if level == ALERT_LEVEL_WARNING && desc == ALERT_DESC_CLOSE_NOTIFY {
+            if closes? {
                 *peer_close_notify = true;
                 return Ok(Some(true));
-            }
-            if level == ALERT_LEVEL_FATAL || level != ALERT_LEVEL_WARNING {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("received kTLS fatal alert ({level}, {desc})"),
-                ));
             }
             Ok(None)
         }
@@ -1043,6 +1036,7 @@ fn finish_activation<IO: 'static>(
         };
         let rx = if kernel_rx {
             RxBackend::Kernel {
+                version: precheck.proto,
                 plain_buf: Vec::new(),
                 plain_pos: 0,
                 scratch: vec![0_u8; MAX_TLS_PLAINTEXT_LEN + 256],

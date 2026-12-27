@@ -497,9 +497,9 @@ impl LiveIpSet {
             SafetyIpPolicy::LocalPureIp => {}
             SafetyIpPolicy::Allow {
                 bounds,
-                allow_unbounded: _,
+                allow_unbounded,
             } => {
-                if IpSet::covers_address_family([candidate.as_ref()]) {
+                if !*allow_unbounded && IpSet::covers_address_family([candidate.as_ref()]) {
                     return Err(reject(LiveIpSetReject::CoversFullAddressFamily {
                         diff: diff.clone(),
                     }));
@@ -617,3 +617,7 @@ mod tests {
         assert!(allow_consumer.contains("198.51.100.3".parse().unwrap()));
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/live_ip_unbounded_allow_policy_tests.rs"]
+mod live_ip_unbounded_allow_policy_tests;

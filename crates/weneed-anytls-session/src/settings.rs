@@ -103,12 +103,12 @@ pub struct ClientHelloSettings {
 impl ClientHelloSettings {
     /// Parses a newline-separated `StringMap` from a client `cmdSettings` frame.
     ///
-    /// Empty lines and unknown keys are ignored; control bytes other than
+    /// Empty lines, segments without '=' and unknown keys are ignored; control bytes other than
     /// `\n` are rejected. If `v` is omitted it defaults to protocol version `1`.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid UTF-8, forbidden control bytes, malformed lines,
+    /// Returns an error for invalid UTF-8, forbidden control bytes,
     /// invalid `v`, invalid `client`, or invalid lowercase/hex `padding-md5`.
     pub fn decode_permissive(input: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(input).map_err(|_| Error::InvalidUtf8 {
@@ -128,15 +128,7 @@ impl ClientHelloSettings {
             if line.is_empty() {
                 continue;
             }
-            let Some((key, value)) = line.split_once('=') else {
-                // Permissive StringMap: ignore stray segments lacking '='? Wait: reject malformed separator?
-                // Actually check Go anytls StringMap: `strings.SplitN(line, "=", 2)` leaves only well-formed pairs
-                // or skips empty lines; reject malformed lines cleanly if no '=' to match wire validation.
-                return Err(Error::InvalidSettings {
-                    line: line_number,
-                    reason: "missing '=' separator",
-                });
-            };
+            let Some((key, value)) = line.split_once('=') else { continue; };
             match key {
                 "v" => {
                     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -152,9 +144,6 @@ impl ClientHelloSettings {
                     version = Some(parsed);
                 }
                 "client" => {
-                    if value.len() > 255 {
-                        return Err(Error::InvalidClientName);
-                    }
                     value.clone_into(&mut client);
                 }
                 "padding-md5" if !value.is_empty() => {
@@ -377,6 +366,101 @@ mod tests {
         assert_eq!(
             ServerSettings::decode(b"client=x"),
             Err(Error::MissingSetting("v"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod anytls_long_client_settings_tests {
+    use super::*;
+
+    const TEST_MD5: &str = "75cff2ad89aadf5e257059ee571ebe11";
+
+    #[test]
+    fn anytls_peer_long_client_metadata_accepted_on_inbound_decode() {
+        let long_client = "a".repeat(300);
+        let input = format!("v=2\nclient={long_client}\npadding-md5={TEST_MD5}");
+        let decoded = ClientHelloSettings::decode_permissive(input.as_bytes())
+            .expect("peer client metadata length must not reject cmdSettings");
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.client, long_client);
+        assert_eq!(decoded.padding_md5.as_deref(), Some(TEST_MD5));
+    }
+
+    #[test]
+    fn anytls_standard_client_metadata_and_input_guards_control() {
+        let standard = format!("v=2\nclient=anytls/0.0.13\npadding-md5={TEST_MD5}");
+        let decoded = ClientHelloSettings::decode_permissive(standard.as_bytes())
+            .expect("standard official client settings must decode");
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.client, "anytls/0.0.13");
+        assert_eq!(decoded.padding_md5.as_deref(), Some(TEST_MD5));
+
+        let upper_md5 = format!("client=\npadding-md5={}", TEST_MD5.to_ascii_uppercase());
+        let default_ver_view = ClientHelloSettings::decode_permissive(upper_md5.as_bytes())
+            .expect("omitted v defaults to 1 and uppercase md5 normalizes");
+        assert_eq!(default_ver_view.version, 1);
+        assert_eq!(default_ver_view.client, "");
+        assert_eq!(default_ver_view.padding_md5.as_deref(), Some(TEST_MD5));
+
+        assert!(ClientHelloSettings::decode_permissive(b"v=2\r\nclient=ok").is_err());
+        assert!(ClientHelloSettings::decode_permissive(&[0xff, 0xfe]).is_err());
+        assert!(ClientHelloSettings::decode_permissive(b"v=2\nclient=bad\x01name").is_err());
+        // Local outbound builder keeps its own 255-byte self-policy unchanged.
+        assert!(Settings::with_padding_md5("x".repeat(256), TEST_MD5).is_err());
+    }
+}
+
+#[cfg(test)]
+mod anytls_stray_segment_settings_tests {
+    use super::*;
+
+    const TEST_MD5: &str = "75cff2ad89aadf5e257059ee571ebe11";
+
+    #[test]
+    fn anytls_stray_non_key_value_segment_skipped_like_string_map() {
+        let expected = ClientHelloSettings {
+            version: 2,
+            client: "acme".to_owned(),
+            padding_md5: Some(TEST_MD5.to_owned()),
+        };
+        let inputs: [&str; 4] = [
+            "client=acme\nvpn/1.0\npadding-md5=75cff2ad89aadf5e257059ee571ebe11\nv=2",
+            "v=2\nclient=acme\nstray-without-equals\npadding-md5=75cff2ad89aadf5e257059ee571ebe11",
+            "\nstray\nv=2\nclient=acme\npadding-md5=75cff2ad89aadf5e257059ee571ebe11\n\n",
+            "padding-md5=75cff2ad89aadf5e257059ee571ebe11\nstandalone-token\nclient=acme\nv=2",
+        ];
+        for input in inputs {
+            let decoded = ClientHelloSettings::decode_permissive(input.as_bytes())
+                .expect("stray StringMap segment without '=' must be skipped");
+            assert_eq!(decoded, expected, "input bytes: {input}");
+        }
+    }
+
+    #[test]
+    fn anytls_stray_guard_valid_settings_and_malformed_still_checked() {
+        let standard = format!("v=2\nclient=sing-box\npadding-md5={TEST_MD5}\n");
+        let decoded = ClientHelloSettings::decode_permissive(standard.as_bytes())
+            .expect("standard key=value settings with trailing newline must decode");
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.client, "sing-box");
+        assert_eq!(decoded.padding_md5.as_deref(), Some(TEST_MD5));
+
+        let no_version = ClientHelloSettings::decode_permissive(b"client=\nextra=ignored\n")
+            .expect("omitted v defaults to 1 and empty lines are skipped");
+        assert_eq!(no_version.version, 1);
+        assert_eq!(no_version.client, "");
+        assert_eq!(no_version.padding_md5, None);
+
+        // Malformed v value, forbidden control chars, and invalid MD5 must still error.
+        assert!(
+            ClientHelloSettings::decode_permissive(b"v=x\nstray-segment\nclient=acme").is_err()
+        );
+        assert!(ClientHelloSettings::decode_permissive(b"v=2\r\nclient=ok").is_err());
+        assert!(ClientHelloSettings::decode_permissive(&[0xff, 0xfe]).is_err());
+        assert!(
+            ClientHelloSettings::decode_permissive(b"v=2\nstray-segment\npadding-md5=nothex")
+                .is_err()
         );
     }
 }

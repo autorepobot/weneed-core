@@ -39,16 +39,18 @@ use weneed_quic_transport::congestion::{BbrProfile, CongestionStrategy, Profiled
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Host, InboundIdentity, InboundProtocol, Network};
 
+use super::STREAM_HEADER_READ_TIMEOUT;
 use super::accounts::{TuicAuthenticatedUser, TuicInboundRuntime};
-use super::pre_auth::{StagedWork, wait_for_authentication};
+use super::pre_auth::wait_for_authentication;
+use super::uni::run_server_uni_loop;
+#[cfg(feature = "udp-relay")]
+use super::uni::{UdpCommand, UdpReplyMode};
 use super::protocol::{
-    CLOSE_ERR_CODE_OK, CLOSE_ERR_CODE_PROTOCOL, CMD_AUTHENTICATE, CMD_CONNECT, CMD_DISSOCIATE,
-    CMD_PACKET, TUIC_VERSION, TuicAddress, encode_heartbeat,
+    CLOSE_ERR_CODE_OK, CLOSE_ERR_CODE_PROTOCOL, CMD_CONNECT, TUIC_VERSION, TuicAddress, encode_heartbeat,
 };
 #[cfg(feature = "udp-relay")]
 use super::protocol::{
     InboundDatagram, UdpFragments, decode_datagram, encode_packet_datagrams, encode_packet_uni,
-    read_packet_uni_after_cmd,
 };
 use super::uot::{classify_tuic_magic_domain, is_forbidden_sing_mux_domain};
 #[cfg(feature = "udp-relay")]
@@ -71,7 +73,6 @@ use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::stats_hooks::NewConnectionMetadata;
 use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LISTEN_ORIGIN_ENTRIES: usize = 4096;
 
 #[derive(Clone)]
@@ -907,12 +908,18 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         return;
     };
 
+    let stream_limit = effective_stream_limit(
+        prepared.plan.quic().max_incoming_streams,
+        services.max_streams_per_connection,
+    ) as usize;
+
     let auth_timeout = Duration::from_secs(prepared.plan.auth_timeout_secs());
     let Some(authed) = wait_for_authentication(
         &conn,
         zero_rtt_accepted,
         &prepared.runtime,
         auth_timeout,
+        stream_limit,
         &stop,
     )
     .await
@@ -1010,11 +1017,6 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         session_permit: Mutex::new(session_permit),
     });
 
-    let stream_limit = effective_stream_limit(
-        prepared.plan.quic().max_incoming_streams,
-        services.max_streams_per_connection,
-    ) as usize;
-
     #[cfg(feature = "udp-relay")]
     let udp_advertised = prepared.plan.udp_relay() && services.udp_dispatcher.is_some();
     #[cfg(not(feature = "udp-relay"))]
@@ -1023,64 +1025,20 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
     #[cfg(feature = "udp-relay")]
     let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(256);
 
-    let mut staged_bi = Vec::new();
-    for item in authed.staged {
-        match item {
-            StagedWork::Connect { send, recv, addr } => {
-                staged_bi.push((send, recv, addr));
-            }
-            #[cfg(feature = "udp-relay")]
-            StagedWork::PacketUni { header, payload } => {
-                if udp_advertised {
-                    let _ = udp_tx.try_send(UdpCommand::Packet {
-                        header,
-                        payload,
-                        reply_mode: UdpReplyMode::QuicUniStream,
-                    });
-                }
-            }
-            #[cfg(feature = "udp-relay")]
-            StagedWork::Dissociate { assoc_id } => {
-                if udp_advertised {
-                    let _ = udp_tx.try_send(UdpCommand::Dissociate(assoc_id));
-                }
-            }
-            #[cfg(feature = "udp-relay")]
-            StagedWork::Datagram(raw) => {
-                if udp_advertised
-                    && let Ok(InboundDatagram::Packet(header, payload)) = decode_datagram(&raw)
-                {
-                    let _ = udp_tx.try_send(UdpCommand::Packet {
-                        header,
-                        payload,
-                        reply_mode: UdpReplyMode::NativeDatagram,
-                    });
-                }
-            }
-            #[cfg(not(feature = "udp-relay"))]
-            StagedWork::PacketUni { .. } | StagedWork::Dissociate { .. } | StagedWork::Datagram(_) => {}
-        }
-    }
-
     let bi_conn = conn.clone();
     let bi_ctx = Arc::clone(&ctx);
     let bi_cancel = session_cancel.clone();
-    let bi_fut = run_server_bi_loop(bi_conn, bi_ctx, staged_bi, udp_advertised, stream_limit, bi_cancel);
+    let bi_fut = run_server_bi_loop(bi_conn, bi_ctx, udp_advertised, stream_limit, bi_cancel);
 
-    let uni_conn = conn.clone();
     let uni_ctx = Arc::clone(&ctx);
-    #[cfg(feature = "udp-relay")]
-    let uni_udp_tx = udp_tx.clone();
-    let uni_cancel = session_cancel.clone();
     let uni_fut = run_server_uni_loop(
-        uni_conn,
-        uni_ctx,
+        conn.clone(),
+        authed.staged,
+        move |connection| uni_ctx.current_peer_admitted(connection).is_some(),
         #[cfg(feature = "udp-relay")]
-        uni_udp_tx,
-        #[cfg(feature = "udp-relay")]
-        udp_advertised,
+        udp_advertised.then(|| udp_tx.clone()),
         stream_limit,
-        uni_cancel,
+        session_cancel.clone(),
     );
 
     let dgram_conn = conn.clone();
@@ -1282,48 +1240,12 @@ async fn serve_accepted_bi_stream(
 async fn run_server_bi_loop(
     conn: quinn::Connection,
     ctx: Arc<TuicSessionContext>,
-    staged: Vec<(quinn::SendStream, quinn::RecvStream, TuicAddress)>,
     udp_advertised: bool,
     max_streams: usize,
     cancel: CancellationToken,
 ) {
     let active_streams = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
-
-    for (send, recv, addr) in staged {
-        let Some(peer) = ctx.current_peer_admitted(&conn) else {
-            conn.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"acl blocked");
-            cancel.cancel();
-            break;
-        };
-        let prev = active_streams.fetch_add(1, Ordering::AcqRel);
-        if prev >= max_streams.max(1) {
-            active_streams.fetch_sub(1, Ordering::AcqRel);
-            let mut send = send;
-            let mut recv = recv;
-            let _ = send.reset(0u32.into());
-            let _ = recv.stop(0u32.into());
-            continue;
-        }
-        let active_ref = Arc::clone(&active_streams);
-        let sub_ctx = Arc::clone(&ctx);
-        let sub_cancel = cancel.clone();
-        tasks.spawn(async move {
-            let _guard = ActiveCountGuard(active_ref);
-            let _ops = ActiveCountGuard(Arc::clone(&sub_ctx.active_ops));
-            sub_ctx.active_ops.fetch_add(1, Ordering::AcqRel);
-            Box::pin(handle_tuic_bi_connect(
-                send,
-                recv,
-                addr,
-                peer,
-                sub_ctx,
-                udp_advertised,
-                sub_cancel,
-            ))
-            .await;
-        });
-    }
 
     loop {
         tokio::select! {
@@ -1835,128 +1757,6 @@ async fn serve_tuic_uot_stream(
             down_b,
         );
     }
-}
-
-#[cfg(feature = "udp-relay")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UdpReplyMode {
-    NativeDatagram,
-    QuicUniStream,
-}
-
-#[cfg(feature = "udp-relay")]
-enum UdpCommand {
-    Packet {
-        header: super::protocol::PacketHeader,
-        payload: Bytes,
-        reply_mode: UdpReplyMode,
-    },
-    Dissociate(u16),
-}
-
-async fn run_server_uni_loop(
-    conn: quinn::Connection,
-    ctx: Arc<TuicSessionContext>,
-    #[cfg(feature = "udp-relay")]
-    udp_tx: mpsc::Sender<UdpCommand>,
-    #[cfg(feature = "udp-relay")]
-    udp_advertised: bool,
-    max_uni_tasks: usize,
-    cancel: CancellationToken,
-) {
-    let active_uni = Arc::new(AtomicUsize::new(0));
-    let mut tasks = JoinSet::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            accepted = conn.accept_uni() => {
-                let Ok(mut recv) = accepted else { break };
-                if ctx.current_peer_admitted(&conn).is_none() {
-                    conn.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"acl blocked");
-                    cancel.cancel();
-                    break;
-                }
-                let prev = active_uni.fetch_add(1, Ordering::AcqRel);
-                if prev >= max_uni_tasks {
-                    active_uni.fetch_sub(1, Ordering::AcqRel);
-                    let _ = recv.stop(0u32.into());
-                    continue;
-                }
-                let active_ref = Arc::clone(&active_uni);
-                let conn_c = conn.clone();
-                #[cfg(feature = "udp-relay")]
-                let udp_tx_c = udp_tx.clone();
-                let sub_cancel = cancel.clone();
-                tasks.spawn(async move {
-                    let _guard = ActiveCountGuard(active_ref);
-                    let mut hdr = [0u8; 2];
-                    let Ok(Ok(())) = tokio::select! (
-                        biased;
-                        () = sub_cancel.cancelled() => return,
-                        res = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut hdr)) => res,
-                    ) else {
-                        let _ = recv.stop(0u32.into());
-                        return;
-                    };
-                    if hdr[0] != TUIC_VERSION {
-                        conn_c.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"invalid uni version");
-                        sub_cancel.cancel();
-                        return;
-                    }
-                    match hdr[1] {
-                        CMD_AUTHENTICATE => {
-                            // Duplicate Authenticate on authenticated connection is forbidden.
-                            conn_c.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"duplicate authenticate");
-                            sub_cancel.cancel();
-                        }
-                        #[cfg(feature = "udp-relay")]
-                        CMD_PACKET => {
-                            if !udp_advertised {
-                                let _ = recv.stop(0u32.into());
-                                return;
-                            }
-                            let Ok(Ok((pkt_hdr, payload))) = tokio::select! (
-                                biased;
-                                () = sub_cancel.cancelled() => return,
-                                res = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, read_packet_uni_after_cmd(&mut recv)) => res,
-                            ) else {
-                                let _ = recv.stop(0u32.into());
-                                return;
-                            };
-                            let _ = udp_tx_c.send(UdpCommand::Packet {
-                                header: pkt_hdr,
-                                payload,
-                                reply_mode: UdpReplyMode::QuicUniStream,
-                            }).await;
-                        }
-                        #[cfg(feature = "udp-relay")]
-                        CMD_DISSOCIATE => {
-                            let mut buf = [0u8; 2];
-                            if tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut buf)).await.is_ok_and(|r| r.is_ok())
-                                && udp_advertised
-                            {
-                                let _ = udp_tx_c.send(UdpCommand::Dissociate(u16::from_be_bytes(buf))).await;
-                            }
-                        }
-                        #[cfg(not(feature = "udp-relay"))]
-                        CMD_PACKET | CMD_DISSOCIATE => {
-                            // Dropping an unconsumed unidirectional stream stops it.
-                            drop(recv);
-                        }
-                        _ => {
-                            conn_c.close(CLOSE_ERR_CODE_PROTOCOL.into(), b"unexpected uni cmd");
-                            sub_cancel.cancel();
-                        }
-                    }
-                });
-                while tasks.try_join_next().is_some() {}
-            }
-        }
-    }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 async fn run_server_datagram_loop(

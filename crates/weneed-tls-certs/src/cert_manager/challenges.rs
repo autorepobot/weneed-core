@@ -393,6 +393,26 @@ impl rustls::server::ResolvesServerCert for NoFallbackResolver {
     }
 }
 
+async fn read_http01_headers(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Vec<u8>> {
+    const LIMIT: usize = 16_384;
+    let mut buf = Vec::with_capacity(2048);
+    let mut piece = [0u8; 1024];
+    while buf.len() < LIMIT {
+        let remaining = (LIMIT - buf.len()).min(piece.len());
+        let n = reader.read(piece.get_mut(..remaining)?).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        for &byte in piece.get(..n)? {
+            buf.push(byte);
+            if buf.ends_with(b"\r\n\r\n") || buf.ends_with(b"\n\n") {
+                return Some(buf);
+            }
+        }
+    }
+    None
+}
+
 pub(super) async fn serve_http01_listener(
     listener: TcpListener,
     _addr: SocketAddr,
@@ -411,20 +431,16 @@ pub(super) async fn serve_http01_listener(
         let reg = Arc::clone(&registry);
         let cancel = stop.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let n = tokio::select! {
+            let buf = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(5)) => return,
-                res = stream.read(&mut buf) => match res {
-                    Ok(n) if n > 0 => n,
-                    _ => return,
+                result = read_http01_headers(&mut stream) => match result {
+                    Some(bytes) => bytes,
+                    None => return,
                 },
             };
-            let Some(chunk) = buf.get(..n) else {
-                return;
-            };
-            let req_text = String::from_utf8_lossy(chunk);
+            let req_text = String::from_utf8_lossy(&buf);
             let first_line = req_text.lines().next().unwrap_or("");
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("");
@@ -496,3 +512,7 @@ pub(super) async fn serve_standalone_alpn01_listener(
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/http01_stream_reassembly_tests.rs"]
+mod http01_stream_reassembly_tests;

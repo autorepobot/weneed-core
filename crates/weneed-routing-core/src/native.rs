@@ -309,16 +309,11 @@ impl IpInterval {
     /// Constructs a non-inverted interval whose endpoints are in one family.
     #[must_use]
     pub fn new(from: IpAddr, to: IpAddr) -> Option<Self> {
+        let from = from.to_canonical();
+        let to = to.to_canonical();
         if from.is_ipv4() != to.is_ipv4() || from > to {
             return None;
         }
-        let canonical_from = from.to_canonical();
-        let canonical_to = to.to_canonical();
-        let (from, to) = if canonical_from.is_ipv4() == canonical_to.is_ipv4() {
-            (canonical_from, canonical_to)
-        } else {
-            (from, to)
-        };
         Some(Self { from, to })
     }
 
@@ -341,6 +336,11 @@ impl IpInterval {
         self.from.is_loopback() && self.to.is_loopback()
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/ip_interval_canonical_tests.rs"]
+mod ip_interval_canonical_tests;
+
 
 /// Single `httpAttrs` normalized `(header_key, regex)` pair.
 pub type HttpAttrRule = (Box<str>, DomainRegex);
@@ -1172,7 +1172,7 @@ impl Condition {
             Self::Domain(patterns) => Truth::from(
                 patterns
                     .iter()
-                    .any(|p| p.matches_canonical(domain.canonical().trim_end_matches('.'))),
+                    .any(|p| p.matches(domain)),
             ),
             Self::DomainTrie(matcher) => Truth::from(matcher.contains(domain.canonical())),
             Self::DomainRegex(patterns) => Truth::from(
@@ -1239,7 +1239,7 @@ impl Condition {
         let truth = match self {
             Self::Domain(patterns) => optional(target.domain, |domain| {
                 patterns.iter().any(|pattern| {
-                    pattern.matches_canonical(domain.canonical().trim_end_matches('.'))
+                    pattern.matches(domain)
                 })
             }),
             Self::DomainTrie(matcher) => {
@@ -2362,3 +2362,7 @@ mod anytls_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/root_domain_condition_tests.rs"]
+mod root_domain_condition_tests;

@@ -1005,6 +1005,7 @@ impl OwnerState {
                 LookupFailure::UnknownResolver,
             )));
         };
+        let has_raw_record_lookup = route.record.is_some();
         let record = route
             .record
             .take()
@@ -1054,7 +1055,7 @@ impl OwnerState {
                     seen: HashSet::new(),
                     disable_cache,
                     mode: NativeRequestMode {
-                        capture_response: false,
+                        capture_response: has_raw_record_lookup,
                         bootstrap: false,
                     },
                     probe: ProbeMode::Ungrouped,
@@ -2608,3 +2609,7 @@ fn server_dial_surface<'a>(
         protect_verified,
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/raw_record_lookup_tests.rs"]
+mod raw_record_lookup_tests;

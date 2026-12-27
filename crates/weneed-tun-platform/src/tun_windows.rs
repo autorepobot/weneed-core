@@ -74,7 +74,7 @@ impl WindowsInterfacePolicy {
     pub fn new(interface_index: u32, tun_interface_index: u32) -> io::Result<Self> {
         if interface_index == 0
             || interface_index > 0x00ff_ffff
-            || tun_interface_index == 0
+            || tun_interface_index == 0 || tun_interface_index > 0x00ff_ffff
             || interface_index == tun_interface_index
         {
             return Err(io::Error::new(
@@ -469,5 +469,43 @@ mod tests {
             WindowsInterfacePolicy::new(1, 5).unwrap().interface_index(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod tun_index_bound_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_self_tun_indices_rejected_by_policy_new() {
+        assert!(
+            WindowsInterfacePolicy::new(1_u32, 0x0100_0000_u32).is_err(),
+            "oversized self TUN index must be rejected by interface policy constructor"
+        );
+        assert!(
+            WindowsInterfacePolicy::new(7_u32, 0x0100_0005_u32).is_err(),
+            "oversized self TUN index must be rejected by interface policy constructor"
+        );
+        assert!(
+            WindowsInterfacePolicy::new(5_u32, 0x0101_0005_u32).is_err(),
+            "oversized self TUN index must be rejected by interface policy constructor"
+        );
+        assert!(
+            WindowsInterfacePolicy::new(1_u32, u32::MAX).is_err(),
+            "oversized self TUN index must be rejected by interface policy constructor"
+        );
+    }
+
+    #[test]
+    fn valid_and_baseline_rejected_interface_pairs_stay_stable() {
+        assert!(WindowsInterfacePolicy::new(1_u32, 5_u32).is_ok());
+        assert!(WindowsInterfacePolicy::new(0x00ff_ffff_u32, 8_u32).is_ok());
+        assert!(WindowsInterfacePolicy::new(16_u32, 0x00ff_ffff_u32).is_ok());
+        assert!(WindowsInterfacePolicy::follow_system_ipv4(5_u32).is_ok());
+        assert!(WindowsInterfacePolicy::new(0_u32, 5_u32).is_err());
+        assert!(WindowsInterfacePolicy::new(0x0100_0000_u32, 5_u32).is_err());
+        assert!(WindowsInterfacePolicy::new(1_u32, 0_u32).is_err());
+        assert!(WindowsInterfacePolicy::new(5_u32, 5_u32).is_err());
+        assert!(WindowsInterfacePolicy::follow_system_ipv4(0x0100_0000_u32).is_err());
     }
 }

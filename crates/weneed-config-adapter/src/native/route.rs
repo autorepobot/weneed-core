@@ -377,7 +377,7 @@ fn validate_dns_actions(
                 "hijackDns can select UDP while TUN udpEnabled is false",
             ),
         ] {
-            let Some(index) = first_tun_dns_action(rules, tun.tag(), network) else {
+            let Some(index) = first_tun_dns_action(rules, tun.tag(), network).0 else {
                 continue;
             };
             if tun.dns_mode() == super::tun::NativeTunDnsMode::Disabled && !enabled {
@@ -449,7 +449,7 @@ fn first_tun_dns_action(
     rules: &[NativeRouteRule],
     tun_tag: &str,
     network: Network,
-) -> Option<usize> {
+) -> (Option<usize>, bool) {
     for (index, rule) in rules.iter().enumerate() {
         let matched = rule
             .when
@@ -465,25 +465,23 @@ fn first_tun_dns_action(
             false
         } else {
             match &rule.action {
-                NativeRouteAction::HijackDns => return Some(index),
+                NativeRouteAction::HijackDns => return (Some(index), matched == Truth::True),
                 NativeRouteAction::Outbound { .. } | NativeRouteAction::Reject => true,
                 NativeRouteAction::SetOptions(_) | NativeRouteAction::Resolve { .. } => false,
-                NativeRouteAction::SubRule {
-                    rules,
-                    always_terminates,
-                } => {
-                    if first_tun_dns_action(rules, tun_tag, network).is_some() {
-                        return Some(index);
+                NativeRouteAction::SubRule { rules, .. } => {
+                    let (found, net_stops) = first_tun_dns_action(rules, tun_tag, network);
+                    if found.is_some() {
+                        return (Some(index), matched == Truth::True && net_stops);
                     }
-                    *always_terminates
+                    net_stops
                 }
             }
         };
         if matched == Truth::True && always_stops {
-            return None;
+            return (None, true);
         }
     }
-    None
+    (None, false)
 }
 
 fn first_dns_action(rules: &[NativeRouteRule], network: Network) -> (Option<usize>, bool) {
@@ -1079,3 +1077,7 @@ mod route_validation_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/subrule_tun_hijack_reachability_tests.rs"]
+mod subrule_tun_hijack_reachability_tests;

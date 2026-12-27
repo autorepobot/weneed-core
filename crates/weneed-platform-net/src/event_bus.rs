@@ -369,6 +369,20 @@ impl EventBus {
                 out.push_str("event: gap\n");
             }
         }
+        if json.contains('\n') || json.contains('\r') {
+            out.push_str("data: ");
+            let mut after_cr = false;
+            for ch in json.chars() {
+                if ch == '\r' || (ch == '\n' && !after_cr) {
+                    out.push_str("\ndata: ");
+                } else if ch != '\n' {
+                    out.push(ch);
+                }
+                after_cr = ch == '\r';
+            }
+            out.push_str("\n\n");
+            return out;
+        }
         out.push_str("data: ");
         out.push_str(&json);
         out.push_str("\n\n");
@@ -565,3 +579,7 @@ mod tests {
         publisher.await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/sse_multiline_json_framing_tests.rs"]
+mod sse_multiline_json_framing_tests;

@@ -280,7 +280,48 @@ fn parse_v18_ech_contents(body: &[u8]) -> Result<ParsedV18EchContents, &'static 
     if ext_len != ext_bytes.len() {
         return Err("invalid ECH extensions length");
     }
+    let mut remaining_exts = ext_bytes;
+    let mut seen = std::collections::BTreeSet::new();
+    while !remaining_exts.is_empty() {
+        let Some((ext_item_hdr, ext_payload_tail)) = remaining_exts.split_first_chunk::<4>() else {
+            return Err("truncated ECH extension header");
+        };
+        if !seen.insert([ext_item_hdr[0], ext_item_hdr[1]]) {
+            return Err("duplicate ECH extension");
+        }
+        let data_len = usize::from(u16::from_be_bytes([ext_item_hdr[2], ext_item_hdr[3]]));
+        let Some((_, rest_exts)) = ext_payload_tail.split_at_checked(data_len) else {
+            return Err("truncated ECH extension data");
+        };
+        remaining_exts = rest_exts;
+    }
     let name_str = std::str::from_utf8(name_bytes).map_err(|_| "non-UTF8 ECH public_name")?;
+    if !name_str.is_ascii() || name_str.len() > 253 {
+        return Err("ECH public_name must be a valid DNS hostname");
+    }
+    let bare_name = name_str;
+    if bare_name.is_empty() {
+        return Err("ECH public_name must be a valid DNS hostname");
+    }
+    for label in bare_name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("ECH public_name must be a valid DNS hostname");
+        }
+    }
+    let final_label = bare_name.rsplit_once('.').map_or(bare_name, |(_, tail)| tail);
+    let all_digits = final_label.bytes().all(|b| b.is_ascii_digit());
+    let hex_literal = final_label
+        .strip_prefix("0x")
+        .or_else(|| final_label.strip_prefix("0X"))
+        .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if all_digits || hex_literal {
+        return Err("ECH public_name must be a valid DNS hostname");
+    }
     let public_name = DomainName::from_hostname(name_str)
         .map(|d| d.as_str().to_owned())
         .map_err(|_| "ECH public_name must be a valid DNS hostname")?;
@@ -654,3 +695,10 @@ fn extract_pkcs8_hpke_scalar(der: &[u8]) -> Result<(u16, Zeroizing<Vec<u8>>), &'
     Err("unsupported HPKE PKCS#8 PRIVATE KEY algorithm")
 }
 
+#[cfg(test)]
+#[path = "../unit_tests/ech_public_name_tests.rs"]
+mod ech_public_name_tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/ech_extension_tests.rs"]
+mod ech_extension_tests;

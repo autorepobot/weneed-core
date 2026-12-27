@@ -46,6 +46,26 @@ impl DomainName {
         Self::new(normalized)
     }
 
+    /// Validates a service name, allowing underscores in DNS labels.
+    /// Ordinary hostnames retain the stricter hostname validation rules.
+    ///
+    /// # Errors
+    /// Rejects empty labels, invalid characters and oversized wire names.
+    pub fn from_service_name(value: &str) -> Result<Self, DestinationError> {
+        if !value.contains('_') {
+            return Self::from_hostname(value);
+        }
+        let name = Self::new(value)?;
+        let bare = name.as_str().strip_suffix('.').unwrap_or(name.as_str());
+        if bare.len() > 253 || !bare.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Err(DestinationError::InvalidHostname);
+        }
+        Self::new(bare.to_ascii_lowercase())
+    }
+
     /// Validates a domain-shaped destination without resolving it.
     ///
     /// Non-ASCII UTF-8 internationalized domain names are normalized to
@@ -152,11 +172,11 @@ impl Destination {
     /// Canonicalizes IP addresses and normalizes domain names for native routing.
     ///
     /// # Errors
-    /// Returns [`DestinationError`] if a domain host fails hostname validation.
+    /// Returns [`DestinationError`] for a malformed data-plane service name.
     pub fn normalize_native(&self) -> Result<Self, DestinationError> {
         let host = match &self.host {
             Host::Ip(ip) => Host::Ip(ip.to_canonical()),
-            Host::Domain(domain) => Host::Domain(DomainName::from_hostname(domain.as_str())?),
+            Host::Domain(domain) => Host::Domain(DomainName::from_service_name(domain.as_str())?),
         };
         Ok(Self::new(self.network, host, self.port))
     }

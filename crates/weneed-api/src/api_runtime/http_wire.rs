@@ -117,10 +117,11 @@ fn parse_ws_upgrade_headers(
     if !up_str.eq_ignore_ascii_case("websocket") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let ws_ver = headers
-        .get("sec-websocket-version")
-        .and_then(|v| v.to_str().ok());
-    if ws_ver != Some("13") {
+    let mut ver_iter = headers.get_all("sec-websocket-version").iter();
+    let Some(ver_hdr) = ver_iter.next() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if ver_iter.next().is_some() || ver_hdr.to_str().ok() != Some("13") {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut key_iter = headers.get_all("sec-websocket-key").iter();
@@ -596,4 +597,92 @@ pub(super) fn header_matches_origin(
     let scheme = if is_tls { "https" } else { "http" };
     let candidate = format!("{scheme}://{}", host_raw.trim());
     normalize_header_origin(&candidate).as_deref() == Some(normalized_origin)
+}
+
+#[cfg(test)]
+mod ws_version_singleton_header_tests {
+    use super::*;
+
+    fn ws_upgrade_headers(versions: &[&'static str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        headers.insert(
+            "sec-websocket-key",
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        for &version in versions {
+            headers.append("sec-websocket-version", HeaderValue::from_static(version));
+        }
+        headers
+    }
+
+    fn version_upgrade_result(headers: &HeaderMap) -> Result<(bool, Option<String>), StatusCode> {
+        parse_ws_upgrade_headers(&Method::GET, true, true, BodyFraming::None, headers)
+    }
+
+    #[test]
+    fn websocket_version_header_must_not_repeat_in_request() {
+        let duplicate_same = ws_upgrade_headers(&["13", "13"]);
+        assert!(
+            version_upgrade_result(&duplicate_same).is_err(),
+            "websocket-version-header-must-not-repeat-in-request"
+        );
+        let duplicate_mixed = ws_upgrade_headers(&["13", "8"]);
+        assert!(
+            version_upgrade_result(&duplicate_mixed).is_err(),
+            "websocket-version-header-must-not-repeat-in-request"
+        );
+    }
+
+    #[test]
+    fn single_websocket_version_and_invalid_controls_hold() {
+        let single_valid = ws_upgrade_headers(&["13"]);
+        assert_eq!(
+            version_upgrade_result(&single_valid),
+            Ok((true, Some(String::from("dGhlIHNhbXBsZSBub25jZQ==")))),
+            "valid single version handshake must succeed"
+        );
+
+        let comma_list = ws_upgrade_headers(&["13, 13"]);
+        assert!(
+            version_upgrade_result(&comma_list).is_err(),
+            "comma-separated version list must stay rejected"
+        );
+
+        let missing_ver = ws_upgrade_headers(&[]);
+        assert!(
+            version_upgrade_result(&missing_ver).is_err(),
+            "missing Sec-WebSocket-Version must stay rejected"
+        );
+
+        let wrong_ver = ws_upgrade_headers(&["12"]);
+        assert!(
+            version_upgrade_result(&wrong_ver).is_err(),
+            "version 12 must stay rejected"
+        );
+
+        let leading_zero_ver = ws_upgrade_headers(&["013"]);
+        assert!(
+            version_upgrade_result(&leading_zero_ver).is_err(),
+            "leading-zero version 013 must stay rejected"
+        );
+
+        let mut dup_key = ws_upgrade_headers(&["13"]);
+        dup_key.append(
+            "sec-websocket-key",
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        assert!(
+            version_upgrade_result(&dup_key).is_err(),
+            "duplicate Sec-WebSocket-Key must stay rejected"
+        );
+
+        let mut no_upgrade = HeaderMap::new();
+        no_upgrade.insert("sec-websocket-version", HeaderValue::from_static("13"));
+        assert_eq!(
+            version_upgrade_result(&no_upgrade),
+            Ok((false, None)),
+            "request without Upgrade header stays non-WebSocket"
+        );
+    }
 }

@@ -699,6 +699,9 @@ fn validate_h1_connect_status(header_slice: &[u8]) -> Result<(), VlessRawFailure
             Kind::Io(io::ErrorKind::InvalidData),
         ));
     };
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VlessRawFailure::new(Phase::ResponseHeader, Kind::Io(io::ErrorKind::InvalidData)));
+    }
     let Ok(code) = code_str.parse::<u16>() else {
         return Err(VlessRawFailure::new(
             Phase::ResponseHeader,
@@ -984,3 +987,7 @@ mod http_outbound_wire_window_tests {
         assert_eq!(capture.connection_window_increment, 4_128_769);
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/proxy_connect_status_code_tests.rs"]
+mod proxy_connect_status_code_tests;

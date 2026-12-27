@@ -28,12 +28,8 @@ pub(super) fn inbound(
         Some(Value::String(text)) => {
             compatibility_warning(&path, warnings);
             let text = Zeroizing::new(text);
-            if text.is_empty() {
-                Ok(VlessInboundDecryptionPlan::None)
-            } else {
-                let parsed = parse_inbound_decryption(&text, &path)?;
-                normalize_legacy_inbound_decryption(parsed, &path)
-            }
+            let parsed = parse_inbound_decryption(&text, &path)?;
+            normalize_legacy_inbound_decryption(parsed, &path)
         }
         Some(value) => {
             let mut crypto = JsonObject::from_value(value, path)?;
@@ -72,12 +68,8 @@ pub(super) fn outbound(
         Some(Value::String(text)) => {
             compatibility_warning(&path, warnings);
             let text = Zeroizing::new(text);
-            if text.is_empty() {
-                Ok(VlessOutboundEncryptionPlan::None)
-            } else {
-                let parsed = parse_outbound_encryption(&text, &path)?;
-                normalize_legacy_outbound_encryption(parsed, &path)
-            }
+            let parsed = parse_outbound_encryption(&text, &path)?;
+            normalize_legacy_outbound_encryption(parsed, &path)
         }
         Some(value) => {
             let mut crypto = JsonObject::from_value(value, path)?;
@@ -360,3 +352,7 @@ fn nonnegative_u32(object: &mut JsonObject, name: &str) -> Result<u32, ConfigErr
     u32::try_from(integer(&path, &required(object, name)?)?)
         .map_err(|_| invalid(&path, "range value exceeds u32"))
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/vless_empty_encryption_tests.rs"]
+mod vless_empty_encryption_tests;

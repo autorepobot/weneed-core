@@ -530,7 +530,7 @@ fn parse_authority(authority: &str) -> Result<(String, String, Option<u16>, bool
         };
         let norm = v6.to_canonical();
         let loopback = norm.is_loopback();
-        return Ok((norm.to_string(), format!("[{norm}]"), port, loopback));
+        return Ok((norm.to_string(), if norm.is_ipv4() { norm.to_string() } else { format!("[{norm}]") }, port, loopback));
     }
     let (host_part, port) = if let Some((h, p)) = authority.rsplit_once(':') {
         let port_val = p
@@ -1101,3 +1101,7 @@ mod pointer_tests {
         fs::remove_dir_all(&dir).expect("remove UI pointer fixture");
     }
 }
+
+#[cfg(test)]
+#[path = "../../unit_tests/ui_host_canonical_bracket_tests.rs"]
+mod ui_host_canonical_bracket_tests;

@@ -3,7 +3,6 @@
 
 //! Hysteria 2 unauthenticated HTTP/3 masquerade responders (`404`, `string`, `file`, `proxy`).
 
-use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +22,9 @@ use weneed_config_adapter::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DomainName, ResolveQuery};
 
+use weneed_stream_transport::http1::{
+    H1BodyFraming, H1ChunkDecoder, H1CodecLimits, H1HeadDecode, decode_h1_response_head,
+};
 use weneed_stream_transport::reality_async::RustlsAsyncStream;
 use crate::tls_bridge::{RemoteTlsClientOptions, build_remote_tls_client_config};
 use crate::server_resolution::ServerResolutionBackend;
@@ -557,194 +559,104 @@ async fn exchange_http1<S: AsyncRead + AsyncWrite + Unpin>(
     read_http1_response(stream, *req.method == Method::HEAD).await
 }
 
+fn response_limits() -> io::Result<H1CodecLimits> {
+    H1CodecLimits::new(MAX_PROXY_HEAD_BYTES, 256, MAX_PROXY_BODY_BYTES, 8192, MAX_PROXY_HEAD_BYTES, 128)
+        .map_err(io::Error::other)
+}
+
 async fn read_http1_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     head_method: bool,
 ) -> io::Result<MasqueradeResponse> {
     let mut raw = Vec::with_capacity(4096);
-    let mut head_end = None;
-    while raw.len() < MAX_PROXY_HEAD_BYTES {
+    loop {
         let mut buf = [0u8; 2048];
         let n = reader.read(&mut buf).await?;
         if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let scan_start = raw.len().saturating_sub(3);
+        raw.extend_from_slice(&buf[..n]);
+        if raw[scan_start..].windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
-        if let Some(chunk) = buf.get(..n) {
-            raw.extend_from_slice(chunk);
-        }
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            head_end = Some(pos + 4);
-            break;
+        if raw.len() >= MAX_PROXY_HEAD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "upstream HTTP head too large"));
         }
     }
-    let Some(split) = head_end else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed upstream HTTP response header",
-        ));
+    // HEAD and 304 may advertise an entity larger than the local body limit.
+    // Apply the decoded-byte cap only to bodies we actually consume.
+    let method = if head_method { "HEAD" } else { "GET" };
+    let H1HeadDecode::Complete { head, consumed } =
+        decode_h1_response_head(&raw, method, response_limits()?)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
+    else {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     };
-    let head_bytes = raw
-        .get(..split.saturating_sub(4))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP head range"))?;
-    let head_str = std::str::from_utf8(head_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 upstream HTTP header"))?;
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status line"))?;
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .and_then(|c| StatusCode::from_u16(c).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code"))?;
-
-    let skip_headers: HashSet<&'static str> = [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "proxy-connection",
-    ]
-    .into_iter()
-    .collect();
-    let mut resp_headers = HeaderMap::new();
-    let mut content_len: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let trimmed_k = k.trim();
-            let lower_k = trimmed_k.to_ascii_lowercase();
-            let trimmed_v = v.trim();
-            if lower_k == "content-length"
-                && let Ok(parsed) = trimmed_v.parse::<usize>()
-            {
-                content_len = Some(parsed.min(MAX_PROXY_BODY_BYTES));
-            }
-            if lower_k == "transfer-encoding" && trimmed_v.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-            if skip_headers.contains(lower_k.as_str()) {
-                continue;
-            }
-            if let (Ok(hname), Ok(hval)) = (
-                HeaderName::from_bytes(trimmed_k.as_bytes()),
-                HeaderValue::from_str(trimmed_v),
-            ) {
-                resp_headers.append(hname, hval);
-            }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid upstream response");
+    let status = StatusCode::from_u16(head.status()).map_err(|_| invalid())?;
+    let mut headers = HeaderMap::new();
+    for field in head.headers() {
+        let name = HeaderName::from_bytes(field.name().as_bytes()).map_err(|_| invalid())?;
+        if matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "proxy-connection" | "trailer"
+        ) {
+            continue;
         }
+        let value = HeaderValue::from_bytes(field.value()).map_err(|_| invalid())?;
+        headers.try_append(name, value).map_err(|_| invalid())?;
     }
-
-    if head_method || matches!(status_code.as_u16(), 100..=199 | 204 | 304) {
-        return Ok(MasqueradeResponse {
-            status: status_code,
-            headers: resp_headers,
-            body: Bytes::new(),
-        });
-    }
-
-    let initial = raw.get(split..).unwrap_or(&[]);
-    let body = read_http1_body(reader, initial, chunked, content_len).await?;
-
-    Ok(MasqueradeResponse {
-        status: status_code,
-        headers: resp_headers,
-        body: Bytes::from(body),
-    })
+    let initial = raw.get(consumed..).ok_or_else(invalid)?;
+    let body = read_http1_body(reader, initial, head.framing()).await?;
+    Ok(MasqueradeResponse { status, headers, body: Bytes::from(body) })
 }
 
 async fn read_http1_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     initial: &[u8],
-    chunked: bool,
-    content_len: Option<usize>,
+    framing: H1BodyFraming,
 ) -> io::Result<Vec<u8>> {
+    let mut input = initial.chain(reader);
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "upstream HTTP body too large");
     let mut body = Vec::new();
-    if chunked {
-        let mut combined = initial.to_vec();
-        while combined.len() < MAX_PROXY_BODY_BYTES {
-            let mut tmp = [0u8; 4096];
-            let n = reader.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            if let Some(chunk) = tmp.get(..n) {
-                combined.extend_from_slice(chunk);
-            }
-        }
-        decode_chunked(&combined, &mut body)?;
-    } else if let Some(expected) = content_len {
-        let take_initial = initial.len().min(expected);
-        if let Some(head) = initial.get(..take_initial) {
-            body.extend_from_slice(head);
-        }
-        while body.len() < expected {
-            let mut tmp = [0u8; 4096];
-            let need = (expected - body.len()).min(tmp.len());
-            let Some(dst) = tmp.get_mut(..need) else {
-                break;
-            };
-            let n = reader.read(dst).await?;
-            if n == 0 {
-                break;
-            }
-            if let Some(chunk) = tmp.get(..n) {
-                body.extend_from_slice(chunk);
+    match framing {
+        H1BodyFraming::None => {}
+        H1BodyFraming::Chunked => {
+            let mut decoder = H1ChunkDecoder::new(response_limits()?);
+            let mut metadata_left = MAX_PROXY_HEAD_BYTES;
+            let mut buf = [0; 4096];
+            while !decoder.is_complete() {
+                let n = input.read(&mut buf).await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let before = body.len();
+                let progress = decoder.decode(&buf[..n], &mut body)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                // Includes size lines, extensions, delimiters and trailers.
+                // Bytes following the final empty line belong to another message.
+                let overhead = progress.consumed() - (body.len() - before);
+                metadata_left = metadata_left.checked_sub(overhead).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "chunk metadata too large")
+                })?;
             }
         }
-    } else {
-        if let Some(head) = initial.get(..initial.len().min(MAX_PROXY_BODY_BYTES)) {
-            body.extend_from_slice(head);
-        }
-        while body.len() < MAX_PROXY_BODY_BYTES {
-            let mut tmp = [0u8; 4096];
-            let need = (MAX_PROXY_BODY_BYTES - body.len()).min(tmp.len());
-            let Some(dst) = tmp.get_mut(..need) else {
-                break;
-            };
-            let n = reader.read(dst).await?;
-            if n == 0 {
-                break;
+        H1BodyFraming::ContentLength(len) => {
+            if len > MAX_PROXY_BODY_BYTES {
+                return Err(too_large());
             }
-            if let Some(chunk) = tmp.get(..n) {
-                body.extend_from_slice(chunk);
+            body.resize(len, 0);
+            input.read_exact(&mut body).await?;
+        }
+        H1BodyFraming::CloseDelimited => {
+            let limit = u64::try_from(MAX_PROXY_BODY_BYTES + 1).map_err(|_| too_large())?;
+            if input.take(limit).read_to_end(&mut body).await? > MAX_PROXY_BODY_BYTES {
+                return Err(too_large());
             }
         }
     }
     Ok(body)
-}
-
-fn decode_chunked(mut input: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-    while !input.is_empty() {
-        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let Some((size_bytes, after_size)) = input.split_at_checked(crlf) else {
-            break;
-        };
-        let size_line = std::str::from_utf8(size_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?;
-        let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk length"))?;
-        let Some(rest) = after_size.get(2..) else {
-            break;
-        };
-        input = rest;
-        if chunk_len == 0 {
-            break;
-        }
-        let Some((chunk_body, tail)) = input.split_at_checked(chunk_len) else {
-            break;
-        };
-        let allowed = (MAX_PROXY_BODY_BYTES.saturating_sub(out.len())).min(chunk_len);
-        if let Some(slice) = chunk_body.get(..allowed) {
-            out.extend_from_slice(slice);
-        }
-        input = tail.strip_prefix(b"\r\n").unwrap_or(tail);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1060,3 +972,7 @@ mod tests {
         server_task.await.expect("empty server exit");
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/chunk_data_crlf_guard_tests.rs"]
+mod chunk_data_crlf_guard_tests;

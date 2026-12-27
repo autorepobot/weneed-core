@@ -862,30 +862,55 @@ pub async fn query_dns_txt_records_with_platform(
             )
             .await
             .map_err(|e| format!("TCP DNS connect failed: {e}"))?;
-        let packet_len = u16::try_from(packet.len())
-            .map_err(|_| "TCP DNS query packet exceeds u16 length".to_owned())?;
-        let len_prefix = packet_len.to_be_bytes();
-        tcp.write_all(&len_prefix)
-            .await
-            .map_err(|e| format!("TCP DNS write len failed: {e}"))?;
-        tcp.write_all(&packet)
-            .await
-            .map_err(|e| format!("TCP DNS write packet failed: {e}"))?;
-        let mut hdr = [0u8; 2];
-        tcp.read_exact(&mut hdr)
-            .await
-            .map_err(|e| format!("TCP DNS read len failed: {e}"))?;
-        let msg_len = usize::from(u16::from_be_bytes(hdr));
-        if !(12..=65535).contains(&msg_len) {
-            return Err("invalid TCP DNS response length".to_owned());
-        }
-        let mut tcp_buf = vec![0u8; msg_len];
-        tcp.read_exact(&mut tcp_buf)
-            .await
-            .map_err(|e| format!("TCP DNS read body failed: {e}"))?;
-        return parse_dns_txt_response(txid, &tcp_buf);
+        return query_tcp_dns_txt_exchange(&mut tcp, &packet, txid, deadline, cancel).await;
     }
     parse_dns_txt_response(txid, resp)
+}
+
+async fn query_tcp_dns_txt_exchange(
+    tcp: &mut tokio::net::TcpStream,
+    packet: &[u8],
+    txid: u16,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err("TCP DNS-01 TXT exchange cancelled".to_owned()),
+        () = tokio::time::sleep_until(deadline.into()) => Err("TCP DNS-01 TXT exchange timed out".to_owned()),
+        res = query_tcp_dns_txt_io(tcp, packet, txid) => res,
+    }
+}
+
+async fn query_tcp_dns_txt_io(
+    tcp: &mut tokio::net::TcpStream,
+    packet: &[u8],
+    txid: u16,
+) -> Result<Vec<String>, String> {
+    let packet_len = u16::try_from(packet.len())
+        .map_err(|_| "TCP DNS query packet exceeds u16 length".to_owned())?;
+    let mut frame = Vec::with_capacity(2 + packet.len());
+    frame.extend_from_slice(&packet_len.to_be_bytes());
+    frame.extend_from_slice(packet);
+    tcp.write_all(&frame)
+        .await
+        .map_err(|e| format!("TCP DNS write failed: {e}"))?;
+    tcp.flush()
+        .await
+        .map_err(|e| format!("TCP DNS flush failed: {e}"))?;
+    let mut hdr = [0u8; 2];
+    tcp.read_exact(&mut hdr)
+        .await
+        .map_err(|e| format!("TCP DNS read len failed: {e}"))?;
+    let msg_len = usize::from(u16::from_be_bytes(hdr));
+    if !(12..=65535).contains(&msg_len) {
+        return Err("invalid TCP DNS response length".to_owned());
+    }
+    let mut tcp_buf = vec![0u8; msg_len];
+    tcp.read_exact(&mut tcp_buf)
+        .await
+        .map_err(|e| format!("TCP DNS read body failed: {e}"))?;
+    parse_dns_txt_response(txid, &tcp_buf)
 }
 
 fn build_dns_txt_query(txid: u16, fqdn: &str) -> Result<Vec<u8>, String> {
@@ -1036,3 +1061,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/tcp_dns_fallback_tests.rs"]
+mod tcp_dns_fallback_tests;

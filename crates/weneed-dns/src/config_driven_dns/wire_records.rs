@@ -561,10 +561,10 @@ fn name(
     let mut bound = original_limit;
     let mut jumped = false;
     let mut output = Vec::new();
-    for _ in 0..128 {
+    // Labels consume bytes, and each backward pointer reduces bound.
+    while position < bound {
         let byte = *message
             .get(position)
-            .filter(|_| position < bound)
             .ok_or(LookupFailure::MalformedResponse)?;
         match byte {
             0 => {
@@ -629,6 +629,21 @@ fn uncompress_rdata(
             }
             offset - start
         }
+        16 => {
+            let data = message.get(start..end).ok_or(LookupFailure::MalformedResponse)?;
+            if data.is_empty() {
+                return Err(LookupFailure::MalformedResponse);
+            }
+            let mut pos = 0;
+            while pos < data.len() {
+                let octets = usize::from(*data.get(pos).ok_or(LookupFailure::MalformedResponse)?);
+                pos += 1 + octets;
+                if pos > data.len() {
+                    return Err(LookupFailure::MalformedResponse);
+                }
+            }
+            return Ok(data.to_vec());
+        }
         1 if end - start != 4 => return Err(LookupFailure::MalformedResponse),
         28 if end - start != 16 => return Err(LookupFailure::MalformedResponse),
         _ => {
@@ -667,4 +682,91 @@ fn uncompress_rdata(
             .ok_or(LookupFailure::MalformedResponse)?,
     );
     Ok(wire)
+}
+
+#[cfg(test)]
+mod compressed_max_labels_wire_tests {
+    use super::*;
+
+    #[test]
+    fn cname_pointer_to_max_labels_decodes() {
+        let mut message: Vec<u8> = Vec::with_capacity(269);
+        message.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        for _ in 0..127 {
+            message.extend_from_slice(&[1, b'a']);
+        }
+        message.push(0);
+        message.extend_from_slice(&[0xc0, 0x0c]);
+        assert_eq!(
+            uncompress_rdata(&message, 267, 269, 5),
+            Ok(message[12..267].to_vec()),
+            "max_labels_pointer_name_rejected"
+        );
+    }
+
+    #[test]
+    fn short_cname_pointer_cursor_and_self_pointer_control() {
+        let mut message: Vec<u8> = Vec::with_capacity(33);
+        message.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        message.extend_from_slice(b"\x07example\x03com\x00");
+        message.extend_from_slice(b"\x03www\xc0\x0c");
+        message.extend_from_slice(&[0xc0, 0x1f]);
+        assert_eq!(
+            uncompress_rdata(&message, 25, 31, 5),
+            Ok(b"\x03www\x07example\x03com\x00".to_vec()),
+            "short_cname_uncompress_control"
+        );
+        let mut cursor = 25;
+        assert_eq!(
+            name(&message, &mut cursor, message.len(), true),
+            Ok(b"\x03www\x07example\x03com\x00".to_vec()),
+            "short_cname_name_control"
+        );
+        assert_eq!(cursor, 31, "short_cname_consumed_cursor_control");
+        let mut self_pos = 31;
+        assert_eq!(
+            name(&message, &mut self_pos, message.len(), true),
+            Err(LookupFailure::MalformedResponse),
+            "self_pointer_rejection_control"
+        );
+    }
+}
+
+#[cfg(test)]
+mod txt_character_string_wire_tests {
+    use super::*;
+
+    #[test]
+    fn txt_overrun_and_zero_rdlength_rejected() {
+        let mut message: Vec<u8> = vec![0x55; 32];
+        message.extend_from_slice(&[5, b'a', b'b', b'c']);
+        assert_eq!(
+            uncompress_rdata(&message, 32, 36, 16),
+            Err(LookupFailure::MalformedResponse),
+            "txt_character_string_framing_rejected"
+        );
+        assert_eq!(
+            uncompress_rdata(&message, 36, 36, 16),
+            Err(LookupFailure::MalformedResponse),
+            "txt_character_string_framing_rejected"
+        );
+    }
+
+    #[test]
+    fn txt_valid_strings_and_max_character_string_accepted() {
+        let mut message: Vec<u8> = vec![0x55; 32];
+        message.extend_from_slice(&[2, b'h', b'i', 0, 3, b'd', b'o', b'g']);
+        message.push(255);
+        message.extend_from_slice(&[b'x'; 255]);
+        assert_eq!(
+            uncompress_rdata(&message, 32, 40, 16),
+            Ok(message[32..40].to_vec()),
+            "valid_txt_strings_control"
+        );
+        assert_eq!(
+            uncompress_rdata(&message, 40, 296, 16),
+            Ok(message[40..296].to_vec()),
+            "max_length_txt_string_control"
+        );
+    }
 }

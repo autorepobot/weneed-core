@@ -382,7 +382,7 @@ pub fn decode_h1_request_head(
     let (method, target, version) = parse_request_line(request_line)?;
     let headers = parse_headers(field_lines, limits.headers)?;
     validate_host(version, &headers)?;
-    let framing = resolve_framing(&headers, limits.body_bytes)?;
+    let framing = resolve_framing(&headers, Some(limits.body_bytes))?;
     if version == H1Version::Http10 && framing == H1BodyFraming::Chunked {
         return Err(H1CodecError::UnsupportedTransferEncoding);
     }
@@ -423,16 +423,16 @@ pub fn decode_h1_response_head(
     };
     let (version, status) = parse_status_line(status_line)?;
     let headers = parse_headers(field_lines, limits.headers)?;
-    let mut framing = resolve_framing(&headers, limits.body_bytes)?;
+    let no_body = request_method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || matches!(status, 204 | 304);
+    let mut framing = resolve_framing(&headers, (!no_body).then_some(limits.body_bytes))?;
     if version == H1Version::Http10 && framing == H1BodyFraming::Chunked {
         return Err(H1CodecError::UnsupportedTransferEncoding);
     }
     let connection = connection_directives(&headers)?;
     reject_upgrade(&headers, connection.upgrade || status == 101)?;
-    if request_method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || matches!(status, 204 | 304)
-    {
+    if no_body {
         framing = H1BodyFraming::None;
     } else if framing == H1BodyFraming::None {
         framing = H1BodyFraming::CloseDelimited;
@@ -1331,7 +1331,7 @@ fn validate_host_value(value: &[u8]) -> Result<(), H1CodecError> {
 
 fn resolve_framing(
     headers: &[H1Header],
-    maximum_body: usize,
+    maximum_body: Option<usize>,
 ) -> Result<H1BodyFraming, H1CodecError> {
     let mut content_length = None;
     let mut transfer_codings = Vec::new();
@@ -1340,7 +1340,7 @@ fn resolve_framing(
             if content_length.is_some() {
                 return Err(H1CodecError::RepeatedContentLength);
             }
-            content_length = Some(parse_content_length(&header.value)?);
+            content_length = Some(content_length_digits(&header.value)?);
         } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
             for coding in header.value.split(|byte| *byte == b',') {
                 let coding = trim_ows(coding);
@@ -1368,31 +1368,34 @@ fn resolve_framing(
     if !transfer_codings.is_empty() {
         return Ok(H1BodyFraming::Chunked);
     }
-    match content_length {
-        Some(length) => {
-            if length > maximum_body {
-                Err(H1CodecError::BodyTooLarge)
-            } else {
-                Ok(H1BodyFraming::ContentLength(length))
-            }
-        }
-        None => Ok(H1BodyFraming::None),
-    }
+    // A HEAD or 304 Content-Length describes the selected representation.
+    // Validate the field and framing conflicts even when no body is read,
+    // but never convert a metadata-only decimal into a native index.
+    let (Some(digits), Some(limit)) = (content_length, maximum_body) else {
+        return Ok(H1BodyFraming::None);
+    };
+    let length = decimal_length(digits)
+        .filter(|length| *length <= limit)
+        .ok_or(H1CodecError::BodyTooLarge)?;
+    Ok(H1BodyFraming::ContentLength(length))
 }
 
-fn parse_content_length(value: &[u8]) -> Result<usize, H1CodecError> {
+fn content_length_digits(value: &[u8]) -> Result<&[u8], H1CodecError> {
     let value = trim_ows(value);
     if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
         return Err(H1CodecError::InvalidContentLength);
     }
-    let mut length = 0_usize;
-    for digit in value {
-        length = length
-            .checked_mul(10)
-            .and_then(|length| length.checked_add(usize::from(*digit - b'0')))
-            .ok_or(H1CodecError::InvalidContentLength)?;
-    }
-    Ok(length)
+    Ok(value)
+}
+
+fn decimal_length(digits: &[u8]) -> Option<usize> {
+    digits.iter().try_fold(0usize, |length, digit| {
+        length.checked_mul(10)?.checked_add(usize::from(*digit - b'0'))
+    })
+}
+
+fn parse_content_length(value: &[u8]) -> Result<usize, H1CodecError> {
+    decimal_length(content_length_digits(value)?).ok_or(H1CodecError::InvalidContentLength)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1419,7 +1422,7 @@ fn merge_connection_tokens(
 ) -> Result<(), H1CodecError> {
     for token in value.split(|byte| *byte == b',') {
         let token = trim_ows(token);
-        if token.is_empty() || !token.iter().copied().all(is_token_byte) {
+        if !token.is_empty() && !token.iter().copied().all(is_token_byte) {
             return Err(H1CodecError::InvalidConnectionToken);
         }
         directives.close |= token.eq_ignore_ascii_case(b"close");
@@ -1456,17 +1459,9 @@ const fn keep_alive(
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, H1CodecError> {
-    let (size, extension) = line
-        .iter()
-        .position(|byte| *byte == b';')
-        .and_then(|separator| line.split_at_checked(separator))
-        .map_or((line, None), |(size, rest)| (size, rest.get(1..)));
-    let size = trim_ows(size);
-    if size.is_empty() || !size.iter().all(u8::is_ascii_hexdigit) {
-        return Err(H1CodecError::InvalidChunkSize);
-    }
-    if extension.is_some_and(|extension| extension.iter().any(|byte| *byte < b' ' || *byte == 0x7f))
-    {
+    let digits = line.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+    let (size, extensions) = line.split_at_checked(digits).ok_or(H1CodecError::InvalidChunkSize)?;
+    if size.is_empty() || !valid_chunk_extensions(extensions) {
         return Err(H1CodecError::InvalidChunkSize);
     }
     let mut parsed = 0_usize;
@@ -1483,6 +1478,59 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, H1CodecError> {
             .ok_or(H1CodecError::InvalidChunkSize)?;
     }
     Ok(parsed)
+}
+
+// RFC 9112 section 7.1.1. BWS before a semicolon belongs to the
+// extension, never to a bare size. The extension value may contain quoted
+// semicolons and escaped quotes, so splitting on every semicolon is unsafe.
+fn valid_chunk_extensions(mut tail: &[u8]) -> bool {
+    while !tail.is_empty() {
+        let Some(after_separator) = skip_ows(tail).strip_prefix(b";") else {
+            return false;
+        };
+        let Some(after_name) = after_token(skip_ows(after_separator)) else {
+            return false;
+        };
+        tail = skip_ows(after_name);
+        if let Some(after_equals) = tail.strip_prefix(b"=") {
+            let value = skip_ows(after_equals);
+            let after_value = match value.strip_prefix(b"\"") {
+                Some(quoted) => after_quoted_value(quoted),
+                None => after_token(value),
+            };
+            let Some(rest) = after_value else {
+                return false;
+            };
+            // Preserve receiver tolerance for padding after a complete
+            // extension while still requiring a valid name and value.
+            tail = skip_ows(rest);
+        }
+    }
+    true
+}
+
+fn after_token(input: &[u8]) -> Option<&[u8]> {
+    let len = input.iter().take_while(|&&b| is_token_byte(b)).count();
+    if len == 0 { None } else { input.get(len..) }
+}
+
+fn after_quoted_value(mut input: &[u8]) -> Option<&[u8]> {
+    while let Some((&byte, rest)) = input.split_first() {
+        input = rest;
+        match byte {
+            b'"' => return Some(rest),
+            b'\\' => {
+                let (&escaped, tail) = rest.split_first()?;
+                if !matches!(escaped, b'\t' | b' '..=b'~' | 0x80..=0xff) {
+                    return None;
+                }
+                input = tail;
+            }
+            b'\t' | b' '..=b'~' | 0x80..=0xff => {}
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn append_header_line(
@@ -1541,7 +1589,7 @@ fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, H1CodecError> {
     Ok(output)
 }
 
-fn trim_ows(mut input: &[u8]) -> &[u8] {
+fn skip_ows(mut input: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = input.split_first() {
         if matches!(first, b' ' | b'\t') {
             input = rest;
@@ -1549,6 +1597,11 @@ fn trim_ows(mut input: &[u8]) -> &[u8] {
             break;
         }
     }
+    input
+}
+
+fn trim_ows(input: &[u8]) -> &[u8] {
+    let mut input = skip_ows(input);
     while let Some((&last, rest)) = input.split_last() {
         if matches!(last, b' ' | b'\t') {
             input = rest;
@@ -1593,3 +1646,11 @@ const fn reason_phrase(status: u16) -> &'static str {
 #[cfg(test)]
 #[path = "unit_tests/inline/http1_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit_tests/http1_connection_empty_list_tests.rs"]
+mod http1_connection_empty_list_tests;
+
+#[cfg(test)]
+#[path = "unit_tests/http1_framing_tests.rs"]
+mod http1_framing_tests;

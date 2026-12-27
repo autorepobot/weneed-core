@@ -46,6 +46,11 @@ struct UserStatsEntry {
 }
 
 impl UserStatsEntry {
+    fn read_traffic(&mut self, uplink: bool, reset: bool) -> u64 {
+        let counter = if uplink { &mut self.uplink_bytes } else { &mut self.downlink_bytes };
+        if reset { std::mem::take(counter) } else { *counter }
+    }
+
     fn online_ip_count_distinct(&self) -> usize {
         if self.static_online_ips.is_empty() {
             self.online_ip_refs.len()
@@ -65,6 +70,54 @@ impl UserStatsEntry {
             merged.into_iter().collect()
         }
     }
+}
+
+// Both components can contain colons. Only compare the full rendered
+// name. An account alias is a fallback, never a second reset target.
+enum UserSelector<'a> {
+    Exact(StatsUserKey),
+    Account(&'a str),
+}
+
+impl<'a> UserSelector<'a> {
+    fn resolve(
+        users: &BTreeMap<StatsUserKey, UserStatsEntry>,
+        name: &'a str,
+        allow_legacy_online: bool,
+    ) -> Option<Self> {
+        let mut exact = users.keys().filter(|key| key.snapshot_map_key().as_ref() == name);
+        if let Some(key) = exact.next() {
+            return exact.next().is_none().then(|| Self::Exact(key.clone()));
+        }
+        if users.keys().any(|key| key.account_id.as_ref() == name) {
+            return Some(Self::Account(name));
+        }
+        if allow_legacy_online && let Some((tag, account)) = name.split_once(':') {
+            let key = StatsUserKey::new(Some(tag), account);
+            return users.contains_key(&key).then_some(Self::Exact(key));
+        }
+        None
+    }
+
+    fn matches(&self, key: &StatsUserKey) -> bool {
+        match self {
+            Self::Exact(target) => key == target,
+            Self::Account(id) => key.account_id.as_ref() == *id,
+        }
+    }
+}
+
+// QueryStats has no per-counter error channel. A duplicate rendered name
+// cannot be reset safely, so exclude both entries from the reset result.
+fn duplicate_user_metrics(users: &BTreeMap<StatsUserKey, UserStatsEntry>) -> BTreeSet<Box<str>> {
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    for key in users.keys() {
+        if let Some(repeated) = seen.replace(key.snapshot_map_key()) {
+            duplicates.insert(repeated);
+        }
+    }
+    duplicates
 }
 
 struct ActiveConnectionMetadata {
@@ -712,35 +765,14 @@ impl StatsCollector {
             && self.inner.users_enabled()
             && let Some((user_sel, dir)) = split_traffic_metric_suffix(rest)
         {
-            let mut sum = 0u64;
-            let mut matched = false;
-            for (k, entry) in &mut state.users {
-                let hit = if let Some((ib, acct)) = user_sel.split_once(':') {
-                    k.inbound_tag.as_ref() == ib && k.account_id.as_ref() == acct
-                } else {
-                    k.snapshot_map_key().as_ref() == user_sel || k.account_id.as_ref() == user_sel
-                };
-                if hit {
-                    matched = true;
-                    let val = if dir {
-                        let v = entry.uplink_bytes;
-                        if reset {
-                            entry.uplink_bytes = 0;
-                        }
-                        v
-                    } else {
-                        let v = entry.downlink_bytes;
-                        if reset {
-                            entry.downlink_bytes = 0;
-                        }
-                        v
-                    };
-                    sum = sum.saturating_add(val);
-                }
-            }
-            if matched {
-                return Some(i64::try_from(sum).unwrap_or(i64::MAX));
-            }
+            // Resolve ambiguity under the same lock as the reset.
+            let selector = UserSelector::resolve(&state.users, user_sel, false)?;
+            let sum = state.users.iter_mut()
+                .filter(|(key, _)| selector.matches(key))
+                .fold(0u64, |sum, (_, entry)| {
+                    sum.saturating_add(entry.read_traffic(dir, reset))
+                });
+            return Some(i64::try_from(sum).unwrap_or(i64::MAX));
         }
         None
     }
@@ -775,25 +807,21 @@ impl StatsCollector {
             }
         }
         if self.inner.users_enabled() {
-            for (k, entry) in &mut state.users {
-                let user_key = k.snapshot_map_key();
+            let duplicates = if reset {
+                duplicate_user_metrics(&state.users)
+            } else {
+                BTreeSet::new()
+            };
+            for (key, entry) in &mut state.users {
+                let user_key = key.snapshot_map_key();
+                if duplicates.contains(&user_key) {
+                    continue;
+                }
                 for (suffix, is_up) in [("uplink", true), ("downlink", false)] {
                     let metric = format!("user>>>{user_key}>>>traffic>>>{suffix}");
                     if pattern.is_empty() || metric.contains(pattern) {
-                        let val = if is_up {
-                            let v = entry.uplink_bytes;
-                            if reset {
-                                entry.uplink_bytes = 0;
-                            }
-                            v
-                        } else {
-                            let v = entry.downlink_bytes;
-                            if reset {
-                                entry.downlink_bytes = 0;
-                            }
-                            v
-                        };
-                        out.push((metric, i64::try_from(val).unwrap_or(i64::MAX)));
+                        let value = entry.read_traffic(is_up, reset);
+                        out.push((metric, i64::try_from(value).unwrap_or(i64::MAX)));
                     }
                 }
             }
@@ -813,13 +841,9 @@ impl StatsCollector {
         let state = lock_recover(&self.inner.state);
         let mut total = 0usize;
         let mut matched = false;
+        let selector = UserSelector::resolve(&state.users, sel, true)?;
         for (k, entry) in &state.users {
-            let hit = if let Some((ib, acct)) = sel.split_once(':') {
-                k.inbound_tag.as_ref() == ib && k.account_id.as_ref() == acct
-            } else {
-                k.snapshot_map_key().as_ref() == sel || k.account_id.as_ref() == sel
-            };
-            if hit {
+            if selector.matches(k) {
                 matched = true;
                 total = total.saturating_add(if self.inner.track_online_ips() {
                     entry.online_ip_count_distinct()
@@ -843,13 +867,9 @@ impl StatsCollector {
         let state = lock_recover(&self.inner.state);
         let mut ips = BTreeMap::new();
         let mut matched = false;
+        let selector = UserSelector::resolve(&state.users, sel, true)?;
         for (k, entry) in &state.users {
-            let hit = if let Some((ib, acct)) = sel.split_once(':') {
-                k.inbound_tag.as_ref() == ib && k.account_id.as_ref() == acct
-            } else {
-                k.snapshot_map_key().as_ref() == sel || k.account_id.as_ref() == sel
-            };
-            if hit {
+            if selector.matches(k) {
                 matched = true;
                 for ip in entry.online_ips_sorted() {
                     ips.insert(ip.to_string(), 1);
@@ -1045,3 +1065,7 @@ fn read_and_opt_reset_scope(
 #[cfg(test)]
 #[path = "unit_tests/inline/stats_runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit_tests/user_traffic_counter_lookup_tests.rs"]
+mod user_traffic_counter_lookup_tests;

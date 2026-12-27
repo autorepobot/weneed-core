@@ -1276,3 +1276,68 @@ fn real_short_connections_reap_dead_registry_entries_during_stable_network() {
     server.join().unwrap();
     assert!(authority.registry_entries_without_reaping_for_test() <= 1);
 }
+
+#[test]
+fn snapshot_stopped_is_observable_only_after_lease_cancellation_signals() {
+    let authority = authority();
+    let first = authority
+        .commit_candidate(authority.begin_candidate().expect("initial selection"))
+        .expect("register first lease");
+    let second = authority
+        .commit_candidate(authority.begin_candidate().expect("initial selection"))
+        .expect("register second lease");
+    let (entered, release) = first.arm_cancellation_probe_for_test();
+    let stopping = authority.clone();
+    let worker = thread::spawn(move || stopping.stop());
+    let entered_cause = entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stop reaches lease cancellation probe");
+
+    let new_admission = authority.begin_candidate();
+    let first_cancelled_during_probe = first.is_cancelled();
+    let second_cancelled_during_probe = second.is_cancelled();
+    let snapshot_stopped_during_probe = authority.snapshot().stopped;
+
+    release.send(()).expect("release cancellation probe");
+    worker.join().expect("join stop worker");
+
+    assert_eq!(entered_cause, NetworkCancellationCause::ScopeStop);
+    assert!(matches!(
+        new_admission,
+        Err(NetworkAdmissionError::Stopped)
+    ));
+    assert!(!first_cancelled_during_probe && !second_cancelled_during_probe);
+    assert!(
+        !snapshot_stopped_during_probe,
+        "snapshot().stopped was observable while lease cancellation signals were still pending"
+    );
+    assert!(authority.snapshot().stopped);
+    assert!(first.is_cancelled() && second.is_cancelled());
+}
+
+#[test]
+fn stop_abort_callback_observes_settled_snapshot_without_reentrant_deadlock() {
+    let authority = authority();
+    let lease = authority
+        .commit_candidate(authority.begin_candidate().expect("initial selection"))
+        .expect("register lease");
+    let token = lease.cancellation_token();
+    let callback_authority = authority.clone();
+    let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+    lease.register_abort(move || {
+        let stopped_visible = callback_authority.snapshot().stopped;
+        let admission_fenced = matches!(
+            callback_authority.begin_candidate(),
+            Err(NetworkAdmissionError::Stopped)
+        );
+        let token_cancelled = token.is_cancelled();
+        observed_tx
+            .send((stopped_visible, admission_fenced, token_cancelled))
+            .expect("snapshot observer remains connected");
+    });
+
+    authority.stop();
+    let outcome = observed_rx.recv_timeout(Duration::from_secs(5));
+    assert_eq!(outcome, Ok((true, true, true)));
+    assert!(lease.is_cancelled());
+}

@@ -524,6 +524,47 @@ pub(super) struct ParsedHttpUrl {
     pub(super) is_loopback_literal: bool,
 }
 
+fn has_uri_scheme(reference: &str) -> bool {
+    let Some((scheme, _)) = reference.split_once(':') else {
+        return false;
+    };
+    scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// RFC 3986 section 5.2.4, applied only to absolute HTTP paths.
+/// Empty segments are significant. Encoded slashes and dots remain opaque.
+fn remove_dot_segments(path: &str) -> String {
+    let mut segments = Vec::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        match segment {
+            "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if path.ends_with("/.") || path.ends_with("/..") {
+        segments.push("");
+    }
+    format!("/{}", segments.join("/"))
+}
+
+fn parse_redirect_url(raw: &str) -> Result<ParsedHttpUrl, FetchError> {
+    let mut url = ParsedHttpUrl::parse(raw)?;
+    let pq = &url.path_and_query;
+    let (path, query) = pq.split_at(pq.find('?').unwrap_or(pq.len()));
+    let mut normalized = remove_dot_segments(path);
+    if normalized != path {
+        normalized.push_str(query);
+        let scheme = if url.origin.https { "https" } else { "http" };
+        url.canonical = format!("{scheme}://{}{normalized}", url.host_header);
+        url.path_and_query = normalized;
+    }
+    Ok(url)
+}
+
 impl ParsedHttpUrl {
     fn parse(raw: &str) -> Result<Self, FetchError> {
         if raw.is_empty()
@@ -582,37 +623,32 @@ impl ParsedHttpUrl {
     }
 
     fn resolve_redirect(&self, location: &str) -> Result<Self, FetchError> {
-        let loc = location.trim_matches([' ', '\t']);
-        if loc.is_empty() || loc.contains('#') || loc.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        let location = location.trim_matches([' ', '\t']);
+        if location.bytes().any(|b| b <= b' ' || b == 0x7f) {
             return Err(FetchError::InvalidUrl("invalid redirect Location header"));
         }
-        if loc.contains("://") {
-            return Self::parse(loc);
+        let reference = location.split_once('#').map_or(location, |(head, _)| head);
+        if reference.is_empty() {
+            return Ok(self.clone());
         }
-        if let Some(after_slashes) = loc.strip_prefix("//") {
-            let scheme = if self.origin.https { "https" } else { "http" };
-            return Self::parse(&format!("{scheme}://{after_slashes}"));
+        if has_uri_scheme(reference) {
+            return parse_redirect_url(reference);
         }
         let scheme = if self.origin.https { "https" } else { "http" };
-        if loc.starts_with('/') {
-            return Self::parse(&format!("{scheme}://{}{loc}", self.host_header));
+        if reference.starts_with("//") {
+            return parse_redirect_url(&format!("{scheme}:{reference}"));
         }
-        if loc.starts_with('?') {
-            let base_path = self
-                .path_and_query
-                .split_once('?')
-                .map_or(self.path_and_query.as_str(), |(p, _)| p);
-            return Self::parse(&format!("{scheme}://{}{base_path}{loc}", self.host_header));
+        let authority = &self.host_header;
+        let base = self.path_and_query.split_once('?').map_or(self.path_and_query.as_str(), |(p, _)| p);
+        if reference.starts_with('?') {
+            return Self::parse(&format!("{scheme}://{authority}{base}{reference}"));
         }
-        let base_path = self
-            .path_and_query
-            .split_once('?')
-            .map_or(self.path_and_query.as_str(), |(p, _)| p);
-        let prefix = base_path
-            .rfind('/')
-            .and_then(|pos| base_path.get(..=pos))
-            .unwrap_or("/");
-        Self::parse(&format!("{scheme}://{}{prefix}{loc}", self.host_header))
+        let prefix = if reference.starts_with('/') {
+            ""
+        } else {
+            base.rfind('/').and_then(|pos| base.get(..=pos)).unwrap_or("/")
+        };
+        parse_redirect_url(&format!("{scheme}://{authority}{prefix}{reference}"))
     }
 }
 
@@ -627,11 +663,9 @@ fn parse_authority(authority: &str) -> Result<(String, String, Option<u16>, bool
         let ip = ip_text
             .parse::<Ipv6Addr>()
             .map_err(|_| FetchError::InvalidUrl("invalid IPv6 literal"))?;
-        if ip.is_unspecified() || ip.is_multicast() {
-            return Err(FetchError::InvalidUrl("unspecified/multicast IPv6 host"));
-        }
+        let canonical = RemoteOrigin::canonical_literal(IpAddr::V6(ip))
+            .ok_or(FetchError::InvalidUrl("remote URL requires a unicast IP literal"))?;
         let port = parse_port_tail(tail)?;
-        let canonical = ip.to_canonical();
         let (bare, bracketed, is_loopback) = match canonical {
             IpAddr::V6(v6) => {
                 let s = v6.to_string();
@@ -656,7 +690,7 @@ fn parse_authority(authority: &str) -> Result<(String, String, Option<u16>, bool
         return Err(FetchError::InvalidUrl("URL host is empty"));
     }
     if let Ok(ip) = host_text.parse::<Ipv4Addr>() {
-        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        if RemoteOrigin::canonical_literal(IpAddr::V4(ip)).is_none() {
             return Err(FetchError::InvalidUrl("invalid IPv4 literal host"));
         }
         let s = ip.to_string();
@@ -1058,3 +1092,7 @@ pub(crate) async fn dial_url_stream(
     .map_err(|err| err.to_string())?;
     Ok(stream)
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/redirect_uri_reference_resolution_tests.rs"]
+mod redirect_uri_reference_resolution_tests;

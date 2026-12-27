@@ -641,7 +641,8 @@ pub fn account_id_for_password(password: &str) -> Box<str> {
 fn find_entry_index(entries: &[Hysteria2LiveUserEntry], id: &str) -> Option<usize> {
     entries
         .iter()
-        .position(|e| e.account_id.as_ref() == id || e.name.as_ref() == id)
+        .position(|e| e.account_id.as_ref() == id)
+        .or_else(|| entries.iter().position(|e| e.name.as_ref() == id))
 }
 
 fn ct_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
@@ -651,3 +652,7 @@ fn ct_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
     }
     diff == 0
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/hy2_account_id_lookup_tests.rs"]
+mod hy2_account_id_lookup_tests;

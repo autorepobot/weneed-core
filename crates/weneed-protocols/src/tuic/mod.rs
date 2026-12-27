@@ -7,6 +7,9 @@
 //! and `general.api` expose redacted `tuic:<12hex>` account views unconditionally; `server` and
 //! `client` require `feature = "transport-tuic"`.
 
+#[cfg(feature = "transport-tuic")]
+const STREAM_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub mod accounts;
 #[cfg(feature = "transport-tuic")]
 pub mod client;
@@ -16,6 +19,8 @@ pub mod pre_auth;
 pub mod protocol;
 #[cfg(feature = "transport-tuic")]
 pub mod server;
+#[cfg(feature = "transport-tuic")]
+mod uni;
 #[cfg(feature = "transport-tuic")]
 pub mod uot;
 

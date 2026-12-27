@@ -50,18 +50,24 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_tx_id: &[u8; 12]) -> Opt
         return None;
     }
     let body_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
-    let mut cursor = rest.get(..body_len)?;
+    if body_len != rest.len() || !body_len.is_multiple_of(4) {
+        return None;
+    }
+    let mut cursor = rest;
     let mut fallback_mapped: Option<SocketAddr> = None;
+    let mut found_xor: Option<SocketAddr> = None;
     while let Some((&[t0, t1, l0, l1], after_hdr)) = cursor.split_first_chunk::<4>() {
         let attr_type = u16::from_be_bytes([t0, t1]);
         let attr_len = usize::from(u16::from_be_bytes([l0, l1]));
-        let Some((val, _)) = after_hdr.split_at_checked(attr_len) else {
-            return fallback_mapped;
-        };
+        let val = after_hdr.get(..attr_len)?;
+        if is_unknown_comprehension_required(attr_type) {
+            return None;
+        }
         if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS
+            && found_xor.is_none()
             && let Some(addr) = parse_stun_addr_attr(val, true, expected_tx_id)
         {
-            return Some(addr);
+            found_xor = Some(addr);
         }
         if attr_type == STUN_ATTR_MAPPED_ADDRESS
             && fallback_mapped.is_none()
@@ -70,12 +76,14 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_tx_id: &[u8; 12]) -> Opt
             fallback_mapped = Some(addr);
         }
         let padded = attr_len.saturating_add(3) & !3;
-        let Some(next) = after_hdr.get(padded..) else {
-            break;
-        };
-        cursor = next;
+        cursor = after_hdr.get(padded..)?;
     }
-    fallback_mapped
+    found_xor.or(fallback_mapped)
+}
+
+// RFC 5389 sections 7.3.3 and 18.2, keeping section 12.1 Reserved attributes ignorable.
+fn is_unknown_comprehension_required(attr_type: u16) -> bool {
+    attr_type < 0x8000 && !matches!(attr_type, 0x0001..=0x000B | 0x0014..=0x0015 | 0x0020)
 }
 
 fn parse_stun_addr_attr(val: &[u8], xor: bool, tx_id: &[u8; 12]) -> Option<SocketAddr> {
@@ -396,5 +404,73 @@ mod tests {
             parse_stun_binding_response(&mapped, &tx_id),
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)), 24000))
         );
+    }
+}
+
+#[cfg(test)]
+mod stun_comprehension_tests {
+    use super::*;
+
+    // XOR-MAPPED-ADDRESS (0x0020), value length 8: port 0xeb7e ^ 0x2112 = 0xca6c (51820),
+    // address (ea,12,d5,4b) ^ (21,12,a4,42) = (cb,00,71,09) = 203.0.113.9.
+    const XOR_TLV_V4: [u8; 12] = [
+        0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xeb, 0x7e, 0xea, 0x12, 0xd5, 0x4b,
+    ];
+    // Unassigned comprehension-required attribute 0x7000 (RFC 5389 0x0000..=0x7FFF range).
+    const UNKNOWN_REQ_TLV: [u8; 8] = [0x70, 0x00, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef];
+    // Registered comprehension-optional SOFTWARE attribute (0x8022, RFC 5389 section 18.2).
+    const OPTIONAL_TLV: [u8; 8] = [0x80, 0x22, 0x00, 0x04, b't', b'e', b's', b't'];
+    // Reserved RFC 3489 RESPONSE-ADDRESS (0x0002): RFC 5389 section 12.1 says client MUST ignore it.
+    const RESERVED_TLV: [u8; 12] = [0x00, 0x02, 0x00, 0x08, 0x00, 0x01, 0x00, 0x35, 192, 0, 2, 1];
+
+    fn wrap_stun_success(tlvs: &[u8], tx_id: &[u8; 12]) -> Vec<u8> {
+        let body_len = u16::try_from(tlvs.len())
+            .expect("STUN TLV body fits u16")
+            .to_be_bytes();
+        let mut frame = Vec::with_capacity(STUN_HEADER_LEN + tlvs.len());
+        frame.extend_from_slice(&[0x01, 0x01]);
+        frame.extend_from_slice(&body_len);
+        frame.extend_from_slice(&STUN_MAGIC_COOKIE_BYTES);
+        frame.extend_from_slice(tx_id);
+        frame.extend_from_slice(tlvs);
+        frame
+    }
+
+    #[test]
+    fn unknown_comp_required_before_or_after_xor_discards_response() {
+        let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut body_sets: Vec<Vec<u8>> = Vec::with_capacity(4);
+        body_sets.push([XOR_TLV_V4.as_slice(), &[0, 0, 0, 0]].concat());
+        body_sets.push([XOR_TLV_V4.as_slice(), &[0x80, 0x22, 0, 4]].concat());
+        body_sets.push([XOR_TLV_V4.as_slice(), UNKNOWN_REQ_TLV.as_slice()].concat());
+        body_sets.push([UNKNOWN_REQ_TLV.as_slice(), XOR_TLV_V4.as_slice()].concat());
+
+        for chunk_list in body_sets {
+            let frame_bytes = wrap_stun_success(&chunk_list, &tx_id);
+            let outcome = parse_stun_binding_response(&frame_bytes, &tx_id);
+            assert!(
+                outcome.is_none(),
+                "unknown comprehension-required STUN attribute must discard success response: got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn comprehension_optional_and_reserved_stun_attributes_still_accept_xor() {
+        let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let expected_addr = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            51_820,
+        ));
+        let valid_cases = [
+            [OPTIONAL_TLV.as_slice(), XOR_TLV_V4.as_slice()].concat(),
+            [XOR_TLV_V4.as_slice(), OPTIONAL_TLV.as_slice()].concat(),
+            [RESERVED_TLV.as_slice(), XOR_TLV_V4.as_slice()].concat(),
+        ];
+        for item in valid_cases {
+            let wire_ok = wrap_stun_success(&item, &tx_id);
+            let parsed_ok = parse_stun_binding_response(&wire_ok, &tx_id);
+            assert_eq!(parsed_ok, expected_addr);
+        }
     }
 }

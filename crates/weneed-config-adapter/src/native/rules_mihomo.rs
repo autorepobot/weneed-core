@@ -179,7 +179,7 @@ fn domain(
 }
 
 fn domain_regex(value: &str, path: &str) -> Result<Condition, ConfigError> {
-    let regex = DomainRegex::new(value)
+    let regex = DomainRegex::new_with_case(value, true)
         .map_err(|_| invalid(path, "invalid or oversized Mihomo domain regex"))?;
     Ok(Condition::DomainRegex(Box::new([regex])))
 }
@@ -309,4 +309,65 @@ fn ports(value: &str, path: &str) -> Result<Box<[PortRange]>, ConfigError> {
             port_range(value, path)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod mihomo_domain_regex_ignore_case_tests {
+    use super::*;
+    use weneed_routing_core::{DomainName, MatchTarget, Truth};
+
+    #[test]
+    fn classical_domain_regex_ignores_case_in_pattern() {
+        let conditions = Behavior::Classical
+            .read(
+                "DOMAIN-REGEX,^Example\\.com$\n",
+                "$.classical",
+                &mut SkippedDomains::default(),
+            )
+            .expect("mihomo_domain_regex_case_insensitive_miss");
+        assert_eq!(
+            conditions.len(),
+            1,
+            "mihomo_domain_regex_case_insensitive_miss"
+        );
+        let domain = DomainName::from_hostname("example.com").expect("valid domain");
+        assert_eq!(
+            conditions[0].evaluate(&MatchTarget::query(&domain)),
+            Truth::True,
+            "mihomo_domain_regex_case_insensitive_miss",
+        );
+        let sub = DomainName::from_hostname("www.example.com").expect("valid subdomain");
+        assert_eq!(
+            conditions[0].evaluate(&MatchTarget::query(&sub)),
+            Truth::False,
+            "mihomo_domain_regex_anchor_preserved",
+        );
+    }
+
+    #[test]
+    fn classical_domain_regex_lowercase_and_syntax_controls_hold() {
+        let lowercase = Behavior::Classical
+            .read(
+                "DOMAIN-REGEX,^good\\.example$\n",
+                "$.classical",
+                &mut SkippedDomains::default(),
+            )
+            .expect("control lowercase domain regex must parse");
+        assert_eq!(lowercase.len(), 1, "control condition count");
+        let good = DomainName::from_hostname("good.example").expect("valid good domain");
+        assert_eq!(
+            lowercase[0].evaluate(&MatchTarget::query(&good)),
+            Truth::True
+        );
+        assert!(
+            Behavior::Classical
+                .read(
+                    "DOMAIN-REGEX,[unclosed\n",
+                    "$.classical",
+                    &mut SkippedDomains::default(),
+                )
+                .is_err(),
+            "control invalid domain regex must fail closed",
+        );
+    }
 }

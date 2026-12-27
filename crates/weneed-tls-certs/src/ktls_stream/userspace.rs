@@ -27,7 +27,9 @@ pub(super) const CONTENT_ALERT: u8 = 21;
 pub(super) const CONTENT_HANDSHAKE: u8 = 22;
 pub(super) const CONTENT_APPLICATION_DATA: u8 = 23;
 pub(super) const ALERT_LEVEL_WARNING: u8 = 1;
+#[cfg(test)]
 pub(super) const ALERT_LEVEL_FATAL: u8 = 2;
+const ALERT_DESC_USER_CANCELED: u8 = 90;
 pub(super) const ALERT_DESC_CLOSE_NOTIFY: u8 = 0;
 pub(super) const HANDSHAKE_NEW_SESSION_TICKET: u8 = 4;
 
@@ -43,6 +45,32 @@ pub enum TlsAeadKind {
     Aes128Gcm,
     Aes256Gcm,
     Chacha20Poly1305,
+}
+
+/// Returns true only for an orderly end of application data.
+pub(super) fn alert_closes_stream(
+    version: TlsProtoVersion,
+    bytes: &[u8],
+    label: &str,
+) -> io::Result<bool> {
+    let &[level, description] = bytes else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("malformed {label} alert record"),
+        ));
+    };
+    // RFC 8446 section 6 classifies alerts by description alone. In TLS
+    // 1.2 the level still determines whether a warning can be ignored.
+    match (version, level, description) {
+        (TlsProtoVersion::Tls13, _, ALERT_DESC_CLOSE_NOTIFY)
+        | (TlsProtoVersion::Tls12, ALERT_LEVEL_WARNING, ALERT_DESC_CLOSE_NOTIFY) => Ok(true),
+        (TlsProtoVersion::Tls13, _, ALERT_DESC_USER_CANCELED)
+        | (TlsProtoVersion::Tls12, ALERT_LEVEL_WARNING, _) => Ok(false),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("received {label} fatal alert ({level}, {description})"),
+        )),
+    }
 }
 
 pub(super) fn classify_protocol_cipher(
@@ -619,23 +647,8 @@ impl UserspaceTlsRecordReader {
     }
 
     fn handle_decrypted_alert(&mut self, alert_bytes: &[u8], proto_label: &str) -> io::Result<()> {
-        let &[level, desc] = alert_bytes else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("malformed {proto_label} alert record"),
-            ));
-        };
-        if level == ALERT_LEVEL_WARNING && desc == ALERT_DESC_CLOSE_NOTIFY {
-            self.peer_close_notify = true;
-            Ok(())
-        } else if level == ALERT_LEVEL_FATAL || level != ALERT_LEVEL_WARNING {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("received {proto_label} fatal alert ({level}, {desc})"),
-            ))
-        } else {
-            Ok(())
-        }
+        self.peer_close_notify |= alert_closes_stream(self.version, alert_bytes, proto_label)?;
+        Ok(())
     }
 
     fn process_tls13_record(
@@ -1267,3 +1280,7 @@ mod vectored_record_tests {
         assert_eq!(tls12_err.kind(), io::ErrorKind::InvalidData);
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/tls13_alert_error_classification_tests.rs"]
+mod tls13_alert_error_classification_tests;

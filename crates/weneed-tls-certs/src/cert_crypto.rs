@@ -312,6 +312,9 @@ pub fn parse_rfc3339_secs(raw: &str) -> Result<u64, String> {
         return Err(format!("invalid RFC 3339 timestamp '{raw}'"));
     }
     let parse_u32 = |s: &[u8]| -> Result<u32, String> {
+        if !s.iter().all(u8::is_ascii_digit) {
+            return Err(format!("invalid timestamp number in '{raw}'"));
+        }
         let txt = std::str::from_utf8(s).map_err(|_| format!("invalid timestamp '{raw}'"))?;
         txt.parse::<u32>()
             .map_err(|_| format!("invalid timestamp number in '{raw}'"))
@@ -323,7 +326,7 @@ pub fn parse_rfc3339_secs(raw: &str) -> Result<u64, String> {
     let minute = parse_u32(&[prefix[14], prefix[15]])?;
     let second = parse_u32(&[prefix[17], prefix[18]])?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
@@ -360,7 +363,20 @@ pub fn parse_rfc3339_secs(raw: &str) -> Result<u64, String> {
         + i64::from(minute) * 60
         + i64::from(second)
         - tz_offset_secs;
+    if second == 60 && !is_utc_month_boundary(year, secs) {
+        return Err(format!("invalid leap second in '{raw}'"));
+    }
     u64::try_from(secs).map_err(|_| format!("pre-epoch timestamp '{raw}'"))
+}
+
+// A second numbered 60 rolls into the first UTC second of a month.
+// Validate its position independently of historical leap-second tables.
+// Applying an offset can move the boundary into the adjacent year.
+fn is_utc_month_boundary(local_year: i64, rolled_secs: i64) -> bool {
+    let day = rolled_secs.div_euclid(86_400);
+    rolled_secs.rem_euclid(86_400) == 0
+        && (local_year - 1..=local_year + 1)
+            .any(|year| (1..=12).any(|month| day == days_from_civil(year, month, 1)))
 }
 
 fn is_leap_year(year: i64) -> bool {
@@ -486,10 +502,11 @@ pub fn parse_http_date_secs(raw: &str) -> Result<u64, String> {
         return Err(err());
     }
     let days = days_from_civil(year, month, day);
-    let secs = days * 86_400
-        + i64::from(hour) * 3600
-        + i64::from(minute) * 60
-        + i64::from(second.min(59));
+    let start = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60;
+    if second == 60 && !is_utc_month_boundary(year, start + 60) {
+        return Err(err());
+    }
+    let secs = start + i64::from(second.min(59));
     u64::try_from(secs).map_err(|_| err())
 }
 
@@ -513,6 +530,9 @@ fn parse_asn1_time_secs(tag: u8, body: &[u8]) -> Result<u64, String> {
     let text = std::str::from_utf8(body).map_err(|_| "non-UTF8 ASN.1 time".to_owned())?;
     let bytes = text.as_bytes();
     let parse_two = |s: &[u8]| -> Result<u32, String> {
+        if s.len() != 2 || !s.iter().all(u8::is_ascii_digit) {
+            return Err("bad ASN.1 digits".to_owned());
+        }
         let v = std::str::from_utf8(s).map_err(|_| "bad ASN.1 time".to_owned())?;
         v.parse::<u32>().map_err(|_| "bad ASN.1 digits".to_owned())
     };
@@ -539,15 +559,26 @@ fn parse_asn1_time_secs(tag: u8, body: &[u8]) -> Result<u64, String> {
             let (yyyy_bytes, tail) = without_z
                 .split_at_checked(4)
                 .ok_or_else(|| "invalid GeneralizedTime".to_owned())?;
-            let yyyy = std::str::from_utf8(yyyy_bytes)
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| "invalid GeneralizedTime year".to_owned())?;
-            let no_frac = tail
-                .iter()
-                .position(|&b| b == b'.')
-                .and_then(|dot| tail.get(..dot))
-                .unwrap_or(tail);
+            let yyyy = if yyyy_bytes.iter().all(u8::is_ascii_digit) {
+                std::str::from_utf8(yyyy_bytes)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+            } else {
+                None
+            }
+            .ok_or_else(|| "invalid GeneralizedTime year".to_owned())?;
+            let no_frac = if let Some(dot) = tail.iter().position(|&b| b == b'.') {
+                let frac = tail
+                    .get(dot + 1..)
+                    .ok_or_else(|| "invalid GeneralizedTime fraction".to_owned())?;
+                if frac.is_empty() || !frac.iter().all(u8::is_ascii_digit) {
+                    return Err("invalid GeneralizedTime fraction".to_owned());
+                }
+                tail.get(..dot)
+                    .ok_or_else(|| "invalid GeneralizedTime".to_owned())?
+            } else {
+                tail
+            };
             (yyyy, no_frac)
         }
         _ => return Err("unexpected ASN.1 time tag".to_owned()),
@@ -560,8 +591,20 @@ fn parse_asn1_time_secs(tag: u8, body: &[u8]) -> Result<u64, String> {
     let hour = parse_two(&[h0, h1])?;
     let minute = parse_two(&[mi0, mi1])?;
     let second = parse_two(&[s0, s1])?;
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return Err("out-of-range ASN.1 time".to_owned());
+    }
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    if second == 60 && !is_utc_month_boundary(year, secs) {
+        return Err("invalid ASN.1 leap second".to_owned());
+    }
     u64::try_from(secs).map_err(|_| "pre-epoch ASN.1 time".to_owned())
 }
 
@@ -2007,3 +2050,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "unit_tests/asn1_time_validation_tests.rs"]
+mod asn1_time_validation_tests;

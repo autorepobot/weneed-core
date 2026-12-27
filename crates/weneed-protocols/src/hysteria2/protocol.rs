@@ -250,9 +250,8 @@ pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
     msg: &str,
 ) -> io::Result<()> {
     let raw_msg = msg.as_bytes();
-    let msg_bytes = raw_msg
-        .get(..raw_msg.len().min(MAX_MESSAGE_LENGTH))
-        .unwrap_or(raw_msg);
+    let limit = msg.floor_char_boundary(MAX_MESSAGE_LENGTH);
+    let msg_bytes = &raw_msg[..limit];
     let pad = random_padding(64, 256);
     let mut buf = BytesMut::with_capacity(12 + msg_bytes.len() + pad.len());
     buf.put_u8(u8::from(!ok));
@@ -577,7 +576,7 @@ pub fn parse_host_port(raw: &str) -> io::Result<(Host, u16)> {
     if let Ok(v6) = host_unwrapped.parse::<Ipv6Addr>() {
         return Ok((Host::Ip(IpAddr::V6(v6)), port));
     }
-    let dom = DomainName::from_hostname(host_unwrapped)
+    let dom = DomainName::from_service_name(host_part)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid domain host"))?;
     Ok((Host::Domain(dom), port))
 }
@@ -630,5 +629,190 @@ mod tests {
         let (addr, data) = assembled.expect("reassembled");
         assert_eq!(addr, "[::1]:5353");
         assert_eq!(data.as_ref(), payload.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod hy2_wire_domain_target_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wire_service_name_reaches_native_tcp_route_without_relaxing_hostnames() {
+        use weneed_routing_core::{
+            Condition, DomainPattern, NativeRouteAction, NativeRouteRule, ResolveError,
+            ResolveQuery, Resolver, RouteOptions, RouteRuleExt, Router, RoutingStrategy,
+        };
+        struct NoDns;
+        impl Resolver for NoDns {
+            fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {
+                Err(ResolveError::Cancelled)
+            }
+        }
+
+        let target = "Edge_Node.example.";
+        assert!(DomainName::from_hostname(target).is_err(), "strict config hostname");
+        let data = encode_tcp_request(&format!("{target}:443")).expect("TCP request");
+        let mut request = io::Cursor::new(data);
+        assert_eq!(read_varint(&mut request).await.expect("request type"), FRAME_TYPE_TCP_REQUEST);
+        let address = read_tcp_request_after_type(&mut request).await.expect("wire host");
+        let destination = parse_destination(&address, Network::Tcp).expect("wire destination");
+        let rule = NativeRouteRule {
+            when: Some(Condition::Domain(Box::new([
+                DomainPattern::full("edge_node.example").expect("domain pattern"),
+            ]))),
+            action: NativeRouteAction::Outbound { tag: "service".to_owned(), options: RouteOptions::default() },
+            audit_tag: None,
+            ext: RouteRuleExt::default(),
+        };
+        let router = Router::new(RoutingStrategy::AsIs, Vec::new(), NoDns)
+            .with_native_rules(vec![rule])
+            .with_final_outbound("fallback");
+        let selected = router.pick_route(&destination).expect("native routing").expect("decision");
+        assert_eq!(selected.outbound_tag(), "service");
+        assert_eq!(selected.target().port(), 443);
+        assert_eq!(selected.target().network(), Network::Tcp);
+    }
+
+    #[test]
+    fn service_name_exception_does_not_relax_tls_server_names() {
+        let make_plan = |name: &str| {
+            let config = serde_json::json!({
+                "general": {"schema":{"major":1,"minor":0}},
+                "inbound":[{"tag":"in","protocol":"socks","listen":{"address":"127.0.0.1","port":1080},"settings":{}}],
+                "outbound":[{"tag":"hy","protocol":"hysteria2",
+                    "server":{"address":"127.0.0.1","port":443},
+                    "security":{"type":"tls","settings":{"serverName":name,"trust":{"systemRoots":true}}},
+                    "settings":{"password":"test"}}],
+                "route":{"final":"hy"}
+            });
+            weneed_config_adapter::parse_native_config_json(&config.to_string())
+        };
+        make_plan("hy.example").expect("valid SNI control");
+        let Err(err) = make_plan("hy_node.example") else {
+            panic!("underscore SNI must remain invalid");
+        };
+        assert!(err.path().contains("serverName"), "{err}");
+    }
+
+    #[test]
+    fn underscore_domain_target_roundtrips_format_and_parse() {
+        for name in ["edge_node_1.example.test", "_dns.resolver.arpa"] {
+            let expected_domain =
+                DomainName::new(name).expect("DomainName permits underscore labels");
+            let original = Destination::new(Network::Udp, Host::Domain(expected_domain), 5353);
+            let text = format_destination(&original);
+            {
+                let (parsed_host, parsed_port) =
+                    parse_host_port(&text).expect("formatted Hysteria 2 target address must parse");
+                assert_eq!(parsed_port, 5353);
+                assert_eq!(parsed_host, original.host().clone());
+            }
+            {
+                let roundtrip = parse_destination(&text, Network::Tcp)
+                    .expect("parse_destination must accept formatted destination");
+                assert_eq!(roundtrip.network(), Network::Tcp);
+                assert_eq!(roundtrip.host(), original.host());
+                assert_eq!(roundtrip.port(), 5353);
+            }
+        }
+    }
+
+    #[test]
+    fn standard_host_ports_and_malformed_inputs_keep_baseline_results() {
+        for invalid in ["bad/host:80", "_bad/host:80", "bad..name:80", "[broken:80"] {
+            assert!(parse_host_port(invalid).is_err(), "{invalid}");
+        }
+        {
+            let (parsed_host, parsed_port) =
+                parse_host_port("127.0.0.1:443").expect("ipv4 host port must parse");
+            assert_eq!(parsed_host, Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            assert_eq!(parsed_port, 443);
+        }
+        {
+            let (parsed_host, parsed_port) =
+                parse_host_port("[::1]:8443").expect("ipv6 host port must parse");
+            assert_eq!(parsed_host, Host::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+            assert_eq!(parsed_port, 8443);
+        }
+        {
+            let (parsed_host, parsed_port) =
+                parse_host_port("example.com:53").expect("domain host port must parse");
+            assert_eq!(parsed_port, 53);
+            assert!(matches!(parsed_host, Host::Domain(_)));
+        }
+        assert!(
+            parse_host_port("example.com:0").is_err(),
+            "zero port must remain rejected"
+        );
+        assert!(
+            parse_host_port("example.com:70000").is_err(),
+            "overflow port must remain rejected"
+        );
+        assert!(
+            parse_host_port("example.com").is_err(),
+            "missing port must remain rejected"
+        );
+        assert!(
+            parse_host_port("unbracketed:colon:443").is_err(),
+            "unbracketed colon in host must remain rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hy2_tcp_utf8_limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn long_multibyte_response_message_clamps_to_max_wire_length() {
+        let prefix = "a".repeat(MAX_MESSAGE_LENGTH - 1);
+        let long_message = format!("{prefix}\u{e9}");
+        let mut encoded_response = Vec::new();
+        write_tcp_response(&mut encoded_response, false, &long_message)
+            .await
+            .expect("write TCP response to in-memory buffer");
+        let mut reader = io::Cursor::new(encoded_response.clone());
+        let (is_ok, decoded_message) = read_tcp_response(&mut reader)
+            .await
+            .expect("read_tcp_response decodes the written frame");
+        assert!(
+            !is_ok,
+            "written TCP response must be accepted by read_tcp_response with status preserved"
+        );
+        assert_eq!(
+            decoded_message.as_bytes(),
+            prefix.as_bytes(),
+            "written TCP response must be accepted by read_tcp_response as exact UTF-8 prefix"
+        );
+        let (wire_len, _) =
+            parse_varint(&encoded_response[1..]).expect("parse response msg_len varint");
+        let expected_wire_len = u64::try_from(prefix.len()).expect("prefix length fits u64");
+        assert_eq!(
+            wire_len, expected_wire_len,
+            "wire message length must match UTF-8-boundary-clamped prefix bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_and_exact_limit_response_messages_roundtrip() {
+        let max_ascii_message = "b".repeat(MAX_MESSAGE_LENGTH);
+        let cases = [
+            (true, ""),
+            (true, "ok"),
+            (false, "connection refused"),
+            (true, max_ascii_message.as_str()),
+        ];
+        for (expected_ok, message) in cases {
+            let mut buffer = Vec::new();
+            write_tcp_response(&mut buffer, expected_ok, message)
+                .await
+                .expect("write TCP response to in-memory buffer");
+            let mut reader = io::Cursor::new(buffer);
+            let (decoded_ok, decoded_text) = read_tcp_response(&mut reader)
+                .await
+                .expect("read back TCP response");
+            assert_eq!(decoded_ok, expected_ok);
+            assert_eq!(decoded_text, message);
+        }
     }
 }

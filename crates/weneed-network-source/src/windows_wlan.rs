@@ -30,7 +30,7 @@ const HKEY_LOCAL_MACHINE_VALUE: usize = 0x8000_0002;
 // NLM_CONNECTION_COST_* policy values used by Windows DefaultMediaCost and DusmSvc UserCost.
 const NLM_COST_UNRESTRICTED: u32 = 1;
 const NLM_COST_FIXED: u32 = 2;
-const NLM_COST_VARIABLE: u32 = 3;
+const NLM_COST_VARIABLE: u32 = 4;
 
 // IANA / Windows MIB `IfType` constants.
 const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
@@ -672,5 +672,46 @@ mod tests {
         );
         // On hosts without a user data-limit flag, `is_constrained` remains `None` (honest UNKNOWN).
         assert_eq!(eth_cost.is_constrained, None);
+    }
+}
+
+#[cfg(test)]
+mod nlm_variable_cost_flag_tests {
+    use super::classify_nlm_cost_dword;
+
+    #[test]
+    fn variable_cost_flag_matches_nlm_connection_cost_spec() {
+        assert!(
+            classify_nlm_cost_dword(4) == Some(true),
+            "nlm variable metered cost flag is 4 not 3"
+        );
+        assert!(
+            classify_nlm_cost_dword(3).is_none(),
+            "nlm variable metered cost flag is 4 not 3"
+        );
+    }
+
+    #[test]
+    fn unrestricted_fixed_and_unknown_cost_controls_hold() {
+        assert!(
+            classify_nlm_cost_dword(1) == Some(false),
+            "unrestricted nlm cost one is not metered"
+        );
+        assert!(
+            classify_nlm_cost_dword(2) == Some(true),
+            "fixed nlm cost two is metered"
+        );
+        assert!(
+            classify_nlm_cost_dword(0).is_none(),
+            "zero unknown cost must be rejected"
+        );
+        assert!(
+            classify_nlm_cost_dword(5).is_none(),
+            "five non-nlm cost must be rejected"
+        );
+        assert!(
+            classify_nlm_cost_dword(99).is_none(),
+            "unknown ninety nine cost must be rejected"
+        );
     }
 }

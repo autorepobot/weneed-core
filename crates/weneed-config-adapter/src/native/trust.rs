@@ -432,7 +432,7 @@ fn validate_pem_certificates_inner(
         }
         if in_cert {
             b64.extend(line.chars().filter(|ch| !ch.is_ascii_whitespace()));
-        } else if allow_empty && !line.is_empty() && !line.starts_with('#') {
+        } else if !line.is_empty() && (!allow_empty || !line.starts_with('#')) {
             return Err(invalid(path, "unexpected non-PEM text in CA certificate file"));
         }
     }
@@ -553,3 +553,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/trust_inline_pem_envelope_tests.rs"]
+mod trust_inline_pem_envelope_tests;

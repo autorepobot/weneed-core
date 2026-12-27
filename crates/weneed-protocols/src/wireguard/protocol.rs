@@ -353,14 +353,18 @@ impl AntiReplayWindow {
             return;
         }
         if counter > self.last {
-            let old_block = self.last >> 6;
-            let new_block = counter >> 6;
-            let clear_blocks = (new_block - old_block).min(Self::RING_WORDS as u64);
-            for step in 1..=clear_blocks {
-                let idx = usize::try_from((old_block + step) & ((Self::RING_WORDS as u64) - 1))
-                    .unwrap_or(0);
-                if let Some(slot) = self.ring.get_mut(idx) {
-                    *slot = 0;
+            let from = self.last.saturating_sub(Self::WINDOW_SIZE - 1);
+            let until = counter.saturating_sub(Self::WINDOW_SIZE - 1);
+            let span = until.saturating_sub(from);
+            if span >= Self::WINDOW_SIZE {
+                self.ring = [0; Self::RING_WORDS];
+            } else {
+                for x in from..until {
+                    let word_idx = usize::try_from((x >> 6) & 31).unwrap_or(0);
+                    let bit_idx = x & 63;
+                    if let Some(slot) = self.ring.get_mut(word_idx) {
+                        *slot &= !(1_u64 << bit_idx);
+                    }
                 }
             }
             self.last = counter;
@@ -1591,3 +1595,7 @@ pub fn ip_cookie_bytes(ip: IpAddr) -> Vec<u8> {
         IpAddr::V6(v6) => v6.octets().to_vec(),
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/wg_replay_window_bounds_tests.rs"]
+mod wg_replay_window_bounds_tests;

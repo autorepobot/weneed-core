@@ -557,8 +557,13 @@ pub async fn read_packet_uni_after_cmd<R: AsyncRead + Unpin>(
     let frag_id = fixed[5];
     let size = u16::from_be_bytes([fixed[6], fixed[7]]);
     let addr = TuicAddress::decode_async(reader).await?;
-    let mut payload = vec![0u8; usize::from(size)];
-    reader.read_exact(&mut payload).await?;
+    // Grow only as the peer supplies data. A declared length alone must not
+    // reserve the entire packet, even on an authenticated stream.
+    let mut payload = Vec::new();
+    let read = reader.take(u64::from(size)).read_to_end(&mut payload).await?;
+    if read != usize::from(size) {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok((
         PacketHeader {
             assoc_id,

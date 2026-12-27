@@ -694,9 +694,6 @@ impl TunDns {
         } else if question.edns_version != 0 {
             self.update(|s| s.snapshot.badvers += 1);
             16
-        } else if question.edns.unsupported {
-            self.update(|s| s.snapshot.refused += 1);
-            4
         } else {
             return None;
         };
@@ -2368,13 +2365,16 @@ fn read_name(bytes: &[u8], offset: &mut usize) -> Result<String, ()> {
     let mut end = None;
     let mut labels = Vec::new();
     let mut expanded = 1usize;
-    for _ in 0..128 {
+    // Each jump must be to a prior suffix and reduce the readable prefix.
+    let mut bound = bytes.len();
+    while cursor < bound {
         let length = *bytes.get(cursor).ok_or(())?;
         if length & 0xc0 == 0xc0 {
             let pointer = usize::from(word(bytes, cursor)? & 0x3fff);
-            if pointer >= cursor {
+            if pointer < 12 || pointer >= cursor || cursor + 2 > bound {
                 return Err(());
             }
+            bound = cursor;
             end.get_or_insert(cursor + 2);
             cursor = pointer;
             continue;
@@ -2476,3 +2476,7 @@ fn answer_records(
 #[cfg(all(test, feature = "tun-tcp"))]
 #[path = "unit_tests/tun_dns_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit_tests/frontend_name_pointer_budget_tests.rs"]
+mod frontend_name_pointer_budget_tests;

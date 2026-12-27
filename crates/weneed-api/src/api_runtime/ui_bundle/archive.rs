@@ -700,7 +700,11 @@ fn resolve_tar_entry_name(
         return l;
     }
     let name = hdr.get(0..100).map_or("", cstr_trim);
-    let prefix = hdr.get(345..500).map_or("", cstr_trim);
+    let prefix = if hdr.get(257..263) == Some(b"ustar\0".as_slice()) {
+        hdr.get(345..500).map_or("", cstr_trim)
+    } else {
+        ""
+    };
     if prefix.is_empty() {
         name.to_owned()
     } else {
@@ -751,7 +755,7 @@ fn parse_tar_archive(
     while let Some(hdr) = pos.checked_add(512).and_then(|end| bytes.get(pos..end)) {
         pos += 512;
         if hdr.iter().all(|&b| b == 0) {
-            continue;
+            break;
         }
         if !tar_checksum_ok(hdr) {
             return Err("corrupt tar header checksum".to_owned());
@@ -1054,3 +1058,11 @@ fn parse_zip_archive(
     }
     Ok((files, dirs))
 }
+
+#[cfg(test)]
+#[path = "../../unit_tests/gnu_tar_prefix_tests.rs"]
+mod gnu_tar_prefix_tests;
+
+#[cfg(test)]
+#[path = "../../unit_tests/ui_tar_eoa_termination_tests.rs"]
+mod ui_tar_eoa_termination_tests;

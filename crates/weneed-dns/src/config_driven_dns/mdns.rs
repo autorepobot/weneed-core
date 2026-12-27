@@ -115,7 +115,7 @@ pub fn normalize_mdns_wire_response(
         .ok_or(LookupFailure::MalformedResponse)?;
     let rx_id = u16::from_be_bytes([id0, id1]);
     let flags = u16::from_be_bytes([f0, f1]);
-    if (rx_id != expected_id && rx_id != 0) || (flags & 0x8000) == 0 || (flags & 0x7800) != 0 {
+    if (rx_id != expected_id && rx_id != 0) || (flags & 0x8000) == 0 || (flags & 0x7800) != 0 || (flags & 0x000f) != 0 {
         return Err(LookupFailure::MalformedResponse);
     }
     let qd = u16::from_be_bytes([qd0, qd1]);
@@ -920,5 +920,60 @@ mod tests {
         ])
         .await;
         assert!(all_fail.result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod mdns_nonzero_rcode_discard_tests {
+    use super::normalize_mdns_wire_response;
+
+    fn mdns_response_with_flags(id: u16, flags: u16) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(64);
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 1]);
+        out.extend_from_slice(&[
+            7, b'p', b'r', b'i', b'n', b't', b'e', b'r', 5, b'l', b'o', b'c', b'a', b'l', 0,
+        ]);
+        out.extend_from_slice(&[0, 1, 0x80, 0x01]);
+        out.extend_from_slice(&[
+            0xc0, 0x0c, 0, 1, 0x80, 0x01, 0, 0, 0, 60, 0, 4, 192, 0, 2, 44,
+        ]);
+        out.extend_from_slice(&[0, 0, 41, 0x80, 0x00, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    #[test]
+    fn nonzero_rcode_response_is_rejected_for_silent_ignore() {
+        let expected_id: u16 = 0x1234;
+        for rx_id in [0_u16, expected_id] {
+            for rcode in [1_u16, 2, 3, 5, 15] {
+                let raw = mdns_response_with_flags(rx_id, 0x8420_u16 | rcode);
+                assert!(
+                    normalize_mdns_wire_response(&raw, expected_id).is_err(),
+                    "nonzero-rcode-must-be-silently-ignored"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_rcode_response_normalizes_classes_and_clears_ad() {
+        let expected_id: u16 = 0x1234;
+        for (rx_id, base_flags) in [(0_u16, 0x8420_u16), (expected_id, 0x8400_u16)] {
+            let raw = mdns_response_with_flags(rx_id, base_flags);
+            assert!(
+                normalize_mdns_wire_response(&raw, expected_id).is_ok_and(|out| {
+                    out.len() == 58
+                        && u16::from_be_bytes([out[0], out[1]]) == expected_id
+                        && (out[3] & 0x20) == 0
+                        && u16::from_be_bytes([out[29], out[30]]) == 1
+                        && u16::from_be_bytes([out[35], out[36]]) == 1
+                        && u16::from_be_bytes([out[50], out[51]]) == 0x8000
+                        && [out[43], out[44], out[45], out[46]] == [192, 0, 2, 44]
+                }),
+                "zero-rcode mDNS response normalization mismatch"
+            );
+        }
     }
 }

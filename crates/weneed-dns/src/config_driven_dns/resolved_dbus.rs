@@ -52,6 +52,7 @@ const HDR_REPLY_SERIAL: u8 = 5;
 const HDR_DESTINATION: u8 = 6;
 const HDR_SENDER: u8 = 7;
 const HDR_SIGNATURE: u8 = 8;
+const HDR_UNIX_FDS: u8 = 9;
 
 // `systemd/src/resolve/resolved-def.h` D-Bus `org.freedesktop.resolve1` flag bits.
 pub(super) const SD_RESOLVED_DNS: u64 = 1 << 0;
@@ -628,6 +629,13 @@ impl DbusMessage {
                 }
                 HDR_SENDER if sig == "s" => fields.sender = Some(reader.read_string()?),
                 HDR_SIGNATURE if sig == "g" => fields.signature = Some(reader.read_signature()?),
+                HDR_UNIX_FDS if sig == "u" => reader.skip_variant(&sig)?,
+                0..=HDR_UNIX_FDS => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "D-Bus header field code or type mismatch",
+                    ));
+                }
                 _ => reader.skip_variant(&sig)?,
             }
         }
@@ -2334,3 +2342,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/dbus_header_field_type_tests.rs"]
+mod dbus_header_field_type_tests;

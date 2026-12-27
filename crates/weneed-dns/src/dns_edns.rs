@@ -52,7 +52,6 @@ pub struct QueryOptions {
     pub forwarded: Option<Arc<[EdnsOption]>>,
     pub non_simple: bool,
     pub keepalive: bool,
-    pub unsupported: bool,
 }
 
 impl QueryOptions {
@@ -76,12 +75,12 @@ impl QueryOptions {
                     }
                 }
                 11 => options.keepalive = true,
-                3 | 10 | 12 => {} // NSID, Cookie and padding belong to the current hop.
-                // IANA unassigned and local/experimental code points.
+                // IANA unassigned and local/experimental code points are forwarded.
                 27..=20291 | 20293..=26945 | 26947..=65534 => {
                     forwarded.push(EdnsOption { code, value: value.into() });
                 }
-                _ => options.unsupported = true,
+                // NSID, Cookie, padding and unimplemented options are ignored locally per RFC 6891.
+                _ => {}
             }
         }
         if !forwarded.is_empty() {
@@ -182,4 +181,73 @@ pub fn take_option<'a>(data: &mut &'a [u8]) -> Result<(u16, &'a [u8]), EdnsParse
     let (option, rest) = rest.split_at_checked(length).ok_or(EdnsParseError)?;
     *data = rest;
     Ok((code, option))
+}
+
+#[cfg(test)]
+mod edns_unimplemented_option_ignore_tests {
+    use super::*;
+
+    #[test]
+    fn unimplemented_iana_options_ignored_and_ecs_preserved() {
+        let wire = [
+            0, 8, 0, 7, 0, 1, 24, 0, 203, 0, 113, 0, 15, 0, 2, 0, 15, 0, 19, 0, 4, 0, 0, 1, 1,
+        ];
+        let summary = QueryOptions::parse(&wire).map(|opts| {
+            (
+                opts.forwarded.is_none(),
+                match opts.client_subnet {
+                    Some(prefix) => prefix.prefix_len(),
+                    None => 0,
+                },
+                opts.non_simple,
+                opts.keepalive,
+            )
+        });
+        assert_eq!(
+            summary,
+            Ok((true, 24, true, false)),
+            "edns_unimplemented_option_not_ignored"
+        );
+
+        let code_bytes = 20292_u16.to_be_bytes();
+        let packet = [code_bytes[0], code_bytes[1], 0, 1, 0x2a];
+        let outcome =
+            QueryOptions::parse(&packet).map(|opts| (opts.forwarded.is_none(), opts.non_simple));
+        assert_eq!(
+            outcome,
+            Ok((true, true)),
+            "edns_unimplemented_option_not_ignored"
+        );
+    }
+
+    #[test]
+    fn forwarded_keepalive_and_ecs_error_controls_hold() {
+        let mix = [0, 11, 0, 0, 1, 44, 0, 2, 0xaa, 0x55, 0xfd, 0xe8, 0, 1, 0x7f];
+        let listed_summary = QueryOptions::parse(&mix).map(|opts| {
+            let codes: Vec<u16> = opts.forwarded.as_deref().map_or_else(Vec::new, |values| {
+                values.iter().map(|entry| entry.code).collect()
+            });
+            (opts.keepalive, opts.non_simple, codes)
+        });
+        assert_eq!(listed_summary, Ok((true, true, vec![300, 65000])));
+
+        let scoped = [0, 8, 0, 7, 0, 1, 24, 5, 203, 0, 113];
+        assert!(matches!(QueryOptions::parse(&scoped), Err(EdnsParseError)));
+
+        let mut dup_pair = Vec::from([0, 8, 0, 7, 0, 1, 24, 0, 203, 0, 113]);
+        dup_pair.extend_from_slice(&[0, 8, 0, 7, 0, 1, 24, 0, 198, 51, 100]);
+        assert!(matches!(
+            QueryOptions::parse(&dup_pair),
+            Err(EdnsParseError)
+        ));
+
+        let cut_off = [1, 44, 0, 8, 1, 2, 3];
+        assert!(matches!(QueryOptions::parse(&cut_off), Err(EdnsParseError)));
+
+        let dirty_bits = [0, 8, 0, 8, 0, 1, 25, 0, 203, 0, 113, 129];
+        assert!(matches!(
+            QueryOptions::parse(&dirty_bits),
+            Err(EdnsParseError)
+        ));
+    }
 }

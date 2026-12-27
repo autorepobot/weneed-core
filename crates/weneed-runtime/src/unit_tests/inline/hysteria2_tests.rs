@@ -268,3 +268,51 @@ fn multi_listen_acl_local_ip_san_and_local_port_hopping() {
         b"hy2-local-ip-ok",
     );
 }
+
+#[test]
+fn wire_service_name_passes_native_dispatch_precheck() {
+    use std::net::IpAddr;
+    use weneed_routing_core::{
+        DomainName, FirstAddress, Host, IngressContext, ResolveError, ResolveQuery, Resolver,
+    };
+
+    struct NoLookup;
+    impl Resolver for NoLookup {
+        fn lookup(&self, _: &DomainName, _: ResolveQuery) -> Result<Vec<IpAddr>, ResolveError> {
+            Err(ResolveError::Cancelled)
+        }
+    }
+
+    let config = serde_json::json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [{"tag":"in", "protocol":"socks",
+            "listen":{"address":"127.0.0.1", "port":1080}, "settings":{"udpRelay":false}}],
+        "outbound": [
+            {"tag":"fallback", "protocol":"direct"},
+            {"tag":"service", "protocol":"direct"}
+        ],
+        "route": {
+            "rules":[{"when":{"hasDomain":true},"action":{"type":"route","outbound":"service"}}],
+            "final":"fallback"
+        }
+    });
+    let plan = weneed_config_adapter::parse_native_config_json(&config.to_string())
+        .expect("valid native route");
+    let (dispatcher, _) = crate::TcpDispatcher::from_native_plans(
+        plan.outbounds(),
+        plan.routing(),
+        NoLookup,
+        FirstAddress,
+        &crate::PlatformNetwork::default(),
+    )
+    .expect("prepare TCP dispatcher");
+    let (Host::Domain(name), port) = protocol::parse_host_port("edge_node.example:443")
+        .expect("Hysteria 2 service target")
+    else {
+        panic!("expected service name");
+    };
+    let host = crate::SocksConnectHost::Domain(name.as_str().as_bytes().into());
+    let target = crate::tcp_dispatcher::destination(host, port).expect("TCP target");
+    let result = dispatcher.precheck_static_route_index(&target, &IngressContext::default());
+    assert_eq!(result, Ok(Some(1)));
+}

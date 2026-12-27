@@ -587,6 +587,9 @@ fn parse_reverse_arpa_ip(domain: &str) -> Option<IpAddr> {
             return None;
         }
         for (slot, part) in octets.iter_mut().zip(parts.iter().rev()) {
+            if !part.bytes().all(|byte| byte.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+                return None;
+            }
             *slot = part.parse::<u8>().ok()?;
         }
         return Some(IpAddr::V4(Ipv4Addr::from(octets)));
@@ -602,10 +605,21 @@ fn parse_reverse_arpa_ip(domain: &str) -> Option<IpAddr> {
             return None;
         }
         let mut bytes = [0_u8; 16];
+        let nibble = |label: &str| -> Option<u8> {
+            let mut label_bytes = label.bytes();
+            let byte = label_bytes.next()?;
+            if label_bytes.next().is_some() {
+                return None;
+            }
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            }
+        };
         for (slot, &[hi_s, lo_s]) in bytes.iter_mut().zip(pairs) {
-            let hi = u8::from_str_radix(hi_s, 16).ok()?;
-            let lo = u8::from_str_radix(lo_s, 16).ok()?;
-            *slot = (hi << 4) | lo;
+            *slot = (nibble(hi_s)? << 4) | nibble(lo_s)?;
         }
         return Some(IpAddr::V6(Ipv6Addr::from(bytes)));
     }
@@ -1440,3 +1454,7 @@ mod dbus_ad_flag_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/reverse_arpa_label_syntax_tests.rs"]
+mod reverse_arpa_label_syntax_tests;
