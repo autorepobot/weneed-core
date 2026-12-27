@@ -56,6 +56,7 @@ impl XhttpDial<'_> {
             }
             Upload::Http1(H1::Stream(h1)) => {
                 let slot = h1.admit()?;
+                slot.observe_parent(facts);
                 let (target, _) = self
                     .resolve_server(deadline, cancel, expected_scope)
                     .await?;
@@ -155,6 +156,7 @@ impl XhttpDial<'_> {
                     self.dial.connect_resolved(&target, deadline, cancel, facts),
                 ))
                 .await?;
+                slot.observe_parents(facts, None);
                 return upload
                     .open_duplex(slot, deadline, cancel)
                     .await
@@ -173,6 +175,7 @@ impl XhttpDial<'_> {
                 },
             ))
             .await?;
+            up.observe_parents(facts, Some(&down));
             return upload
                 .open_shared(up, down, packet_redial, deadline, cancel)
                 .await
@@ -187,6 +190,7 @@ impl XhttpDial<'_> {
         .await?;
         let download =
             Box::pin(self.reserve_xhttp_download(leg, &target, deadline, cancel, facts)).await?;
+        slot.observe_parents(facts, None);
         let dedicated = matches!(&download, ReservedDownload::Http1 { .. });
         let mut stream = Box::pin(upload.open(
             slot,
@@ -264,6 +268,7 @@ impl XhttpDial<'_> {
             }
             result => result?,
         };
+        up.observe_parent(facts);
         let redial =
             self.h1_packet_redial(tasks, target.clone(), cancel.clone(), Arc::clone(facts));
         let io = match down {
@@ -336,6 +341,7 @@ impl XhttpDial<'_> {
                 let missing = || VlessRawFailure::new(Phase::Connect, Kind::Internal);
                 let h1 = h1.ok_or_else(missing)?;
                 let slot = h1_slot.ok_or_else(missing)??;
+                slot.observe_parent(facts);
                 let stream = if let Some(leg) = independent {
                     let download =
                         Box::pin(self.reserve_xhttp_download(leg, target, deadline, cancel, facts))
@@ -365,6 +371,7 @@ impl XhttpDial<'_> {
                 download,
             } => {
                 drop(h1_slot);
+                slot.observe_parents(facts, download.as_ref());
                 let stream = if let Some(leg) = independent {
                     let download =
                         Box::pin(self.reserve_xhttp_download(leg, target, deadline, cancel, facts))
@@ -470,6 +477,7 @@ impl XhttpDial<'_> {
         };
         let (io, lease) =
             Box::pin(xhttp.dial_candidates(registry, &dial, &candidates, download_dial)).await?;
+        io.observe_parents(facts);
         facts.update(|state| {
             state.authenticated_at = Some(Instant::now());
             state.tcp_or_tls_ready_at = state.authenticated_at;

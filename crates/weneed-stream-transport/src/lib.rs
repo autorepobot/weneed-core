@@ -62,6 +62,7 @@ pub mod grpc_wire;
 ))]
 pub mod grpc_activity;
 pub mod sing_mux;
+pub mod mux_activity;
 pub mod tcp_http_header;
 #[cfg(any(feature = "transport-quic", feature = "transport-mkcp"))]
 pub mod udp_fake_header;

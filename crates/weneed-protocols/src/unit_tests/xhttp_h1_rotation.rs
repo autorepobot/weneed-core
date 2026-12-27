@@ -20,6 +20,35 @@ fn entries(mode: &str, connections: u32, requests: u32, uses: u32) -> Entries {
 }
 
 #[test]
+fn a_split_carrier_cannot_renew_through_a_rotated_download_entry() {
+    let uploads = entries("stream-one", 3, 0, 0);
+    let downloads = entries("stream-one", 3, 0, 2);
+    let facts = crate::vless_raw_state::RawSessionFacts::for_mux_carrier();
+    let mut up = uploads.reserve(1).expect("upload");
+    let mut down = downloads.reserve(1).expect("download");
+    up.observe_parent(&facts);
+    down.observe_parent(&facts);
+    up.submit();
+    down.submit();
+    let eligibility = facts.take_carrier_reuse();
+    assert!(eligibility.allows_new_child());
+    let uncommitted = downloads.reserve(1).expect("provisional last use");
+    assert!(!eligibility.allows_new_child());
+    drop(uncommitted);
+    assert!(eligibility.allows_new_child());
+    let mut final_get = downloads.reserve(1).expect("committed last use");
+    final_get.submit();
+    assert!(!eligibility.allows_new_child());
+    let fresh = downloads.reserve(1).expect("next generation");
+    assert!(Arc::ptr_eq(&fresh.entry, &down.entry));
+    assert!(!eligibility.allows_new_child(), "old lease cannot borrow a fresh window");
+    assert_eq!(locked(&up.entry).connections, 1);
+    assert_eq!(locked(&down.entry).connections, 3);
+    drop((up, down, fresh, final_get, uploads, downloads));
+    assert!(!eligibility.allows_new_child());
+}
+
+#[test]
 fn a_retiring_flow_keeps_its_physical_capacity_without_blocking_the_next_window() {
     for (mode, legs) in [("stream-one", 1), ("stream-up", 2)] {
         for (requests, uses) in [(legs, 0), (0, 1), (legs, 1)] {

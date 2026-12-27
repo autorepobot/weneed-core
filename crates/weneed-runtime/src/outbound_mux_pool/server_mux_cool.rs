@@ -6,15 +6,16 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_protocols::hooks::{
     InboundMuxDispatchContext, NonSpinningMuxIo, NullMuxObserver,
 };
 use weneed_reality_server_flight::CancellationToken;
+use weneed_stream_transport::mux_activity::MuxActivity;
 #[cfg(feature = "udp-relay")]
 use weneed_routing_core::Destination as RouteDest;
 
@@ -50,7 +51,7 @@ use super::server_sing_mux::{
 use super::{mux_target_to_route_udp, route_dest_to_mux_target};
 use super::{
     MUX_CHANNEL_CAP, MUX_WRITER_CAP, MuxWireMsg,
-    mux_addr_to_connect_host, read_forward_mux_frame,
+    mux_addr_to_connect_host, ReverseWireError,
 };
 
 enum InboundSubEntry {
@@ -89,14 +90,66 @@ fn invalid_frame() -> AsyncSocksSessionError {
     crate::SocksHandshakeIoError::Read { kind: io::ErrorKind::InvalidData }.into()
 }
 
+struct CarrierAdmission {
+    activity: MuxActivity,
+    empty: Option<Duration>,
+    incomplete: Option<Duration>,
+}
+
+impl CarrierAdmission {
+    fn new(idle: Option<Duration>, setup: Duration) -> Self {
+        Self {
+            activity: MuxActivity::default(),
+            empty: idle,
+            incomplete: idle.map(|budget| budget.saturating_add(setup)),
+        }
+    }
+
+    async fn read(
+        &self,
+        reader: &mut (impl AsyncRead + Unpin),
+    ) -> Result<Option<(MuxFrame, Option<[u8; 8]>)>, ReverseWireError> {
+        let mut prefix = [0; 2];
+        let count = tokio::select! {
+            biased;
+            () = self.activity.retire_when_idle(self.empty) => return Ok(None),
+            result = reader.read(&mut prefix) => result?,
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        // An in-progress opening can finish during the setup allowance.
+        // Neither partial bytes nor heartbeats restart the empty interval.
+        tokio::select! {
+            biased;
+            result = super::finish_forward_mux_frame(reader, prefix, count) => result.map(Some),
+            () = self.activity.retire_when_idle(self.incomplete) => Err(ReverseWireError::Io(io::ErrorKind::TimedOut)),
+        }
+    }
+}
+
+fn frame_error(error: &ReverseWireError) -> AsyncSocksSessionError {
+    let kind = match error {
+        ReverseWireError::Io(kind) => *kind,
+        ReverseWireError::UnexpectedEof => io::ErrorKind::UnexpectedEof,
+        _ => io::ErrorKind::InvalidData,
+    };
+    crate::SocksSessionError::RelayIo {
+        direction: crate::SocksRelayDirection::Uplink,
+        operation: crate::SocksRelayOperation::Read,
+        kind,
+    }.into()
+}
+
 async fn receive_frame(
     reader: &mut (impl AsyncRead + Unpin),
     tasks: &mut JoinSet<()>,
     writer: &mpsc::Sender<MuxWireMsg>,
     cancellation: &CancellationToken,
+    admission: &CarrierAdmission,
 ) -> Result<Option<(MuxFrame, Option<[u8; 8]>)>, AsyncSocksSessionError> {
     // Joining a sibling must not discard a partially consumed frame.
-    let frame = read_forward_mux_frame(reader);
+    let frame = admission.read(reader);
     tokio::pin!(frame);
     loop {
         tokio::select! {
@@ -108,7 +161,7 @@ async fn receive_frame(
                     return Err(handler_failure(&error));
                 }
             }
-            result = &mut frame => return Ok(result.ok()),
+            result = &mut frame => return result.map_err(|error| frame_error(&error)),
         }
     }
 }
@@ -488,7 +541,10 @@ fn open_xudp_global_substream(
 ) -> NewFrameAction {
     let XudpOpenArgs { sid, gid, route_dst, initial_payload, udp_dispatcher } = args;
     let key = (state.ctx.inbound_tag.clone(), state.ctx.account_user_id, gid);
-    let route = (sid, state.writer_tx.clone());
+    let Some(lease) = state.activity.acquire() else {
+        return NewFrameAction::Break;
+    };
+    let route = migration::Reply { target: (sid, state.writer_tx.clone()), _lease: lease };
     let session = migration::attach(&state.ctx.xudp_global, key, route, |route| {
         let cancel = CancellationToken::new();
         let (permit, admitted_policy) = state.ctx.admit_substream_opt(cancel.clone()).ok()?;
@@ -575,7 +631,11 @@ fn open_local_udp_substream(
     let w_tx = state.writer_tx.clone();
     let sub_cancel = state.cancellation.clone();
     let sub_ctx = state.ctx.clone();
+    let Some(lease) = state.activity.acquire() else {
+        return;
+    };
     state.sub_tasks.spawn(async move {
+        let _lease = lease;
         let keep_permit = permit;
         let policy_guard = admitted_policy;
         let policy_watch = policy_guard.as_ref().map(AdmittedPolicySession::watch);
@@ -634,6 +694,7 @@ fn open_local_udp_substream(
 }
 
 struct MuxCoolLoopState<'a> {
+    activity: &'a MuxActivity,
     per_conn_limit: usize,
     ctx: &'a InboundMuxDispatchContext,
     writer_tx: &'a mpsc::Sender<MuxWireMsg>,
@@ -682,7 +743,13 @@ async fn open_mux_cool_tcp_substream(
         permit,
         admitted_policy,
     };
-    state.sub_tasks.spawn(serve_mux_cool_tcp_substream(args));
+    let Some(lease) = state.activity.acquire() else {
+        return NewFrameAction::Break;
+    };
+    state.sub_tasks.spawn(async move {
+        let _lease = lease;
+        serve_mux_cool_tcp_substream(args).await;
+    });
     NewFrameAction::Continue
 }
 
@@ -814,11 +881,13 @@ where
     let (writer_tx, writer_rx) = mpsc::channel::<MuxWireMsg>(MUX_WRITER_CAP);
     let drain = CancellationToken::new();
     let mut writers = JoinSet::new();
-    writers.spawn(writer::run(wr, writer_rx, cancellation.clone(), drain.clone()));
+    let shutting_down = CancellationToken::new();
+    writers.spawn(writer::run(wr, writer_rx, cancellation.clone(), drain.clone(), shutting_down.clone()));
 
     let mut subs: BTreeMap<u16, InboundSubEntry> = BTreeMap::new();
     let mut sub_tasks = JoinSet::new();
     let per_conn_limit = usize::try_from(ctx.max_streams_per_connection).unwrap_or(usize::MAX);
+    let admission = CarrierAdmission::new(ctx.carrier_idle_timeout(), ctx.establishment_timeout);
     // A VLESS Vision account receiving empty `addons.flow == ""` with `Command = 3`
     // is permitted only as single-session XUDP (`SessionID == 0 && TargetNetwork == 0x02`).
     let empty_flow_vision_xudp_only = !ctx.is_vision && !ctx.tcp_relay;
@@ -828,7 +897,7 @@ where
     loop {
         prune_closed_subs(&mut subs);
         let (frame, global_id) = match receive_frame(
-            &mut rd, &mut sub_tasks, &writer_tx, cancellation,
+            &mut rd, &mut sub_tasks, &writer_tx, cancellation, &admission,
         ).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
@@ -848,6 +917,7 @@ where
             MuxStatus::KeepAlive => {}
             MuxStatus::New => {
                 let mut state = MuxCoolLoopState {
+                    activity: &admission.activity,
                     per_conn_limit,
                     ctx: &ctx,
                     writer_tx: &writer_tx,
@@ -902,7 +972,54 @@ where
     let handlers = drain_handlers(&mut sub_tasks, &writer_tx, cancellation).await;
     drain.cancel();
     drop(writer_tx);
-    handlers.and(writer::join(&mut writers).await)
+    let end = finish_carrier(
+        &mut rd, &mut writers, &shutting_down, cancellation, admission.activity.retired(),
+    ).await;
+    handlers.and(end)
+}
+
+async fn finish_carrier(
+    reader: &mut (impl AsyncRead + Unpin),
+    writers: &mut JoinSet<Result<(), super::carrier_end::EndFailure>>,
+    shutting_down: &CancellationToken,
+    cancellation: &CancellationToken,
+    idle: bool,
+) -> Result<(), AsyncSocksSessionError> {
+    use super::carrier_end::EndFailure;
+    let deadline = tokio::time::Instant::now() + super::MUX_DRAIN_LIMIT;
+    let receive = async {
+        if !idle {
+            return Ok(());
+        }
+        // Control frames already in flight can cross the local half-close.
+        // They never extend the deadline or create a new stream.
+        loop {
+            tokio::task::consume_budget().await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(EndFailure::Read(io::ErrorKind::TimedOut));
+            }
+            let frame = tokio::time::timeout_at(deadline, super::read_next_forward_mux_frame(reader))
+                .await.map_err(|_| EndFailure::Read(io::ErrorKind::TimedOut))?;
+            match frame {
+                Ok(None) => return Ok(()),
+                Ok(Some((frame, None))) if frame.status == MuxStatus::KeepAlive
+                    && frame.opt == 0 && frame.payload.is_none() => {}
+                Err(ReverseWireError::UnexpectedEof) => return Err(EndFailure::Read(io::ErrorKind::UnexpectedEof)),
+                Err(ReverseWireError::Io(kind)) => return Err(EndFailure::Read(kind)),
+                Ok(Some(_)) | Err(_) => return Err(EndFailure::Read(io::ErrorKind::InvalidData)),
+            }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Ok(()),
+        result = async {
+            tokio::try_join!(biased; writer::join(writers, shutting_down, deadline), receive)?;
+            Ok(())
+        } => result,
+    };
+    writers.shutdown().await;
+    result.map_err(EndFailure::inbound)
 }
 
 async fn drain_handlers(
@@ -1221,6 +1338,7 @@ mod empty_flow_vision_xudp_tests {
             let mut subs = BTreeMap::new();
             let mut sub_tasks = JoinSet::new();
             let mut state = MuxCoolLoopState {
+                activity: &MuxActivity::default(),
                 ctx: &ctx,
                 per_conn_limit: 64,
                 writer_tx: &writer_tx,
@@ -1242,6 +1360,7 @@ mod empty_flow_vision_xudp_tests {
         let mut subs = BTreeMap::new();
         let mut sub_tasks = JoinSet::new();
         let mut state = MuxCoolLoopState {
+            activity: &MuxActivity::default(),
             ctx: &ctx_non_vision,
             per_conn_limit: 64,
             writer_tx: &writer_tx,

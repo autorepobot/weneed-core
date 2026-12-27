@@ -67,7 +67,7 @@ libc = "0.2"
 [dev-dependencies]
 rcgen.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
 
 [lints]

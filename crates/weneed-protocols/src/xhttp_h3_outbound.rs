@@ -561,19 +561,15 @@ impl ClientPlan {
                 registry,
                 dial,
                 candidates,
-            } => (
-                Box::new(
-                    Box::pin(plan.dial_paired_candidates(
-                        registry,
-                        &dial,
-                        &candidates,
-                        id,
-                        Some(parent),
-                    ))
-                    .await?,
-                ),
-                false,
-            ),
+                facts,
+            } => {
+                let reader = Box::pin(plan.dial_paired_candidates(
+                    registry, &dial, &candidates, id, Some(parent),
+                ))
+                .await?;
+                reader.observe_parent(&facts);
+                (Box::new(reader), false)
+            }
             download => Box::pin(download.open_with_kind(id, dial.deadline, dial.cancel)).await?,
         };
         Ok((ReadState::External(reader), dedicated))
@@ -682,7 +678,7 @@ impl ClientPlan {
             upload: WriteState::Ready(upload),
             post,
             flights,
-            _parent: primary,
+            primary,
             download_parent: download_parent.map(StreamReservation::opened),
         })
     }
@@ -898,7 +894,7 @@ impl DownloadPlan {
                 .map_err(|error| VlessRawFailure::io(VlessRawPhase::Connect, &error))?;
                 Ok(DownloadIo {
                     reader: Reader::h3(recv, trace, "download"),
-                    _parent: parent.opened(),
+                    parent: parent.opened(),
                 })
             })
             .await
@@ -1463,7 +1459,13 @@ impl Reader {
 
 pub struct DownloadIo {
     reader: Reader,
-    _parent: StreamReservation,
+    parent: StreamReservation,
+}
+
+impl DownloadIo {
+    pub(crate) fn observe_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        self.parent.observe_h3_parent(facts);
+    }
 }
 
 impl AsyncRead for DownloadIo {
@@ -1533,11 +1535,24 @@ pub struct ClientIo {
     post: PostResponse,
     flights: Option<Arc<PacketFlights>>,
     // Release the logical reservation after both HTTP directions are dropped.
-    _parent: Option<StreamReservation>,
+    primary: Option<StreamReservation>,
     download_parent: Option<StreamReservation>,
 }
 
 impl ClientIo {
+    pub(crate) fn observe_parents(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        if let Some(parent) = &self.primary {
+            parent.observe_h3_parent(facts);
+        } else if let WriteState::Ready(Upload::Packets(packet)) = &self.upload
+            && let Some(owner) = &packet.owner
+        {
+            owner.observe_h3_parent(facts);
+        }
+        if let Some(download) = &self.download_parent {
+            download.observe_h3_parent(facts);
+        }
+    }
+
     fn withdraw_download(&mut self) {
         // Release a dedicated GET slot only after dropping its actual stream.
         self.download = Reader::new(ReadState::End);

@@ -75,6 +75,12 @@ impl ParentLimits {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    pub(super) fn permits_carrier_reuse(&self, state: &Activity) -> bool {
+        (self.max_uses == 0 || state.admitted < u64::from(self.max_uses))
+            && !self.exhausted()
+            && self.request_budget.0.load(Ordering::Acquire) >= u64::from(self.initial_requests)
+    }
+
     pub(super) fn allows(&self, state: &Activity, admission: Admission) -> bool {
         let packet = admission.has_packet();
         let requests = self.requests_for(admission);

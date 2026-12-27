@@ -10,9 +10,13 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-type Slot = mpsc::OwnedPermit<io::Result<InboundMuxStream>>;
+pub(super) struct Slot {
+    queue: mpsc::OwnedPermit<io::Result<InboundMuxStream>>,
+    lease: crate::mux_activity::MuxLease,
+}
 
 pub(super) struct Requests {
+    pub(super) activity: crate::mux_activity::MuxActivity,
     sender: mpsc::Sender<io::Result<InboundMuxStream>>,
     tasks: JoinSet<()>,
     timeout: Duration,
@@ -26,6 +30,7 @@ impl Requests {
         preferred: Option<usize>,
     ) -> Self {
         Self {
+            activity: crate::mux_activity::MuxActivity::default(),
             sender,
             tasks: JoinSet::new(),
             timeout,
@@ -40,7 +45,11 @@ impl Requests {
         if self.tasks.len() >= self.sender.max_capacity() {
             return Ok(None);
         }
-        try_reserve(&self.sender)
+        let Some(queue) = try_reserve(&self.sender)? else {
+            return Ok(None);
+        };
+        let lease = self.activity.acquire().ok_or(io::ErrorKind::BrokenPipe)?;
+        Ok(Some(Slot { queue, lease }))
     }
 
     pub(super) fn start(&mut self, slot: Slot, mut sub: Box<dyn MuxSubStream>) {
@@ -51,7 +60,11 @@ impl Requests {
                 tokio::time::timeout(timeout, StreamRequest::read_from(&mut sub)).await
             {
                 let stream = SingMuxServerStream::new_with_preferred_write_chunk(sub, preferred);
-                slot.send(Ok(InboundMuxStream { request, stream }));
+                slot.queue.send(Ok(InboundMuxStream {
+                    request,
+                    stream,
+                    _lease: slot.lease,
+                }));
             }
         });
     }
@@ -72,6 +85,55 @@ pub(super) fn try_reserve<T>(sender: &mpsc::Sender<T>) -> io::Result<Option<mpsc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_reservation_and_queued_request_both_protect_the_carrier() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::advance;
+        let (sender, mut receiver) = mpsc::channel(1);
+        let mut requests = Requests::new(sender, Duration::from_secs(20), None);
+        let slot = requests.reserve().expect("open channel").expect("slot");
+        let activity = requests.activity.clone();
+        let wait = Some(Duration::from_secs(3));
+        advance(Duration::from_secs(6)).await;
+        tokio::select! {
+            biased;
+            () = activity.retire_when_idle(wait) => panic!("pending opening counted as idle"),
+            () = std::future::ready(()) => {}
+        }
+        let (sub, mut peer) = tokio::io::duplex(16);
+        requests.start(slot, Box::new(sub));
+        peer.write_all(&[0, 0, 1, 127, 0, 0, 1, 0, 80])
+            .await
+            .expect("request");
+        tokio::time::timeout(Duration::from_secs(20), requests.tasks.join_next())
+            .await
+            .expect("request latency")
+            .expect("parser owner")
+            .expect("parser completed");
+        advance(Duration::from_secs(6)).await;
+        tokio::select! {
+            biased;
+            () = activity.retire_when_idle(wait) => panic!("queued request counted as idle"),
+            () = std::future::ready(()) => {}
+        }
+        let request = receiver
+            .try_recv()
+            .expect("queued")
+            .expect("valid substream");
+        advance(Duration::from_secs(6)).await;
+        tokio::select! {
+            biased;
+            () = activity.retire_when_idle(wait) => panic!("active substream counted as idle"),
+            () = std::future::ready(()) => {}
+        }
+        drop(request);
+        tokio::time::timeout(Duration::from_secs(20), activity.retire_when_idle(wait))
+            .await
+            .expect("released after last handler");
+        assert!(requests.reserve().is_err());
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn missing_header_releases_admission_on_expiry() {

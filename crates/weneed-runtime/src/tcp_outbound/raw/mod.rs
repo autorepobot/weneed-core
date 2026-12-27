@@ -105,7 +105,7 @@ impl Drop for DetourBackendLease {
 pub(crate) use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 
 mod transport_owner;
-pub(crate) use transport_owner::{TransportOwner, TransportShutdown};
+pub(crate) use transport_owner::{IdlePools, TransportOwner, TransportShutdown};
 
 impl RawDispatchBundle {
     pub(crate) fn transports(&self) -> Option<&TransportOwner> {

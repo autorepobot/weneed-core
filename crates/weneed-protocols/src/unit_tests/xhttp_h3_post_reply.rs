@@ -55,7 +55,7 @@ fn pair() -> (ClientIo, DuplexStream, Reply) {
             Arc::new(PostWaiters::default()),
         ),
         flights: None,
-        _parent: None,
+        primary: None,
         download_parent: None,
     };
     assert!(matches!(stream.post, PostResponse::Pending(..)));

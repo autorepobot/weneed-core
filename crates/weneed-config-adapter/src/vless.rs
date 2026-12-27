@@ -424,9 +424,15 @@ pub struct NativeOutboundMultiplexPlan {
     pub max_connections: u32,
     pub scale_up_streams: u32,
     pub max_streams_per_connection: u32,
+    /// Seconds with no streams or pending opens. Zero disables idle retirement.
+    pub idle_timeout_secs: u32,
     pub padding: bool,
     pub only_tcp: bool,
     pub brutal: Option<NativeBrutalPlan>,
+}
+
+impl NativeOutboundMultiplexPlan {
+    pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 30;
 }
 
 /// VLESS outbound UDP encapsulation mode (`settings.udpEncoding`).
@@ -444,6 +450,8 @@ pub struct VlessXudpMuxPlan {
     pub enabled: bool,
     pub max_connections: u32,
     pub max_sessions_per_connection: u32,
+    /// Independent of the optional TCP multiplex pool. Zero disables idle retirement.
+    pub idle_timeout_secs: u32,
 }
 
 /// Validated Vision first-packet random padding parameters.

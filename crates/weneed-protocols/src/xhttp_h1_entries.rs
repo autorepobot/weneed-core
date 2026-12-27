@@ -133,6 +133,21 @@ pub struct H1StreamLease {
 }
 
 impl H1StreamLease {
+    pub(crate) fn observe_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        facts.observe_parent(|| {
+            let parent = Arc::downgrade(&self.entry);
+            let generation = Arc::clone(locked(&self.entry).window.identity());
+            let requests = self.connections;
+            move || {
+                parent.upgrade().is_some_and(|entry| {
+                    let state = locked(&entry);
+                    Arc::ptr_eq(&generation, state.window.identity())
+                        && state.window.accepts(Instant::now(), requests)
+                })
+            }
+        });
+    }
+
     pub(super) fn submit(&mut self) {
         debug_assert!(self.unsubmitted != 0);
         self.unsubmitted -= 1;

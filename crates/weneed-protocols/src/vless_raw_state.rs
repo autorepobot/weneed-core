@@ -359,7 +359,7 @@ impl RawNetworkCancellationProbe for weneed_platform_net::network_authority::Net
         )
     }
 }
-pub use registry::{IngressDrainLease, RawRegistry, RawSessionFacts, SessionRegistration};
+pub use registry::{CarrierReuse, IngressDrainLease, RawRegistry, RawSessionFacts, SessionRegistration};
 
 /// Tags `failure` with `protocol` when unset and updates `facts.first_failure`
 /// with the same protocol label if it was recorded without one.

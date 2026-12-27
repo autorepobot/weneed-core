@@ -48,7 +48,10 @@ impl OutboundMuxPool {
 
     pub(super) fn move_retired(&self, state: &mut MuxPoolState) {
         state.carriers.retain(|entry| {
-            if entry.is_usable(self.is_mux_cool()) {
+            // A newly dialed carrier belongs to the flow that caused its
+            // creation, even when that flow used the last HTTP request.
+            // From publication onward both legs must still accept reuse.
+            if entry.is_usable(self.is_mux_cool()) && entry.reuse.allows_new_child() {
                 return true;
             }
             self.dials
@@ -68,6 +71,9 @@ impl OutboundMuxPool {
             .filter(|entry| entry.accepts(self.is_mux_cool(), limit))
             .min_by_key(|entry| entry.effective_load())?;
         entry.reserved_opening.fetch_add(1, Ordering::AcqRel);
+        // Invalidate an armed idle timer under the same admission gate as
+        // removal. Even an open cancelled before it runs counts as activity.
+        entry.activity.notify_waiters();
         Some(AcquiredCarrier {
             entry: Arc::clone(entry),
             changed: Arc::clone(&self.dials.changed),

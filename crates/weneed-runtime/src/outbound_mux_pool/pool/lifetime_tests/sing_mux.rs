@@ -5,7 +5,7 @@ use super::*;
 use crate::sing_mux::{SingMuxProtocol, SingMuxServerSession};
 use tokio::io::AsyncWriteExt;
 
-async fn connected(protocol: SingMuxProtocol) -> (CarrierEntry, SingMuxServerSession) {
+pub(super) async fn connected(protocol: SingMuxProtocol) -> (CarrierEntry, SingMuxServerSession) {
     let (local, peer) = tokio::io::duplex(256 * 1024);
     let cancel = CancellationToken::new();
     let (client, server) = tokio::join!(
@@ -13,7 +13,12 @@ async fn connected(protocol: SingMuxProtocol) -> (CarrierEntry, SingMuxServerSes
         SingMuxServerSession::accept_connection(peer, false, CancellationToken::new()),
     );
     (
-        CarrierEntry::new_sing_mux(client.expect("client session"), cancel, None),
+        CarrierEntry::new_sing_mux(
+            client.expect("client session"),
+            cancel,
+            None,
+            crate::vless_raw_state::CarrierReuse::default(),
+        ),
         server.expect("server session"),
     )
 }

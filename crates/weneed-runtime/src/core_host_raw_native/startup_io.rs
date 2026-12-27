@@ -22,8 +22,7 @@ pub(crate) struct StartupIo {
 }
 
 impl PreparedNativeRawCore {
-    #[cfg(feature = "transport-anytls")]
-    pub(super) fn idle_pools(&self, startup: Option<&StartupIo>) -> crate::anytls_client::IdleDrain {
+    pub(super) fn idle_pools(&self, startup: Option<&StartupIo>) -> crate::tcp_outbound::raw::IdlePools {
         startup
             .and_then(|io| io.pending.as_ref().map(|(_, owner)| owner))
             .or_else(|| self.bundle.transports())

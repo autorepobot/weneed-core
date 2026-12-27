@@ -66,6 +66,7 @@ async fn fixture(cool: bool, multi: bool) -> Fixture {
             session,
             cancel.clone(),
             None,
+            crate::vless_raw_state::CarrierReuse::default(),
         )));
         state.start_udp(
             SingMuxUdpStream::new(stream, multi, address.clone()),

@@ -19,7 +19,7 @@ impl OutboundMuxPool {
         cancel: &CancellationToken,
         expected_scope: Option<ResolverScope>,
     ) -> Result<CarrierEntry, VlessRawFailure> {
-        let facts = Arc::new(RawSessionFacts::new());
+        let facts = Arc::new(RawSessionFacts::for_mux_carrier());
         let proto = map_sing_mux_proto(self.plan.protocol);
         let carrier_cancel = CancellationToken::new();
         let invalid = || VlessRawFailure::new(Phase::RequestHeader, Kind::Internal);
@@ -41,6 +41,7 @@ impl OutboundMuxPool {
                 session,
                 carrier_cancel,
                 facts.tls_session_guard(),
+                facts.take_carrier_reuse(),
             ));
         }
         let dest = (!self.is_mux_cool()).then(sing_mux_destination);
@@ -54,6 +55,7 @@ impl OutboundMuxPool {
         .await?;
         slot.brutal_tcp = handle;
         let tls_guard = facts.tls_session_guard();
+        let without_fin = crate::native_socks_transport::NativeStreamingWrite::packet_upload_without_fin(&ready.writer);
         let carrier = RawMuxCarrierIo::new(ready.reader, ready.writer);
         if let Some(proto) = proto {
             // The immediate carrier can impose a tighter record budget than TLS.
@@ -64,6 +66,7 @@ impl OutboundMuxPool {
                             &carrier,
                         )
                     });
+            let (carrier, returned) = super::carrier_end::Returned::lend(carrier, without_fin);
             let session = SingMuxClientSession::connect_with_record_budget(
                 carrier,
                 proto,
@@ -73,12 +76,16 @@ impl OutboundMuxPool {
             )
             .await
             .map_err(|_| invalid())?;
-            Ok(CarrierEntry::new_sing_mux(
+            let mut entry = CarrierEntry::new_sing_mux(
                 session,
                 carrier_cancel,
                 tls_guard,
-            ))
+                facts.take_carrier_reuse(),
+            );
+            entry.returned = Some(returned);
+            Ok(entry)
         } else {
+            let (carrier, returned) = super::carrier_end::Returned::lend(carrier, without_fin);
             let session = MuxCoolClientSession::start(
                 carrier,
                 #[cfg(feature = "udp-relay")]
@@ -90,6 +97,9 @@ impl OutboundMuxPool {
                 cancel: carrier_cancel,
                 opened_total: AtomicU32::new(0),
                 reserved_opening: AtomicUsize::new(0),
+                activity: super::Notify::new(),
+                reuse: facts.take_carrier_reuse(),
+                returned: Some(returned),
                 tls_guard,
             })
         }
@@ -158,6 +168,7 @@ impl OutboundMuxPool {
                         && let Some(acquired) =
                             self.try_reserve_carrier(std::slice::from_ref(&entry), cap)
                     {
+                        state.idle.track(self, &entry);
                         state.carriers.push(entry);
                         slot.published();
                         return Ok(acquired);

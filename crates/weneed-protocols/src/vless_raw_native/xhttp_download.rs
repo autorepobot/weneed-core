@@ -52,6 +52,7 @@ pub enum ReservedDownload<'a> {
         registry: &'a crate::vless_quic::client::ClientRegistry,
         dial: crate::vless_quic::client::Dial<'a>,
         candidates: Vec<crate::vless_quic::client::DialCandidate>,
+        facts: Arc<RawSessionFacts>,
     },
     #[cfg(feature = "transport-xhttp-h3")]
     DeferredTcp {
@@ -101,10 +102,12 @@ impl ReservedDownload<'_> {
                 registry,
                 dial,
                 candidates,
-            } => plan
-                .dial_candidates(registry, &dial, &candidates, session)
-                .await
-                .map(|reader| Box::new(reader) as XhttpDownloadStream),
+                facts,
+            } => {
+                let reader = plan.dial_candidates(registry, &dial, &candidates, session).await?;
+                reader.observe_parent(&facts);
+                Ok(Box::new(reader) as XhttpDownloadStream)
+            }
             #[cfg(feature = "transport-xhttp-h3")]
             Self::DeferredTcp {
                 tasks,
@@ -165,7 +168,7 @@ impl XhttpDownloadEndpoint {
         }
         let remote = target.pool_or_peer_socket_addr();
         let scope = target.scope();
-        match &self.managed {
+        let reserved = match &self.managed {
             DownloadCarrier::Http1(plan) => {
                 let slot = plan.admit()?;
                 let io = self
@@ -237,8 +240,16 @@ impl XhttpDownloadEndpoint {
                     registry,
                     dial,
                     candidates,
+                    facts: Arc::clone(facts),
                 })
             }
+        }?;
+        match &reserved {
+            ReservedDownload::Http1 { slot, .. } => slot.observe_parent(facts),
+            ReservedDownload::Http2 { slot, .. } => slot.observe_parents(facts, None),
+            #[cfg(feature = "transport-xhttp-h3")]
+            ReservedDownload::Http3 { .. } | ReservedDownload::DeferredTcp { .. } => {}
         }
+        Ok(reserved)
     }
 }

@@ -403,9 +403,18 @@ impl Drop for SingMuxClientSession {
 pub struct InboundMuxStream {
     pub request: StreamRequest,
     pub stream: SingMuxServerStream<Box<dyn MuxSubStream>>,
+    pub(super) _lease: crate::mux_activity::MuxLease,
+}
+
+#[derive(Debug)]
+pub enum IdleCloseError {
+    Flush(io::Error),
+    Worker(tokio::task::JoinError),
 }
 
 pub struct SingMuxServerSession {
+    activity: crate::mux_activity::MuxActivity,
+    framed: Option<Arc<FramedSession>>,
     receive_timeout: Option<ReceiveTimeout>,
     pub(super) accept_rx: mpsc::Receiver<io::Result<InboundMuxStream>>,
     pub(super) closed: Arc<AtomicBool>,
@@ -515,6 +524,8 @@ impl SingMuxServerSession {
         cancel: CancellationToken,
     ) -> io::Result<Self> {
         let (accept_tx, accept_rx) = mpsc::channel(pending);
+        let activity;
+        let mut framed = None;
         let closed = Arc::new(AtomicBool::new(false));
         let mut receive_timeout = None;
         let preferred_write_chunk = sing_mux_aligned_payload(protocol, outer_max_plaintext);
@@ -536,6 +547,7 @@ impl SingMuxServerSession {
                 let cancel_flag = cancel.clone();
                 let closed_flag = Arc::clone(&closed);
                 let mut requests = Requests::new(accept_tx, timeout, preferred_write_chunk);
+                activity = requests.activity.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
                         let next = tokio::select! {
@@ -581,15 +593,20 @@ impl SingMuxServerSession {
                 };
                 let session = FramedSession::new(framing, preferred_write_chunk);
                 receive_timeout = Some(session.receive_timeout.clone());
+                framed = Some(Arc::clone(&session));
+                let requests = Requests::new(accept_tx, timeout, preferred_write_chunk);
+                activity = requests.activity.clone();
                 tasks.push(session.spawn(
                     io,
-                    Accept::Server(Requests::new(accept_tx, timeout, preferred_write_chunk)),
+                    Accept::Server(requests),
                     Arc::clone(&closed),
                     cancel.clone(),
                 ));
             }
         }
         Ok(Self {
+            activity,
+            framed,
             receive_timeout,
             accept_rx,
             closed,
@@ -602,9 +619,21 @@ impl SingMuxServerSession {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn accept_stream(&mut self) -> io::Result<Option<InboundMuxStream>> {
+        self.accept_stream_until_idle(None).await
+    }
+
+    /// Stop accepting only after both pending admissions and handlers are gone.
+    ///
+    /// # Errors
+    /// Returns a transport error reported by the session driver.
+    pub async fn accept_stream_until_idle(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<Option<InboundMuxStream>> {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Ok(None),
+            () = self.activity.retire_when_idle(timeout) => Ok(None),
             res = self.accept_rx.recv() => match res {
                 Some(Ok(stream)) => Ok(Some(stream)),
                 Some(Err(err)) => Err(err),
@@ -620,6 +649,33 @@ impl SingMuxServerSession {
         self.receive_timeout
             .as_ref()
             .is_some_and(ReceiveTimeout::recorded)
+    }
+
+    /// The idle gate has sealed all further stream admissions.
+    #[must_use]
+    pub fn idle_retired(&self) -> bool {
+        self.activity.retired()
+    }
+
+    /// Release both transport halves only after all pending writes have
+    /// passed the driver. The owner supplies a deadline for the entire close.
+    ///
+    /// # Errors
+    /// Propagates flush and driver task failures.
+    pub async fn finish_idle(&mut self) -> Result<(), IdleCloseError> {
+        if !self.idle_retired() {
+            return Err(IdleCloseError::Flush(io::ErrorKind::InvalidInput.into()));
+        }
+        if let Some(session) = &self.framed {
+            session.output.flush_pending().await.map_err(IdleCloseError::Flush)?;
+        }
+        self.close();
+        while let Some(task) = self.tasks.last_mut() {
+            let joined = task.await;
+            self.tasks.pop();
+            joined.map_err(IdleCloseError::Worker)?;
+        }
+        Ok(())
     }
 
     pub fn close(&self) {

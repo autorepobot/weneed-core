@@ -44,7 +44,7 @@ fn pending_post(upload: super::WriteState) -> super::ClientIo {
         upload,
         post: super::PostResponse::Pending(Box::pin(std::future::pending()), std::sync::Arc::default()),
         flights: None,
-        _parent: None,
+        primary: None,
         download_parent: None,
     }
 }

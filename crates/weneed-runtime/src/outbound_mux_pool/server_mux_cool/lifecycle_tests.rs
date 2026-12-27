@@ -3,11 +3,86 @@
 
 use super::empty_flow_vision_xudp_tests::{mux_context, tcp_target};
 use super::*;
-use crate::outbound_mux_pool::encode_forward_mux_frame;
+use crate::outbound_mux_pool::{encode_forward_mux_frame, read_forward_mux_frame};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: Duration = Duration::from_secs(15);
+
+#[tokio::test]
+async fn only_an_eof_before_the_next_frame_is_clean() {
+    let admission = CarrierAdmission::new(None, LIMIT);
+    let caller = CancellationToken::new();
+    let (writer, _rx) = mpsc::channel(2);
+    let mut tasks = JoinSet::new();
+    let mut packet = new_stream(3);
+    let options = packet.get_mut(5).expect("options");
+    *options |= MUX_OPT_DATA;
+    packet.extend_from_slice(&[0, 3, 1, 2, 3]);
+    for end in 0..=packet.len() {
+        let mut bytes = packet.get(..end).expect("valid prefix");
+        let result = receive_frame(&mut bytes, &mut tasks, &writer, &caller, &admission).await;
+        if end == 0 {
+            assert!(matches!(result, Ok(None)));
+        } else if end == packet.len() {
+            let (frame, _) = result.expect("valid").expect("frame");
+            assert_eq!(frame.payload.as_deref(), Some([1, 2, 3].as_slice()));
+        } else {
+            assert!(matches!(result, Err(AsyncSocksSessionError::Session(
+                crate::SocksSessionError::RelayIo {
+                    kind: io::ErrorKind::UnexpectedEof, ..
+                }
+            ))), "cut at {end}");
+        }
+    }
+    let mut invalid = [0u8, 1].as_slice();
+    let result = receive_frame(&mut invalid, &mut tasks, &writer, &caller, &admission).await;
+    assert!(matches!(result, Err(AsyncSocksSessionError::Session(
+        crate::SocksSessionError::RelayIo {
+            kind: io::ErrorKind::InvalidData, ..
+        }
+    ))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalives_do_not_renew_the_empty_interval_and_a_pending_open_is_bounded() {
+    use tokio::time::advance;
+    let empty = Duration::from_secs(4);
+    let admission = CarrierAdmission::new(Some(empty), LIMIT);
+    let beat = encode_forward_mux_frame(&MuxFrame {
+        session_id: 0,
+        status: MuxStatus::KeepAlive,
+        opt: 0,
+        target: None,
+        endpoints: None,
+        payload: None,
+    }, None).expect("control frame");
+    for _ in 0..3 {
+        advance(Duration::from_secs(1)).await;
+        assert!(admission.read(&mut beat.as_slice()).await.expect("heartbeat").is_some());
+    }
+    advance(Duration::from_secs(2)).await;
+    assert!(admission.read(&mut beat.as_slice()).await.expect("idle").is_none());
+    assert!(admission.activity.acquire().is_none());
+
+    let admission = CarrierAdmission::new(Some(empty), LIMIT);
+    let (mut reader, mut writer) = tokio::io::duplex(128);
+    writer.write_all(&[0]).await.expect("partial length");
+    let mut read = Box::pin(admission.read(&mut reader));
+    tokio::select! {
+        biased;
+        _ = &mut read => panic!("partial prefix must wait"),
+        () = std::future::ready(()) => {}
+    }
+    advance(empty + empty).await;
+    tokio::select! {
+        biased;
+        _ = &mut read => panic!("incomplete opening lost its setup allowance"),
+        () = std::future::ready(()) => {}
+    }
+    let result = tokio::time::timeout(LIMIT + LIMIT, read).await.expect("bounded frame");
+    assert!(matches!(result, Err(ReverseWireError::Io(io::ErrorKind::TimedOut))));
+}
 
 #[tokio::test]
 async fn a_failed_handler_cannot_be_reaped_as_a_clean_carrier_exit() {
@@ -22,7 +97,8 @@ async fn a_failed_handler_cannot_be_reaped_as_a_clean_carrier_exit() {
             if draining {
                 drain_handlers(&mut tasks, &sender, &cancel).await
             } else {
-                receive_frame(&mut input, &mut tasks, &sender, &cancel)
+                let admission = CarrierAdmission::new(None, LIMIT);
+                receive_frame(&mut input, &mut tasks, &sender, &cancel, &admission)
                     .await
                     .map(|_| ())
             }
@@ -167,7 +243,7 @@ async fn writer_finishes_after_eof_even_if_a_migration_route_still_has_a_sender(
     route.try_send(mux_end_msg(9)).expect("queue final frame");
     let done = CancellationToken::new();
     done.cancel();
-    tokio::time::timeout(LIMIT, writer::run(io, wire, CancellationToken::new(), done))
+    tokio::time::timeout(LIMIT, writer::run(io, wire, CancellationToken::new(), done, CancellationToken::new()))
         .await
         .expect("route must not pin the detached writer")
         .expect("clean drain");
@@ -180,8 +256,8 @@ async fn writer_finishes_after_eof_even_if_a_migration_route_still_has_a_sender(
     assert_eq!(peer.read(&mut [0]).await.expect("closed wire"), 0);
 }
 
-#[tokio::test]
-async fn server_carrier_cancellation_interrupts_the_transport_fin() {
+#[tokio::test(start_paused = true)]
+async fn server_carrier_cancellation_and_idle_deadline_interrupt_the_transport_fin() {
     struct Stall;
     impl AsyncWrite for Stall {
         fn poll_write(
@@ -201,7 +277,7 @@ async fn server_carrier_cancellation_interrupts_the_transport_fin() {
     let (sender, wire) = mpsc::channel(1);
     drop(sender);
     let cancel = CancellationToken::new();
-    let run = writer::run(Stall, wire, cancel.clone(), CancellationToken::new());
+    let run = writer::run(Stall, wire, cancel.clone(), CancellationToken::new(), CancellationToken::new());
     tokio::pin!(run);
     tokio::select! {
         biased;
@@ -213,4 +289,56 @@ async fn server_carrier_cancellation_interrupts_the_transport_fin() {
         .await
         .expect("interrupt transport shutdown")
         .expect("cooperative stop");
+
+    let (sender, wire) = mpsc::channel(1);
+    drop(sender);
+    let mut tasks = JoinSet::new();
+    let shutdown = CancellationToken::new();
+    let cancel = CancellationToken::new();
+    tasks.spawn(writer::run(Stall, wire, cancel.clone(), CancellationToken::new(), shutdown.clone()));
+    tokio::time::timeout(LIMIT, shutdown.cancelled()).await.expect("entered FIN");
+    let result = tokio::time::timeout(LIMIT, finish_carrier(
+        &mut tokio::io::empty(), &mut tasks, &shutdown, &cancel, true,
+    )).await.expect("idle deadline");
+    assert!(matches!(result, Err(AsyncSocksSessionError::Session(
+        crate::SocksSessionError::RelayIo {
+            direction: crate::SocksRelayDirection::Downlink,
+            operation: crate::SocksRelayOperation::HalfClose,
+            kind: io::ErrorKind::TimedOut,
+        }
+    ))));
+    assert!(tasks.is_empty());
+}
+
+#[tokio::test]
+async fn crossed_keepalive_is_harmless_but_partial_or_new_frames_fail_the_close() {
+    let heartbeat = encode_forward_mux_frame(&MuxFrame {
+        session_id: 0, status: MuxStatus::KeepAlive, opt: 0,
+        target: None, endpoints: None, payload: None,
+    }, None).expect("control");
+    for (tail, kind) in [
+        (Vec::new(), None),
+        (vec![0], Some(io::ErrorKind::UnexpectedEof)),
+        (new_stream(3), Some(io::ErrorKind::InvalidData)),
+    ] {
+        let mut incoming = heartbeat.clone();
+        incoming.extend(tail);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async { Ok(()) });
+        let result = finish_carrier(
+            &mut incoming.as_slice(), &mut tasks,
+            &CancellationToken::new(), &CancellationToken::new(), true,
+        ).await;
+        if let Some(expected) = kind {
+            assert!(matches!(result, Err(AsyncSocksSessionError::Session(
+                crate::SocksSessionError::RelayIo {
+                    direction: crate::SocksRelayDirection::Uplink,
+                    operation: crate::SocksRelayOperation::Read, kind: reported,
+                }
+            )) if reported == expected));
+        } else {
+            result.expect("only a heartbeat and EOF");
+        }
+        assert!(tasks.is_empty());
+    }
 }

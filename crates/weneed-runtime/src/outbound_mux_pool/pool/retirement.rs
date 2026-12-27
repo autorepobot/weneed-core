@@ -5,7 +5,7 @@
 //! workers have actually exited. No admission decision consults this set for
 //! reusable connections, but these carriers still consume physical capacity.
 
-use super::{Arc, CarrierBackend, CarrierEntry, Instant, Mutex, Notify, Ordering};
+use super::{Arc, CarrierEntry, Instant, Mutex, Notify, Ordering};
 use std::future::poll_fn;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout_at;
 
 use super::super::MUX_DRAIN_LIMIT;
+use super::carrier_end::EndFailure;
 
 struct Pending {
     entry: Arc<CarrierEntry>,
@@ -37,40 +38,47 @@ impl Drop for Attempt {
 }
 
 impl Pending {
-    async fn wait_for_streams(&self, changed: &Notify) {
-        loop {
-            let released = changed.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if self.entry.reserved_opening.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            released.await;
-        }
-        // The registry gate is closed and the last reservation has either
-        // failed or published its logical stream. No later open can appear.
-        match &self.entry.backend {
-            CarrierBackend::SingMux(session) => session.wait_until_idle().await,
-            CarrierBackend::MuxCool(session) => session.wait_until_idle().await,
-        }
-    }
-
+    // The registry gate is closed. Existing reservations must either fail
+    // or publish their logical stream before the final writer drain.
     async fn reclaim(self: Arc<Self>, registry: Weak<Registry<Ledger>>, mut attempt: Attempt) {
-        tokio::select! {
+        let graceful = tokio::select! {
             biased;
-            () = self.entry.cancel.cancelled() => {}
-            () = self.wait_for_streams(&attempt.changed) => {
-                if tokio::time::timeout(MUX_DRAIN_LIMIT,self.entry.drain_writer()).await.is_err() {
-                    self.entry.cancel.cancel();
+            () = self.entry.cancel.cancelled() => false,
+            () = self.entry.wait_for_streams() => true,
+        };
+        let deadline = (tokio::time::Instant::now() + MUX_DRAIN_LIMIT).into_std();
+        let mut outcome = Ok(());
+        if graceful {
+            outcome = timeout_at(deadline.into(), self.entry.drain_writer())
+                .await
+                .unwrap_or(Err(EndFailure::Write(std::io::ErrorKind::TimedOut)));
+        }
+        // Even when the write budget is exhausted, cancellation and joining
+        // remain owned. Any outer shutdown still has its own absolute bound.
+        let join_by = if outcome.is_ok() {
+            deadline
+        } else {
+            (tokio::time::Instant::now() + MUX_DRAIN_LIMIT).into_std()
+        };
+        if self.entry.retire(join_by).await {
+            if graceful
+                && outcome.is_ok()
+                && let Some(transport) = &self.entry.returned
+            {
+                outcome = transport.finish(deadline.into()).await;
+            }
+            if let Some(owner) = registry.upgrade() {
+                let mut ledger = Ledger::lock(&owner);
+                ledger.release(&self);
+                if let Err(error) = outcome {
+                    ledger.failed = true;
+                    drop(ledger);
+                    crate::h2_diag_observe::note_lifecycle_event("mux:carrier_end", || {
+                        format!("{error:?}")
+                    });
                 }
             }
-        }
-        let deadline = Instant::now() + MUX_DRAIN_LIMIT;
-        if self.entry.retire(deadline).await {
-            if let Some(owner) = registry.upgrade() {
-                Ledger::lock(&owner).release(&self);
-            }
-        } else if Instant::now() < deadline {
+        } else if tokio::time::Instant::now() < join_by.into() {
             // A terminal worker failure stays visible to shutdown. Do not
             // spin on an immediate error. Timed out attempts can be retried.
             attempt.retry = Weak::new();
@@ -144,6 +152,10 @@ pub(super) struct Retirements {
 }
 
 impl Retirements {
+    pub(super) fn pending(&self) -> bool {
+        !self.lock().entries.is_empty()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Ledger> {
         Ledger::lock(&self.registry)
     }

@@ -12,6 +12,46 @@ use weneed_config_adapter::{
 };
 
 const TEST_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+
+#[test]
+fn tcp_and_xudp_idle_settings_are_independent_and_accept_zero() {
+    for protocol in ["smux", "yamux", "h2mux", "muxCool"] {
+        let mut doc = json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{"tag": "s", "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 1080}}],
+            "outbound": [{"tag": "v", "protocol": "vless",
+                "server": {"address": "127.0.0.1", "port": 443},
+                "multiplex": {"enabled": true, "onlyTcp": true, "protocol": protocol},
+                "settings": {"uuid": TEST_UUID, "xudpMux": {"enabled": true}}}],
+            "route": {"final": "v"}
+        });
+        for (tcp, udp) in [(None, None), (Some(0), Some(50)), (Some(7), Some(0))] {
+            if let Some(secs) = tcp {
+                doc["outbound"][0]["multiplex"]["idleTimeoutSecs"] = json!(secs);
+            }
+            if let Some(secs) = udp {
+                doc["outbound"][0]["settings"]["xudpMux"]["idleTimeoutSecs"] = json!(secs);
+            }
+            let plan = parse_native_config_json(&doc.to_string()).expect("valid mux policy");
+            let OutboundProtocolPlan::Vless(v) = plan.outbounds()[0].protocol() else {
+                panic!("expected VLESS");
+            };
+            assert_eq!(v.multiplex().expect("TCP pool").idle_timeout_secs, tcp.unwrap_or(30));
+            assert_eq!(v.xudp_mux().expect("UDP pool").idle_timeout_secs, udp.unwrap_or(30));
+        }
+        for bad in [json!(-1), json!(4_294_967_296_u64), json!(0.25), json!("30")] {
+            for tcp in [true, false] {
+                let mut invalid = doc.clone();
+                let node = &mut invalid["outbound"][0];
+                let pool = if tcp { &mut node["multiplex"] } else { &mut node["settings"]["xudpMux"] };
+                pool["idleTimeoutSecs"] = bad.clone();
+                assert!(parse_native_config_json(&invalid.to_string()).is_err());
+            }
+        }
+    }
+}
+
 const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
 
@@ -261,7 +301,7 @@ fn transport_role_scoping_and_grpc_user_agent() {
     reason = "end-to-end protocol alignment regression test suite"
 )]
 fn native_config_validates_mux_listener_and_capacity_limits_and_defaults_user_agent() {
-    // xudpMux binary pool {enabled, maxConnections, maxSessionsPerConnection}
+    // Capacity options on the independent XUDP pool use session units.
     for bad_field in [json!({"enabled": true, "scaleUpStreams": 2}), json!({"enabled": true, "maxStreamsPerConnection": 8})] {
         let doc = json!({
             "general": {"schema": {"major": 1, "minor": 0}},

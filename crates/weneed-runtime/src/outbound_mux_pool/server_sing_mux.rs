@@ -80,6 +80,7 @@ pub(super) fn is_forbidden_trojan_mux_target(target: &MuxTarget) -> bool {
 pub(super) trait InboundMuxDispatchContextExt {
     fn account_ref(&self) -> Option<(&str, &NativeAccountControl)>;
     fn user_policy_name(&self) -> Option<&str>;
+    fn carrier_idle_timeout(&self) -> Option<Duration>;
     fn tcp_pending_connect(&self, host: SocksConnectHost, port: u16) -> PendingSocksConnect;
     fn take_brutal_tcp(&self) -> Option<crate::sing_mux::BrutalTcpHandle>;
 
@@ -112,6 +113,18 @@ impl InboundMuxDispatchContextExt for InboundMuxDispatchContext {
 
     fn user_policy_name(&self) -> Option<&str> {
         self.account_control.as_ref()?.policy.as_deref()
+    }
+
+    fn carrier_idle_timeout(&self) -> Option<Duration> {
+        self.dispatcher
+            .effective_stream_timeouts(Some(&self.inbound_tag), self.user_policy_name(), None)
+            .map_or_else(
+                || {
+                    let defaults = weneed_config_adapter::NativePolicyValues::default();
+                    Some(Duration::from_secs(defaults.conn_idle_timeout_secs))
+                },
+                |limits| limits.conn_idle,
+            )
     }
 
     fn tcp_pending_connect(&self, host: SocksConnectHost, port: u16) -> PendingSocksConnect {
@@ -214,8 +227,9 @@ where
         .or_else(|| stream.effective_max_plaintext());
     let session_cancel = CancellationToken::new();
     let per_conn_limit = usize::try_from(ctx.max_streams_per_connection).unwrap_or(usize::MAX);
+    let (stream, returned) = super::carrier_end::Returned::lend(NonSpinningMuxIo(stream), false);
     let accept = SingMuxServerSession::accept_with_limits(
-        NonSpinningMuxIo(stream),
+        stream,
         require_padding,
         carrier_budget,
         ctx.establishment_timeout,
@@ -233,6 +247,7 @@ where
     let mut tasks = JoinSet::new();
     let mut rejections = JoinSet::new();
     let mut brutal_exchanged = false;
+    let idle_timeout = ctx.carrier_idle_timeout();
     loop {
         while tasks.try_join_next().is_some() {}
         while rejections.try_join_next().is_some() {}
@@ -243,7 +258,7 @@ where
                 let _ = joined;
                 continue;
             }
-            res = session.accept_stream() => res,
+            res = session.accept_stream_until_idle(idle_timeout) => res,
         };
         let Ok(Some(sub)) = next else {
             break;
@@ -286,9 +301,32 @@ where
         });
     }
     let _ = ctx.take_brutal_tcp();
+    let end = if session.idle_retired() {
+        use super::carrier_end::EndFailure;
+        use crate::sing_mux::IdleCloseError;
+        let deadline = tokio::time::Instant::now() + super::MUX_DRAIN_LIMIT;
+        let finish = async {
+            tokio::time::timeout_at(deadline, session.finish_idle()).await
+                .map_err(|_| EndFailure::Write(std::io::ErrorKind::TimedOut))?
+                .map_err(|error| match error {
+                    IdleCloseError::Flush(error) => EndFailure::Write(error.kind()),
+                    IdleCloseError::Worker(error) if error.is_panic() => EndFailure::Panicked,
+                    IdleCloseError::Worker(_) => EndFailure::Aborted,
+                })?;
+            returned.finish(deadline).await
+        };
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Ok(()),
+            result = finish => result.map_err(EndFailure::inbound),
+        }
+    } else {
+        Ok(())
+    };
     session.close();
     rejections.shutdown().await;
     while tasks.join_next().await.is_some() {}
+    end?;
     if session.receive_timed_out() {
         return Err(crate::SocksSessionError::RelayIo {
             direction: crate::SocksRelayDirection::Uplink,
@@ -309,12 +347,15 @@ fn reject_stream(
     timeout: Duration,
 ) {
     if replies.len() < crate::sing_mux::MAX_PENDING_REQUESTS {
-        replies.spawn(async move {
-            tokio::time::timeout(timeout, sub.stream.send_error_and_close(reason))
-                .await
-                .map_err(|_| std::io::ErrorKind::TimedOut)?
-        });
+        replies.spawn(send_rejection(sub, reason, timeout));
     }
+}
+
+// The whole request owns the activity lease, including time in the task queue.
+async fn send_rejection(sub: InboundMuxStream, reason: &'static str, timeout: Duration) -> std::io::Result<()> {
+    tokio::time::timeout(timeout, sub.stream.send_error_and_close(reason))
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)?
 }
 
 pub(super) async fn handle_brutal_exchange_substream(

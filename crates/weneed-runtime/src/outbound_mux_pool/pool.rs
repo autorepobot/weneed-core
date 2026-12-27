@@ -35,8 +35,10 @@ use super::server_sing_mux::map_sing_mux_proto;
 use super::{MUX_COOL_HARD_SESSION_CAP, RawMuxCarrierIo, route_dest_to_vless};
 
 mod admission;
+use super::carrier_end;
 mod dial_slots;
 mod establish;
+mod idle;
 mod retirement;
 #[cfg(feature = "udp-relay")]
 mod udp;
@@ -72,19 +74,28 @@ pub(super) struct CarrierEntry {
     pub(super) cancel: CancellationToken,
     pub(super) opened_total: AtomicU32,
     pub(super) reserved_opening: AtomicUsize,
+    activity: Notify,
+    reuse: crate::vless_raw_state::CarrierReuse,
+    returned: Option<Arc<carrier_end::Returned>>,
     pub(super) tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
 }
 
 impl CarrierEntry {
-    async fn drain_writer(&self) {
+    async fn drain_writer(&self) -> Result<(), carrier_end::EndFailure> {
+        if self.transport_ended() && self.backend.is_closed() {
+            return Ok(());
+        }
         match &self.backend {
             CarrierBackend::SingMux(session) => {
-                if session.flush_pending_frames().await.is_err() {
-                    self.cancel.cancel();
+                if let Err(error) = session.flush_pending_frames().await
+                    && !self.transport_ended()
+                {
+                    return Err(carrier_end::EndFailure::Write(error.kind()));
                 }
             }
             CarrierBackend::MuxCool(session) => session.drain_writer().await,
         }
+        Ok(())
     }
 
     async fn retire(&self, deadline: Instant) -> bool {
@@ -95,16 +106,31 @@ impl CarrierEntry {
         }
     }
 
+    fn transport_ended(&self) -> bool {
+        self.returned.as_ref().is_some_and(|transport| transport.ended())
+    }
+
+    async fn wait_transport_end(&self) {
+        match &self.returned {
+            Some(transport) => transport.wait_end().await,
+            None => std::future::pending().await,
+        }
+    }
+
     fn new_sing_mux(
         sess: SingMuxClientSession,
         cancel: CancellationToken,
         tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
+        reuse: crate::vless_raw_state::CarrierReuse,
     ) -> Self {
         Self {
             backend: CarrierBackend::SingMux(Arc::new(sess)),
             cancel,
             opened_total: AtomicU32::new(0),
             reserved_opening: AtomicUsize::new(0),
+            activity: Notify::new(),
+            reuse,
+            returned: None,
             tls_guard,
         }
     }
@@ -116,7 +142,7 @@ impl CarrierEntry {
     }
 
     pub(super) fn is_usable(&self, is_mux_cool: bool) -> bool {
-        if self.cancel.is_cancelled() || self.backend.is_closed() {
+        if self.cancel.is_cancelled() || self.transport_ended() || self.backend.is_closed() {
             return false;
         }
         if self
@@ -146,7 +172,9 @@ impl AcquiredCarrier {
 
 impl Drop for AcquiredCarrier {
     fn drop(&mut self) {
-        self.entry.reserved_opening.fetch_sub(1, Ordering::AcqRel);
+        if self.entry.reserved_opening.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.entry.activity.notify_waiters();
+        }
         self.changed.notify_waiters();
     }
 }
@@ -154,6 +182,7 @@ impl Drop for AcquiredCarrier {
 pub(super) struct MuxPoolState {
     pub(super) carriers: Vec<Arc<CarrierEntry>>,
     pub(super) closed: bool,
+    idle: idle::IdleWorkers,
     #[cfg(feature = "udp-relay")]
     udp_drivers: tokio::task::JoinSet<bool>,
     #[cfg(feature = "udp-relay")]
@@ -180,9 +209,10 @@ pub(crate) struct OutboundMuxPool {
     #[cfg(feature = "udp-relay")]
     pub(super) udp_encoding: Option<VlessUdpEncoding>,
     pub(super) carrier_endpoint: Box<RawEndpoint>,
-    pub(super) state: Mutex<MuxPoolState>,
+    pub(super) state: Arc<Mutex<MuxPoolState>>,
     pub(super) connecting_waiters: AtomicUsize,
-    dials: DialSlots,
+    dials: Arc<DialSlots>,
+    idle_drain: CancellationToken,
     pub(super) pool_cancel: CancellationToken,
 }
 
@@ -198,22 +228,35 @@ impl OutboundMuxPool {
             #[cfg(feature = "udp-relay")]
             udp_encoding,
             carrier_endpoint: Box::new(carrier_endpoint),
-            state: Mutex::new(MuxPoolState {
+            state: Arc::new(Mutex::new(MuxPoolState {
                 carriers: Vec::new(),
                 closed: false,
+                idle: idle::IdleWorkers::default(),
                 #[cfg(feature = "udp-relay")]
                 udp_drivers: tokio::task::JoinSet::new(),
                 #[cfg(feature = "udp-relay")]
                 udp_failed: false,
-            }),
+            })),
             connecting_waiters: AtomicUsize::new(0),
-            dials: DialSlots::default(),
+            dials: Arc::new(DialSlots::default()),
+            idle_drain: CancellationToken::new(),
             pool_cancel: CancellationToken::new(),
         }
     }
 
     pub(crate) const fn only_tcp(&self) -> bool {
         self.plan.only_tcp
+    }
+
+    pub(crate) fn begin_idle_drain(&self) {
+        self.idle_drain.cancel();
+    }
+
+    pub(crate) fn drain_pending(&self) -> bool {
+        let Ok(state) = self.state.try_lock() else {
+            return true;
+        };
+        !state.carriers.is_empty() || self.dials.count() != 0 || self.dials.retiring.pending()
     }
 
     pub(super) fn is_mux_cool(&self) -> bool {
@@ -276,6 +319,7 @@ impl OutboundMuxPool {
             return false;
         };
         state.closed = true;
+        state.idle.stop();
         for entry in state.carriers.drain(..) {
             entry.cancel.cancel();
             self.dials.retiring.push(entry, &self.dials.changed);
@@ -284,9 +328,10 @@ impl OutboundMuxPool {
         let udp_clean = state.join_udp(deadline).await;
         #[cfg(not(feature = "udp-relay"))]
         let udp_clean = true;
+        let timers_clean = state.idle.join(deadline).await;
         drop(state);
         let settled = self.dials.drained(deadline).await;
-        self.dials.retiring.shutdown_bounded(deadline).await && settled && udp_clean
+        self.dials.retiring.shutdown_bounded(deadline).await && settled && udp_clean && timers_clean
     }
 }
 
@@ -330,6 +375,9 @@ mod mux_pool_policy_tests {
                 cancel: c,
                 opened_total: AtomicU32::new(0),
                 reserved_opening: AtomicUsize::new(0),
+                activity: Notify::new(),
+                reuse: crate::vless_raw_state::CarrierReuse::default(),
+                returned: None,
                 tls_guard: Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
                     tls_auth_gen: Some((Arc::clone(&tls_auth_gen), gen_snap)),
                     client_cert_gen: Some((Arc::clone(&client_cert_gen), cli_snap)),
@@ -345,6 +393,9 @@ mod mux_pool_policy_tests {
             cancel,
             opened_total: AtomicU32::new(0),
             reserved_opening: AtomicUsize::new(0),
+            activity: Notify::new(),
+            reuse: crate::vless_raw_state::CarrierReuse::default(),
+            returned: None,
             tls_guard: Some(weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard {
                 tls_auth_gen: Some((Arc::clone(&tls_auth_gen), 1)),
                 client_cert_gen: Some((Arc::clone(&client_cert_gen), 1)),

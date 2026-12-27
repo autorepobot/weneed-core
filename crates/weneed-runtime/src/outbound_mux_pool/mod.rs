@@ -44,6 +44,7 @@ const MUX_CARRIER_KEEPALIVE: Duration = Duration::from_secs(10);
 // ============================================================================
 
 type CarrierReadFuture = Pin<Box<dyn Future<Output = (RawReader, io::Result<Vec<u8>>)> + Send>>;
+mod carrier_end;
 mod carrier_writer;
 use carrier_writer::CarrierWriter;
 
@@ -395,8 +396,31 @@ fn parse_forward_global_id(meta: &[u8], off: &mut usize) -> Result<Option<[u8; 8
 pub(crate) async fn read_forward_mux_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<(MuxFrame, Option<[u8; 8]>), ReverseWireError> {
+    read_next_forward_mux_frame(reader)
+        .await?
+        .ok_or(ReverseWireError::UnexpectedEof)
+}
+
+async fn read_next_forward_mux_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(MuxFrame, Option<[u8; 8]>)>, ReverseWireError> {
     let mut len_buf = [0u8; 2];
-    reader.read_exact(&mut len_buf).await?;
+    let count = reader.read(&mut len_buf).await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    finish_forward_mux_frame(reader, len_buf, count).await.map(Some)
+}
+
+async fn finish_forward_mux_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    mut len_buf: [u8; 2],
+    count: usize,
+) -> Result<(MuxFrame, Option<[u8; 8]>), ReverseWireError> {
+    if count == 1 {
+        let [_, second] = &mut len_buf;
+        reader.read_exact(std::slice::from_mut(second)).await?;
+    }
     let meta_len = usize::from(u16::from_be_bytes(len_buf));
     if !(4..=MAX_MUX_META_LEN).contains(&meta_len) {
         return Err(ReverseWireError::MetaLengthOutOfRange(meta_len));

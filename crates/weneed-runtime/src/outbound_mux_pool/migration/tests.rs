@@ -7,8 +7,43 @@ use tokio::sync::oneshot;
 
 const BUDGET: Duration = Duration::from_secs(30);
 
+fn target(id: u16, writer: mpsc::Sender<MuxWireMsg>) -> Reply {
+    let activity = weneed_stream_transport::mux_activity::MuxActivity::default();
+    Reply { target: (id, writer), _lease: activity.acquire().expect("open gate") }
+}
+
 fn key() -> Key {
     ("inbound".into(), [0x10; 16], [0x20; 8])
+}
+
+#[tokio::test(start_paused = true)]
+async fn handoff_preserves_only_the_new_carriers_idle_lease() {
+    use weneed_stream_transport::mux_activity::MuxActivity;
+    let mut owner = MigrationOwner::default();
+    let a = MuxActivity::default();
+    let b = MuxActivity::default();
+    let (tx, _rx) = mpsc::channel(2);
+    let first = Reply {target: (1, tx.clone()), _lease: a.acquire().expect("initial lease")};
+    let table = owner.handle();
+    let session = attach(&table, key(), first, |reply| {
+        let (up, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        Some((Session::new(up, reply, cancel.clone(), None), async move {
+            cancel.cancelled().await;
+            rx.close();
+        }))
+    }).expect("original route");
+    let next = Reply {target: (2, tx), _lease: b.acquire().expect("replacement lease")};
+    let moved = attach::<std::future::Ready<()>>(&table, key(), next, |_| None).expect("reuse NAT");
+    assert!(Arc::ptr_eq(&session, &moved));
+    let interval = Some(Duration::from_secs(3));
+    tokio::time::timeout(BUDGET, a.retire_when_idle(interval)).await.expect("released old lease");
+    assert!(a.acquire().is_none());
+    assert!(tokio::time::timeout(BUDGET, b.retire_when_idle(interval)).await.is_err());
+    drop(session);
+    drop(moved);
+    assert!(owner.shutdown(BUDGET).await);
+    tokio::time::timeout(BUDGET, b.retire_when_idle(interval)).await.expect("final lease released");
 }
 
 fn register(
@@ -16,7 +51,7 @@ fn register(
     channel: &mpsc::Sender<MuxWireMsg>,
     id: u16,
 ) -> Option<Arc<Session>> {
-    attach(handle, key(), (id, channel.clone()), |reply| {
+    attach(handle, key(), target(id, channel.clone()), |reply| {
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(2);
         let session = Session::new(tx, reply, cancel.clone(), None);
@@ -90,7 +125,7 @@ async fn closing_seals_admission_and_joins_even_after_an_end_removed_the_key() {
     let (tx, _rx) = mpsc::channel(1);
     let (release, done) = oneshot::channel();
     let (started, observed) = oneshot::channel();
-    let exposed = attach(&table, key(), (4, tx.clone()), |reply| {
+    let exposed = attach(&table, key(), target(4, tx.clone()), |reply| {
         let (send, receiver) = mpsc::channel(1);
         Some((
             Session::new(send, reply, CancellationToken::new(), None),
@@ -123,7 +158,7 @@ async fn deadline_aborts_and_joins_but_does_not_report_clean() {
     let table = owner.handle();
     let (tx, _rx) = mpsc::channel(1);
     let (started, observed) = oneshot::channel();
-    let exposed = attach(&table, key(), (5, tx), |reply| {
+    let exposed = attach(&table, key(), target(5, tx), |reply| {
         let (send, receiver) = mpsc::channel(1);
         Some((
             Session::new(send, reply, CancellationToken::new(), None),

@@ -342,11 +342,9 @@ impl CoreOwned {
                 && let Some(drain) = self.shutdown_drain.filter(|d| !d.is_zero())
             {
                 let deadline = shutdown_started_at + drain;
-                // Idle TLS carriers need a valid path to send their final alert.
+                // Idle carriers need a valid path for the final request, response and TLS alert.
                 // Keep them inside the existing drain, before authority shutdown.
-                #[cfg(feature = "transport-anytls")]
                 let idle = self.native_raw_socks.as_ref().map(|owner| &owner.idle_pools);
-                #[cfg(feature = "transport-anytls")]
                 if let Some(pools) = idle {
                     pools.begin();
                 }
@@ -356,8 +354,7 @@ impl CoreOwned {
                             .api_server
                             .as_ref()
                             .is_some_and(crate::api_runtime::ApiServerOwner::has_active_sessions);
-                    #[cfg(feature = "transport-anytls")]
-                    let has_active = has_active || idle.is_some_and(crate::anytls_client::IdleDrain::pending);
+                    let has_active = has_active || idle.is_some_and(crate::tcp_outbound::raw::IdlePools::pending);
                     if !has_active
                         || shared.is_some_and(|s| {
                             s.skip_shutdown_drain

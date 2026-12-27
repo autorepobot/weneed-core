@@ -30,6 +30,9 @@ fn xudp_pool_plan(settings: Option<&VlessXudpMuxPlan>) -> NativeOutboundMultiple
         max_connections: active.map_or(0, |x| x.max_connections),
         scale_up_streams: streams,
         max_streams_per_connection: streams,
+        idle_timeout_secs: active.map_or(NativeOutboundMultiplexPlan::DEFAULT_IDLE_TIMEOUT_SECS, |x| {
+            x.idle_timeout_secs
+        }),
         padding: false,
         only_tcp: false,
         brutal: None,

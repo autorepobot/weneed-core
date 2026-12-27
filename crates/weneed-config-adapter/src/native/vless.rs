@@ -757,7 +757,8 @@ pub(super) fn parse_xudp_mux(
     let enabled = enabled_opt.unwrap_or(false);
     let max_connections = take_opt_u32(&mut xudp, "maxConnections", false)?;
     let max_sessions = take_opt_u32(&mut xudp, "maxSessionsPerConnection", true)?;
-    let has_other = max_connections.is_some() || max_sessions.is_some();
+    let idle = take_opt_u32(&mut xudp, "idleTimeoutSecs", false)?;
+    let has_other = max_connections.is_some() || max_sessions.is_some() || idle.is_some();
     xudp.finish()?;
     if is_reverse_bound {
         if enabled {
@@ -782,6 +783,7 @@ pub(super) fn parse_xudp_mux(
         max_connections: max_connections.map_or(0, |(v, _)| v),
         max_sessions_per_connection: max_sessions
             .map_or(DEFAULT_MAX_SESSIONS_PER_CONNECTION, |(v, _)| v),
+        idle_timeout_secs: idle.map_or(NativeOutboundMultiplexPlan::DEFAULT_IDLE_TIMEOUT_SECS, |(v, _)| v),
     }))
 }
 
@@ -825,6 +827,7 @@ pub(super) fn parse_outbound_multiplex(
     let max_connections = take_opt_u32(&mut mpx, "maxConnections", false)?;
     let scale_up = take_opt_u32(&mut mpx, "scaleUpStreams", true)?;
     let max_streams = take_opt_u32(&mut mpx, "maxStreamsPerConnection", false)?;
+    let idle = take_opt_u32(&mut mpx, "idleTimeoutSecs", false)?;
     let padding_path = mpx.field_path("padding");
     let padding = optional_bool(&mut mpx, "padding")?;
     let only_tcp = optional_bool(&mut mpx, "onlyTcp")?;
@@ -849,6 +852,7 @@ pub(super) fn parse_outbound_multiplex(
             || max_connections.is_some()
             || scale_up.is_some()
             || max_streams.is_some()
+            || idle.is_some()
             || padding.is_some()
             || only_tcp.is_some()
             || brutal_has_any
@@ -945,6 +949,7 @@ pub(super) fn parse_outbound_multiplex(
         max_connections: eff_mc,
         scale_up_streams: eff_su,
         max_streams_per_connection: eff_spc,
+        idle_timeout_secs: idle.map_or(NativeOutboundMultiplexPlan::DEFAULT_IDLE_TIMEOUT_SECS, |(v, _)| v),
         padding: eff_padding,
         only_tcp: only_tcp_val,
         brutal: eff_brutal,

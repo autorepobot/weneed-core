@@ -3593,6 +3593,27 @@ pub struct StreamReservation {
 }
 
 impl StreamReservation {
+    #[cfg(feature = "transport-xhttp-h3")]
+    pub(crate) fn observe_h3_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        facts.observe_parent(|| {
+            let parent = Arc::downgrade(&self.parent);
+            move || {
+                parent.upgrade().is_some_and(|parent| {
+                    if parent.is_tls_stale()
+                        || parent.lease.is_revoked()
+                        || parent.conn.close_reason().is_some()
+                        || parent.h3_peer_closing()
+                    {
+                        return false;
+                    }
+                    let state = parent.activity.borrow();
+                    !state.retired && parent.native_xmux.as_ref()
+                        .is_none_or(|limits| limits.permits_carrier_reuse(&state))
+                })
+            }
+        });
+    }
+
     #[must_use]
     pub fn connection(&self) -> &quinn::Connection {
         &self.parent.conn

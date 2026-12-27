@@ -43,7 +43,7 @@ use wire::STREAM_STATUS_SUCCESS;
 pub const MAX_PENDING_REQUESTS: usize = wire::ACCEPT_QUEUE_CAPACITY;
 
 pub use sessions::{
-    InboundMuxStream, SingMuxClientSession, SingMuxServerSession, TrojanGoSmuxServerSession,
+    IdleCloseError, InboundMuxStream, SingMuxClientSession, SingMuxServerSession, TrojanGoSmuxServerSession,
 };
 pub use smux_yamux::TrackedMuxStream;
 pub use streams::{MuxSubStream, SingMuxClientStream, SingMuxServerStream, SingMuxUdpStream};

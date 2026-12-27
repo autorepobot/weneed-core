@@ -16,6 +16,7 @@ use weneed_routing_core::FirstAddress;
 
 const BOUND: Duration = Duration::from_secs(12);
 
+mod idle;
 mod registration;
 mod retirement;
 mod sing_mux;
@@ -28,6 +29,9 @@ fn cool_entry(session: &Arc<MuxCoolClientSession>, total: u32) -> Arc<CarrierEnt
         cancel: session.cancel.clone(),
         opened_total: AtomicU32::new(total),
         reserved_opening: AtomicUsize::new(0),
+        activity: Notify::new(),
+        reuse: crate::vless_raw_state::CarrierReuse::default(),
+        returned: None,
         tls_guard: None,
     })
 }
@@ -93,6 +97,7 @@ async fn silent_carrier() -> (TcpListener, OutboundMuxPool) {
             max_connections: 1,
             scale_up_streams: 4,
             max_streams_per_connection: 8,
+            idle_timeout_secs: NativeOutboundMultiplexPlan::DEFAULT_IDLE_TIMEOUT_SECS,
             padding: false,
             only_tcp: true,
             brutal: None,
@@ -192,6 +197,9 @@ async fn a_ready_carrier_behind_the_shutdown_fence_is_retired_before_stop_return
         cancel: token.clone(),
         opened_total: AtomicU32::new(0),
         reserved_opening: AtomicUsize::new(0),
+            activity: Notify::new(),
+            reuse: crate::vless_raw_state::CarrierReuse::default(),
+            returned: None,
         tls_guard: None,
     };
     let deadline = Instant::now() + BOUND;

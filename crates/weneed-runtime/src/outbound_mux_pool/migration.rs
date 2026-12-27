@@ -19,7 +19,14 @@ use weneed_routing_core::Destination;
 use super::MuxWireMsg;
 
 type Key = (Box<str>, [u8; 16], [u8; 8]);
-type Reply = (u16, mpsc::Sender<MuxWireMsg>);
+type Target = (u16, mpsc::Sender<MuxWireMsg>);
+
+/// The writer and its admission move together on a `GlobalID` handoff. A
+/// blocked delivery may retain the sender but must not pin the old carrier.
+pub(super) struct Reply {
+    pub(super) target: Target,
+    pub(super) _lease: weneed_stream_transport::mux_activity::MuxLease,
+}
 
 pub(super) struct Session {
     pub(super) uplink: mpsc::Sender<(Destination, Vec<u8>)>,
@@ -45,7 +52,7 @@ impl Session {
 
     fn owns(&self, id: u16, writer: &mpsc::Sender<MuxWireMsg>) -> bool {
         let current = self.replies.borrow();
-        current.0 == id && current.1.same_channel(writer)
+        current.target.0 == id && current.target.1.same_channel(writer)
     }
 
     fn usable(&self) -> bool {
@@ -57,8 +64,8 @@ impl Session {
                 .is_some_and(AdmittedPolicyWatch::is_cancelled_or_expired)
     }
 
-    pub(super) fn current(&self) -> Reply {
-        self.replies.borrow().clone()
+    pub(super) fn current(&self) -> Target {
+        self.replies.borrow().target.clone()
     }
 
     /// A full writer from the previous carrier must not stall a handoff or
@@ -66,7 +73,7 @@ impl Session {
     pub(super) async fn deliver(&self, message: impl FnOnce(u16) -> MuxWireMsg) {
         let mut route = self.replies.subscribe();
         loop {
-            let (id, writer) = route.borrow_and_update().clone();
+            let (id, writer) = route.borrow_and_update().target.clone();
             let capacity = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return,
@@ -77,7 +84,7 @@ impl Session {
                 slot = writer.reserve() => slot,
             };
             let current = route.borrow();
-            if current.0 != id || !current.1.same_channel(&writer) {
+            if current.target.0 != id || !current.target.1.same_channel(&writer) {
                 continue;
             }
             // A detached carrier has no reader. Future datagrams can use a new writer.

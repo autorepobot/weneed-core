@@ -1045,6 +1045,33 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn observe_parents(
+        &self,
+        facts: &crate::vless_raw_state::RawSessionFacts,
+        download: Option<&Self>,
+    ) {
+        let combined = download.is_some_and(|other| Arc::ptr_eq(&self.flow.parent, &other.flow.parent));
+        self.observe_parent(facts, if combined { 2 } else { 1 });
+        if let Some(leg) = download.filter(|_| !combined) {
+            leg.observe_parent(facts, 1);
+        }
+    }
+
+    fn observe_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts, requests: usize) {
+        facts.observe_parent(|| {
+            let parent = Arc::downgrade(&self.flow.parent);
+            move || {
+                parent.upgrade().is_some_and(|parent| {
+                    // A full concurrency window is transient, unlike a depleted
+                    // lifetime budget. Do not charge a new HTTP stream for a child.
+                    parent.can_submit()
+                        && parent.accepts_new_streams()
+                        && parent.limits().available(requests)
+                })
+            }
+        });
+    }
+
     /// The session retains one writer registration while its requests own
     /// independent permits. Idle writers keep a progress slot available.
     fn split_packet_writer(&mut self) -> Self {

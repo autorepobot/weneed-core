@@ -57,10 +57,41 @@ impl TransportShutdown {
     }
 }
 
-impl TransportOwner {
+/// A non-owning view of carriers that must finish while their paths still
+/// admit final writes. Active sessions keep their existing drain budget.
+#[derive(Default)]
+pub(crate) struct IdlePools {
     #[cfg(feature = "transport-anytls")]
-    pub(crate) fn idle_pools(&self) -> crate::anytls_client::IdleDrain {
-        self.relays.idle_pools()
+    anytls: crate::anytls_client::IdleDrain,
+    mux: Box<[std::sync::Weak<crate::outbound_mux_pool::OutboundMuxPool>]>,
+}
+
+impl IdlePools {
+    pub(crate) fn begin(&self) {
+        #[cfg(feature = "transport-anytls")]
+        self.anytls.begin();
+        for pool in self.mux.iter().filter_map(std::sync::Weak::upgrade) {
+            pool.begin_idle_drain();
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        #[cfg(feature = "transport-anytls")]
+        if self.anytls.pending() {
+            return true;
+        }
+        self.mux.iter().filter_map(std::sync::Weak::upgrade)
+            .any(|pool| pool.drain_pending())
+    }
+}
+
+impl TransportOwner {
+    pub(crate) fn idle_pools(&self) -> IdlePools {
+        IdlePools {
+            #[cfg(feature = "transport-anytls")]
+            anytls: self.relays.idle_pools(),
+            mux: self.mux_pools.iter().map(Arc::downgrade).collect(),
+        }
     }
 
     pub(crate) fn bind_endpoints(&self, runtime: &tokio::runtime::Handle) -> std::io::Result<()> {

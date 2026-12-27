@@ -882,6 +882,7 @@ async fn xhttp_h3_happy_eyeballs_main_and_split_download_fail_over_from_blackhol
     };
 
     let reserved_download = crate::vless_raw_native::ReservedDownload::Http3 {
+        facts: Arc::new(crate::vless_raw_state::RawSessionFacts::new()),
         plan: &download_plan,
         registry: &registry,
         dial: dl_dial,

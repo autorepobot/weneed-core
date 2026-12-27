@@ -526,6 +526,25 @@ pub struct PreparedUpload {
     path: Option<PathLease>,
 }
 
+impl PreparedUpload {
+    pub(crate) fn observe_parent(&self, facts: &crate::vless_raw_state::RawSessionFacts) {
+        facts.observe_parent(|| {
+            let entry = &self.slot.entry;
+            let parent = Arc::downgrade(entry);
+            let generation = Arc::clone(locked(&entry.state).window.identity());
+            move || {
+                parent.upgrade().is_some_and(|entry| {
+                    let state = locked(&entry.state);
+                    // A finite POST socket can rotate within this same GET.
+                    // Only the logical entry owns the carrier reuse window.
+                    Arc::ptr_eq(&generation, state.window.identity())
+                        && state.window.accepts(Instant::now(), 0)
+                })
+            }
+        });
+    }
+}
+
 struct PostSocket {
     io: RawIo,
     requests: Option<u32>,

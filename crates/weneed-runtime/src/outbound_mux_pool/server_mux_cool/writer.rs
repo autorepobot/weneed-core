@@ -5,6 +5,7 @@
 //! channel capacity. An END is published exactly once, after accepted DATA.
 
 use super::super::{MuxWireMsg, encode_forward_mux_frame, mux_end_msg};
+use super::super::carrier_end::EndFailure;
 use crate::vless_reverse::{MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxStatus};
 use std::io;
 use std::pin::Pin;
@@ -18,7 +19,8 @@ pub(super) async fn run(
     mut receiver: mpsc::Receiver<MuxWireMsg>,
     cancel: CancellationToken,
     drain: CancellationToken,
-) -> io::Result<()> {
+    shutting_down: CancellationToken,
+) -> Result<(), EndFailure> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Ok(()),
@@ -38,11 +40,12 @@ pub(super) async fn run(
                 };
                 let Some(msg) = msg else { break };
                 let bytes = encode_forward_mux_frame(&msg.frame,msg.global_id)
-                    .map_err(|_|io::ErrorKind::InvalidData)?;
-                writer.write_all(&bytes).await?;
-                writer.flush().await?;
+                    .map_err(|_| EndFailure::Write(io::ErrorKind::InvalidData))?;
+                writer.write_all(&bytes).await.map_err(|err| EndFailure::Write(err.kind()))?;
+                writer.flush().await.map_err(|err| EndFailure::Write(err.kind()))?;
             }
-            writer.shutdown().await
+            shutting_down.cancel();
+            writer.shutdown().await.map_err(|err| EndFailure::Shutdown(err.kind()))
         } => result,
     }
 }
@@ -51,22 +54,17 @@ type Permit = mpsc::OwnedPermit<MuxWireMsg>;
 type Reservation = Pin<Box<dyn Future<Output = io::Result<Permit>> + Send>>;
 
 pub(super) async fn join(
-    tasks: &mut tokio::task::JoinSet<io::Result<()>>,
-) -> Result<(), crate::socks_async_session::AsyncSocksSessionError> {
-    let direction = crate::SocksRelayDirection::Downlink;
-    let error = match tasks.join_next().await {
-        Some(Ok(Ok(()))) => return Ok(()),
-        Some(Ok(Err(error))) => crate::SocksSessionError::RelayIo {
-            direction,
-            operation: crate::SocksRelayOperation::Write,
-            kind: error.kind(),
-        },
-        Some(Err(error)) if error.is_panic() => {
-            crate::SocksSessionError::RelayWorkerPanicked { direction }
-        }
-        _ => crate::SocksSessionError::RelayAborted,
-    };
-    Err(error.into())
+    tasks: &mut tokio::task::JoinSet<Result<(), EndFailure>>,
+    shutting_down: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> Result<(), EndFailure> {
+    match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+        Ok(Some(Ok(result))) => result,
+        Ok(Some(Err(error))) if error.is_panic() => Err(EndFailure::Panicked),
+        Ok(_) => Err(EndFailure::Aborted),
+        Err(_) if shutting_down.is_cancelled() => Err(EndFailure::Shutdown(io::ErrorKind::TimedOut)),
+        Err(_) => Err(EndFailure::Write(io::ErrorKind::TimedOut)),
+    }
 }
 
 pub(super) struct MuxNatWriteAdapter {

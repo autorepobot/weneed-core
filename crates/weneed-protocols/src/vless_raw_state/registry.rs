@@ -17,6 +17,20 @@ pub trait RawNetworkCancellationProbe: Send + Sync {
     fn observe_tun_flow_stop(&self, consumer_cancellation: &CancellationToken) -> bool;
 }
 
+/// One eligibility check per physical leg of a proxy multiplex carrier.
+/// A check may only deny a new child. It never cancels an admitted stream.
+#[derive(Default)]
+pub struct CarrierReuse {
+    checks: Vec<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl CarrierReuse {
+    #[must_use]
+    pub fn allows_new_child(&self) -> bool {
+        self.checks.iter().all(|check| check())
+    }
+}
+
 pub struct RawSessionFacts {
     pub cancellation: CancellationToken,
     // Live session facts are always available to accounting and lifecycle
@@ -30,6 +44,7 @@ pub struct RawSessionFacts {
     pub grpc_deadlines: std::sync::OnceLock<crate::GrpcDeadlineHandle>,
     pub active_stats: Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
     tls_session_guard: Mutex<Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>>,
+    reuse: Option<Box<Mutex<CarrierReuse>>>,
     state: Mutex<VlessRawIoSnapshot>,
     #[cfg(feature = "experimental-vision-observation")]
     pub vision_observation: Option<weneed_vision_core::VisionObservationSession>,
@@ -48,11 +63,39 @@ impl RawSessionFacts {
             grpc_deadlines: std::sync::OnceLock::new(),
             active_stats: Mutex::new(None),
             tls_session_guard: Mutex::new(None),
+            reuse: None,
             state: Mutex::new(VlessRawIoSnapshot::default()),
             #[cfg(feature = "experimental-vision-observation")]
             vision_observation: None,
         }
     }
+    /// Only a connection that is itself a carrier can admit another logical flow.
+    #[must_use]
+    pub fn for_mux_carrier() -> Self {
+        Self {
+            reuse: Some(Box::default()),
+            ..Self::new()
+        }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn observe_parent<F: Fn() -> bool + Send + Sync + 'static>(&self, build: impl FnOnce() -> F) {
+        if let Some(checks) = &self.reuse {
+            let check = build();
+            checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                .checks.push(Box::new(check));
+        }
+    }
+
+    /// Transfer the captured checks at publication. A later packet retry on
+    /// the same logical session cannot extend the original reuse interval.
+    #[must_use]
+    pub fn take_carrier_reuse(&self) -> CarrierReuse {
+        self.reuse.as_ref().map_or_else(CarrierReuse::default, |checks| {
+            std::mem::take(&mut *checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        })
+    }
+
     #[cfg(feature = "experimental-vision-observation")]
     fn with_vision_observation(
         mut self,
