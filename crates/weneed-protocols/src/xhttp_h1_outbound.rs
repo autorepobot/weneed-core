@@ -35,6 +35,7 @@ use crate::{CancellationToken, PathLease};
 #[path = "xhttp_h1_entries.rs"]
 mod entries;
 mod dedicated;
+pub(crate) mod reuse;
 use dedicated::Dedicated;
 
 /// A packet-up GET also owns the entire connection, even if the POSTs

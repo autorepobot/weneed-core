@@ -482,8 +482,16 @@ impl SocksUdpWriter {
     pub(crate) async fn finish_association(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::DetourNative { writer, _ctrl_write: control, .. } => {
-                writer.finish_association().await?;
-                control.shutdown().await?;
+                let data = writer.finish_association().await;
+                if data.as_ref().is_err_and(UdpDispatchError::revoked) {
+                    return data;
+                }
+                // A non-revocation data failure still releases the SOCKS
+                // control connection. Do not let cleanup replace that error.
+                let released = weneed_protocols::udp_hooks::bounded_retirement(async {
+                    control.shutdown().await.map_err(Into::into)
+                }).await;
+                return data.and(released);
             }
             Self::Native { _ctrl_write: control, .. } => control.shutdown().await?,
             Self::SingUotV2 { io }

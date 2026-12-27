@@ -48,8 +48,99 @@ fn idle_post(entry: &Entry) -> tokio::io::DuplexStream {
         io: RawIo::TestStream(io),
         requests: Some(3),
         reusable_until: None,
+        idle_since: TokioInstant::now(),
     });
     peer
+}
+
+#[tokio::test]
+async fn queued_eof_before_handoff_discards_only_the_unused_post_socket() {
+    let client = client(1, 2);
+    let tasks = Arc::new(XhttpTcpTasks::new());
+    let mut flow = client.reserve(address(), None, true, &tasks).expect("flow");
+    flow.commit();
+    let entry = Arc::clone(&flow.entry);
+    drop(idle_post(&entry));
+    let (next, mut alive) = tokio::io::duplex(4096);
+    let mut checkout = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(next)) })
+        .await.expect("new connection");
+    let socket = checkout.socket.as_mut().expect("live POST");
+    socket.io.write_all(b"x").await.expect("new socket");
+    assert_eq!(alive.read_u8().await.expect("wire"), b'x');
+    drop((checkout, flow));
+    assert!(tasks.shutdown(LOOPBACK_TIMEOUT).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_post_socket_cannot_end_an_active_packet_download() {
+    use weneed_xhttp::xhttp_h1_server::{
+        H1ServerConnectionEnd, H1ServerPolicy, H1ServerRequest, H1ServerResponse, serve_h1_connection,
+    };
+    let client = client(1, 2);
+    let tasks = Arc::new(XhttpTcpTasks::new());
+    let mut flow = client.reserve(address(), None, true, &tasks).expect("live GET");
+    flow.commit();
+    let entry = Arc::clone(&flow.entry);
+    let (wire, other) = tokio::io::duplex(4096);
+    let server = tokio::spawn(serve_h1_connection(
+        other,
+        Arc::new(|req: H1ServerRequest| async move {
+            assert_eq!(req.body(), b"a");
+            H1ServerResponse::new(200, Vec::new(), Vec::new(), false)
+        }),
+        CancellationToken::new(),
+        CancellationToken::new(),
+        H1ServerPolicy::default().with_application_lifetime().without_total_request_limit(),
+    ));
+    let first = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(wire)) })
+        .await.expect("initial upload");
+    finite_request(first, b'a').await;
+    assert_eq!(locked(&entry.state).idle_uploads.len(), 1);
+    let report = tokio::time::timeout(Duration::from_mins(3), server).await
+        .expect("server idle deadline").expect("server task");
+    assert_eq!(report.end(), H1ServerConnectionEnd::IdleTimeout);
+    assert_eq!(locked(&entry.state).flows, 1);
+    let (next, mut peer) = tokio::io::duplex(4096);
+    let mut checkout = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(next)) })
+        .await.expect("checkout after peer idle timeout");
+    checkout.socket.as_mut().expect("new post").io.write_all(b"next").await.expect("write");
+    let mut data = [0; 4];
+    peer.read_exact(&mut data).await.expect("new peer");
+    assert_eq!(&data, b"next");
+    drop((checkout, flow));
+    assert!(tasks.shutdown(LOOPBACK_TIMEOUT).await);
+}
+
+#[tokio::test]
+async fn renewal_shares_capacity_but_retires_previous_post_sockets() {
+    let client = client_with(1, 4, |cfg| {
+        cfg["xmux"]["maxReuseTimes"] = 1.into();
+    });
+    let tasks = Arc::new(XhttpTcpTasks::new());
+    let mut first = client.reserve(address(), None, true, &tasks).expect("first");
+    let entry = Arc::clone(&first.entry);
+    assert!(client.reserve(address(), None, true, &tasks).is_err(), "tentative budget");
+    first.commit();
+    let (io, mut in_flight) = tokio::io::duplex(64);
+    let busy = entry.checkout(client.pool.xmux, async { Ok(RawIo::TestStream(io)) })
+        .await.expect("existing request");
+    let mut idle = idle_post(&entry);
+    assert!(client.reserve(address(), None, false, &tasks).is_err(), "no new admissions");
+    let mut second = client.reserve(address(), None, true, &tasks).expect("rotation");
+    assert!(Arc::ptr_eq(&entry, &second.entry));
+    assert_eq!(locked(&entry.state).flows, 2);
+    assert_eq!(locked(&entry.state).busy_uploads, 2);
+    second.evicted.take().expect("old idle sockets").finish().await;
+    busy.recycle();
+    assert!(locked(&entry.state).idle_uploads.is_empty());
+    let mut eof = [0];
+    assert_eq!(idle.read(&mut eof).await.expect("retired idle socket"), 0);
+    assert_eq!(in_flight.read(&mut eof).await.expect("old request completed"), 0);
+    drop(first);
+    assert_eq!(locked(&entry.state).flows, 1);
+    drop(second);
+    assert_eq!(locked(&entry.state).flows, 0);
+    assert!(tasks.shutdown(LOOPBACK_TIMEOUT).await);
 }
 
 #[tokio::test]

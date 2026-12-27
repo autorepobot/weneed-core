@@ -7,7 +7,6 @@ use std::future::Future;
 use std::io;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::connection_policy::{AdmittedPolicySession, AdmittedPolicyWatch};
@@ -80,9 +79,9 @@ impl<'a> DatagramControl<'a> {
 
     /// Revocation drops pending bytes and the stream together. Only a normal
     /// relay end can initiate an orderly protocol terminal and transport shutdown.
-    pub(crate) async fn finish<W: AsyncWrite + Unpin>(
+    pub(crate) async fn finish(
         &self,
-        writer: &mut W,
+        shutdown: impl Future<Output = io::Result<()>>,
         relay: Option<Result<(), SocksSessionError>>,
     ) -> Result<bool, SocksSessionError> {
         let Some(result) = relay else {
@@ -91,7 +90,7 @@ impl<'a> DatagramControl<'a> {
         result?;
         // Match the raw stream writer's shutdown budget. This deadline covers
         // the remaining encoded bytes, the terminal frame and the carrier.
-        let close = tokio::time::timeout(Duration::from_secs(5), writer.shutdown());
+        let close = tokio::time::timeout(Duration::from_secs(5), shutdown);
         let Some(outcome) = self.run(close).await else {
             return Ok(false);
         };
@@ -101,6 +100,18 @@ impl<'a> DatagramControl<'a> {
             .map_err(|err| response_error(half_close, err.kind()))?;
         Ok(true)
     }
+}
+
+/// A selected send continues to observe the original idle boundary. If
+/// the peer stalls after accepting a prefix, fail the association and
+/// leave the partially submitted packet alone.
+pub(super) async fn transfer<T>(
+    deadline: Option<tokio::time::Instant>,
+    send: impl Future<Output = T>,
+) -> Result<T, SocksSessionError> {
+    let Some(at) = deadline else { return Ok(send.await) };
+    tokio::time::timeout_at(at, send).await
+        .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::DeadlineExceeded))
 }
 
 pub(super) fn read_failure(error: &io::Error) -> SocksSessionError {
@@ -126,9 +137,22 @@ fn response_error(operation: SocksRelayOperation, kind: io::ErrorKind) -> SocksS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncWrite, AsyncWriteExt as _};
     use std::future::poll_fn;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_reply_is_still_bounded_after_accepting_its_prefix() {
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result = transfer(Some(deadline), writer.write_all(b"ab")).await;
+        assert!(matches!(result, Err(SocksSessionError::Dispatch(TcpDispatchError::DeadlineExceeded))));
+        drop(writer);
+        let mut observed = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut observed).await.expect("wire");
+        assert_eq!(observed, b"a");
+    }
 
     #[derive(Default)]
     struct PausedClose {
@@ -162,7 +186,7 @@ mod tests {
             ];
             let control = DatagramControl::new(&tokens[0], Some(&tokens[1]), &tokens[2], None);
             let mut stream = PausedClose::default();
-            let mut close = Box::pin(control.finish(&mut stream, Some(Ok(()))));
+            let mut close = Box::pin(control.finish(stream.shutdown(), Some(Ok(()))));
             poll_fn(|cx| {
                 assert!(close.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -175,7 +199,7 @@ mod tests {
             assert_eq!(ready, None);
             assert!(
                 !control
-                    .finish(&mut stream, None)
+                    .finish(stream.shutdown(), None)
                     .await
                     .expect("aborted relay")
             );
@@ -190,7 +214,7 @@ mod tests {
         let mut stream = PausedClose::default();
         let failed = Some(Err(write_failure(&io::ErrorKind::BrokenPipe.into())));
         assert!(matches!(
-            control.finish(&mut stream, failed).await,
+            control.finish(stream.shutdown(), failed).await,
             Err(SocksSessionError::RelayIo {
                 direction: SocksRelayDirection::Downlink,
                 operation: SocksRelayOperation::Write,

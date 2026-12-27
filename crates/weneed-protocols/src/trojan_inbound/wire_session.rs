@@ -33,7 +33,7 @@ use super::carriers::{handshake_eof_err, handshake_read_err, observe_cancel, ver
 use super::prepare::{TROJAN_PREFIX_LEN, is_forbidden_sing_uot_domain, is_mux_cool_trojan_dest, is_sing_mux_trojan_dest, trojan_addr_to_socks_host, trojan_mux_user_id, PreparedTrojanInbound};
 use super::udp_mux::serve_trojan_go_mux_session;
 #[cfg(feature = "udp-relay")]
-use super::udp_mux::serve_trojan_native_udp_session;
+use super::datagrams;
 
 #[cfg(feature = "transport-mkcp")]
 impl crate::inbound::transport::MkcpHandler for PreparedTrojanInbound {}
@@ -562,20 +562,25 @@ pub(super) async fn serve_trojan_wire_io(
                         },
                         Some(stats_kick.clone()),
                     );
-                    let udp_rate_limiter = admitted_policy
-                        .as_ref()
-                        .and_then(|p| p.rate_limiter().cloned());
-                    Box::pin(serve_trojan_native_udp_session(
+                    let context = crate::framed_udp::Context {
+                        services,
+                        dispatcher,
+                        streams,
+                        observer,
+                        admitted_at,
+                        deadline,
+                        cancellation: &session_cancel,
+                        account_cancel: Some(&auth_user.cancel),
+                        policy: admitted_policy.as_ref(),
+                    };
+                    Box::pin(datagrams::serve(
                         Box::new(AutoFlushIo::new(io)),
                         trailing_prefix,
                         &auth_user,
-                        udp_rate_limiter,
-                        verified_peer,
                         &endpoint,
                         prepared,
-                        services,
-                        streams,
-                        &session_cancel,
+                        context,
+                        report,
                     ))
                     .await
                 } else {

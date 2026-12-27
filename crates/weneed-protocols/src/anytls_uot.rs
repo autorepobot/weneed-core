@@ -13,6 +13,10 @@ use crate::anytls_stream::{AnyTlsStreamReader, AnyTlsStreamWriter};
 #[cfg(feature = "transport-anytls")]
 use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite};
 
+#[cfg(test)]
+#[path = "unit_tests/uot_reader_end.rs"]
+mod reader_end;
+
 pub struct TokioUotIo<T>(pub T);
 
 /// Encodes a SOCKS5 target address (`[atyp: 0x01|0x03|0x04][addr][port: u16be]`).
@@ -166,6 +170,13 @@ impl<R> UotLengthReader<R> {
     where
         R: UotAsyncRead + Unpin,
     {
+        self.recv_or_end().await?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    pub(crate) async fn recv_or_end(&mut self) -> io::Result<Option<Vec<u8>>>
+    where
+        R: UotAsyncRead + Unpin,
+    {
         let target_len = loop {
             if let Some(target_len) = self.target_len {
                 break target_len;
@@ -178,6 +189,9 @@ impl<R> UotLengthReader<R> {
             };
             let n = self.io.uot_read(dst).await?;
             if n == 0 {
+                if self.prefix_len == 0 {
+                    return Ok(None);
+                }
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
             self.prefix_len = self.prefix_len.saturating_add(n);
@@ -206,7 +220,7 @@ impl<R> UotLengthReader<R> {
             self.offset = self.offset.saturating_add(n);
         }
         self.target_len = None;
-        Ok(std::mem::take(&mut self.frame))
+        Ok(Some(std::mem::take(&mut self.frame)))
     }
 }
 
@@ -248,13 +262,20 @@ impl<R> UotMultiReader<R> {
     where
         R: UotAsyncRead + Unpin,
     {
+        self.recv_or_end().await?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
+    pub(crate) async fn recv_or_end(&mut self) -> io::Result<Option<(Destination, Vec<u8>)>>
+    where
+        R: UotAsyncRead + Unpin,
+    {
         loop {
             match self.phase {
                 MultiReadPhase::Atyp => {
                     let mut atyp = [0u8; 1];
                     let n = self.io.uot_read(&mut atyp).await?;
                     if n == 0 {
-                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        return Ok(None);
                     }
                     match atyp[0] {
                         0x00 => {
@@ -323,7 +344,7 @@ impl<R> UotMultiReader<R> {
                     let payload = std::mem::take(&mut self.buf);
                     self.offset = 0;
                     self.phase = MultiReadPhase::Atyp;
-                    return Ok((dest, payload));
+                    return Ok(Some((dest, payload)));
                 }
             }
         }

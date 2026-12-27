@@ -174,6 +174,9 @@ async fn exchange(tail: Tail) {
                 assert_eq!(count, 0);
             }
             marker.response_aborted().cancel();
+            // Model an admitted relay that successfully exits after losing
+            // the GET. The POST still needs its own complete request body.
+            marker.complete_application();
         } else {
             marker.protocol_finished();
         }

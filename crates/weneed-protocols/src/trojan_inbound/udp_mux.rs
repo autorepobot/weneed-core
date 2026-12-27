@@ -4,8 +4,6 @@
 #[cfg(feature = "udp-relay")]
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(feature = "udp-relay")]
-use std::io;
-#[cfg(feature = "udp-relay")]
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,16 +26,10 @@ use crate::inbound::InboundServices;
 use crate::socks_async_session::AsyncSocksSessionError;
 use crate::socks_handshake::{PendingSocksConnect, SocksReplyVersion};
 use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, RawUploadReady};
-#[cfg(feature = "udp-relay")]
-use crate::socks_session::SocksSessionError;
 use crate::trojan_accounts::TrojanAuthenticatedUser;
 #[cfg(feature = "udp-relay")]
 use crate::trojan_protocol::{Address as TrojanAddress, Destination as TrojanDest, MAX_NATIVE_UDP_PAYLOAD_LEN, UdpDecoder, encode_native_udp_packet};
 use crate::trojan_protocol::{Command as TrojanCommand, DecodeStatus, decode_mux_sub_header};
-#[cfg(feature = "udp-relay")]
-use crate::TcpDispatchError;
-#[cfg(feature = "udp-relay")]
-use super::carriers::handshake_read_err;
 #[cfg(feature = "udp-relay")]
 use super::prepare::trojan_dest_to_route_udp;
 use super::prepare::{is_forbidden_mux_substream_dest, trojan_addr_to_socks_host, PreparedTrojanInbound};
@@ -55,179 +47,6 @@ pub(super) fn route_dest_to_trojan_dest(dest: &weneed_routing_core::Destination)
         address,
         port: dest.port(),
     }
-}
-
-#[cfg(feature = "udp-relay")]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "native Trojan UDP session loop coordinates AdaptiveUdpNatPool, framing, bidirectional I/O, and byte stats"
-)]
-pub(super) async fn serve_trojan_native_udp_session(
-    io: Box<dyn crate::hooks::BoxedAsyncIo>,
-    initial_prefix: Vec<u8>,
-    auth_user: &TrojanAuthenticatedUser,
-    rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
-    verified_peer: Option<SocketAddr>,
-    endpoint: &weneed_stream_transport::proxy_protocol::InboundEndpointContext,
-    prepared: &PreparedTrojanInbound,
-    services: &InboundServices,
-    streams: &StreamBudget,
-    session_cancel: &CancellationToken,
-) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
-    let source_rewritten = endpoint.is_source_rewritten();
-    let local_addr = {
-        let addr = endpoint.socket_local();
-        (!addr.ip().is_unspecified() || addr.port() != 0).then_some(addr)
-    };
-    let capture_domain = endpoint.netns_capture_domain();
-    let Some(udp_dispatcher) = services.udp_dispatcher.as_ref() else {
-        return Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into());
-    };
-    let _stream_permit = streams
-        .reserve()
-        .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let nat_plan = prepared.plan.udp_nat();
-    let session_permit = crate::adaptive_udp_nat_pool::reserve_inbound_udp_nat_session(
-        Some(&services.resource_budgets),
-        &prepared.tag,
-        nat_plan,
-    )
-    .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;
-    let (mut rd, mut wr) = tokio::io::split(io);
-    let mut decoder = UdpDecoder::new_native();
-    let mut pending_packets = VecDeque::new();
-    if !initial_prefix.is_empty() {
-        match decoder.push(&initial_prefix) {
-            Ok(pkts) => pending_packets.extend(pkts),
-            Err(_) => return Err(handshake_read_err(io::ErrorKind::InvalidData)),
-        }
-    }
-
-    let udp_idle_base = udp_dispatcher
-        .effective_udp_idle_timeout(
-            Some(&prepared.tag),
-            auth_user.control.policy.as_deref(),
-            None,
-        )
-        .unwrap_or(Some(crate::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT));
-    let (pool, mut reply_rx) = crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
-        crate::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
-            Arc::clone(udp_dispatcher),
-            Some(Arc::clone(&services.resource_budgets)),
-            Some(Arc::clone(&prepared.identity)),
-            verified_peer,
-            None,
-            weneed_routing_core::InboundPrincipal::authenticated(
-                weneed_routing_core::OwnedInboundUser::Account {
-                    protocol: weneed_routing_core::AccountProtocol::Trojan,
-                    account_id: auth_user.account_id.clone(),
-                    name: auth_user.name.clone(),
-                },
-            ),
-            nat_plan,
-            session_cancel.clone(),
-        )
-        .with_dns_hijack(udp_dispatcher.dns_hijack())
-        .with_local_addr(local_addr)
-        .with_capture_domain(capture_domain)
-        .with_establishment_timeout(services.establishment_timeout)
-        .with_source_rewritten(source_rewritten)
-        .with_max_payload_bytes(MAX_NATIVE_UDP_PAYLOAD_LEN)
-        .with_session_permit(session_permit)
-        .with_rate_limiter(rate_limiter)
-        .with_udp_idle_policy(udp_idle_base, None),
-    );
-
-    let mut up_totals: HashMap<usize, u64> = HashMap::new();
-    let mut down_totals: HashMap<usize, u64> = HashMap::new();
-    let mut read_buf = vec![0u8; 16 * 1024];
-    let mut termination = AsyncRawSocksSessionTermination::DirectionsClosed;
-
-    // Drain any packets decoded from trailing_prefix first.
-    loop {
-        while let Some(pkt) = pending_packets.pop_front() {
-            if pkt.payload.is_empty() {
-                // 0-byte UDP payload is a legal keepalive no-op; never open a flow or close session.
-                continue;
-            }
-            if pkt.payload.len() > MAX_NATIVE_UDP_PAYLOAD_LEN || pkt.destination.port == 0 {
-                continue;
-            }
-            let Ok(route_dst) = trojan_dest_to_route_udp(&pkt.destination) else {
-                continue;
-            };
-            let plen = pkt.payload.len() as u64;
-            if let Ok(outcome) = pool.send_to(route_dst, pkt.payload).await
-                && !outcome.blocked
-            {
-                *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
-            }
-        }
-
-        let idle_deadline = pool.next_policy_idle_deadline();
-        tokio::select! {
-            biased;
-            () = session_cancel.cancelled() => {
-                termination = AsyncRawSocksSessionTermination::Cancelled;
-                break;
-            }
-            () = crate::connection_policy::sleep_until_optional(idle_deadline) => {
-                pool.evict_idle_by_policy().await;
-                if pool.is_session_idle_expired() {
-                    break;
-                }
-            }
-            dn = reply_rx.recv() => {
-                let Some(reply) = dn else { break };
-                let trojan_src = route_dest_to_trojan_dest(&reply.source);
-                let Ok(encoded) = encode_native_udp_packet(&trojan_src, &reply.payload) else {
-                    continue;
-                };
-                if wr.write_all(&encoded).await.is_err() || wr.flush().await.is_err() {
-                    break;
-                }
-                *down_totals.entry(reply.outbound_index).or_insert(0) += reply.payload.len() as u64;
-            }
-            read_res = rd.read(&mut read_buf) => {
-                match read_res {
-                    Ok(0) => {
-                        let _ = std::mem::take(&mut decoder).finish();
-                        break;
-                    }
-                    Ok(n) => {
-                        let Some(chunk) = read_buf.get(..n) else {
-                            break;
-                        };
-                        match decoder.push(chunk) {
-                            Ok(pkts) => pending_packets.extend(pkts),
-                            Err(_) => break,
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
-    pool.close().await;
-    let _ = wr.shutdown().await;
-
-    let mut all_outbounds: HashSet<usize> = up_totals.keys().copied().collect();
-    all_outbounds.extend(down_totals.keys().copied());
-    for idx in all_outbounds {
-        let up = up_totals.get(&idx).copied().unwrap_or(0);
-        let down = down_totals.get(&idx).copied().unwrap_or(0);
-        let outbound_tag = services.outbound_tags.get(idx).map(Box::as_ref);
-        services.stats.record_bytes(
-            Some(&prepared.tag),
-            outbound_tag,
-            Some(&auth_user.account_id),
-            up,
-            down,
-        );
-    }
-    Ok(termination)
 }
 
 #[allow(

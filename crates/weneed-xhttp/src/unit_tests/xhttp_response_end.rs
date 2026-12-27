@@ -7,6 +7,63 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::time::timeout;
 
+#[tokio::test]
+async fn a_split_post_waits_for_the_verdict_even_if_the_get_is_already_done() {
+    for accepted in [true, false] {
+        for withdrawn in [true, false] {
+            let marker = UploadBoundary::default();
+            let stop = super::CancellationToken::new();
+            marker.track_application();
+            marker.consumed(3);
+            marker.record_request_end(3);
+            marker.release_download();
+            if withdrawn {
+                marker.withdraw_download();
+            }
+            marker.finish();
+            let confirm = marker.confirm_post(3, &stop);
+            tokio::pin!(confirm);
+            poll_fn(|cx| {
+                assert!(confirm.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            if accepted {
+                marker.complete_application();
+            } else {
+                marker.reject_response();
+            }
+            assert_eq!(confirm.await, accepted);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_the_owner_can_never_acknowledge_an_unconfirmed_post() {
+    for delivery in ["queued", "expired", "cancelled", "missing-end", "partial"] {
+        let marker = UploadBoundary::default();
+        let stop = super::CancellationToken::new();
+        marker.enqueue_application();
+        if delivery != "queued" {
+            marker.track_application();
+        }
+        marker.consumed(if delivery == "partial" { 2 } else { 3 });
+        if delivery != "missing-end" {
+            marker.record_request_end(3);
+        }
+        marker.withdraw_download();
+        if matches!(delivery, "partial" | "missing-end") {
+            marker.complete_application();
+        }
+        if delivery == "cancelled" {
+            stop.cancel();
+        }
+        let verdict = timeout(Duration::from_secs(25), marker.confirm_post(3, &stop))
+            .await
+            .expect("verdict wait must be bounded");
+        assert!(!verdict, "{delivery}");
+    }
+}
+
 #[test]
 fn a_withdrawn_download_requires_a_receipt_even_before_dispatch() {
     let boundary = UploadBoundary::default();

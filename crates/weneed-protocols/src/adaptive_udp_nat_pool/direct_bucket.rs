@@ -7,7 +7,7 @@
 //!   route bucket and IP family share a single primary egress UDP socket (true RFC 4787 EIM).
 //! - Only when two distinct logical destinations resolve to the exact same `(real_ip, real_port)`
 //!   does the bucket atomically assign an on-demand isolation socket (capped per family).
-//! - Reverse restoration is atomically reserved before emission and obeys `DATA_UNMAPPED` for
+//! - A successful send publishes reverse restoration atomically and obeys `DATA_UNMAPPED` for
 //!   unmapped peer packets allowed under `EIF` / `ADF`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,6 +33,7 @@ use crate::udp_hooks::{
     UdpRouteBucket,
 };
 use crate::{NetworkAuthority, PathLease, PlatformNetworkError};
+use crate::udp_hooks::direct_send::{DirectWrite, Submission};
 
 const DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET: usize = 4096;
 
@@ -79,6 +80,7 @@ impl DirectFlowTable {
 
 #[derive(Clone)]
 struct DirectSendHandle {
+    id: u64,
     socket: Arc<tokio::net::UdpSocket>,
     lease: Option<PathLease>,
     authority: Option<NetworkAuthority>,
@@ -217,6 +219,13 @@ impl DirectBucket {
         let ns = super::duration_ns(self.created_at.elapsed());
         self.bucket_last_active_ns.store(ns, Ordering::Release);
         self.last_active_ns.store(ns, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_bindings(&self) -> bool {
+        let table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !table.flows.is_empty() || !table.reverse.is_empty() || !table.allowed_endpoints.is_empty()
+            || !table.allowed_ips.is_empty() || !table.active_sockets.is_empty()
     }
 
     pub(super) fn last_active_elapsed_ns(&self) -> u64 {
@@ -416,6 +425,7 @@ impl DirectBucket {
             socket_cancel.clone(),
         );
         let handle = DirectSendHandle {
+            id: socket_id,
             socket,
             lease,
             authority,
@@ -435,11 +445,121 @@ impl DirectBucket {
 
     /// Sends one datagram through this Direct Adaptive bucket, atomically reserving
     /// `(slot_id, real_remote) -> original_dest` before emitting any bytes.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Atomic fast-path lookup, slot-group eviction, and reverse-table reservation remain cohesive for lock-order auditing"
-    )]
+    fn cached(&self, key: &LogicalDestKey) -> Option<(DirectSendHandle, SocketAddr)> {
+        let (id, peer) = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flows.get(key).copied()?;
+        self.sockets_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id).cloned().map(|socket| (socket, peer))
+    }
+
+    async fn select_socket(
+        &self,
+        logical_key: &LogicalDestKey,
+        real_remote: SocketAddr,
+        resolved_bind_opt: Option<IpAddr>,
+        route_network_selection: Option<Arc<weneed_routing_core::NetworkSelectionPlan>>,
+        route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
+        deadline: Instant,
+    ) -> Result<(DirectSendHandle, SocketAddr), UdpDispatchError> {
+        if let Some(hit) = self.cached(logical_key) {
+            return Ok(hit);
+        }
+        let mut pool = self.pool.lock().await;
+        if let Some(hit) = self.cached(logical_key) {
+            return Ok(hit);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
+        }
+        let is_v6 = real_remote.is_ipv6();
+        let group_key = SlotGroupKey::from_mapping(self.bucket.mapping, logical_key);
+        let primary_key = (group_key.clone(), is_v6);
+
+        if !pool.primaries.contains_key(&primary_key) {
+            // Enforce bounded slot-group cap under ADM/APDM to avoid unbounded FD growth.
+            if pool.primaries.len() >= DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET
+                && let Some(evict_key) = pool.primary_order.pop_front()
+                && let Some(evicted) = pool.primaries.remove(&evict_key)
+            {
+                self.sockets_by_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&evicted.id);
+                self.table
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .purge_socket(evicted.id);
+                evicted.cancel.cancel();
+                evicted.reader_task.abort();
+            }
+            let primary_id = pool.next_id;
+            pool.next_id = pool.next_id.saturating_add(1);
+            let bound = self
+                .bind_pool_socket(
+                    primary_id,
+                    group_key.clone(),
+                    real_remote,
+                    resolved_bind_opt,
+                    route_network_selection.clone(),
+                    route_udp_noise.clone(),
+                    deadline,
+                )
+                .await?;
+            self.sockets_by_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(bound.id, bound.handle.clone());
+            pool.primary_order.push_back(primary_key.clone());
+            pool.primaries.insert(primary_key.clone(), bound);
+        }
+
+        let Some(primary) = pool.primaries.get(&primary_key) else {
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit));
+        };
+        let isolated = if is_v6 { &pool.isolated_v6 } else { &pool.isolated_v4 };
+        {
+            let table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for socket in std::iter::once(primary).chain(isolated.iter()) {
+                if socket.group_key == group_key && table.reverse.get(&(socket.id, real_remote))
+                    .is_none_or(|(bound, _, _)| bound == logical_key)
+                {
+                    return Ok((socket.handle.clone(), real_remote));
+                }
+            }
+        }
+        if isolated.len() >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit));
+        }
+        let iso_id = pool.next_id;
+        pool.next_id = pool.next_id.saturating_add(1);
+        let bound = self
+            .bind_pool_socket(
+                iso_id,
+                group_key,
+                real_remote,
+                resolved_bind_opt,
+                route_network_selection,
+                route_udp_noise,
+                deadline,
+            )
+            .await?;
+        self.counters
+            .total_isolated_sockets_created
+            .fetch_add(1, Ordering::Relaxed);
+        let chosen = bound.handle.clone();
+        self.sockets_by_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(bound.id, chosen.clone());
+        if is_v6 {
+            pool.isolated_v6.push(bound);
+        } else {
+            pool.isolated_v4.push(bound);
+        }
+        Ok((chosen, real_remote))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "One routing decision carries independent physical and logical identities")]
     pub(super) async fn send_to(
         &self,
         logical_key: LogicalDestKey,
@@ -456,234 +576,56 @@ impl DirectBucket {
             return Err(UdpDispatchError::Wire);
         }
         let real_remote = SocketAddr::new(real_remote.ip().to_canonical(), real_remote.port());
-
-        // Fast path: already locked flow keeps its `(socket_id, locked_real_remote)`.
-        let cached = self
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flows
-            .get(&logical_key)
-            .copied()
-            .and_then(|(sock_id, locked_remote)| {
-                self.sockets_by_id
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&sock_id)
-                    .cloned()
-                    .map(|handle| (handle, locked_remote))
-            });
-
-        let (handle, send_remote) = if let Some(hit) = cached {
-            hit
-        } else {
-            // Slow path: serialize allocation + atomic reverse reservation under pool mutex.
-            let mut pool = self.pool.lock().await;
-
-            // Double-check in case a concurrent task bound the exact same `logical_key`.
-            let raced = self
-                .table
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .flows
-                .get(&logical_key)
-                .copied()
-                .and_then(|(sock_id, locked_remote)| {
-                    self.sockets_by_id
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&sock_id)
-                        .cloned()
-                        .map(|handle| (handle, locked_remote))
-                });
-            if let Some(hit) = raced {
-                drop(pool);
-                hit
-            } else {
-                let is_v6 = real_remote.is_ipv6();
-                let group_key = SlotGroupKey::from_mapping(self.bucket.mapping, &logical_key);
-                let primary_key = (group_key.clone(), is_v6);
-
-                if !pool.primaries.contains_key(&primary_key) {
-                    // Enforce bounded slot-group cap under ADM/APDM to avoid unbounded FD growth.
-                    if pool.primaries.len() >= DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET
-                        && let Some(evict_key) = pool.primary_order.pop_front()
-                        && let Some(evicted) = pool.primaries.remove(&evict_key)
-                    {
-                        self.sockets_by_id
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&evicted.id);
-                        self.table
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .purge_socket(evicted.id);
-                        evicted.cancel.cancel();
-                        evicted.reader_task.abort();
-                    }
-                    let primary_id = pool.next_id;
-                    pool.next_id = pool.next_id.saturating_add(1);
-                    let bound = self
-                        .bind_pool_socket(
-                            primary_id,
-                            group_key.clone(),
-                            real_remote,
-                            resolved_bind_opt,
-                            route_network_selection.clone(),
-                            route_udp_noise.clone(),
-                            deadline,
-                        )
-                        .await?;
-                    self.sockets_by_id
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(bound.id, bound.handle.clone());
-                    pool.primary_order.push_back(primary_key.clone());
-                    pool.primaries.insert(primary_key.clone(), bound);
-                }
-
-                // Atomically try primary socket first, then existing isolation sockets for the same family & group.
-                let selected_existing = {
-                    let Some(primary) = pool.primaries.get(&primary_key) else {
-                        return Err(UdpDispatchError::Platform(
-                            PlatformNetworkError::OutboundSocketLimit,
-                        ));
-                    };
-                    let iso_list = if is_v6 {
-                        &pool.isolated_v6
-                    } else {
-                        &pool.isolated_v4
-                    };
-                    let mut table = self
-                        .table
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let primary_free = table
-                        .reverse
-                        .get(&(primary.id, real_remote))
-                        .is_none_or(|(existing_key, _, _)| *existing_key == logical_key);
-                    if primary_free {
-                        table.reverse.insert(
-                            (primary.id, real_remote),
-                            (
-                                logical_key.clone(),
-                                original_dest.clone(),
-                                disable_domain_unmapping,
-                            ),
-                        );
-                        table.flows.insert(logical_key.clone(), (primary.id, real_remote));
-                        table.allowed_endpoints.insert((primary.id, real_remote));
-                        table.allowed_ips.insert((primary.id, real_remote.ip()));
-                        table.active_sockets.insert(primary.id);
-                        Some(primary.handle.clone())
-                    } else if let Some(iso) = iso_list.iter().find(|iso| {
-                        iso.group_key == group_key
-                            && table
-                                .reverse
-                                .get(&(iso.id, real_remote))
-                                .is_none_or(|(existing_key, _, _)| *existing_key == logical_key)
-                    }) {
-                        table.reverse.insert(
-                            (iso.id, real_remote),
-                            (
-                                logical_key.clone(),
-                                original_dest.clone(),
-                                disable_domain_unmapping,
-                            ),
-                        );
-                        table.flows.insert(logical_key.clone(), (iso.id, real_remote));
-                        table.allowed_endpoints.insert((iso.id, real_remote));
-                        table.allowed_ips.insert((iso.id, real_remote.ip()));
-                        table.active_sockets.insert(iso.id);
-                        Some(iso.handle.clone())
-                    } else {
-                        None
-                    }
-                };
-
-                let chosen_handle = if let Some(found) = selected_existing {
-                    found
-                } else {
-                    let iso_len = if is_v6 {
-                        pool.isolated_v6.len()
-                    } else {
-                        pool.isolated_v4.len()
-                    };
-                    if iso_len >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
-                        return Err(UdpDispatchError::Platform(
-                            PlatformNetworkError::OutboundSocketLimit,
-                        ));
-                    }
-                    let iso_id = pool.next_id;
-                    pool.next_id = pool.next_id.saturating_add(1);
-                    let bound = self
-                        .bind_pool_socket(
-                            iso_id,
-                            group_key,
-                            real_remote,
-                            resolved_bind_opt,
-                            route_network_selection,
-                            route_udp_noise,
-                            deadline,
-                        )
-                        .await?;
-                    self.counters
-                        .total_isolated_sockets_created
-                        .fetch_add(1, Ordering::Relaxed);
-                    let chosen = bound.handle.clone();
-                    self.sockets_by_id
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(bound.id, chosen.clone());
-                    {
-                        let mut table = self
-                            .table
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        table.reverse.insert(
-                            (bound.id, real_remote),
-                            (logical_key.clone(), original_dest, disable_domain_unmapping),
-                        );
-                        table.flows.insert(logical_key, (bound.id, real_remote));
-                        table.allowed_endpoints.insert((bound.id, real_remote));
-                        table.allowed_ips.insert((bound.id, real_remote.ip()));
-                        table.active_sockets.insert(bound.id);
-                    }
-                    if is_v6 {
-                        pool.isolated_v6.push(bound);
-                    } else {
-                        pool.isolated_v4.push(bound);
-                    }
-                    chosen
-                };
-                drop(pool);
-                (chosen_handle, real_remote)
+        // Only a race before the first successful syscall can require
+        // another selection. Already submitted application data is final.
+        for _ in 0..=MAX_ISOLATION_SOCKETS_PER_FAMILY + 1 {
+            let (handle, send_remote) = self.select_socket(
+                &logical_key, real_remote, resolved_bind_opt,
+                route_network_selection.clone(), route_udp_noise.clone(), deadline,
+            ).await?;
+            let binding = (handle.id, send_remote);
+            let write = DirectWrite {
+                socket: &handle.socket,
+                remote: send_remote,
+                lease: handle.authority.as_ref().zip(handle.lease.as_ref()),
+                stop: &self.cancel,
+            };
+            let mut noise = match &handle.udp_noise {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            if let Some(sender) = noise.as_mut() {
+                write.check_path()?;
+                sender.send_noise_if_needed(send_remote.ip(), |packet| {
+                    let socket = Arc::clone(&handle.socket);
+                    async move { socket.send_to(&packet, send_remote).await.map(|_| ()) }
+                }).await?;
             }
-        };
-
-        if let (Some(lease), Some(authority)) = (handle.lease.as_ref(), handle.authority.as_ref()) {
-            authority
-                .with_path_lease_admission(lease, || ())
-                .map_err(|_| UdpDispatchError::Platform(PlatformNetworkError::Cancelled))?;
+            let sent = write.commit(payload, &self.table, |table| {
+                if let Some(current) = table.flows.get(&logical_key) {
+                    return *current == binding;
+                }
+                !table.reverse.contains_key(&binding)
+                    && self.sockets_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(&handle.id)
+            }, |table| {
+                if !table.flows.contains_key(&logical_key) {
+                    table.reverse.insert(binding, (logical_key.clone(), original_dest.clone(), disable_domain_unmapping));
+                    table.flows.insert(logical_key.clone(), binding);
+                    table.allowed_endpoints.insert(binding);
+                    table.allowed_ips.insert((handle.id, send_remote.ip()));
+                    table.active_sockets.insert(handle.id);
+                }
+            }).await?;
+            if sent == Submission::Written {
+                if let Some(sender) = noise.as_mut() {
+                    sender.record_app_activity();
+                }
+                self.touch_activity();
+                return Ok(());
+            }
         }
-        if let Some(ref noise_mtx) = handle.udp_noise {
-            let mut sender = noise_mtx.lock().await;
-            sender
-                .send_noise_if_needed(send_remote.ip(), |pkt| {
-                    let sock = Arc::clone(&handle.socket);
-                    async move { sock.send_to(&pkt, send_remote).await.map(|_| ()) }
-                })
-                .await?;
-        }
-        let n = handle.socket.send_to(payload, send_remote).await?;
-        if n != payload.len() {
-            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-        }
-        if let Some(ref noise_mtx) = handle.udp_noise {
-            noise_mtx.lock().await.record_app_activity();
-        }
-        self.touch_activity();
-        Ok(())
+        Err(UdpDispatchError::Io(io::ErrorKind::WouldBlock))
     }
 
     pub(super) async fn close(&self) {

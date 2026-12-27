@@ -39,11 +39,20 @@ pub(crate) trait PacketReceipt: Send + Sync {
 struct ResponseEnd {
     queued: AtomicBool,
     datagrams: OnceLock<DatagramEnd>,
-    application: OnceLock<CancellationToken>,
+    application: OnceLock<ApplicationProgress>,
+    reader_eof: AtomicBool,
     request: OnceLock<CancellationToken>,
     submitted: OnceLock<u64>,
     failed: AtomicBool,
     aborted: CancellationToken,
+}
+
+/// A server may finish its GET while the independent POST is still in use.
+/// Releasing the download must never publish a verdict about that POST.
+#[derive(Debug, Default)]
+struct ApplicationProgress {
+    download: CancellationToken,
+    verdict: CancellationToken,
 }
 
 #[derive(Debug)]
@@ -142,20 +151,32 @@ impl UploadBoundary {
         self.0
             .response
             .application
-            .get_or_init(CancellationToken::new);
+            .get_or_init(ApplicationProgress::default);
         self.accept_queued();
     }
 
     /// Publish explicit write shutdown or the final application outcome.
     pub fn release_download(&self) {
         if let Some(gate) = self.0.response.application.get() {
-            gate.cancel();
+            gate.download.cancel();
+        }
+    }
+
+    /// Only the application owner may confirm successful processing.
+    pub fn complete_application(&self) {
+        self.publish_verdict();
+    }
+
+    fn publish_verdict(&self) {
+        if let Some(gate) = self.0.response.application.get() {
+            gate.verdict.cancel();
+            gate.download.cancel();
         }
     }
 
     pub fn reject_response(&self) {
         self.0.response.failed.store(true, Ordering::Release);
-        self.release_download();
+        self.publish_verdict();
         self.request_checked();
     }
 
@@ -197,6 +218,12 @@ impl UploadBoundary {
         self.0.response.submitted.get_or_init(|| submitted);
     }
 
+    /// A legacy consumer outside the Core supervisor must actually take
+    /// the upload through its end. A registry claim alone is insufficient.
+    pub(crate) fn reader_reached_end(&self) {
+        self.0.response.reader_eof.store(true, Ordering::Release);
+    }
+
     /// A withdrawn GET cannot acknowledge an independent POST. Require
     /// both the HTTP end and delivery to the tracked request consumer.
     pub(crate) fn unconfirmed_after_withdrawal(&self, submitted: u64) -> bool {
@@ -204,6 +231,38 @@ impl UploadBoundary {
         response.aborted.is_cancelled() && !self.response_failed()
             && (response.submitted.get().copied() != Some(submitted)
                 || self.0.consumed.load(Ordering::Acquire) != submitted)
+    }
+
+    /// Called by the split POST owner only after both body pumps have
+    /// released the application. A GET reset unblocks those pumps before
+    /// the relay knows whether authentication and target admission succeeded.
+    pub(crate) async fn confirm_post(&self, submitted: u64, stop: &CancellationToken) -> bool {
+        let response = &self.0.response;
+        if self.response_failed() || response.queued.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(gate) = response.application.get() else {
+            // A lost GET or process stop can also wake a POST which has no
+            // matching application at all. Do not turn zero == zero into
+            // proof that a handler accepted the upload.
+            return !stop.is_cancelled()
+                && submitted != 0
+                && response.submitted.get().copied() == Some(submitted)
+                && !self.unconfirmed_after_withdrawal(submitted)
+                && (response.reader_eof.load(Ordering::Acquire)
+                    || self.0.consumed.load(Ordering::Acquire) == submitted);
+        };
+        if !gate.verdict.is_cancelled() {
+            tokio::select! {
+                biased;
+                () = gate.verdict.cancelled() => {}
+                () = stop.cancelled() => return false,
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => return false,
+            }
+        }
+        !self.response_failed()
+            && response.submitted.get().copied() == Some(submitted)
+            && self.0.consumed.load(Ordering::Acquire) == submitted
     }
 
     /// Install the request gate before either direction is first polled.
@@ -245,7 +304,7 @@ impl UploadBoundary {
         if let Some(gate) = self.0.response.application.get()
             && !self.response_failed()
         {
-            gate.cancelled().await;
+            gate.download.cancelled().await;
         }
         self.check_response_suffix().await;
     }
@@ -254,7 +313,7 @@ impl UploadBoundary {
     /// An unresolved application cannot be awaited by a cancelled body
     /// owner: the handler can itself be awaiting the next write receipt.
     pub(crate) async fn cancelled_download(&self, stopping: bool) {
-        if self.0.response.application.get().is_some_and(|gate| !gate.is_cancelled()) {
+        if self.0.response.application.get().is_some_and(|gate| !gate.download.is_cancelled()) {
             if stopping {
                 self.release_download();
             } else {

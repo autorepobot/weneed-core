@@ -940,7 +940,12 @@ async fn lazy_past_write_deadline_does_not_accept_or_start_early_upgrade() {
     assert!(!state.lock().unwrap().dropped);
     handle.set_write_deadline(None);
     assert_eq!(client.write(b"first").await.unwrap(), 5);
-    client.shutdown().await.unwrap();
+    // These bytes were accepted as early data but Upgrade has not
+    // completed. Abandoning it must not claim they reached the peer.
+    let error = client.shutdown().await.expect_err("interrupted upgrade");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    let joined = poll_fn(|cx| client.poll_join_retirement(cx)).await;
+    assert_eq!(joined.require_closed().expect_err("no receipt").kind(), error.kind());
     assert!(state.lock().unwrap().dropped);
 }
 

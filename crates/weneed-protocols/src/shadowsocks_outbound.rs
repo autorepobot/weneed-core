@@ -1067,9 +1067,36 @@ async fn decode_admitted_ss_reply(
 
 #[cfg(feature = "udp-relay")]
 fn tun_udp_error_to_io(err: crate::udp_hooks::UdpDispatchError) -> io::Error {
-    match err {
-        crate::udp_hooks::UdpDispatchError::Io(kind) => io::Error::new(kind, err.to_string()),
-        other => io::Error::other(other.to_string()),
+    use crate::udp_hooks::UdpDispatchError as Error;
+    let mut cause = &err;
+    while let Error::Selected { error, .. } = cause {
+        cause = error;
+    }
+    let kind = match cause {
+        Error::Io(kind) => *kind,
+        Error::Dispatch(crate::TcpDispatchError::DeadlineExceeded
+            | crate::TcpDispatchError::Platform(crate::PlatformNetworkError::DeadlineExceeded))
+        | Error::Platform(crate::PlatformNetworkError::DeadlineExceeded) => io::ErrorKind::TimedOut,
+        error if error.revoked() => io::ErrorKind::ConnectionAborted,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err)
+}
+
+#[cfg(all(test, feature = "udp-relay"))]
+#[test]
+fn detour_writer_preserves_typed_udp_errors_through_io() {
+    use crate::TcpDispatchError;
+    use crate::udp_hooks::UdpDispatchError;
+    for (error, kind) in [
+        (UdpDispatchError::Dispatch(TcpDispatchError::Cancelled), io::ErrorKind::ConnectionAborted),
+        (UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded), io::ErrorKind::TimedOut),
+        (UdpDispatchError::Io(io::ErrorKind::ConnectionReset), io::ErrorKind::ConnectionReset),
+    ] {
+        let selected = UdpDispatchError::Selected { index: 4, error: Box::new(error) };
+        let raw = tun_udp_error_to_io(selected.clone());
+        assert_eq!(raw.kind(), kind);
+        assert_eq!(UdpDispatchError::from(raw), selected);
     }
 }
 
@@ -1275,6 +1302,18 @@ impl ShadowsocksUdpWriter {
                 "connected sing-UoTv2 does not support multi-target framing",
             )),
         }
+    }
+
+    /// End the upload without withdrawing the remaining reply path.
+    ///
+    /// # Errors
+    /// Returns the original error from a nested datagram writer.
+    pub async fn finish_upload(&mut self) -> Result<(), crate::udp_hooks::UdpDispatchError> {
+        if let Self::DetourNative { writer, failover, .. } = self {
+            *failover = None;
+            return writer.finish().await;
+        }
+        Ok(())
     }
 
     /// Gracefully retire an association, preserving the inner owner's

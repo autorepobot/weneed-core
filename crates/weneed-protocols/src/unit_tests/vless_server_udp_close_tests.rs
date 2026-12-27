@@ -38,6 +38,8 @@ enum Shutdown {
 struct ShutdownProbe {
     polls: AtomicUsize,
     started: Notify,
+    #[cfg(feature = "transport-xhttp")]
+    upload_end: Notify,
 }
 
 struct ProbeIo {
@@ -52,7 +54,14 @@ impl AsyncRead for ProbeIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, output)
+        #[cfg(feature = "transport-xhttp")]
+        let before = output.remaining();
+        let turn = Pin::new(&mut self.stream).poll_read(cx, output);
+        #[cfg(feature = "transport-xhttp")]
+        if matches!(turn, Poll::Ready(Ok(()))) && before != 0 && output.remaining() == before {
+            self.probe.upload_end.notify_one();
+        }
+        turn
     }
 }
 
@@ -147,6 +156,8 @@ async fn pending_shutdown_reaches_one_close_deadline() {
                 observer: &observer,
                 tls_boundary: Some(&boundary),
                 peer_close: None,
+                #[cfg(feature = "transport-xhttp")]
+                replies: None,
                 close_budget: CLOSE_BUDGET,
             },
         ),
@@ -178,6 +189,8 @@ async fn cancellation_and_revocation_interrupt_pending_shutdown() {
                 observer: &observer,
                 tls_boundary: Some(&boundary),
                 peer_close: None,
+                #[cfg(feature = "transport-xhttp")]
+                replies: None,
                 close_budget: BOUND,
             },
         );
@@ -216,6 +229,8 @@ async fn shutdown_keeps_the_original_io_error() {
             observer: &observer,
             tls_boundary: Some(&boundary),
             peer_close: None,
+            #[cfg(feature = "transport-xhttp")]
+            replies: None,
             close_budget: BOUND,
         },
     )
@@ -243,6 +258,8 @@ async fn partial_uplink_header_and_payload_are_relay_failures() {
                 observer: &observer,
                 tls_boundary: Some(&boundary),
                 peer_close: None,
+                #[cfg(feature = "transport-xhttp")]
+                replies: None,
                 close_budget: BOUND,
             },
         )
@@ -270,6 +287,8 @@ async fn orderly_eof_finishes_the_pending_downlink_frame_before_fin() {
             observer: &observer,
             tls_boundary: None,
             peer_close: None,
+            #[cfg(feature = "transport-xhttp")]
+            replies: None,
             close_budget: BOUND,
         },
     );
@@ -291,6 +310,51 @@ async fn orderly_eof_finishes_the_pending_downlink_frame_before_fin() {
     assert_notify_counts(&observer, 0, 0);
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test]
+async fn standalone_udp_keeps_the_response_after_the_http_upload_ends() {
+    let (app, target, _authority) = target().await;
+    let destination = target.test_socket().local_addr().expect("target address");
+    let (mut peer, io, probe) = pair(Shutdown::Error, 128);
+    let observer = RawServerAsyncObserver::new(1, 1);
+    let cancel = CancellationToken::new();
+    let marker = weneed_xhttp::upload_boundary::UploadBoundary::default();
+    let relay = relay(
+        io,
+        Vec::new(),
+        &target,
+        RelayContext {
+            cancellation: &cancel,
+            observer: &observer,
+            tls_boundary: None,
+            peer_close: None,
+            replies: Some(super::reply_window::Replies::new(
+                marker,
+                weneed_config_adapter::NativeConnectionPolicyPlan::default().merge_session_policy(None, None, None),
+            )),
+            close_budget: BOUND,
+        },
+    );
+    let client = async {
+        peer.write_all(b"\0\x01x").await.expect("datagram");
+        peer.shutdown().await.expect("HTTP request EOF");
+        probe.upload_end.notified().await;
+        let mut first = [0];
+        let (count, _) = app.recv_from(&mut first).await.expect("request");
+        assert_eq!((count, first), (1, *b"x"));
+        app.send_to(b"late", destination).await.expect("reply after upload");
+        let mut response = [0; 6];
+        peer.read_exact(&mut response).await.expect("complete reply");
+        assert_eq!(&response, b"\0\x04late");
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(relay, client)
+    }).await.expect("HTTP relay cancellation");
+    assert!(matches!(outcome, Ok(AuthenticatedRelayTermination::Cancelled)));
+    assert_eq!(probe.polls.load(Ordering::Acquire), 0);
+}
+
 #[tokio::test]
 async fn blocked_downlink_frame_uses_the_close_budget() {
     let (app, target, _authority) = target().await;
@@ -308,6 +372,8 @@ async fn blocked_downlink_frame_uses_the_close_budget() {
             observer: &observer,
             tls_boundary: Some(&boundary),
             peer_close: None,
+            #[cfg(feature = "transport-xhttp")]
+            replies: None,
             close_budget: CLOSE_BUDGET,
         },
     );

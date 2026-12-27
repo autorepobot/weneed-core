@@ -108,8 +108,11 @@ impl Association<'_> {
                                 if limiter.is_some_and(|l| l.try_consume_udp_upload(data.len()).is_err()) {
                                     continue;
                                 }
-                                writer.send(&data).await
-                                    .map_err(|e| relay_error(e, Direction::Uplink, Operation::Write))?;
+                                match control::transfer(deadline, writer.send(&data)).await? {
+                                    Ok(()) => {}
+                                    Err(error) if error.is_packet_rejection() => continue,
+                                    Err(error) => return Err(relay_error(error, Direction::Uplink, Operation::Write)),
+                                }
                                 last = Instant::now();
                                 traffic.up = traffic.up.saturating_add(data.len() as u64);
                             }
@@ -126,7 +129,11 @@ impl Association<'_> {
                         if limiter.is_some_and(|l| l.try_consume_udp_download(data.len()).is_err()) {
                             continue;
                         }
-                        channel.reply(&data).await.map_err(|e| control::write_failure(&e))?;
+                        let sent = control::transfer(deadline, channel.reply(&data)).await?
+                            .map_err(|e| control::write_failure(&e))?;
+                        if sent == super::Delivery::Rejected {
+                            continue;
+                        }
                         last = Instant::now();
                         traffic.down = traffic.down.saturating_add(data.len() as u64);
                     }
@@ -141,7 +148,7 @@ impl Association<'_> {
     }
 }
 
-fn dispatch_error(error: UdpDispatchError) -> SocksSessionError {
+pub(super) fn dispatch_error(error: UdpDispatchError) -> SocksSessionError {
     let cause = match error {
         UdpDispatchError::Dispatch(error) => error,
         UdpDispatchError::Platform(error) => TcpDispatchError::Platform(error),

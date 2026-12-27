@@ -162,7 +162,7 @@ async fn shadowsocks_detour_end_reaches_vmess_without_losing_the_terminal() -> R
         return Err("expected Shadowsocks");
     };
     let signal = CancellationToken::new();
-    let (inner, _peer) = association(Some(signal.clone()));
+    let (inner, mut peer) = association(Some(signal.clone()));
     let (_reader, writer) = crate::shadowsocks_outbound::build_detour_native_udp_pair(
         UdpReader::new(Box::new(IdleReader)),
         UdpWriter::new(Box::new(inner)), None, plan,
@@ -170,9 +170,52 @@ async fn shadowsocks_detour_end_reaches_vmess_without_losing_the_terminal() -> R
         Arc::new(PingPongBloomFilter::new_client()), None,
     ).expect("detour");
     let mut owner = UdpWriter::new(Box::new(RuntimeUdpWriter::Shadowsocks(Box::new(writer))));
+    owner.finish().await.expect("directional finish");
+    assert!(!signal.is_cancelled(), "upload finish must preserve the response owner");
+    let mut prefix = [0; 2];
+    tokio::time::timeout(std::time::Duration::from_secs(20), peer.read_exact(&mut prefix))
+        .await.expect("inner terminal").expect("prefix bytes");
     owner.finish_association().await.expect("end");
     assert!(signal.is_cancelled(), "missing termination on inner VMess stream");
     Ok(())
+}
+
+#[tokio::test]
+async fn socks_control_close_preserves_the_inner_failure_without_writing_after_revocation() {
+    use weneed_protocols::udp_hooks::ProtocolUdpWriter;
+    struct Refused(UdpDispatchError);
+    impl ProtocolUdpWriter for Refused {
+        fn send<'a>(&'a mut self, _: &'a [u8]) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+            Box::pin(std::future::ready(Err(self.0.clone())))
+        }
+        fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+            self.finish()
+        }
+        fn finish(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
+            Box::pin(std::future::ready(Err(self.0.clone())))
+        }
+    }
+    for cause in [crate::TcpDispatchError::Cancelled, crate::TcpDispatchError::DeadlineExceeded] {
+        let error = UdpDispatchError::Selected {
+            index: 2,
+            error: Box::new(UdpDispatchError::Dispatch(cause)),
+        };
+        let (ctrl, mut peer) = pair();
+        let mut owner = SocksUdpWriter::DetourNative {
+            writer: Box::new(UdpWriter::new(Box::new(Refused(error.clone())))),
+            _stream_permit: None,
+            _ctrl_write: ctrl,
+            header: Vec::new(),
+        };
+        let end = owner.finish_association().await;
+        assert_eq!(end.as_ref().expect_err("first error"), &error);
+        if error.revoked() {
+            let mut byte = [0];
+            super::assert_pending_once(peer.read(&mut byte));
+        } else {
+            assert_eof(&mut peer).await;
+        }
+    }
 }
 
 #[tokio::test]

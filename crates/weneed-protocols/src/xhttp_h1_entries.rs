@@ -5,7 +5,9 @@
 
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use super::reuse::Window;
 
 use weneed_config_adapter::{NativeXmuxCapacity, NativeXmuxPlan};
 
@@ -46,19 +48,18 @@ impl Entries {
     }
 
     pub(super) fn reserve(&self, connections: u32) -> Result<H1StreamLease, VlessRawFailure> {
-        let now = Instant::now();
         let mut entries = locked(&self.items);
+        let now = Instant::now();
         entries.retain(|entry| {
             let state = locked(entry);
-            state.connections != 0 || (state.used && state.available(now, 1))
+            state.connections != 0 || (state.window.used() && state.window.accepts(now, connections))
         });
         let reusable = entries
             .iter()
             .filter_map(|entry| {
                 let state = locked(entry);
-                if state.available(now, connections)
-                    && (self.max_connections == 0
-                        || state.connections.saturating_add(connections) <= self.max_connections)
+                if state.window.accepts(now, connections)
+                    && state.has_room(connections, self.max_connections)
                 {
                     Some((entry, state.flows))
                 } else {
@@ -73,24 +74,28 @@ impl Entries {
             let entry = Arc::new(Mutex::new(Entry::new(self.lifetime, now)?));
             entries.push(Arc::clone(&entry));
             entry
+        } else if let Some((entry, _)) = reusable {
+            Arc::clone(entry)
         } else {
-            Arc::clone(reusable.map(|(entry, _)| entry).ok_or_else(full)?)
+            // Renew a spent allowance in place. The old streams keep
+            // exactly the same physical charges until their leases drop.
+            let entry = entries.iter().filter_map(|entry| {
+                let state = locked(entry);
+                (state.has_room(connections, self.max_connections)
+                    && state.window.can_rotate(now, connections)).then_some((entry, state.flows))
+            }).min_by_key(|(_, flows)| *flows).map(|(entry, _)| entry).ok_or_else(full)?;
+            locked(entry).window = Window::new(self.lifetime, now, true)?;
+            Arc::clone(entry)
         };
         let mut state = locked(&entry);
-        if !state.available(now, connections)
-            || (self.max_connections != 0
-                && state.connections.saturating_add(connections) > self.max_connections)
+        if !state.window.accepts(now, connections)
+            || !state.has_room(connections, self.max_connections)
         {
             return Err(full());
         }
         state.connections += connections;
         state.flows += 1;
-        if let Some(requests) = &mut state.requests {
-            *requests -= connections;
-        }
-        if let Some(uses) = &mut state.uses {
-            *uses -= 1;
-        }
+        state.window.reserve(connections);
         drop(state);
         Ok(H1StreamLease {
             entry,
@@ -101,48 +106,23 @@ impl Entries {
 }
 
 struct Entry {
-    requests: Option<u32>,
-    uses: Option<u32>,
-    reusable_until: Option<Instant>,
+    window: Window,
     connections: u32,
     flows: u32,
-    used: bool,
 }
 
 impl Entry {
     fn new(xmux: NativeXmuxPlan, now: Instant) -> Result<Self, VlessRawFailure> {
-        let sample = |range| {
-            sample_native_xmux(range).map_err(|_| {
-                VlessRawFailure::new(VlessRawPhase::Connect, VlessRawFailureKind::Internal)
-            })
-        };
-        let requests = sample(xmux.max_requests)?;
-        let uses = sample(xmux.max_reuse_times)?;
-        let seconds = sample(xmux.max_reusable_secs)?;
-        let reusable_until = if seconds == 0 {
-            None
-        } else {
-            Some(
-                now.checked_add(Duration::from_secs(u64::from(seconds)))
-                    .ok_or_else(|| {
-                        VlessRawFailure::new(VlessRawPhase::Connect, VlessRawFailureKind::Internal)
-                    })?,
-            )
-        };
         Ok(Self {
-            requests: (requests != 0).then_some(requests),
-            uses: (uses != 0).then_some(uses),
-            reusable_until,
+            window: Window::new(xmux, now, true)?,
             connections: 0,
             flows: 0,
-            used: false,
         })
     }
 
-    fn available(&self, now: Instant, needed: u32) -> bool {
-        self.uses != Some(0)
-            && self.requests.is_none_or(|requests| requests >= needed)
-            && self.reusable_until.is_none_or(|expiry| now < expiry)
+    fn has_room(&self, needed: u32, max: u32) -> bool {
+        needed != 0 && self.connections.checked_add(needed)
+            .is_some_and(|sum| max == 0 || sum <= max)
     }
 }
 
@@ -156,7 +136,9 @@ impl H1StreamLease {
     pub(super) fn submit(&mut self) {
         debug_assert!(self.unsubmitted != 0);
         self.unsubmitted -= 1;
-        locked(&self.entry).used = true;
+        if self.unsubmitted == 0 {
+            locked(&self.entry).window.settle(true, 0);
+        }
     }
 }
 
@@ -165,13 +147,8 @@ impl Drop for H1StreamLease {
         let mut entry = locked(&self.entry);
         entry.connections -= self.connections;
         entry.flows -= 1;
-        if let Some(requests) = &mut entry.requests {
-            *requests += self.unsubmitted;
-        }
-        if self.unsubmitted == self.connections
-            && let Some(uses) = &mut entry.uses
-        {
-            *uses += 1;
+        if self.unsubmitted != 0 {
+            entry.window.settle(self.unsubmitted < self.connections, self.unsubmitted);
         }
     }
 }
@@ -186,3 +163,7 @@ fn full() -> VlessRawFailure {
         VlessRawFailureKind::Io(io::ErrorKind::WouldBlock),
     )
 }
+
+#[cfg(test)]
+#[path = "unit_tests/xhttp_h1_rotation.rs"]
+mod rotation_tests;

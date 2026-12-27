@@ -22,6 +22,8 @@ mod carriers;
 mod transports;
 mod wire_session;
 mod udp_mux;
+#[cfg(feature = "udp-relay")]
+mod datagrams;
 
 pub use prepare::PreparedTrojanInbound;
 pub(crate) use carriers::serve_trojan_direct_listener;

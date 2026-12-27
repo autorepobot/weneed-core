@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+use super::lifetime::BodyLifetime;
 use super::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, CancellationToken, H1BodyFraming,
     H1ChunkDecoder, H1CodecError, H1CodecLimits, H1HeadDecode, H1ServerConnectionEnd,
@@ -91,16 +92,8 @@ pub(super) async fn read_server_request(
     if let Some(diagnostic) = context.diagnostic.as_deref_mut() {
         diagnostic.phase(H1ServerConnectionDiagnosticPhase::RequestHeadRead);
     }
-    let request_deadline = Instant::now()
-        .checked_add(context.policy.timeouts.request)
-        .map_or(context.lifetime_deadline, |deadline| {
-            deadline.min(context.lifetime_deadline)
-        });
-    let timeout_end = if context.lifetime_deadline <= request_deadline {
-        H1ServerConnectionEnd::MaxLifetime
-    } else {
-        H1ServerConnectionEnd::RequestTimeout
-    };
+    let (request_deadline, timeout_end) = context.policy
+        .request_deadline(Instant::now(), context.lifetime_deadline)?;
     let (head, consumed) = loop {
         match decode_h1_request_head(buffer, context.policy.codec) {
             Ok(H1HeadDecode::Complete { head, consumed }) => break (head, consumed),
@@ -194,7 +187,7 @@ pub(super) async fn read_server_body(
 #[derive(Clone, Copy)]
 pub(super) struct H1DuplexIo<'a> {
     pub(super) boundary: &'a crate::upload_boundary::UploadBoundary,
-    pub(super) deadline: Instant,
+    pub(super) lifetime: BodyLifetime,
     pub(super) forced: &'a CancellationToken,
     pub(super) limits: H1CodecLimits,
     pub(super) upload_finished: Option<&'a std::sync::atomic::AtomicBool>,
@@ -290,11 +283,12 @@ pub(super) async fn write_duplex_body(
         wire.extend_from_slice(len_prefix.as_bytes());
         wire.extend_from_slice(payload.get(..bytes).unwrap_or(&payload));
         wire.extend_from_slice(b"\r\n");
+        let (deadline, timeout_end) = context.lifetime.write_deadline()?;
         write_server_response(
             destination,
             &wire,
-            context.deadline,
-            H1ServerConnectionEnd::MaxLifetime,
+            deadline,
+            timeout_end,
             context.forced,
             bytes_written,
             #[cfg(any(test, feature = "test-support"))]
@@ -387,6 +381,20 @@ pub(super) struct ServerReadBudget<'a> {
     pub(super) forced: &'a CancellationToken,
 }
 
+async fn read_block(
+    io: &mut (dyn AsyncRead + Unpin + Send),
+    buffer: &mut Vec<u8>,
+    bytes_read: &mut u64,
+) -> Result<usize, H1ServerConnectionEnd> {
+    buffer
+        .try_reserve(SERVER_IO_CHUNK_BYTES)
+        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
+    let mut limited = (&mut *io).take(SERVER_IO_CHUNK_BYTES as u64);
+    let read = limited.read_buf(buffer).await.map_err(|_| H1ServerConnectionEnd::Io)?;
+    *bytes_read = bytes_read.saturating_add(read as u64);
+    Ok(read)
+}
+
 pub(super) async fn read_server_bytes(
     io: &mut (dyn AsyncRead + Unpin + Send),
     buffer: &mut Vec<u8>,
@@ -406,11 +414,7 @@ pub(super) async fn read_server_bytes(
     if remaining.is_zero() {
         return Err(timeout_end);
     }
-    buffer
-        .try_reserve(SERVER_IO_CHUNK_BYTES)
-        .map_err(|_| H1ServerConnectionEnd::Framing(H1CodecError::AllocationFailed))?;
-    let mut limited = (&mut *io).take(SERVER_IO_CHUNK_BYTES as u64);
-    let read = limited.read_buf(buffer);
+    let read = read_block(io, buffer, bytes_read);
     let read = match draining {
         Some(draining) => {
             tokio::select! {
@@ -426,10 +430,7 @@ pub(super) async fn read_server_bytes(
             }
         }
     };
-    let read = read
-        .map_err(|_| timeout_end)?
-        .map_err(|_| H1ServerConnectionEnd::Io)?;
-    *bytes_read = bytes_read.saturating_add(read as u64);
+    let read = read.map_err(|_| timeout_end)??;
     #[cfg(any(test, feature = "test-support"))]
     if let Some(diagnostic) = diagnostic {
         diagnostic.read(read);
@@ -470,7 +471,7 @@ pub(super) async fn write_server_response(
 pub(super) async fn write_server_streaming_body(
     io: &mut dyn H1ServerIo,
     body: &mut H1ServerResponseStream,
-    lifetime_deadline: Instant,
+    lifetime: impl Into<BodyLifetime>,
     forced: &CancellationToken,
     bytes_written: &mut u64,
     mut watch_peer: bool,
@@ -480,17 +481,14 @@ pub(super) async fn write_server_streaming_body(
         &mut ConnectionDiagnosticGuard,
     >,
 ) -> Result<(), H1ServerConnectionEnd> {
+    let lifetime = lifetime.into();
     let mut encoded_chunk = Vec::new();
     loop {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(diagnostic) = diagnostic.as_deref_mut() {
             diagnostic.phase(H1ServerConnectionDiagnosticPhase::StreamWaitEvent);
         }
-        let remaining = lifetime_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(H1ServerConnectionEnd::MaxLifetime);
-        }
-        let next = timeout(remaining, async {
+        let next = async {
             // A streaming response dedicates this H1 connection to its body.
             // A FIN only ends the request direction. Stop polling that
             // direction once it ends, while still serving the response.
@@ -507,12 +505,14 @@ pub(super) async fn write_server_streaming_body(
             body.next_chunk()
                 .await
                 .map_err(|_| H1ServerConnectionEnd::StreamingAborted)
-        });
+        };
         let next = tokio::select! {
+            biased;
             () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
-            result = next => result,
-        }
-        .map_err(|_| H1ServerConnectionEnd::MaxLifetime)??;
+            () = lifetime.expired() => return Err(H1ServerConnectionEnd::MaxLifetime),
+            result = next => result?,
+        };
+        let (deadline, timeout_end) = lifetime.write_deadline()?;
         let Some(mut chunk) = next else {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(diagnostic) = diagnostic.as_deref_mut() {
@@ -522,8 +522,8 @@ pub(super) async fn write_server_streaming_body(
             write_server_bytes(
                 io.as_write_mut(),
                 b"0\r\n\r\n",
-                lifetime_deadline,
-                H1ServerConnectionEnd::MaxLifetime,
+                deadline,
+                timeout_end,
                 forced,
                 bytes_written,
                 #[cfg(any(test, feature = "test-support"))]
@@ -538,12 +538,12 @@ pub(super) async fn write_server_streaming_body(
             // Shutdown includes a flush. Do not release the streaming
             // response or its completion callback before that succeeds.
             let result = if let Some(shutdown) = stream_shutdown {
-                shutdown.submit(io.as_write_mut(), lifetime_deadline, forced).await
+                shutdown.submit(io.as_write_mut(), lifetime, forced).await
             } else {
                 flush_server_response(
                     io.as_write_mut(),
-                    lifetime_deadline,
-                    H1ServerConnectionEnd::MaxLifetime,
+                    deadline,
+                    timeout_end,
                     forced,
                 ).await
             };
@@ -580,8 +580,8 @@ pub(super) async fn write_server_streaming_body(
             write_server_bytes(
                 io.as_write_mut(),
                 &encoded_chunk,
-                lifetime_deadline,
-                H1ServerConnectionEnd::MaxLifetime,
+                deadline,
+                timeout_end,
                 forced,
                 bytes_written,
                 #[cfg(any(test, feature = "test-support"))]
@@ -594,8 +594,8 @@ pub(super) async fn write_server_streaming_body(
             }
             flush_server_response(
                 io.as_write_mut(),
-                lifetime_deadline,
-                H1ServerConnectionEnd::MaxLifetime,
+                deadline,
+                timeout_end,
                 forced,
             )
             .await?;

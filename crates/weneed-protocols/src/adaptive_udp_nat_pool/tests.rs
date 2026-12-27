@@ -1982,3 +1982,5 @@ async fn preopened_route_cancel_exits_bridge_on_normal_close_early_drop_and_satu
     );
     std_pool.close().await;
 }
+
+mod direct_writes;

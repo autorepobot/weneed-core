@@ -94,6 +94,7 @@ pub use accept_loop::{
     serve_h1_connection_from_endpoint, serve_h1_connection_from_endpoint_with_mtls,
     serve_h1_connection_with_stream_shutdown,
 };
+mod lifetime;
 mod response_shutdown;
 pub use response_shutdown::H1StreamShutdown;
 

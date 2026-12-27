@@ -842,7 +842,7 @@ impl H1ConnectionExecution<'_> {
         }
         let now = Instant::now();
         let request_limit = self.policy.request_limit_reached(self.requests);
-        let lifetime_expired = now >= self.lifetime_deadline;
+        let lifetime_expired = self.policy.retire_after_response(now, self.lifetime_deadline);
         let streaming = matches!(&body, H1ServerResponseBody::Streaming(_));
         let force_close = streaming
             || close
@@ -927,7 +927,7 @@ impl H1ConnectionExecution<'_> {
         let transfer = write_server_streaming_body(
             self.io,
             &mut body,
-            self.lifetime_deadline,
+            self.policy.body_lifetime(self.lifetime_deadline),
             &self.forced,
             &mut self.bytes_written,
             self.policy.watch_streaming_peer,
@@ -968,12 +968,12 @@ impl H1ConnectionExecution<'_> {
         ).await?;
         let (mut read, mut write) = tokio::io::split(&mut *self.io);
         let (mut download, mut upload) = tokio::io::split(connection);
-        let lifetime = self.lifetime_deadline;
+        let lifetime = self.policy.body_lifetime(self.lifetime_deadline);
         let stop = &self.forced;
         let tls_datagram_end = self.policy.tls_datagram_end;
         let H1UploadOwner { boundary, upload_finished, on_first_payload, response_owner } = upload_owner;
         let context = H1DuplexIo {
-            deadline: lifetime,
+            lifetime,
             forced: stop,
             limits: self.policy.codec,
             upload_finished: upload_finished.as_deref(),
@@ -1023,8 +1023,13 @@ impl H1ConnectionExecution<'_> {
             // The split POST acknowledges a checked request. Its GET has
             // its own response and may have ended while uploads were live.
             if upload_finished.is_some() {
+                if !boundary.confirm_post(submitted, stop).await {
+                    boundary.abort_response();
+                    return Err(H1ServerConnectionEnd::StreamingAborted);
+                }
+                let (deadline, timeout_end) = lifetime.write_deadline()?;
                 write_server_response(
-                    &mut write, b"0\r\n\r\n", lifetime, H1ServerConnectionEnd::MaxLifetime,
+                    &mut write, b"0\r\n\r\n", deadline, timeout_end,
                     stop, &mut self.bytes_written,
                     #[cfg(any(test, feature = "test-support"))]
                     None,
@@ -1035,7 +1040,7 @@ impl H1ConnectionExecution<'_> {
         tokio::select! {
             biased;
             () = stop.cancelled() => Err(H1ServerConnectionEnd::Cancelled),
-            () = tokio::time::sleep_until(lifetime.into()) => Err(H1ServerConnectionEnd::MaxLifetime),
+            () = lifetime.expired() => Err(H1ServerConnectionEnd::MaxLifetime),
             result = transfer => result,
         }
     }

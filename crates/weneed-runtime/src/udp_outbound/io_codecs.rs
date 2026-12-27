@@ -250,7 +250,8 @@ impl RuntimeUdpWriter {
     pub(crate) async fn finish(&mut self) -> Result<(), UdpDispatchError> {
         match self {
             Self::Direct(_) | Self::NativeTrojan { .. }
-            | Self::Shadowsocks(_) | Self::NativeVless { .. } => Ok(()),
+            | Self::NativeVless { .. } => Ok(()),
+            Self::Shadowsocks(writer) => writer.finish_upload().await,
             Self::NativeVmess { writer, .. } => writer.finish().await,
             Self::SocksUdp(writer) => writer.finish().await,
             Self::Mux(writer) => writer.close().await,
@@ -324,12 +325,13 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
                 }
                 _ => UdpDispatchError::Wire,
             })?;
-        if !framed.is_empty() {
-            self.sending = true;
-            self.io.write_all(&framed).await?;
-            self.io.flush().await?;
-            self.sending = false;
+        if framed.is_empty() {
+            return Err(UdpDispatchError::EmptyDatagramUnsupported);
         }
+        self.sending = true;
+        self.io.write_all(&framed).await?;
+        self.io.flush().await?;
+        self.sending = false;
         Ok(())
     }
 

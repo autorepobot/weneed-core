@@ -8,7 +8,9 @@ use crate::inbound::{HandshakeDropGuard, InboundServices, child_session::ChildSe
 use crate::native_socks_transport::NativeFrontendReport;
 use crate::raw_server_async_observe::RawServerAsyncObserver;
 use crate::raw_server_async_session::{ApplicationOutcome, select_establishment};
-use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
+use crate::socks_raw_async_session::{
+    AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination as Termination,
+};
 use crate::xhttp_server::QueuedApplication;
 use crate::xhttp_stream_io::XhttpStreamIo;
 use std::future::Future;
@@ -190,7 +192,7 @@ impl Applications {
             guard,
         };
         match self.handler.serve(session).await {
-            Ok(_) if report.close_error.is_none() => ApplicationOutcome::Complete,
+            Ok(end) => application_outcome(end, &report),
             Err(error) if !self.stop.is_cancelled() => {
                 self.services.log_runtime.emit_runtime(
                     weneed_config_adapter::NativeLogLevel::Debug,
@@ -199,7 +201,45 @@ impl Applications {
                 );
                 ApplicationOutcome::Failed
             }
-            Ok(_) | Err(_) => ApplicationOutcome::Failed,
+            Err(_) => ApplicationOutcome::Failed,
         }
+    }
+}
+
+fn application_outcome(end: Termination, report: &AsyncRawSocksSessionReport) -> ApplicationOutcome {
+    if report.close_error.is_some() {
+        return ApplicationOutcome::Failed;
+    }
+    match end {
+        Termination::DirectionsClosed => ApplicationOutcome::Complete,
+        // A finished handshake does not imply that the target accepted a
+        // connection. Require the relay's explicit UploadReady event.
+        Termination::Cancelled if report.timings.upload_ready.is_some() => {
+            ApplicationOutcome::Cancelled
+        }
+        Termination::Blocked | Termination::AddressRejected | Termination::Cancelled => {
+            ApplicationOutcome::Failed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handshake_is_not_a_positive_relay_verdict() {
+        let mut report = AsyncRawSocksSessionReport::new_report();
+        report.timings.handshake_finished = Some(Duration::ZERO);
+        assert_eq!(application_outcome(Termination::Cancelled, &report), ApplicationOutcome::Failed);
+        report.timings.upload_ready = Some(Duration::ZERO);
+        for end in [Termination::Blocked, Termination::AddressRejected] {
+            assert_eq!(application_outcome(end, &report), ApplicationOutcome::Failed);
+        }
+        assert_eq!(application_outcome(Termination::Cancelled, &report), ApplicationOutcome::Cancelled);
+        assert_eq!(application_outcome(Termination::DirectionsClosed, &report), ApplicationOutcome::Complete);
+        report.close_error = Some(io::ErrorKind::BrokenPipe);
+        assert_eq!(application_outcome(Termination::DirectionsClosed, &report), ApplicationOutcome::Failed);
+        assert_eq!(application_outcome(Termination::Cancelled, &report), ApplicationOutcome::Failed);
     }
 }

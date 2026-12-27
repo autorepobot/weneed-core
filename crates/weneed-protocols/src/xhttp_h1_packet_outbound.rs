@@ -35,6 +35,7 @@ use weneed_stream_transport::http1::{H1CodecError, H1CodecLimits, H1EncodedReque
 use crate::xhttp_h1_outbound::{
     H1ConnectionIo, h1_request_codec, open_leg, prepare_endpoint, validate_alpn,
 };
+use crate::xhttp_h1_outbound::reuse::{Window, expiry, sample};
 use weneed_xhttp::xhttp_packet_materialize::PacketRequestParts;
 use weneed_xhttp::xhttp_packet_pipeline::{Direction, PacketFlight, PacketFlights, PostPacing};
 use weneed_xhttp::xhttp_packet_request::{
@@ -270,7 +271,7 @@ impl Client {
             sender.first_packet = Some(Box::new(layout));
         }
         let reader = download(&sender.session).await?;
-        slot.committed = true;
+        slot.commit();
         let flights = PacketFlights::new(self.depth);
         Ok(PacketIo {
             session: crate::vless_raw_io::XhttpSessionMetadata::new(
@@ -301,12 +302,12 @@ struct Pool {
 
 impl Pool {
     fn reserve(&self, peer: Peer, allow_new: bool, owner: Weak<XhttpTcpTasks>) -> Result<Slot, VlessRawFailure> {
-        let now = Instant::now();
         let mut entries = locked(&self.entries);
+        let now = Instant::now();
         entries.retain(|entry| {
             let state = locked(&entry.state);
             state.flows != 0 || state.busy_uploads != 0
-                || (entry.peer == peer && entry.owner.ptr_eq(&owner) && entry.can_reuse(&state, now))
+                || (entry.peer == peer && entry.owner.ptr_eq(&owner) && state.window.accepts(now, 0))
         });
         let reusable = entries
             .iter()
@@ -328,22 +329,33 @@ impl Pool {
             let entry = Arc::new(Entry::new(peer, now, self.xmux, self.max_connections_per_entry, self.independent, owner)?);
             entries.push(Arc::clone(&entry));
             entry
+        } else if let Some((entry, _)) = reusable {
+            Arc::clone(entry)
         } else {
-            reusable
-                .map(|(entry, _)| Arc::clone(entry))
-                .ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))?
+            let renewed = entries.iter().filter_map(|entry| {
+                let state = locked(&entry.state);
+                (allow_new && entry.peer == peer && entry.owner.ptr_eq(&owner)
+                    && state.window.can_rotate(now, 0) && entry.has_room(&state))
+                    .then_some((entry, state.flows))
+            }).min_by_key(|(_, flows)| *flows);
+            let (entry, _) = renewed.ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))?;
+            Arc::clone(entry)
         };
         let mut state = locked(&entry.state);
+        let rotate = state.window.can_rotate(now, 0);
+        if rotate {
+            state.window = Window::new(self.xmux, now, false)?;
+        }
         if !entry.can_admit(&state, now) {
             return Err(failure(Kind::Io(io::ErrorKind::WouldBlock)));
         }
         state.flows += 1;
         state.uploaders += 1;
         let spare = entry.upload_capacity(state.flows).saturating_sub(state.busy_uploads);
-        let evicted = retirement::Batch::detach(&entry, &mut state, spare);
-        if let Some(uses) = &mut state.uses {
-            *uses -= 1;
-        }
+        // Old requests may finish in flight. Retire their spare sockets,
+        // without opening a second pool or borrowing its physical capacity.
+        let evicted = retirement::Batch::detach(&entry, &mut state, if rotate { 0 } else { spare });
+        state.window.reserve(0);
         drop(state);
         Ok(Slot {
             entry,
@@ -358,7 +370,6 @@ struct Entry {
     peer: Peer,
     owner: Weak<XhttpTcpTasks>,
     state: Mutex<EntryState>,
-    reusable_until: Option<Instant>,
     max_connections: u32,
     independent: bool,
     checkout_turn: tokio::sync::Mutex<()>,
@@ -368,7 +379,7 @@ struct Entry {
 struct EntryState {
     flows: u32,
     uploaders: u32,
-    uses: Option<u32>,
+    window: Window,
     idle_uploads: Vec<PostSocket>,
     busy_uploads: usize,
 }
@@ -381,11 +392,10 @@ impl Entry {
             state: Mutex::new(EntryState {
                 flows: 0,
                 uploaders: 0,
-                uses: sample(xmux.max_reuse_times)?,
+                window: Window::new(xmux, now, false)?,
                 idle_uploads: Vec::new(),
                 busy_uploads: 0,
             }),
-            reusable_until: expiry(now, xmux)?,
             max_connections,
             independent,
             checkout_turn: tokio::sync::Mutex::new(()),
@@ -393,12 +403,12 @@ impl Entry {
         })
     }
 
-    fn can_reuse(&self, state: &EntryState, now: Instant) -> bool {
-        state.uses != Some(0) && self.reusable_until.is_none_or(|until| now < until)
+    fn can_admit(&self, state: &EntryState, now: Instant) -> bool {
+        state.window.accepts(now, 0) && self.has_room(state)
     }
 
-    fn can_admit(&self, state: &EntryState, now: Instant) -> bool {
-        self.can_reuse(state, now) && state.flows < u32::MAX
+    fn has_room(&self, state: &EntryState) -> bool {
+        state.flows < u32::MAX
             && state.busy_uploads.max(1) <= self.upload_capacity(state.flows.saturating_add(1))
     }
 
@@ -431,7 +441,12 @@ impl Entry {
                     || (connect.is_some() && state.busy_uploads < self.upload_capacity(state.flows))
                 {
                     state.busy_uploads += 1;
-                    Some(CheckedPost { entry: Arc::clone(self), socket: idle, state: PostState::Unused })
+                    Some(CheckedPost {
+                        entry: Arc::clone(self),
+                        window: Arc::clone(state.window.identity()),
+                        socket: idle,
+                        state: PostState::Unused,
+                    })
                 } else if state.busy_uploads == 0 {
                     return Err(refused.unwrap_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock))));
                 } else {
@@ -443,8 +458,8 @@ impl Entry {
                 continue;
             };
             drop(turn);
-            if let Some(link) = checkout.socket.as_ref() {
-                if link.is_reusable() {
+            if let Some(link) = checkout.socket.as_mut() {
+                if link.before_handoff() {
                     return Ok(checkout);
                 }
                 if let Some(expired) = checkout.socket.take()
@@ -482,15 +497,20 @@ pub struct Slot {
     evicted: Option<retirement::Batch>,
 }
 
+impl Slot {
+    fn commit(&mut self) {
+        locked(&self.entry.state).window.settle(true, 0);
+        self.committed = true;
+    }
+}
+
 impl Drop for Slot {
     fn drop(&mut self) {
         let remaining = self.end_upload();
         let mut state = locked(&self.entry.state);
         state.flows -= 1;
-        if !self.committed
-            && let Some(uses) = &mut state.uses
-        {
-            *uses += 1;
+        if !self.committed {
+            state.window.settle(false, 0);
         }
         drop(state);
         self.entry.changed.notify_waiters();
@@ -510,6 +530,7 @@ struct PostSocket {
     io: RawIo,
     requests: Option<u32>,
     reusable_until: Option<Instant>,
+    idle_since: TokioInstant,
 }
 
 impl PostSocket {
@@ -524,6 +545,7 @@ impl PostSocket {
             io,
             requests: sample(xmux.max_requests)?,
             reusable_until: expiry(Instant::now(), xmux)?,
+            idle_since: TokioInstant::now(),
         })
     }
 
@@ -539,10 +561,29 @@ impl PostSocket {
                 .is_none_or(|until| Instant::now() < until)
             && !self.revoked()
     }
+
+    /// This connection has no outstanding HTTP response. Any already
+    /// readable octet, EOF or error retires it before the next POST. Do
+    /// not wait for readability or start a deferred TCP Fast Open dial.
+    fn before_handoff(&mut self) -> bool {
+        use weneed_xhttp::xhttp_h1_server::H1ServerTimeouts;
+
+        if !self.is_reusable() || self.idle_since.elapsed() >= H1ServerTimeouts::default().idle() {
+            return false;
+        }
+        if self.io.tcp_open_receipt().is_some() {
+            return true;
+        }
+        let mut byte = [0; 1];
+        let mut output = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        Pin::new(&mut self.io).poll_read(&mut cx, &mut output).is_pending()
+    }
 }
 
 struct CheckedPost {
     entry: Arc<Entry>,
+    window: Arc<()>,
     socket: Option<PostSocket>,
     state: PostState,
 }
@@ -571,6 +612,7 @@ impl CheckedPost {
         match response.connection {
             Ok(io) => {
                 link.io = io;
+                link.idle_since = TokioInstant::now();
                 if let Some(requests) = &mut link.requests { *requests -= 1; }
                 if !closes && response.reusable && link.is_reusable() {
                     self.socket = Some(link);
@@ -598,7 +640,7 @@ impl Drop for CheckedPost {
         if let Some(socket) = self.socket.take() {
             if self.state == PostState::Reusable && socket.is_reusable() {
                 let mut state = locked(&self.entry.state);
-                if state.uploaders != 0 {
+                if state.uploaders != 0 && Arc::ptr_eq(state.window.identity(), &self.window) {
                     state.idle_uploads.push(socket);
                     state.busy_uploads -= 1;
                     drop(state);
@@ -640,7 +682,7 @@ impl PacketIo {
         }
         if !self.download_finished && !self.slot.upload_ended {
             let entry = &self.slot.entry;
-            if entry.can_reuse(&locked(&entry.state), Instant::now()) {
+            if locked(&entry.state).window.accepts(Instant::now(), 0) {
                 return Poll::Ready(Ok(()));
             }
             // An expired entry cannot accept a sibling. Return its socket
@@ -801,7 +843,7 @@ impl Sender {
 
     async fn checkout_post(&mut self, deadline: TokioInstant) -> io::Result<CheckedPost> {
         if let Some(mut post) = self.first_post.take() {
-            if post.socket().is_some_and(PostSocket::is_reusable) {
+            if post.socket.as_mut().is_some_and(PostSocket::before_handoff) {
                 return Ok(*post);
             }
             if let Some(expired) = post.socket.take()
@@ -978,22 +1020,6 @@ fn transient_dial(error: &VlessRawFailure) -> bool {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn sample(range: weneed_config_adapter::NativeXmuxRange) -> Result<Option<u32>, VlessRawFailure> {
-    sample_native_xmux(range)
-        .map(|value| (value != 0).then_some(value))
-        .map_err(|_| failure(Kind::Internal))
-}
-
-fn expiry(start: Instant, xmux: NativeXmuxPlan) -> Result<Option<Instant>, VlessRawFailure> {
-    sample(xmux.max_reusable_secs)?
-        .map(|seconds| {
-            start
-                .checked_add(Duration::from_secs(u64::from(seconds)))
-                .ok_or_else(|| failure(Kind::Internal))
-        })
-        .transpose()
 }
 
 fn failure(kind: Kind) -> VlessRawFailure {

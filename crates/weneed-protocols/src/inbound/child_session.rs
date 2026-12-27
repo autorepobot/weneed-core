@@ -128,6 +128,11 @@ impl AsyncSocksSessionObserver for ChildSession {
     }
 
     #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
+    fn independent_datagram_reply(&self) -> bool {
+        self.upload.is_some()
+    }
+
+    #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
     fn transport_datagrams_drained(&self) {
         if let Some(upload) = &self.upload {
             upload.boundary.transport_datagrams_drained();

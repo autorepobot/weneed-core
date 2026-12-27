@@ -353,7 +353,7 @@ where
         target: &Destination,
     ) -> Result<&ServiceOutbound, PlainVlessTcpServiceError> {
         self.selected_route(target, &self.resolver, None, None)
-            .map(|(outbound, _, _)| outbound)
+            .map(|route| route.outbound)
     }
 
     fn emit_route_observations(
@@ -445,11 +445,11 @@ where
         resolver: &Q,
         peer: Option<SocketAddr>,
         authenticated: Option<&AuthenticatedAccount>,
-    ) -> Result<(&ServiceOutbound, Destination, Vec<IpAddr>), PlainVlessTcpServiceError> {
+    ) -> Result<ServiceRoute<'_>, PlainVlessTcpServiceError> {
         let Some(router) = &self.router else {
             let outbound = self.default_outbound()?;
             self.emit_default_access(outbound, target, peer);
-            return Ok((outbound, target.clone(), Vec::new()));
+            return Ok(ServiceRoute::direct(outbound, target));
         };
         let user = authenticated.map(|authenticated| {
             let account = authenticated.account();
@@ -478,7 +478,7 @@ where
             Ok(None) => {
                 let outbound = self.default_outbound()?;
                 self.emit_default_access(outbound, target, peer);
-                return Ok((outbound, target.clone(), Vec::new()));
+                return Ok(ServiceRoute::direct(outbound, target));
             }
             Err(error) => {
                 if matches!(error, weneed_routing_core::RouteError::Rejected)
@@ -505,11 +505,13 @@ where
             .find(|outbound| outbound.tag.as_ref() == decision.outbound_tag())
             .map(|outbound| {
                 self.emit_route_observations(outbound, &decision, peer, authenticated);
-                (
+                ServiceRoute {
                     outbound,
-                    decision.dial_target().clone(),
-                    decision.dial_addresses().to_vec(),
-                )
+                    target: decision.dial_target().clone(),
+                    addresses: decision.dial_addresses().to_vec(),
+                    #[cfg(feature = "transport-xhttp")]
+                    udp_idle_override: decision.options().udp_timeout_secs,
+                }
             })
             .ok_or_else(|| {
                 PlainVlessTcpServiceError::UnknownOutboundTag(
@@ -537,7 +539,7 @@ where
         S: AddressSelector,
     {
         let target = routing_destination(destination)?;
-        let (outbound, target, _) =
+        let ServiceRoute { outbound, target, .. } =
             match self.selected_route(&target, &self.resolver, None, Some(account)) {
                 Err(PlainVlessTcpServiceError::Route(RouteError::Rejected)) => {
                     return Ok(weneed_routing_core::OutboundPreparation::Blocked { target });
@@ -750,7 +752,7 @@ where
             let stream_permit = network.reserve_stream().map_err(PlainVlessTcpServiceError::Network)?;
             let route_scope = network.resolver_scope();
             let resolver = network.scoped_resolver(&context);
-            let (outbound, target, addresses) = match self.selected_route(&target, &resolver, peer, account) {
+            let ServiceRoute { outbound, target, addresses, .. } = match self.selected_route(&target, &resolver, peer, account) {
                 Err(PlainVlessTcpServiceError::Route(RouteError::Rejected)) => {
                     return Ok(EstablishTarget::Blocked);
                 }
@@ -789,7 +791,7 @@ where
                 OutboundOutcome::Blocked { .. } => EstablishTarget::Blocked,
             });
         }
-        let (outbound, target, _) = match self.selected_route(&target, &self.resolver, peer, account) {
+        let ServiceRoute { outbound, target, .. } = match self.selected_route(&target, &self.resolver, peer, account) {
             Err(PlainVlessTcpServiceError::Route(RouteError::Rejected)) => {
                 return Ok(EstablishTarget::Blocked);
             }
@@ -879,16 +881,9 @@ where
         let stream = network.reserve_stream().map_err(PlainVlessTcpServiceError::Network)?;
         let resolver = network.udp_resolver(&context);
         let routed = (|| {
-            let (outbound, target, addresses) = self.selected_route(&target, &resolver, peer, account)?;
-            let prepared = prepare_outbound(outbound.handler, &target, &resolver, &self.selector)?;
-            Ok::<_, PlainVlessTcpServiceError>((
-                outbound.source,
-                outbound.domain_resolver,
-                outbound.dial_sources,
-                outbound.egress.as_ref(),
-                prepared,
-                addresses,
-            ))
+            let route = self.selected_route(&target, &resolver, peer, account)?;
+            let prepared = prepare_outbound(route.outbound.handler, &route.target, &resolver, &self.selector)?;
+            Ok::<_, PlainVlessTcpServiceError>((route, prepared))
         })();
         // A stale DNS result cannot become a missed rule or an AsIs fallback.
         context.check().map_err(PlainVlessTcpServiceError::Network)?;
@@ -899,19 +894,48 @@ where
         ) {
             return Ok(EstablishTarget::Blocked);
         }
-        let (source, domain_resolver, dial_sources, egress, OutboundPreparation::Dial { dialed, .. }, addresses) = routed?
+        let (route, OutboundPreparation::Dial { dialed, .. }) = routed?
         else {
             return Ok(EstablishTarget::Blocked);
         };
+        let outbound = route.outbound;
+        #[cfg(feature = "transport-xhttp")]
+        let limits = self.datagram_limits(&route, policy_session.as_ref());
         network
             .prepare_application_udp(
-                &dialed, &context, source, domain_resolver, dial_sources, egress, &resolver, &addresses,
+                &dialed, &context, outbound.source, outbound.domain_resolver, outbound.dial_sources,
+                outbound.egress.as_ref(), &resolver, &route.addresses,
             )
             .map(|socket| EstablishTarget::Datagrams {
                 socket,
                 stream,
                 policy: policy_session.map(Box::new),
+                #[cfg(feature = "transport-xhttp")]
+                limits,
             })
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    fn datagram_limits(
+        &self,
+        route: &ServiceRoute<'_>,
+        session: Option<&crate::AdmittedPolicySession>,
+    ) -> weneed_config_adapter::MergedSessionPolicy {
+        let mut merged = if let Some(enforcer) = &self.policy_enforcer {
+            let plan = enforcer.plan();
+            let values = session.map_or_else(
+                || plan.inbound_values(self.inbound_policy.as_deref(), None),
+                crate::AdmittedPolicySession::values,
+            );
+            plan.tighten_admitted_policy(values, route.outbound.policy.as_deref())
+        } else {
+            weneed_config_adapter::NativeConnectionPolicyPlan::default()
+                .merge_session_policy(None, None, None)
+        };
+        if let Some(seconds) = route.udp_idle_override {
+            merged.udp_idle_timeout_secs = seconds;
+        }
+        merged
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
@@ -994,14 +1018,38 @@ pub enum EstablishTarget {
         socket: weneed_platform_net::platform_network::PreparedUdpSocket,
         stream: Option<weneed_platform_net::connection_budget::StreamPermit>,
         policy: Option<Box<crate::AdmittedPolicySession>>,
+        #[cfg(feature = "transport-xhttp")]
+        limits: weneed_config_adapter::MergedSessionPolicy,
     },
 }
 
 /// Backward-compatible service name retained for the earlier plain-only slice.
 pub type PlainVlessTcpService<R, D, S> = VlessTcpService<R, D, S>;
 
+struct ServiceRoute<'a> {
+    outbound: &'a ServiceOutbound,
+    target: Destination,
+    addresses: Vec<IpAddr>,
+    #[cfg(feature = "transport-xhttp")]
+    udp_idle_override: Option<u64>,
+}
+
+impl<'a> ServiceRoute<'a> {
+    fn direct(outbound: &'a ServiceOutbound, target: &Destination) -> Self {
+        Self {
+            outbound,
+            target: target.clone(),
+            addresses: Vec::new(),
+            #[cfg(feature = "transport-xhttp")]
+            udp_idle_override: None,
+        }
+    }
+}
+
 struct ServiceOutbound {
     tag: Box<str>,
+    #[cfg(feature = "transport-xhttp")]
+    policy: Option<Box<str>>,
     handler: OutboundHandler,
     domain_resolver: Option<DnsResolverId>,
     dial_sources: DirectDialSources,
@@ -1116,6 +1164,8 @@ fn build_service_outbound(
     }
     Ok(ServiceOutbound {
         tag: outbound.tag().to_owned().into_boxed_str(),
+        #[cfg(feature = "transport-xhttp")]
+        policy: outbound.policy().map(Into::into),
         handler,
         domain_resolver,
         dial_sources,
@@ -1203,6 +1253,43 @@ mod plain_vless_edge_tests {
     impl AddressSelector for NoopSelector {
         fn select(&self, _addresses: &[IpAddr]) -> usize {
             0
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "transport-xhttp")]
+    fn datagram_limits_follow_the_selected_route_and_its_outbound_profile() {
+        let spec = r#"{
+            "general": {
+                "schema": {"major": 1, "minor": 0},
+                "connectionPolicy": {
+                    "downlinkOnlySecs": 30,
+                    "udpIdleTimeoutSecs": 120,
+                    "profiles": {"brief": {"downlinkOnlySecs": 1, "udpIdleTimeoutSecs": 10}}
+                }
+            },
+            "inbound": [{
+                "tag": "vless-local", "protocol": "vless",
+                "listen": {"address": "127.0.0.1", "port": 1443},
+                "settings": {"users": [{"uuid": "11111111-1111-1111-1111-111111111111"}]}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct", "policy": "brief"}],
+            "route": {"final": "direct"}
+        }"#;
+        let parsed = weneed_config_adapter::parse_native_config_json(spec).expect("valid profiles");
+        let service = VlessTcpService::from_plans(
+            &parsed.inbounds()[0], parsed.outbounds(), None, NoopResolver, NoopDialer, NoopSelector,
+        ).expect("local service").with_policy_enforcer(Arc::new(crate::PolicyEnforcer::new(
+            parsed.connection_policy().clone(), Arc::new(weneed_platform_net::NtpClock::new(false)),
+        )));
+        let target = Destination::new(Network::Udp, Host::Ip(Ipv4Addr::LOCALHOST.into()), 53);
+        let mut route = service.selected_route(&target, &NoopResolver, None, None).expect("selected outbound");
+        let limits = service.datagram_limits(&route, None);
+        assert_eq!(limits.downlink_only_secs, 1);
+        assert_eq!(limits.udp_idle_timeout_secs, 10);
+        for seconds in [0, 3, 50] {
+            route.udp_idle_override = Some(seconds);
+            assert_eq!(service.datagram_limits(&route, None).udp_idle_timeout_secs, seconds);
         }
     }
 

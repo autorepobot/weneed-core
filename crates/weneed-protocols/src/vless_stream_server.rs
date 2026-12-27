@@ -44,7 +44,11 @@ pub async fn run<R, D, S, T>(
     S: AddressSelector + Send + Sync + 'static,
     T: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send,
 {
-    run_with_outcome(io, service, owner, deadline, close_budget, established).await;
+    run_with_outcome(
+        io, service, owner, deadline, close_budget, established,
+        #[cfg(feature = "transport-xhttp")]
+        None,
+    ).await;
 }
 
 pub(crate) async fn run_with_outcome<R, D, S, T>(
@@ -54,6 +58,8 @@ pub(crate) async fn run_with_outcome<R, D, S, T>(
     deadline: Instant,
     close_budget: Duration,
     established: impl FnOnce() + Send,
+    #[cfg(feature = "transport-xhttp")]
+    upload: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
 ) -> ApplicationOutcome
 where
     R: Resolver + Send + Sync + 'static,
@@ -85,6 +91,8 @@ where
                 peer_close: None,
             },
             established,
+            #[cfg(feature = "transport-xhttp")]
+            upload,
         ))
         .await
     } else {

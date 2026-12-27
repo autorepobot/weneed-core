@@ -9,6 +9,38 @@ use std::time::Duration;
 use tokio::io::duplex;
 
 #[tokio::test(start_paused = true)]
+async fn admitted_upload_does_not_inherit_the_connection_age() {
+    let (mut socket, mut client) = duplex(128);
+    let (mut destination, mut receiver) = duplex(128);
+    let boundary = crate::upload_boundary::UploadBoundary::default();
+    let stop = CancellationToken::new();
+    let ctx = H1DuplexIo {
+        boundary: &boundary,
+        lifetime: H1ServerPolicy::default().with_application_lifetime().body_lifetime(Instant::now()),
+        forced: &stop,
+        limits: H1CodecLimits::default(),
+        upload_finished: None,
+        max_chunk_body: 16_384,
+    };
+    let mut wire = Vec::new();
+    let mut read = 0;
+    let pending = read_duplex_request(
+        &mut socket, &mut destination, &mut wire, H1BodyFraming::Chunked, &mut read, &ctx, None,
+    );
+    tokio::pin!(pending);
+    poll_fn(|cx| {
+        assert!(pending.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    }).await;
+    tokio::time::advance(Duration::from_mins(15)).await;
+    client.write_all(b"3\r\nnew\r\n0\r\n\r\n").await.expect("send after rotation");
+    assert_eq!(pending.await, Ok(3));
+    let mut payload = Vec::new();
+    receiver.read_to_end(&mut payload).await.expect("receiver end");
+    assert_eq!(payload, b"new");
+}
+
+#[tokio::test(start_paused = true)]
 async fn transport_delimited_datagrams_need_a_complete_request_and_a_separate_tls_end() {
     for (tls, framed, count) in [
         (true, false, 4), (true, false, 3), (false, false, 4), (true, true, 4),
@@ -145,7 +177,7 @@ async fn after_consumer(
     let stop = CancellationToken::new();
     let ctx = H1DuplexIo {
         boundary: &boundary,
-        deadline: Instant::now() + Duration::from_secs(60),
+        lifetime: (Instant::now() + Duration::from_secs(60)).into(),
         forced: &stop,
         limits: H1CodecLimits::default(),
         upload_finished: Some(&finished),
@@ -254,7 +286,7 @@ async fn released_reader(
     let stop = CancellationToken::new();
     let ctx = H1DuplexIo {
         boundary: &boundary,
-        deadline: Instant::now() + Duration::from_secs(120),
+        lifetime: (Instant::now() + Duration::from_secs(120)).into(),
         forced: &stop,
         limits: H1CodecLimits::default(),
         upload_finished: Some(&finished),
@@ -337,7 +369,7 @@ async fn an_unaccepted_first_payload_is_not_a_completed_message() {
         let finished = AtomicBool::new(false);
         let stop = CancellationToken::new();
         let ctx = H1DuplexIo {
-            deadline: Instant::now() + Duration::from_secs(60),
+            lifetime: (Instant::now() + Duration::from_secs(60)).into(),
             forced: &stop,
             limits: H1CodecLimits::default(),
             upload_finished: Some(&finished),
@@ -368,7 +400,7 @@ async fn split_post_defers_its_last_chunk_until_request_validation() {
     let mut response = Vec::new();
     let mut written = 0;
     let ctx = H1DuplexIo {
-        deadline: Instant::now() + Duration::from_secs(60),
+        lifetime: (Instant::now() + Duration::from_secs(60)).into(),
         forced: &stop,
         limits: H1CodecLimits::default(),
         upload_finished: Some(&finished),
@@ -387,7 +419,7 @@ async fn reader_release_without_a_protocol_end_does_not_start_a_suffix_timer() {
     let boundary = crate::upload_boundary::UploadBoundary::default();
     let stop = CancellationToken::new();
     let ctx = H1DuplexIo {
-        deadline: Instant::now() + Duration::from_secs(60),
+        lifetime: (Instant::now() + Duration::from_secs(60)).into(),
         forced: &stop,
         limits: H1CodecLimits::default(),
         upload_finished: None,

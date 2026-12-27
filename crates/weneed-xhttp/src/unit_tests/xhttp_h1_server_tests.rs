@@ -301,6 +301,46 @@ async fn a_get_write_fin_cannot_withdraw_the_pending_response() {
     }).await.expect("bounded exchange");
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test(start_paused = true)]
+async fn admitted_download_can_outlive_rotation_and_still_observe_forced_shutdown() {
+    use super::connection_io::write_server_streaming_body;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    for forced in [false, true] {
+        let (mut wire, mut peer) = tokio::io::duplex(128);
+        let (events, mut stream) = H1ServerResponseStream::channel(4);
+        let stop = CancellationToken::new();
+        let mut written = 0;
+        let policy = H1ServerPolicy::default().with_application_lifetime();
+        let rotation = Instant::now() + Duration::from_secs(1);
+        let transfer = write_server_streaming_body(
+            &mut wire, &mut stream, policy.body_lifetime(rotation),
+            &stop, &mut written, true, None, None, None,
+        );
+        tokio::pin!(transfer);
+        events.try_send(H1ServerStreamEvent::Ready).expect("ready");
+        peer.shutdown().await.expect("GET upload complete");
+        poll_fn(|cx| {
+            assert!(transfer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        tokio::time::advance(Duration::from_mins(15)).await;
+        if forced {
+            stop.cancel();
+            assert_eq!(transfer.await, Err(H1ServerConnectionEnd::Cancelled));
+        } else {
+            events.try_send(H1ServerStreamEvent::Data(Bytes::from_static(b"ok"))).expect("payload");
+            events.try_send(H1ServerStreamEvent::Finish).expect("end");
+            transfer.await.expect("late response");
+            let mut received = [0; 12];
+            peer.read_exact(&mut received).await.expect("response body");
+            assert_eq!(&received, b"2\r\nok\r\n0\r\n\r\n");
+        }
+    }
+}
+
 #[tokio::test]
 async fn download_completion_requires_the_final_chunk_to_reach_the_writer() {
     use super::connection_io::write_server_streaming_body;

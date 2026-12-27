@@ -119,6 +119,16 @@ pub struct WsRetirementError {
 }
 
 impl WsRetirementError {
+    fn to_io(&self) -> io::Error {
+        if let Some(code) = self.raw_os_error {
+            io::Error::from_raw_os_error(code)
+        } else if self.source == WsRetirementErrorSource::Cancelled {
+            cancelled_error()
+        } else {
+            io::Error::new(self.kind, self.message.clone())
+        }
+    }
+
     fn from_io(error: &io::Error) -> Self {
         let source = if let Some(eof) = error
             .get_ref()
@@ -195,9 +205,17 @@ impl WsClosureSnapshot {
     }
 }
 
+pub(crate) enum WsRetirementOrigin {
+    Unused,
+    UpgradeFailed(io::Error),
+    Established,
+}
+
 pub struct WsRetirementJoin {
     pub snapshot: WsClosureSnapshot,
     pub error: Option<io::Error>,
+    // Only a lazy client which never began Upgrade can skip the receipt.
+    pub(crate) origin: WsRetirementOrigin,
 }
 
 impl WsRetirementJoin {
@@ -207,19 +225,32 @@ impl WsRetirementJoin {
     /// # Errors
     /// Returns the original I/O error, or an EOF for a missing receipt.
     pub fn require_closed(self) -> io::Result<()> {
-        if let Some(error) = self.error {
-            return Err(error);
+        self.checked().1
+    }
+
+    pub(crate) fn checked(mut self) -> (WsClosureSnapshot, io::Result<()>) {
+        let original = self.error.take();
+        if let Some(error) = &original {
+            self.snapshot.retirement_error = Some(WsRetirementError::from_io(error));
         }
-        if let Some(error) = self.snapshot.retirement_error {
-            return Err(error.kind.into());
-        }
-        if self.snapshot.protocol_closed_at.is_none()
-            || self.snapshot.retired_at.is_none()
-            || self.snapshot.outcome != Some(WsRetirementOutcome::PeerEof)
+        let status = if let WsRetirementOrigin::UpgradeFailed(error) = self.origin {
+            Err(error)
+        } else if let Some(error) = original {
+            Err(error)
+        } else if let Some(error) = &self.snapshot.retirement_error {
+            Err(error.to_io())
+        } else if matches!(self.origin, WsRetirementOrigin::Unused)
+            || (self.snapshot.protocol_closed_at.is_some()
+                && self.snapshot.retired_at.is_some()
+                && self.snapshot.outcome == Some(WsRetirementOutcome::PeerEof))
         {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
+            Ok(())
+        } else if let Some(failure) = &self.snapshot.first_failure {
+            Err(failure.error.to_io())
+        } else {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        };
+        (self.snapshot, status)
     }
 
     #[must_use]
@@ -1584,6 +1615,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
             return Poll::Ready(WsRetirementJoin {
                 snapshot: self.closure.clone(),
                 error: None,
+                origin: WsRetirementOrigin::Established,
             });
         }
         self.deadlines.register(true, cx);
@@ -1595,6 +1627,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> WsStream<IO> {
         Poll::Ready(WsRetirementJoin {
             snapshot: self.closure.clone(),
             error: self.retirement_error.take().map(|error| error.error()),
+            origin: WsRetirementOrigin::Established,
         })
     }
 

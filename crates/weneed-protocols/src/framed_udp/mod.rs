@@ -8,19 +8,20 @@ mod control;
 mod downlink;
 mod fixed;
 mod packet_addr;
+mod admission;
 
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWrite;
 use weneed_config_adapter::NativeTunUdpNatPlan;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, InboundIdentity, InboundPrincipal};
 use weneed_vmess_wire::PACKET_ADDR_MAGIC_DOMAIN;
 
-use crate::adaptive_udp_nat_pool::reserve_inbound_udp_nat_session;
+pub(crate) use admission::Admission;
+pub(crate) use packet_addr::Addressed;
 use weneed_platform_net::connection_budget::StreamBudget;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeFrontendReport as _, NativeTcpDispatcher};
@@ -47,16 +48,31 @@ pub(crate) enum UploadEnd {
     MonitorClose,
 }
 
-pub(crate) trait Channel: Send {
-    type Writer: AsyncWrite + Unpin + Send;
+impl UploadEnd {
+    pub(crate) fn for_transport(observer: &dyn AsyncSocksSessionObserver) -> Self {
+        if observer.independent_datagram_reply() {
+            Self::Drain
+        } else {
+            Self::Close
+        }
+    }
+}
 
-    fn output(&mut self) -> &mut Self::Writer;
+/// A local, pre-write refusal consumes neither response bytes nor idle time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    Sent,
+    Rejected,
+}
+
+pub(crate) trait Channel: Send {
+    fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send;
     /// A cancelled receive retains all consumed prefix and payload bytes.
     fn receive(
         &mut self,
         ended: bool,
     ) -> impl Future<Output = io::Result<Option<Cow<'_, [u8]>>>> + Send;
-    fn reply(&mut self, payload: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn reply(&mut self, payload: &[u8]) -> impl Future<Output = io::Result<Delivery>> + Send;
 }
 
 pub(crate) struct Ingress<'a> {
@@ -166,27 +182,8 @@ pub(crate) async fn serve<C: Channel>(
     handshake: impl Future<Output = Result<C, SocksSessionError>> + Send,
     report: &mut AsyncRawSocksSessionReport,
 ) -> Result<Termination, AsyncSocksSessionError> {
-    let udp = ctx
-        .services
-        .udp_dispatcher
-        .as_ref()
-        .ok_or(SocksSessionError::Dispatch(TcpDispatchError::Internal))?;
-    let denied = || SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit);
-    let _stream = ctx.streams.reserve().map_err(|_| denied())?;
-    let permit = reserve_inbound_udp_nat_session(
-        Some(&ctx.services.resource_budgets),
-        ingress.identity.tag(),
-        ingress.nat,
-    )
-    .map_err(|_| denied())?;
     let kick = CancellationToken::new();
-    let association = Association {
-        ctx: &ctx,
-        ingress: &ingress,
-        udp,
-        control: DatagramControl::new(ctx.cancellation, ctx.account_cancel, &kick, ctx.policy),
-        upload_end,
-    };
+    let admitted = Admission::new(&ctx, &ingress, &kick, upload_end)?;
     let _active = ctx.services.stats.open_connection_with_cancel(
         NewConnectionMetadata {
             inbound_tag: Some(ingress.identity.tag().into()),
@@ -208,36 +205,5 @@ pub(crate) async fn serve<C: Channel>(
         Some(kick.clone()),
     );
 
-    // Never acknowledge a fixed target before its outbound is admitted.
-    let fixed = if let Some(target) = destination {
-        let Some(opened) = association.open(target).await? else {
-            return Ok(ctx.cancelled(report));
-        };
-        if opened.connection.is_none() {
-            return Ok(Termination::Blocked);
-        }
-        Some(opened)
-    } else {
-        None
-    };
-    let Some(mut channel) = association
-        .control
-        .establish(handshake, ctx.deadline)
-        .await?
-    else {
-        return Ok(ctx.cancelled(report));
-    };
-    ctx.observe(report, AsyncSocksSessionEvent::UploadReady);
-    let end = match fixed {
-        Some(opened) => {
-            let _permit = permit;
-            association.fixed(&mut channel, opened, report).await
-        }
-        None => association.packet_addr(&mut channel, permit, report).await,
-    };
-    if association.control.finish(channel.output(), end).await? {
-        Ok(Termination::DirectionsClosed)
-    } else {
-        Ok(ctx.cancelled(report))
-    }
+    admitted.serve(destination, handshake, report).await
 }

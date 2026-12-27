@@ -25,6 +25,9 @@ use crate::raw_server_async_session::{
 };
 use crate::{NetworkAdmissionError, PlatformNetworkError, VlessBodyMode};
 
+#[cfg(feature = "transport-xhttp")]
+mod reply_window;
+
 #[cfg(test)]
 #[path = "unit_tests/vless_server_udp_close_tests.rs"]
 mod close_tests;
@@ -91,7 +94,11 @@ pub async fn serve<R, D, S, IO>(
     S: AddressSelector + Send + Sync + 'static,
     IO: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_with_outcome(request, service, owner, established).await;
+    serve_with_outcome(
+        request, service, owner, established,
+        #[cfg(feature = "transport-xhttp")]
+        None,
+    ).await;
 }
 
 pub(crate) async fn serve_with_outcome<R, D, S, IO>(
@@ -99,6 +106,8 @@ pub(crate) async fn serve_with_outcome<R, D, S, IO>(
     service: &Arc<VlessTcpService<R, D, S>>,
     owner: Session<'_>,
     established: impl FnOnce(),
+    #[cfg(feature = "transport-xhttp")]
+    upload: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
 ) -> ApplicationOutcome
 where
     R: Resolver + Send + Sync + 'static,
@@ -127,7 +136,9 @@ where
     let peer = owner.peer;
     let account = request.accepted.authenticated().clone();
     let job = Box::new(move || service.establish_udp_target(&destination, &cancellation, deadline, peer, Some(&account)));
-    let (_stream_permit, target, _policy_session) = match owner
+    #[cfg(feature = "transport-xhttp")]
+    let replies;
+    let (_stream_permit, target, policy_session) = match owner
         .bridge
         .establish(job, Some(deadline), owner.cancellation)
         .await
@@ -136,7 +147,15 @@ where
             socket,
             stream,
             policy,
-        }) => (stream, socket, policy),
+            #[cfg(feature = "transport-xhttp")]
+            limits,
+        }) => {
+            #[cfg(feature = "transport-xhttp")]
+            {
+                replies = upload.map(|marker| reply_window::Replies::new(marker, limits));
+            }
+            (stream, socket, policy)
+        }
         Ok(EstablishTarget::Blocked) => {
             owner.observer.sessions_blocked();
             return ApplicationOutcome::Failed;
@@ -165,34 +184,48 @@ where
     let Some(target) = register_udp_target(target, owner.observer) else {
         return ApplicationOutcome::Failed;
     };
-    let Some(stream) = respond_plain(
-        request.accepted,
-        Some(deadline),
-        owner.cancellation,
-        owner.observer,
-    )
-    .await
-    else {
+    let revoked = async {
+        match policy_session.as_deref() {
+            Some(session) => session.wait_cancelled_or_expired().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(revoked);
+    let response = tokio::select! {
+        biased;
+        () = &mut revoked => {
+            owner.observer.handshakes_cancelled();
+            return ApplicationOutcome::Failed;
+        }
+        result = respond_plain(
+            request.accepted, Some(deadline), owner.cancellation, owner.observer,
+        ) => result,
+    };
+    let Some(stream) = response else {
         return ApplicationOutcome::Failed;
     };
     established();
     owner.observer.sessions_started();
-    relay_outcome(
-        relay(
-            stream,
-            request.uplink_prefix,
-            &target,
-            RelayContext {
-                cancellation: owner.cancellation,
-                observer: owner.observer,
-                close_budget: owner.close_budget,
-                tls_boundary: owner.tls_boundary,
-                peer_close: owner.peer_close,
-            },
-        )
-        .await,
-        owner.observer,
-    )
+    let exchange = relay(
+        stream,
+        request.uplink_prefix,
+        &target,
+        RelayContext {
+            cancellation: owner.cancellation,
+            observer: owner.observer,
+            close_budget: owner.close_budget,
+            tls_boundary: owner.tls_boundary,
+            peer_close: owner.peer_close,
+            #[cfg(feature = "transport-xhttp")]
+            replies,
+        },
+    );
+    let result = tokio::select! {
+        biased;
+        () = &mut revoked => Ok(AuthenticatedRelayTermination::Cancelled),
+        result = exchange => result,
+    };
+    relay_outcome(result, owner.observer)
 }
 
 struct RelayContext<'a> {
@@ -201,6 +234,32 @@ struct RelayContext<'a> {
     close_budget: Duration,
     tls_boundary: Option<&'a TlsBoundaryObserver>,
     peer_close: Option<&'a CancellationToken>,
+    #[cfg(feature = "transport-xhttp")]
+    replies: Option<reply_window::Replies>,
+}
+
+impl RelayContext<'_> {
+    fn progress(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(replies) = &self.replies {
+            replies.progress();
+        }
+    }
+
+    async fn idle(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(replies) = &self.replies {
+            return replies.idle().await;
+        }
+        std::future::pending::<()>().await;
+    }
+
+    async fn reply_end(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(replies) = &self.replies {
+            replies.after_upload().await;
+        }
+    }
 }
 
 async fn relay(
@@ -218,7 +277,7 @@ async fn relay(
                 tokio::select! {
                     biased;
                     () = peer_close_signal(owner.peer_close) => Ok(true),
-                    result = recv_datagrams(&mut write, target, &uplink_closed) => {
+                    result = recv_datagrams(&mut write, target, &uplink_closed, &owner) => {
                         match result {
                             Err(error) if peer_write_closed(&error) => Ok(true),
                             result => result.map(|()| false),
@@ -227,14 +286,23 @@ async fn relay(
                 }
             };
             tokio::pin!(uplink, downlink);
-            tokio::select! {
+            let uploaded = tokio::select! {
                 biased;
-                result = &mut uplink => result?,
+                result = &mut uplink => { result?; true },
                 result = &mut downlink => {
                     // mKCP can close write admission while received bytes
                     // are still draining to the application target.
                     result?;
                     return uplink.await;
+                }
+                () = owner.idle() => false,
+            };
+            if uploaded {
+                // Only split lifetimes retain the independent reply path.
+                tokio::select! {
+                    biased;
+                    () = owner.reply_end() => {}
+                    result = &mut downlink => return result.map(|_| ()),
                 }
             }
             let deadline = tokio::time::Instant::now()
@@ -269,9 +337,9 @@ async fn relay(
         result = exchange => match result {
             Ok(()) => Ok(AuthenticatedRelayTermination::EndOfStream),
             Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NetworkAdmissionError>) =>
+                if matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<NetworkAdmissionError>()),
+                    Some(NetworkAdmissionError::Stopped | NetworkAdmissionError::StaleCandidate
+                        | NetworkAdmissionError::StaleResolverScope)) =>
             {
                 // The admission lock can close before the cancellation waiter is woken.
                 target.lease().observe_cancellation(NetworkOwnerKind::DirectUdp);
@@ -332,6 +400,7 @@ async fn send_datagrams(
         if target.send(dst).await? != len {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"));
         }
+        owner.progress();
     }
 }
 
@@ -382,6 +451,7 @@ async fn recv_datagrams(
     write: &mut (impl AsyncWrite + Unpin),
     target: &LeasedUdpSocket,
     uplink_closed: &CancellationToken,
+    owner: &RelayContext<'_>,
 ) -> io::Result<()> {
     let mut payload = vec![0; usize::from(u16::MAX)];
     let mut framed = Vec::new();
@@ -399,5 +469,6 @@ async fn recv_datagrams(
             .map_err(io::Error::other)?;
         write.write_all(&framed).await?;
         write.flush().await?;
+        owner.progress();
     }
 }

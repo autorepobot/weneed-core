@@ -150,7 +150,7 @@ where
         crate::inbound::transport::InboundTransport::Ws(_) => UploadEnd::Close,
         #[cfg(feature = "transport-mkcp")]
         crate::inbound::transport::InboundTransport::Mkcp(_) => UploadEnd::Close,
-        _ if destination.is_none() => UploadEnd::Close,
+        _ if destination.is_none() && !ctx.observer.independent_datagram_reply() => UploadEnd::Close,
         _ => UploadEnd::Drain,
     };
     let establish = async {

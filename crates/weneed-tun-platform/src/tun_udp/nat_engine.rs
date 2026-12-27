@@ -584,10 +584,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     continue;
                 }
                 let result = match &mut writer {
-                    Writer::Connected(writer) => {
-                        writer.send(&dgram.payload.bytes).await?;
-                        Ok(())
-                    }
+                    Writer::Connected(writer) => writer.send(&dgram.payload.bytes).await,
                     Writer::Mapped(writer) => {
                         writer
                             .send_to(&dgram.payload.bytes, dgram.destination)
@@ -621,6 +618,9 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                         | crate::TcpDispatchError::DnsFailure
                         | crate::TcpDispatchError::InvalidDestination,
                     )) => {
+                        update(&state, |s| s.snapshot.blocked_datagrams += 1);
+                    }
+                    Err(err) if err.is_packet_rejection() => {
                         update(&state, |s| s.snapshot.blocked_datagrams += 1);
                     }
                     Err(err) => return Err(err),

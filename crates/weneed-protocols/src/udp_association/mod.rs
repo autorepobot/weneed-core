@@ -43,7 +43,7 @@ pub struct AdaptiveDirectTable {
     /// Active Flow bindings: `virtual_dst -> (socket_id, locked_real_remote_addr)`.
     pub flows: HashMap<SocketAddr, (u64, SocketAddr)>,
     /// Reverse restoration table: `(socket_id, real_remote_addr) -> virtual_dst`.
-    /// Atomically reserved before any packet is emitted.
+    /// Visible to receivers only after a complete datagram was submitted.
     pub reverse: HashMap<(u64, SocketAddr), SocketAddr>,
     /// Contacted real remote endpoints per socket for EIF/ADF/APDF filtering.
     pub allowed: HashSet<(u64, SocketAddr)>,

@@ -9,6 +9,25 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn dispatch_does_not_grant_an_unparsed_post_a_success_on_shutdown() {
+    let (app, control) = XhttpH2LegacyApplication::for_test(Bytes::new());
+    let stop = CancellationToken::new();
+    let policy = PlainVlessServerPolicy::new(1, 1, Duration::from_secs(30)).expect("policy");
+    let (dispatch, mut queue) = application_queue(policy, stop.clone());
+    dispatch.legacy.try_dispatch(app).expect("admitted");
+    let item = queue.try_recv().expect("queued");
+    let supervised = item.supervise(&stop, async |admission, token| {
+        drop(admission);
+        stop.cancel();
+        token.cancelled().await;
+        crate::raw_server_async_session::ApplicationOutcome::Failed
+    });
+    tokio::time::timeout(Duration::from_secs(15), supervised).await.expect("supervisor shutdown");
+    assert!(control.is_cancelled());
+    assert!(control.error_termination(), "an unconfirmed application cannot acknowledge an empty POST");
+}
+
+#[tokio::test]
 async fn dispatch_keeps_a_handler_failure_distinct_from_a_sibling_completion() {
     use crate::raw_server_async_session::ApplicationOutcome;
     let stop = CancellationToken::new();
@@ -38,7 +57,7 @@ async fn writer_loss_cannot_publish_success_before_the_handler_has_returned() {
     for success in [false, true] {
         let (app, control) = XhttpH2LegacyApplication::for_test(Bytes::new());
         let mut stream = XhttpStreamIo::legacy(app);
-        let end = stream.begin_application(&CancellationToken::new());
+        let end = stream.begin_application();
         drop(stream);
         assert!(!control.is_cancelled());
         if success {
@@ -55,7 +74,7 @@ async fn writer_loss_cannot_publish_success_before_the_handler_has_returned() {
 async fn an_earlier_half_close_does_not_hide_a_later_application_failure() {
     let (app, control) = XhttpH2LegacyApplication::for_test(Bytes::new());
     let mut stream = XhttpStreamIo::legacy(app);
-    let end = stream.begin_application(&CancellationToken::new());
+    let end = stream.begin_application();
     stream.shutdown().await.expect("half-close");
     assert!(!control.is_cancelled());
     assert!(control.upload_boundary().ended_at().is_none());

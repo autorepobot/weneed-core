@@ -766,14 +766,31 @@ impl AdaptiveUdpNatPool {
     ///
     /// Returns [`UdpDispatchError`] if the pool is cancelled, the payload exceeds `max_payload_bytes`,
     /// route planning fails, or upstream socket/association dispatch fails.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Coordinates budget tracking, epoch-invalidated route caching, DNS hijack, and direct/proxy/fallback dispatch in one flow"
-    )]
     pub async fn send_to(
         &self,
         dest: Destination,
         payload: Vec<u8>,
+    ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
+        self.submit(dest, payload, crate::udp_hooks::submission::Completion::Queued).await
+    }
+
+    pub(crate) async fn send_confirmed(
+        &self,
+        dest: Destination,
+        payload: Vec<u8>,
+    ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
+        self.submit(dest, payload, crate::udp_hooks::submission::Completion::Written).await
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Coordinates budget tracking, epoch-invalidated route caching, DNS hijack, and direct/proxy/fallback dispatch in one flow"
+    )]
+    async fn submit(
+        &self,
+        dest: Destination,
+        payload: Vec<u8>,
+        completion: crate::udp_hooks::submission::Completion,
     ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
         if self.cancel.is_cancelled() {
             return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
@@ -866,7 +883,6 @@ impl AdaptiveUdpNatPool {
                                 crate::TcpDispatchError::DnsIntercept,
                             ));
                         };
-                        self.touch_activity();
                         let dns = {
                             let mut guard = self
                                 .cached_dns
@@ -892,54 +908,61 @@ impl AdaptiveUdpNatPool {
                         let cancel = self.cancel.clone();
                         let source = self.source;
                         let source_rewritten = self.source_rewritten;
-        let InboundPrincipal { user: inbound_user, route_id: inbound_route_id } = self.principal.clone();
+                        let InboundPrincipal { user: inbound_user, route_id: inbound_route_id } = self.principal.clone();
                         let capture_domain = self.capture_domain.clone();
                         let last_active_ns = Arc::clone(&self.last_active_ns);
                         let rate_limiter = self.rate_limiter.clone();
                         let created_at = self.created_at;
                         let mut tasks = self.dns_tasks.lock().await;
                         self.ensure_open()?;
-                        while tasks.try_join_next().is_some() {}
-                        if tasks.len() >= dns.max_requests() {
+                        if !crate::udp_hooks::dns::has_room(&mut tasks, dns.max_requests())? {
                             dns.capacity_drop();
-                        } else {
-                            tasks.spawn(async move {
-                                let sniff_protocol = weneed_routing_core::sniff_udp_datagram(
-                                    &payload,
-                                    weneed_routing_core::SniffProtocolMask::ALL,
-                                )
-                                .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
-                                .map(|m| m.protocol);
-                                let ctx = weneed_dns::tun_dns::DnsHijackContext {
-                                    source,
-                                    target_port: Some(dest.port()),
-                                    source_rewritten,
-                                    inbound_user,
-                                    inbound_route_id,
-                                    sniff_protocol,
-                                    capture_domain,
-                                };
-                                if let Some(reply_bytes) = dns
-                                    .query_datagram_with_context(ctx, &payload, &cancel)
-                                    .await
-                                {
-                                    if let Some(limiter) = rate_limiter.as_ref()
-                                        && limiter.try_consume_udp_download(reply_bytes.len()).is_err()
-                                    {
-                                        return;
-                                    }
-                                    let ns = duration_ns(created_at.elapsed());
-                                    last_active_ns.store(ns, Ordering::Release);
-                                    let _ = reply_tx
-                                        .send(AdaptiveUdpReply {
-                                            source: dest,
-                                            payload: reply_bytes,
-                                            outbound_index: usize::MAX,
-                                        })
-                                        .await;
-                                }
+                            self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+                            return Ok(AdaptiveUdpSendOutcome {
+                                outbound_index: usize::MAX,
+                                blocked: true,
+                                dropped: true,
+                                udp_timeout_secs_override: None,
                             });
                         }
+                        self.touch_activity();
+                        tasks.spawn(async move {
+                            let sniff_protocol = weneed_routing_core::sniff_udp_datagram(
+                                &payload,
+                                weneed_routing_core::SniffProtocolMask::ALL,
+                            )
+                            .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
+                            .map(|m| m.protocol);
+                            let ctx = weneed_dns::tun_dns::DnsHijackContext {
+                                source,
+                                target_port: Some(dest.port()),
+                                source_rewritten,
+                                inbound_user,
+                                inbound_route_id,
+                                sniff_protocol,
+                                capture_domain,
+                            };
+                            if let Some(reply_bytes) = dns
+                                .query_datagram_with_context(ctx, &payload, &cancel)
+                                .await
+                            {
+                                if let Some(limiter) = rate_limiter.as_ref()
+                                    && limiter.try_consume_udp_download(reply_bytes.len()).is_err()
+                                {
+                                    return;
+                                }
+                                if reply_tx
+                                    .send(AdaptiveUdpReply {
+                                        source: dest,
+                                        payload: reply_bytes,
+                                        outbound_index: usize::MAX,
+                                    })
+                                    .await.is_ok()
+                                {
+                                    last_active_ns.store(duration_ns(created_at.elapsed()), Ordering::Release);
+                                }
+                            }
+                        });
                         return Ok(AdaptiveUdpSendOutcome {
                             outbound_index: usize::MAX,
                             blocked: false,
@@ -983,7 +1006,6 @@ impl AdaptiveUdpNatPool {
                     cache.entries.insert(logical_key.clone(), maybe_plan.clone());
                 }
             }
-            self.touch_activity();
             return Ok(AdaptiveUdpSendOutcome {
                 outbound_index: plan.bucket.outbound_index,
                 blocked: true,
@@ -1034,13 +1056,14 @@ impl AdaptiveUdpNatPool {
             }
         }
 
-        self.touch_activity();
-
         let Some(plan) = maybe_plan else {
             let (outbound_index, blocked) = self
                 .fallback
-                .send_to(logical_key, dest, payload)
+                .send_to(logical_key, dest, payload, completion)
                 .await?;
+            if !blocked {
+                self.touch_activity();
+            }
             return Ok(AdaptiveUdpSendOutcome {
                 outbound_index,
                 blocked,
@@ -1174,6 +1197,7 @@ impl AdaptiveUdpNatPool {
                         plan.udp_disable_domain_unmapping,
                         plan.resolver_scope,
                         payload,
+                        completion,
                     )
                     .await?;
                 Ok(AdaptiveUdpSendOutcome {
@@ -1228,6 +1252,7 @@ impl AdaptiveUdpNatPool {
                         plan.udp_disable_domain_unmapping,
                         plan.resolver_scope,
                         payload,
+                        completion,
                     )
                     .await?;
                 Ok(AdaptiveUdpSendOutcome {

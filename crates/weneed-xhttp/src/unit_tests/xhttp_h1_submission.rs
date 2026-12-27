@@ -111,6 +111,43 @@ async fn dropped_or_timed_out_submission_never_reverts_to_a_fresh_writer() {
     }
 }
 
+#[cfg(feature = "transport-xhttp")]
+#[tokio::test(start_paused = true)]
+async fn a_late_tunnel_close_has_its_own_shutdown_budget() {
+    use crate::xhttp_h1_server::{H1ServerPolicy, H1ServerResponseStream, H1ServerStreamEvent};
+    use crate::xhttp_h1_server::connection_io::write_server_streaming_body;
+
+    let mut writer = Gate { stop: Some(Ok(())), calls: 0 };
+    let mut submit = H1StreamShutdown::new(Duration::from_secs(2));
+    let stop = CancellationToken::new();
+    let mut written = 0;
+    let (events, mut body) = H1ServerResponseStream::channel(2);
+    events.try_send(H1ServerStreamEvent::Ready).expect("start response");
+    let lifetime = H1ServerPolicy::default().with_application_lifetime().body_lifetime(lifetime());
+    let transfer = write_server_streaming_body(
+        &mut writer, &mut body, lifetime, &stop, &mut written, true, None, Some(&mut submit), None,
+    );
+    let end = async {
+        tokio::time::advance(Duration::from_mins(15)).await;
+        events.try_send(H1ServerStreamEvent::Finish).expect("late end");
+    };
+    let (result, ()) = tokio::join!(transfer, end);
+    result.expect("terminal sent");
+    assert_eq!(writer.calls, 1);
+    assert!(submit.into_result().expect("submission").is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_deadline_remains_distinct_from_shutdown_io_timeout() {
+    let mut writer = Gate { stop: None, calls: 0 };
+    let mut submit = H1StreamShutdown::new(Duration::from_secs(30));
+    let token = CancellationToken::new();
+    let limit = Instant::now() + Duration::from_secs(5);
+    let outcome = submit.submit(&mut writer, limit.into_std(), &token).await;
+    assert_eq!(outcome, Err(H1ServerConnectionEnd::MaxLifetime));
+    assert_eq!(submit.into_result().expect("submitted").expect_err("expired").kind(), io::ErrorKind::TimedOut);
+}
+
 #[tokio::test(start_paused = true)]
 async fn streaming_shutdown_uses_the_remaining_connection_lifetime_and_observes_stop() {
     for cancelled in [true, false] {

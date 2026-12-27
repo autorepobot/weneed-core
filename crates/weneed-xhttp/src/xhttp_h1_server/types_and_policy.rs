@@ -145,6 +145,7 @@ pub struct H1ServerPolicy {
     pub(super) timeouts: H1ServerTimeouts,
     pub(super) codec: H1CodecLimits,
     pub(super) watch_streaming_peer: bool,
+    pub(super) application_lifetime: bool,
     #[cfg(feature = "transport-xhttp")]
     pub(super) tls_datagram_end: bool,
 }
@@ -171,6 +172,7 @@ impl H1ServerPolicy {
             timeouts,
             codec,
             watch_streaming_peer: false,
+            application_lifetime: false,
             #[cfg(feature = "transport-xhttp")]
             tls_datagram_end: false,
         })
@@ -209,6 +211,15 @@ impl H1ServerPolicy {
         self
     }
 
+    /// Use connection age to retire HTTP reuse, leaving a successfully
+    /// dispatched tunnel under its application and transport supervisors.
+    #[cfg(feature = "transport-xhttp")]
+    #[must_use]
+    pub const fn with_application_lifetime(mut self) -> Self {
+        self.application_lifetime = true;
+        self
+    }
+
     /// The TLS endpoint reports authenticated closure separately from a
     /// truncated record. Plain stream EOF never provides this evidence.
     #[cfg(feature = "transport-xhttp")]
@@ -234,6 +245,7 @@ impl Default for H1ServerPolicy {
             timeouts: H1ServerTimeouts::default(),
             codec: H1CodecLimits::default(),
             watch_streaming_peer: false,
+            application_lifetime: false,
             #[cfg(feature = "transport-xhttp")]
             tls_datagram_end: false,
         }

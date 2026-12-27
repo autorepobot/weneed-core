@@ -36,7 +36,7 @@ impl H1StreamShutdown {
     pub(super) async fn submit(
         &mut self,
         io: &mut (dyn AsyncWrite + Unpin + Send),
-        lifetime: std::time::Instant,
+        lifetime: impl Into<super::lifetime::BodyLifetime>,
         forced: &CancellationToken,
     ) -> Result<(), H1ServerConnectionEnd> {
         if self.result.is_some() {
@@ -45,12 +45,22 @@ impl H1StreamShutdown {
         // A concurrent response abort can drop this future while the
         // writer is pending. Never retry a partially submitted terminal.
         self.result = Some(Err(io::ErrorKind::Interrupted.into()));
-        let limit = Instant::from_std(lifetime);
-        let deadline = Instant::now().checked_add(self.budget).map_or(limit, |at| at.min(limit));
+        let now = Instant::now();
+        let (limit, limit_end) = match lifetime.into() {
+            super::lifetime::BodyLifetime::Connection(at) => (Instant::from_std(at), H1ServerConnectionEnd::MaxLifetime),
+            super::lifetime::BodyLifetime::Session { write_limit } => (
+                now.checked_add(write_limit).ok_or(H1ServerConnectionEnd::StreamingAborted)?,
+                H1ServerConnectionEnd::StreamingAborted,
+            ),
+        };
+        let deadline = now.checked_add(self.budget).map_or(limit, |at| at.min(limit));
         let result = tokio::select! {
             biased;
             () = forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
-            () = tokio::time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+            () = tokio::time::sleep_until(deadline) => {
+                self.result = Some(Err(io::ErrorKind::TimedOut.into()));
+                return Err(if deadline == limit { limit_end } else { H1ServerConnectionEnd::Io });
+            }
             shutdown = io.shutdown() => shutdown,
         };
         let outcome = result.as_ref().copied().map_err(|_| H1ServerConnectionEnd::Io);

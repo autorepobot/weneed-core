@@ -227,6 +227,67 @@ async fn held_post(padding: bool, malformed: bool) {
 }
 
 #[tokio::test]
+async fn unclaimed_post_does_not_receive_end_stream_on_shutdown() {
+    for (close_registry, claim) in [(false, false), (true, false), (true, true)] {
+        tokio::time::timeout(Duration::from_secs(30), orphaned_request(close_registry, claim))
+            .await.expect("unclaimed POST cancellation");
+    }
+}
+
+async fn orphaned_request(close_registry: bool, claim: bool) {
+    use super::{XhttpH2LegacyApplicationDispatcher, XhttpH2LegacyExecutor};
+    use crate::xhttp_session_registry::XhttpSessionRegistry;
+    let stop = CancellationToken::new();
+    let (client, server) = tokio::io::duplex(16 * 1024);
+    let registry = XhttpSessionRegistry::spawn(stop.clone()).expect("registry");
+    let handler = XhttpH2LegacyExecutor::spawn(
+        &super::tests::native_inbound_xhttp(r#"{"mode":"stream-up"}"#),
+        registry.clone(),
+        XhttpH2LegacyApplicationDispatcher::new(|_| Err(super::XhttpH2LegacyDispatchError::Closed)),
+        stop.clone(),
+        Duration::from_millis(50),
+    );
+    let host = async {
+        let mut connection = h2::server::handshake(server).await.expect("server");
+        let (request, reply) = connection.accept().await.expect("POST").expect("request");
+        let service = handler.handle_stream_up("unclaimed".into(), request, reply, http::HeaderMap::new(), false);
+        let drive = async {
+            assert!(connection.accept().await.is_none(), "unexpected extra request");
+        };
+        let (result, ()) = tokio::join!(service, drive);
+        result
+    };
+    let peer = async {
+        let (mut client, driver) = h2::client::handshake(client).await.expect("client");
+        let request = http::Request::post("https://test.invalid/post").body(()).expect("POST");
+        let (headers, _body) = client.send_request(request, true).expect("send");
+        let response = async {
+            let mut response = headers.await.expect("POST head").into_body();
+            assert_eq!(registry.session_count(), 1);
+            let _binding = claim.then(|| registry.claim_legacy_application("unclaimed").expect("claim before dispatch"));
+            if close_registry {
+                registry.close_all();
+            } else {
+                stop.cancel();
+            }
+            let terminal = response.data().await;
+            assert!(matches!(terminal, Some(Err(ref e)) if e.reason() == Some(h2::Reason::CANCEL)),
+                "expected request reset, got {terminal:?}");
+        };
+        tokio::select! {
+            biased;
+            () = response => {}
+            result = driver => panic!("driver closed early: {result:?}"),
+        }
+    };
+    tokio::select! {
+        biased;
+        () = peer => {}
+        result = host => panic!("server closed early: {result:?}"),
+    }
+}
+
+#[tokio::test]
 async fn split_post_acknowledgement_requires_a_validated_request_even_after_end_stream() {
     for pad in [false, true] {
         for surplus in [false, true] {

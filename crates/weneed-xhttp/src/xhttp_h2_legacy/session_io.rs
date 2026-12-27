@@ -490,6 +490,9 @@ impl LegacyUploadReader {
                     return if count == 0 && !finished.load(Ordering::Acquire) {
                         Err(io::ErrorKind::UnexpectedEof.into())
                     } else {
+                        if count == 0 {
+                            self.control.boundary.reader_reached_end();
+                        }
                         Ok(count)
                     };
                 }
@@ -540,6 +543,8 @@ impl LegacyUploadReader {
                 return None;
             }
             Some(LegacyUploadMessage::End) => {
+                #[cfg(feature = "transport-xhttp")]
+                self.control.boundary.reader_reached_end();
                 self.terminal = Some(LegacyUploadTerminal::Eof);
                 Ok(0)
             }

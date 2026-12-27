@@ -27,7 +27,7 @@ use crate::TcpDispatchError;
 use super::prepare::{BareTcpRstIo, address_plan_to_socks_host, host_to_socks_host, legacy_drain_secret, ss_mux_user_id, PreparedShadowsocksInbound};
 use super::carriers::{handshake_read_err, observe_cancel};
 #[cfg(feature = "udp-relay")]
-use super::udp::serve_shadowsocks_uot_stream;
+use super::uot;
 
 #[cfg(feature = "transport-mkcp")]
 impl crate::inbound::transport::MkcpHandler for PreparedShadowsocksInbound {}
@@ -403,21 +403,24 @@ async fn serve_shadowsocks_wire_dyn(
                             request_salt,
                             prepared.runtime.clock_arc(),
                         );
-                        let uot_rate_limiter = admitted_policy
-                            .as_ref()
-                            .and_then(|p| p.rate_limiter().cloned());
-                        let duplex = spawn_server_duplex_bridge(ss_rd, ss_wr);
-                        Box::pin(serve_shadowsocks_uot_stream(
-                            duplex,
-                            is_v2,
-                            &auth_user,
-                            uot_rate_limiter,
-                            verified_peer,
-                            &endpoint,
-                            prepared,
+                        let context = crate::framed_udp::Context {
                             services,
+                            dispatcher,
                             streams,
-                            &session_cancel,
+                            observer,
+                            admitted_at,
+                            deadline,
+                            cancellation: &session_cancel,
+                            account_cancel: Some(&auth_user.cancel),
+                            policy: admitted_policy.as_ref(),
+                        };
+                        Box::pin(uot::serve(
+                            ss_rd,
+                            ss_wr,
+                            is_v2,
+                            uot::ingress(&auth_user, &endpoint, prepared),
+                            context,
+                            report,
                         ))
                         .await
                     }

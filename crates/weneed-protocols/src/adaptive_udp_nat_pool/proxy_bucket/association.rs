@@ -20,6 +20,7 @@ use super::{
     AdaptiveUdpReply, LogicalDestKey, PoolCounters, ProxyAssocDatagram, ProxyReplyReverseTable,
 };
 use crate::connection_policy::PolicyRateLimiter;
+use crate::udp_hooks::submission::Submission;
 use crate::udp_hooks::{
     ProtocolMultiTargetUdpReader, ProtocolMultiTargetUdpWriter, UdpDispatchError, UdpReader,
     UdpWriter,
@@ -43,11 +44,11 @@ pub(super) enum FixedInput {
         target: LogicalDestKey,
         packets: mpsc::Receiver<ProxyAssocDatagram>,
     },
-    Fallback(mpsc::Receiver<Vec<u8>>),
+    Fallback(mpsc::Receiver<Submission>),
 }
 
 impl FixedInput {
-    async fn next(&mut self, counters: &PoolCounters) -> Option<Vec<u8>> {
+    async fn next(&mut self, counters: &PoolCounters) -> Option<Submission> {
         match self {
             Self::Routed { target, packets } => loop {
                 let packet = packets.recv().await?;
@@ -55,6 +56,7 @@ impl FixedInput {
                     return Some(packet.payload);
                 }
                 // The dispatcher returned a fixed writer for a shared request.
+                packet.payload.complete(&Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::InvalidDestination)));
                 counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
             },
             Self::Fallback(packets) => packets.recv().await,
@@ -75,7 +77,7 @@ impl ReplyPath {
     fn sent(&self, result: Result<(), UdpDispatchError>) -> Result<bool, UdpDispatchError> {
         match result {
             Ok(()) => Ok(true),
-            Err(UdpDispatchError::DatagramTooLarge { .. }) => {
+            Err(error) if error.is_packet_rejection() => {
                 self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
                 Ok(false)
             }
@@ -138,13 +140,13 @@ impl ReplyPath {
         self,
         cancel: &CancellationToken,
         mut input: FixedInput,
-        first: Vec<u8>,
+        first: Submission,
         source: Destination,
         mut reader: UdpReader,
         mut writer: UdpWriter,
     ) {
         let relay = async {
-            let Ok(mut sent_any) = self.sent(writer.send(&first).await) else {
+            let Ok(mut sent_any) = self.write_fixed(&mut writer, first).await else {
                 return;
             };
             loop {
@@ -152,7 +154,7 @@ impl ReplyPath {
                 tokio::select! {
                     packet = input.next(&self.counters) => {
                         let Some(data) = packet else { break };
-                        let Ok(sent) = self.sent(writer.send(&data).await) else { break };
+                        let Ok(sent) = self.write_fixed(&mut writer, data).await else { break };
                         sent_any |= sent;
                     }
                     packet = reader.recv() => {
@@ -168,7 +170,21 @@ impl ReplyPath {
             () = cancel.cancelled() => {}
             () = relay => {}
         }
+        drop(input);
         self.finish(writer.close()).await;
+    }
+
+    async fn write_fixed(
+        &self,
+        writer: &mut UdpWriter,
+        packet: Submission,
+    ) -> Result<bool, UdpDispatchError> {
+        if packet.abandoned() {
+            return Ok(false);
+        }
+        let result = writer.send(&packet.bytes).await;
+        packet.complete(&result);
+        self.sent(result)
     }
 
     pub(super) async fn addressed(
@@ -184,7 +200,11 @@ impl ReplyPath {
             loop {
                 tokio::task::consume_budget().await;
                 if let Some(data) = next.take() {
-                    let result = writer.send_to(&data.effective_dest, &data.payload).await;
+                    if data.payload.abandoned() {
+                        continue;
+                    }
+                    let result = writer.send_to(&data.effective_dest, &data.payload.bytes).await;
+                    data.payload.complete(&result);
                     match self.sent(result) {
                         Ok(true) => table.record_outbound(
                             &data.original_dest,
@@ -213,6 +233,7 @@ impl ReplyPath {
             () = cancel.cancelled() => {}
             () = relay => {}
         }
+        drop(input.packets);
         self.finish(writer.close()).await;
     }
 }

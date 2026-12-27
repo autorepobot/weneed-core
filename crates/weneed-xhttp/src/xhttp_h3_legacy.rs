@@ -144,11 +144,16 @@ impl XhttpH2LegacyExecutor {
                 // Finishing this POST acknowledges the request. Only the
                 // download on the independent GET may finish earlier.
                 check_consumption(lease.control(), submitted)?;
-                if lease.control().upload_boundary().unconfirmed_after_withdrawal(submitted) {
+                if matches!(end, PostEnd::Ready)
+                    && !lease.control().upload_boundary().confirm_post(submitted, &self.process_cancellation).await
+                    // A recorded application error already resets the writer.
+                    // Do not invent a second request framing error for it.
+                    && !lease.control().error_termination()
+                {
                     lease.control().cancel_with_error();
                     return Err(request_operation_error(
                         H3RequestOperation::RequestBody,
-                        H3Error::Protocol("incomplete POST after GET withdrawal".into()),
+                        H3Error::Protocol("unconfirmed POST".into()),
                     ));
                 }
                 match end {

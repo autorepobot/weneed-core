@@ -47,6 +47,7 @@ fn ws_failed_protocol_snapshot_and_retirement_stay_separate_and_bounded() {
     observer.record_ws_retirement(WsRetirementJoin {
         snapshot: pre.clone(),
         error: None,
+        origin: crate::ws_transport::WsRetirementOrigin::Established,
     });
     let failed = observer.snapshot();
     assert_eq!(failed.ws_protocol_closes, 0);
@@ -69,6 +70,7 @@ fn ws_failed_protocol_snapshot_and_retirement_stay_separate_and_bounded() {
     observer.record_ws_retirement(WsRetirementJoin {
         snapshot: post.clone(),
         error: None,
+        origin: crate::ws_transport::WsRetirementOrigin::Established,
     });
     let normal = WsClosureSnapshot {
         local_shutdown_at: Some(at),
@@ -81,6 +83,7 @@ fn ws_failed_protocol_snapshot_and_retirement_stay_separate_and_bounded() {
     observer.record_ws_retirement(WsRetirementJoin {
         snapshot: normal.clone(),
         error: None,
+        origin: crate::ws_transport::WsRetirementOrigin::Established,
     });
     let snapshot = observer.snapshot();
     assert_eq!(snapshot.ws_protocol_closes, 2);
@@ -94,6 +97,7 @@ fn ws_failed_protocol_snapshot_and_retirement_stay_separate_and_bounded() {
         observer.record_ws_retirement(WsRetirementJoin {
             snapshot: pre.clone(),
             error: None,
+            origin: crate::ws_transport::WsRetirementOrigin::Established,
         });
     }
     let snapshot = observer.snapshot();

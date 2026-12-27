@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use weneed_config_adapter::{DirectDialSources, InboundAccessControl};
 use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 use crate::udp_hooks::{UdpDispatcher, UdpDispatchError};
+use crate::udp_hooks::direct_send::{DirectWrite, Submission};
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, EgressDecision, EgressFilter, Host, Network};
 
@@ -253,69 +254,41 @@ impl DirectFullConeWriterState {
         })
     }
 
-    fn select_existing_socket_locked(
+    fn choose_socket(
         &self,
         primary: &BoundDirectSocket,
-        iso_list: &[BoundDirectSocket],
+        isolation: &[BoundDirectSocket],
+        remote: SocketAddr,
         virtual_dst: SocketAddr,
-        real_remote: SocketAddr,
-    ) -> Option<DirectSocketEntry> {
-        let mut table = self
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let primary_free = table
-            .reverse
-            .get(&(primary.id, real_remote))
-            .is_none_or(|&existing| existing == virtual_dst);
-        if primary_free {
-            table.reverse.insert((primary.id, real_remote), virtual_dst);
-            table.flows.insert(virtual_dst, (primary.id, real_remote));
-            table.allowed.insert((primary.id, real_remote));
-            return Some((Arc::clone(&primary.socket), primary.lease.clone()));
-        }
-        let iso = iso_list.iter().find(|iso| {
-            table
-                .reverse
-                .get(&(iso.id, real_remote))
-                .is_none_or(|&existing| existing == virtual_dst)
-        })?;
-        table.reverse.insert((iso.id, real_remote), virtual_dst);
-        table.flows.insert(virtual_dst, (iso.id, real_remote));
-        table.allowed.insert((iso.id, real_remote));
-        Some((Arc::clone(&iso.socket), iso.lease.clone()))
+    ) -> Option<(u64, DirectSocketEntry)> {
+        let table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::iter::once(primary).chain(isolation.iter()).find(|slot| {
+            table.reverse.get(&(slot.id, remote)).is_none_or(|&previous| previous == virtual_dst)
+        }).map(|slot| (slot.id, (Arc::clone(&slot.socket), slot.lease.clone())))
     }
 
-    async fn acquire_socket_for_new_flow(
-        &self,
-        virtual_dst: SocketAddr,
-    ) -> Result<(Arc<tokio::net::UdpSocket>, Option<PathLease>, SocketAddr), UdpDispatchError> {
-        // Slow path: resolve outside pool/table locks, then atomically reserve under pool lock.
+    fn cached(&self, destination: SocketAddr) -> Option<(u64, DirectSocketEntry, SocketAddr)> {
+        let (id, remote) = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .flows.get(&destination).copied()?;
+        let handle = self.sockets_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id).cloned()?;
+        Some((id, handle, remote))
+    }
+
+    async fn select_socket(
+        &self, virtual_dst: SocketAddr,
+    ) -> Result<(u64, DirectSocketEntry, SocketAddr), UdpDispatchError> {
+        if let Some(current) = self.cached(virtual_dst) {
+            return Ok(current);
+        }
         let (real_remote, resolved_bind_opt) = self.resolve_target_for_send(virtual_dst).await?;
         let mut pool = self.pool.lock().await;
-
-        // Double-check in case a concurrent task just bound the exact same `virtual_dst`.
-        let raced = self
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flows
-            .get(&virtual_dst)
-            .copied();
-        if let Some((sock_id, locked_remote)) = raced {
-            let entry = self
-                .sockets_by_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&sock_id)
-                .cloned();
-            drop(pool);
-            let Some((sock, lease)) = entry else {
-                return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
-            };
-            return Ok((sock, lease, locked_remote));
+        if let Some(current) = self.cached(virtual_dst) {
+            return Ok(current);
         }
-
+        if self.cancel.is_cancelled() {
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
+        }
         let pool_ref = &mut *pool;
         let (primary_slot, iso_list, next_id) = if real_remote.is_ipv6() {
             (
@@ -344,44 +317,27 @@ impl DirectFullConeWriterState {
                 .insert(bound.id, (Arc::clone(&bound.socket), bound.lease.clone()));
             primary_slot.insert(bound)
         };
-
-        // Atomically check primary socket, then existing isolation sockets for same family.
-        let selected_existing =
-            self.select_existing_socket_locked(primary, iso_list, virtual_dst, real_remote);
-
-        let (sock, lease) = if let Some(found) = selected_existing {
-            found
-        } else {
-            if iso_list.len() >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
-                return Err(UdpDispatchError::Platform(
-                    PlatformNetworkError::OutboundSocketLimit,
-                ));
-            }
-            let iso_id = *next_id;
-            *next_id = next_id.saturating_add(1);
-            let bound = self
-                .bind_socket(iso_id, real_remote, resolved_bind_opt)
-                .await?;
-            let sock = Arc::clone(&bound.socket);
-            let lease = bound.lease.clone();
-            self.sockets_by_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(bound.id, (Arc::clone(&sock), lease.clone()));
-            {
-                let mut table = self
-                    .table
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                table.reverse.insert((bound.id, real_remote), virtual_dst);
-                table.flows.insert(virtual_dst, (bound.id, real_remote));
-                table.allowed.insert((bound.id, real_remote));
-            }
-            iso_list.push(bound);
-            (sock, lease)
-        };
-        drop(pool);
-        Ok((sock, lease, real_remote))
+        if let Some((id, socket)) = self.choose_socket(primary, iso_list, real_remote, virtual_dst) {
+            return Ok((id, socket, real_remote));
+        }
+        if iso_list.len() >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
+            return Err(UdpDispatchError::Platform(
+                PlatformNetworkError::OutboundSocketLimit,
+            ));
+        }
+        let iso_id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        let bound = self
+            .bind_socket(iso_id, real_remote, resolved_bind_opt)
+            .await?;
+        let sock = Arc::clone(&bound.socket);
+        let lease = bound.lease.clone();
+        self.sockets_by_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(bound.id, (Arc::clone(&sock), lease.clone()));
+        iso_list.push(bound);
+        Ok((iso_id, (sock, lease), real_remote))
     }
 
     /// Sends a UDP payload to `dst` through the adaptive direct socket pool.
@@ -399,55 +355,44 @@ impl DirectFullConeWriterState {
             return Err(UdpDispatchError::Wire);
         }
         let virtual_dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
-
-        // Fast path: already-bound active flow keeps its locked `(socket_id, real_remote)`.
-        let cached = self
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flows
-            .get(&virtual_dst)
-            .copied();
-
-        let (sock, lease, real_remote) = if let Some((sock_id, locked_remote)) = cached {
-            let entry = self
-                .sockets_by_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&sock_id)
-                .cloned();
-            if let Some((sock, lease)) = entry {
-                (sock, lease, locked_remote)
-            } else {
-                return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
+        for _ in 0..=MAX_ISOLATION_SOCKETS_PER_FAMILY + 1 {
+            let (id, (socket, lease), remote) = self.select_socket(virtual_dst).await?;
+            let binding = (id, remote);
+            let write = DirectWrite {
+                socket: &socket,
+                remote,
+                lease: lease.as_ref().map(|lease| (self.platform.network_authority(), lease)),
+                stop: &self.cancel,
+            };
+            let mut noise = match &self.udp_noise {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            if let Some(sender) = noise.as_mut() {
+                write.check_path()?;
+                sender.send_noise_if_needed(remote.ip(), |packet| {
+                    let sock = Arc::clone(&socket);
+                    async move { sock.send_to(&packet, remote).await.map(|_| ()) }
+                }).await?;
             }
-        } else {
-            self.acquire_socket_for_new_flow(virtual_dst).await?
-        };
-
-        if let Some(ref lease) = lease {
-            self.platform
-                .network_authority()
-                .with_path_lease_admission(lease, || ())
-                .map_err(|_| UdpDispatchError::Platform(PlatformNetworkError::Cancelled))?;
+            let status = write.commit(payload, &self.table, |table| {
+                table.flows.get(&virtual_dst).is_none_or(|&existing| existing == binding)
+                    && table.reverse.get(&binding).is_none_or(|&previous| previous == virtual_dst)
+            }, |table| {
+                if let std::collections::hash_map::Entry::Vacant(flow) = table.flows.entry(virtual_dst) {
+                    flow.insert(binding);
+                    table.reverse.insert(binding, virtual_dst);
+                    table.allowed.insert(binding);
+                }
+            }).await?;
+            if status == Submission::Written {
+                if let Some(sender) = noise.as_mut() {
+                    sender.record_app_activity();
+                }
+                return Ok(());
+            }
         }
-        if let Some(ref noise_mtx) = self.udp_noise {
-            let mut sender = noise_mtx.lock().await;
-            sender
-                .send_noise_if_needed(real_remote.ip(), |pkt| {
-                    let sock = Arc::clone(&sock);
-                    async move { sock.send_to(&pkt, real_remote).await.map(|_| ()) }
-                })
-                .await?;
-        }
-        let n = sock.send_to(payload, real_remote).await?;
-        if n != payload.len() {
-            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-        }
-        if let Some(ref noise_mtx) = self.udp_noise {
-            noise_mtx.lock().await.record_app_activity();
-        }
-        Ok(())
+        Err(UdpDispatchError::Io(io::ErrorKind::WouldBlock))
     }
 
     /// Cancels reader pumps and releases all pooled direct UDP sockets.

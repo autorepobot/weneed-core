@@ -27,10 +27,8 @@ struct Channel {
 }
 
 impl framed_udp::Channel for Channel {
-    type Writer = VmessServerWriteHalf<WriteHalf<Stream>>;
-
-    fn output(&mut self) -> &mut Self::Writer {
-        &mut self.writer
+    async fn shutdown(&mut self) -> io::Result<()> {
+        tokio::io::AsyncWriteExt::shutdown(&mut self.writer).await
     }
 
     async fn receive(&mut self, ended: bool) -> io::Result<Option<Cow<'_, [u8]>>> {
@@ -41,7 +39,7 @@ impl framed_udp::Channel for Channel {
             .map(Cow::Owned))
     }
 
-    async fn reply(&mut self, payload: &[u8]) -> io::Result<()> {
+    async fn reply(&mut self, payload: &[u8]) -> io::Result<framed_udp::Delivery> {
         self.writer.write_packet(payload).await
     }
 }

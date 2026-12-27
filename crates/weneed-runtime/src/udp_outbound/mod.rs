@@ -59,12 +59,12 @@ type ServerGroupCancelCache = Mutex<
 
 fn udp_node_fault(error: &UdpDispatchError) -> bool {
     match error {
+        error if error.is_packet_rejection() => false,
         UdpDispatchError::Platform(p) | UdpDispatchError::Dispatch(TcpDispatchError::Platform(p)) => {
             !p.is_local_limit() && !matches!(p, PlatformNetworkError::Cancelled
                 | PlatformNetworkError::PolicyDenied { .. })
         }
         UdpDispatchError::Unsupported
-        | UdpDispatchError::DatagramTooLarge { .. }
         | UdpDispatchError::Dispatch(TcpDispatchError::Cancelled
             | TcpDispatchError::LogicalStreamLimit
             | TcpDispatchError::InvalidDestination
@@ -81,6 +81,7 @@ fn quic_memory_limits_are_neutral_for_udp_health_under_both_wrappers() {
         assert!(!udp_node_fault(&UdpDispatchError::Dispatch(TcpDispatchError::Platform(limit))));
     }
     assert!(udp_node_fault(&UdpDispatchError::Wire));
+    assert!(!udp_node_fault(&UdpDispatchError::EmptyDatagramUnsupported));
     assert!(!udp_node_fault(&UdpDispatchError::DatagramTooLarge {
         actual: 65_520,
         maximum: 65_519,

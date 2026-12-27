@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+#[cfg(test)]
 use weneed_reality_server_flight::CancellationToken;
 use weneed_xhttp::upload_boundary::UploadBoundary;
 
@@ -36,7 +37,6 @@ type DownlinkResult = (Option<Downlink>, io::Result<()>);
 pub(crate) struct ApplicationEnd {
     boundary: UploadBoundary,
     control: Option<LegacySessionControl>,
-    stop: CancellationToken,
     succeeded: bool,
 }
 
@@ -48,8 +48,8 @@ impl ApplicationEnd {
 
 impl Drop for ApplicationEnd {
     fn drop(&mut self) {
-        if self.succeeded || self.stop.is_cancelled() {
-            self.boundary.release_download();
+        if self.succeeded {
+            self.boundary.complete_application();
         } else {
             self.boundary.reject_response();
         }
@@ -196,12 +196,11 @@ impl XhttpStreamIo {
     }
 
     #[must_use]
-    pub(crate) fn begin_application(&mut self, stop: &CancellationToken) -> ApplicationEnd {
+    pub(crate) fn begin_application(&mut self) -> ApplicationEnd {
         self.boundary.track_application();
         ApplicationEnd {
             boundary: self.boundary.clone(),
             control: self.legacy.take(),
-            stop: stop.clone(),
             succeeded: false,
         }
     }

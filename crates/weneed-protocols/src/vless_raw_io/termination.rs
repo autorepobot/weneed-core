@@ -81,6 +81,13 @@ impl Upload {
 }
 
 impl RawWriter {
+    /// A datagram association ends both directions. No later stream
+    /// consumer is available to surface an incomplete carrier close.
+    #[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
+    pub fn require_datagram_retirement(&mut self) {
+        self.datagram_owner = true;
+    }
+
     fn directional_terminal(&self) -> bool {
         #[cfg(feature = "transport-mkcp")]
         let closes_session = self.whole_connection_close || self.mkcp_peer_close.is_some();
@@ -187,7 +194,20 @@ impl RawWriter {
         // the observed end. The first failure and retirement are distinct.
         #[cfg(feature = "transport-ws")]
         if let Some(retirement) = self.ws_retirement.as_mut() {
-            let snapshot = retirement.join_retirement().await.into_snapshot();
+            let joined = retirement.join_retirement().await;
+            #[cfg(feature = "udp-relay")]
+            let snapshot = if self.datagram_owner {
+                let (snapshot, receipt) = joined.checked();
+                if result.is_ok() && let Err(error) = receipt {
+                    io_failure(&self.facts, VlessRawPhase::Shutdown, &error);
+                    result = Err(error);
+                }
+                snapshot
+            } else {
+                joined.into_snapshot()
+            };
+            #[cfg(not(feature = "udp-relay"))]
+            let snapshot = joined.into_snapshot();
             self.facts.update(|state| {
                 if self.security == VlessRawSecurity::Tls
                     && let Some(at) = snapshot.tls.and_then(|tls| tls.peer_close_notify_at)

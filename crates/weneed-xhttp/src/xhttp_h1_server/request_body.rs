@@ -4,7 +4,7 @@
 //! Upload framing outlives a logical request reader. Only the HTTP suffix
 //! may follow an observed protocol terminal, even when it arrives in pieces.
 
-use super::{H1BodyFraming, H1ChunkDecoder, H1CodecError, H1DuplexIo, H1ServerConnectionEnd, ServerReadBudget, read_server_bytes};
+use super::{H1BodyFraming, H1ChunkDecoder, H1CodecError, H1DuplexIo, H1ServerConnectionEnd, read_block};
 use H1ServerConnectionEnd::IncompleteUpload;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
@@ -31,31 +31,20 @@ async fn read_more(
 ) -> Result<(), H1ServerConnectionEnd> {
     // Keep the read pinned. Only a genuine protocol EOF permits a pending
     // HTTP suffix. An abandoned reader has no more payload to acknowledge.
-    let read = read_server_bytes(
-        source,
-        buffer,
-        ServerReadBudget {
-            deadline: context.deadline,
-            timeout_end: H1ServerConnectionEnd::MaxLifetime,
-            draining: None,
-            forced: context.forced,
-        },
-        bytes_read,
-        #[cfg(any(test, feature = "test-support"))]
-        None,
-    );
+    let read = read_block(source, buffer, bytes_read);
     tokio::pin!(read);
     let suffix = async {
         context.boundary.ended().await;
         let Some(ended) = context.boundary.protocol_end() else {
             return ErrorKind::ConnectionAborted;
         };
-        sleep_until((ended + SUFFIX_LIMIT).min(Instant::from_std(context.deadline))).await;
+        sleep_until(ended + SUFFIX_LIMIT).await;
         ErrorKind::TimedOut
     };
     let count = tokio::select! {
         biased;
         () = context.forced.cancelled() => return Err(H1ServerConnectionEnd::Cancelled),
+        () = context.lifetime.expired() => return Err(IncompleteUpload(ErrorKind::TimedOut)),
         kind = suffix => return Err(IncompleteUpload(kind)),
         next = &mut read => next.map_err(upload_read_error)?,
     };

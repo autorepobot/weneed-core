@@ -206,23 +206,46 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> WsClientIo<IO> {
         }
     }
 
+    fn retire_upgrade(&mut self) {
+        match &self.state {
+            State::New(..) => {
+                self.preserve_unopened_carrier();
+                if self.cancellation.is_cancelled() {
+                    self.state = self.failed(super::cancelled_error());
+                } else {
+                    self.state = State::Closed;
+                }
+            }
+            State::Upgrading(_) => {
+                if let Err(error) = self.check_establishment_budget() {
+                    if let State::Failed(failure) = &self.state {
+                        failure.restore(error);
+                    }
+                } else {
+                    self.state = self.failed(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "WebSocket upgrade interrupted before it completed",
+                    ));
+                }
+            }
+            State::Open(_) | State::Closed | State::Failed(_) => return,
+        }
+        self.deadlines.wake_waiters();
+    }
+
     pub(super) fn poll_join_retirement(&mut self, cx: &mut Context<'_>) -> Poll<WsRetirementJoin> {
         if let State::Open(stream) = &mut self.state {
             return stream.poll_join_retirement(cx);
         }
-        // Retain already observed Upgrade failures and explicit cancellation.
-        // A never-started lazy owner contributes no WS or carrier-close facts.
-        if matches!(self.state, State::Upgrading(_)) {
-            let _ = self.check_establishment_budget();
-        }
-        self.preserve_unopened_carrier();
-        // Closing a never-established lazy stream is not a WS close or a
-        // carrier-retirement observation, and never initiates an Upgrade.
-        self.state = State::Closed;
-        self.deadlines.wake_waiters();
+        self.retire_upgrade();
         Poll::Ready(WsRetirementJoin {
             snapshot: self.closure.clone(),
             error: None,
+            origin: match &self.state {
+                State::Closed => super::WsRetirementOrigin::Unused,
+                State::Failed(error) => super::WsRetirementOrigin::UpgradeFailed(error.error()),
+                _ => super::WsRetirementOrigin::Established,
+            },
         })
     }
 
@@ -470,13 +493,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for WsClien
             State::Open(stream) => Pin::new(stream).poll_shutdown(cx),
             State::Failed(error) => Poll::Ready(Err(error.error())),
             State::New(..) | State::Upgrading(_) | State::Closed => {
-                this.preserve_unopened_carrier();
-                if this.cancellation.is_cancelled() {
-                    observe_failure(&mut this.closure, &super::cancelled_error());
+                this.retire_upgrade();
+                match &this.state {
+                    State::Failed(error) => Poll::Ready(Err(error.error())),
+                    _ => Poll::Ready(Ok(())),
                 }
-                this.state = State::Closed;
-                this.deadlines.wake_waiters();
-                Poll::Ready(Ok(()))
             }
         }
     }

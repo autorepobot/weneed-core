@@ -256,6 +256,17 @@ impl NativeConnectionPolicyPlan {
         outbound_policy: Option<&str>,
     ) -> MergedSessionPolicy {
         let base = self.inbound_values(inbound_policy, user_policy);
+        self.tighten_admitted_policy(base, outbound_policy)
+    }
+
+    /// Apply the selected outbound's explicit restrictions to the exact
+    /// inbound policy retained at admission, even across live user updates.
+    #[must_use]
+    pub fn tighten_admitted_policy(
+        &self,
+        base: &NativePolicyValues,
+        outbound_policy: Option<&str>,
+    ) -> MergedSessionPolicy {
         let Some(out_prof) = outbound_policy.and_then(|name| self.profiles.get(name)) else {
             return MergedSessionPolicy {
                 conn_idle_timeout_secs: base.conn_idle_timeout_secs,

@@ -1788,6 +1788,8 @@ pub struct RawWriter {
     #[cfg(feature = "transport-ws")]
     ws_retirement:
         Option<crate::ws_transport::WsMaintenance<crate::ws_transport::WsClientIo<RawIo>>>,
+    #[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
+    datagram_owner: bool,
     #[cfg(feature = "transport-grpc")]
     response_drain: Option<crate::grpc_response_drain::GrpcResponseDrainBudget>,
     #[cfg(feature = "transport-mkcp")]
@@ -2164,6 +2166,8 @@ pub fn split_body(
             carrier_preferred_write_chunk,
             #[cfg(feature = "transport-ws")]
             ws_retirement,
+            #[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
+            datagram_owner: false,
             #[cfg(feature = "transport-mkcp")]
             mkcp_peer_close,
         },

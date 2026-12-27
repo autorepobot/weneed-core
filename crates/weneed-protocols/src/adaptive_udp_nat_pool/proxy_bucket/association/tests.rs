@@ -106,7 +106,7 @@ async fn exercise(close: CloseBehavior, hold_send: bool) -> Arc<PoolCounters> {
     let run = path.fixed(
         &cancel,
         FixedInput::Fallback(requests),
-        vec![3],
+        crate::udp_hooks::submission::Completion::Queued.prepare(vec![3]).0,
         source,
         reader,
         writer,

@@ -129,6 +129,8 @@ impl XhttpH1LegacyApplicationQueue {
     }
 
     fn push_or_close(&self, application: XhttpH2LegacyApplication) {
+        #[cfg(feature = "transport-xhttp")]
+        application.control().upload_boundary().enqueue_application();
         let rejected = {
             let mut state = self.lock();
             state.ready.retain(|candidate| !candidate.is_cancelled());
@@ -149,6 +151,8 @@ impl XhttpH1LegacyApplicationQueue {
         let mut state = self.lock();
         while let Some(application) = state.ready.pop_front() {
             if !application.is_cancelled() {
+                #[cfg(feature = "transport-xhttp")]
+                application.control().upload_boundary().accept_queued();
                 return Some(application);
             }
         }
@@ -191,6 +195,22 @@ async fn closing_the_h1_queue_rejects_already_admitted_requests() {
     assert!(!control.is_cancelled());
     queue.close();
     assert!(control.is_cancelled() && control.error_termination());
+}
+
+#[cfg(all(test, feature = "transport-xhttp"))]
+#[tokio::test]
+async fn cancelling_a_queued_application_rejects_only_the_unclaimed_entry() {
+    let queue = XhttpH1LegacyApplicationQueue::new(2);
+    let (first, claimed) = XhttpH2LegacyApplication::for_test(bytes::Bytes::new());
+    let (second, queued) = XhttpH2LegacyApplication::for_test(bytes::Bytes::new());
+    queue.push_or_close(first);
+    queue.push_or_close(second);
+    let _owner = queue.pop().expect("first entry");
+    claimed.cancel();
+    queued.cancel();
+    assert!(!claimed.error_termination());
+    assert!(queued.error_termination());
+    assert!(queue.pop().is_none());
 }
 
 impl XhttpH1PacketApplicationRouter {
@@ -451,12 +471,12 @@ impl XhttpH1PacketApplicationRouter {
 
     /// Synchronously closes admission and every logical packet session.
     pub fn close(&self) {
-        self.application.registry().close_all();
         match &self.target {
             H1ApplicationTarget::Queue(queue) => queue.close(),
             #[cfg(feature = "transport-xhttp")]
             H1ApplicationTarget::Core(_) => {}
         }
+        self.application.registry().close_all();
     }
 
     /// Transfers any response-committed H1 VLESS application.

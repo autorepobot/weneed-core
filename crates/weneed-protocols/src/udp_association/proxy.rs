@@ -14,7 +14,11 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, Network};
 
 use super::{AdaptiveDirectTable, DirectFullConeWriterState, MAX_FRAME, RuntimeFullConeWriter};
+use crate::udp_hooks::submission::{Completion, Submission};
 use crate::TcpDispatchError;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ProxyAssocKey {
@@ -38,7 +42,7 @@ pub enum ProxyAssocKey {
 pub struct ProxyAssocDatagram {
     virtual_dst: SocketAddr,
     dest: Destination,
-    payload: Vec<u8>,
+    payload: Submission,
 }
 
 #[derive(Default)]
@@ -344,162 +348,207 @@ async fn send_proxy_datagram(
         &target_dest,
         virtual_dst,
     );
-    let dgram = ProxyAssocDatagram {
-        virtual_dst,
-        dest: target_dest,
-        payload: payload.to_vec(),
-    };
+    if st.cancel.is_cancelled() {
+        return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+    }
+    let (payload, receipt) = Completion::Written.prepare(payload.to_vec());
+    let mut packet = ProxyAssocDatagram { virtual_dst, dest: target_dest, payload };
     if let Some((_, tx)) = st.assoc_txs.get(&assoc_key) {
-        match tx.send(dgram).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let dgram = err.0;
+        let result = tokio::select! {
+            biased;
+            () = st.cancel.cancelled() => return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+            result = tx.send(packet) => result,
+        };
+        match result {
+            Ok(()) => return receipt.wait(&st.cancel).await,
+            Err(error) => {
+                // Only a rejected queue handoff returns ownership of the packet.
+                packet = error.0;
                 st.assoc_txs.remove(&assoc_key);
-                return spawn_proxy_assoc_task(st, assoc_key, dgram, target_scope).await;
             }
         }
     }
-    spawn_proxy_assoc_task(st, assoc_key, dgram, target_scope).await
+    spawn_proxy_assoc_task(st, assoc_key, packet, target_scope);
+    receipt.wait(&st.cancel).await
 }
 
-// The outer receive loop cannot see cancellation while inside a send
-// branch. Recheck before writing both the first and all later datagrams.
-async fn sent_while_active<E>(
+type Requests = tokio::sync::mpsc::Receiver<ProxyAssocDatagram>;
+type Replies = tokio::sync::mpsc::Sender<UdpFullConePacket>;
+
+async fn deliver(
     cancel: &CancellationToken,
-    send: impl Future<Output = Result<(), E>>,
+    replies: &Replies,
+    packet: UdpFullConePacket,
 ) -> bool {
     tokio::select! {
         biased;
         () = cancel.cancelled() => false,
-        result = send => result.is_ok(),
+        result = replies.send(packet) => result.is_ok(),
     }
+}
+
+async fn write_packet(
+    cancel: &CancellationToken,
+    packet: &Submission,
+    send: impl Future<Output = Result<(), UdpDispatchError>>,
+) -> Result<bool, UdpDispatchError> {
+    if packet.abandoned() {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+        result = send => result.map(|()| true),
+    }
+}
+
+fn complete(packet: Submission, result: Result<bool, UdpDispatchError>) -> bool {
+    let keep_alive = result.is_ok() || result.as_ref().is_err_and(UdpDispatchError::is_packet_rejection);
+    packet.complete(&result.map(|_| ()));
+    keep_alive
 }
 
 async fn run_single_target_proxy_assoc(
     conn: UdpConnection,
     first: ProxyAssocDatagram,
-    mut prx: tokio::sync::mpsc::Receiver<ProxyAssocDatagram>,
-    reply_tx: tokio::sync::mpsc::Sender<UdpFullConePacket>,
+    mut requests: Requests,
+    replies: Replies,
     cancel: CancellationToken,
 ) {
     let (mut reader, mut writer) = conn.split();
-    let fixed_dst = first.virtual_dst;
-    if !sent_while_active(&cancel, writer.send(&first.payload)).await {
-        return;
-    }
+    let source = first.virtual_dst;
+    let mut sent = false;
+    let mut pending = Some(first);
     loop {
+        if let Some(packet) = pending.take() {
+            if packet.virtual_dst != source {
+                packet.payload.complete(&Err(UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination)));
+                continue;
+            }
+            let result = write_packet(&cancel, &packet.payload, writer.send(&packet.payload.bytes)).await;
+            sent |= matches!(result, Ok(true));
+            if !complete(packet.payload, result) {
+                break;
+            }
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            nxt = prx.recv() => match nxt {
-                Some(dgram) => {
-                    if !sent_while_active(&cancel, writer.send(&dgram.payload)).await {
-                        return;
-                    }
-                }
+            next = requests.recv() => match next {
+                Some(packet) => pending = Some(packet),
                 None => break,
             },
-            res = reader.recv() => match res {
-                Ok(pkt) => {
-                    let reply = UdpFullConePacket { source: fixed_dst, payload: pkt };
-                    if !sent_while_active(&cancel, reply_tx.send(reply)).await {
-                        break;
-                    }
+            result = reader.recv(), if sent => {
+                let Ok(payload) = result else { break };
+                if !deliver(&cancel, &replies, UdpFullConePacket { source, payload }).await {
+                    break;
                 }
-                Err(_) => break,
             }
         }
     }
+    // Release every unattempted request before a potentially slow close.
+    drop(requests);
     writer.retire(&cancel).await;
 }
 
-async fn spawn_proxy_assoc_task(
+struct MultiSession {
+    first: ProxyAssocDatagram,
+    requests: Requests,
+    replies: Replies,
+    cancel: CancellationToken,
+    filtering: NativeTunUdpNatPolicy,
+    domain_only: bool,
+}
+
+impl MultiSession {
+    async fn run(self, pair: crate::udp_hooks::MultiTargetUdpPair) {
+        let (mut reader, mut writer) = pair;
+        let Self { first, mut requests, replies, cancel, filtering, domain_only } = self;
+        let mut table = ProxyMultiTargetTable::default();
+        let mut pending = Some(first);
+        loop {
+            if let Some(packet) = pending.take() {
+                let send = writer.send_to(&packet.dest, &packet.payload.bytes);
+                let result = write_packet(&cancel, &packet.payload, send).await;
+                if matches!(result, Ok(true)) {
+                    table.record_outbound(packet.virtual_dst, &packet.dest);
+                }
+                if !complete(packet.payload, result) {
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                next = requests.recv() => match next {
+                    Some(packet) => pending = Some(packet),
+                    None => break,
+                },
+                result = reader.recv_with_addr(), if table.sent_any => {
+                    let Ok((reply, payload)) = result else { break };
+                    if let Some(source) = table.resolve_reply(&reply, filtering, domain_only)
+                        && !deliver(&cancel, &replies, UdpFullConePacket { source, payload }).await
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(requests);
+        crate::udp_hooks::retire_in_background(&cancel, writer.close()).await;
+    }
+}
+
+fn spawn_proxy_assoc_task(
     st: &mut ProxyFullConeWriterState,
     assoc_key: ProxyAssocKey,
     first: ProxyAssocDatagram,
     dest_scope: Option<crate::ResolverScope>,
-) -> Result<(), UdpDispatchError> {
+) {
     let task_gen = st.next_gen.wrapping_add(1);
     st.next_gen = task_gen;
-    let (ptx, mut prx) = tokio::sync::mpsc::channel::<ProxyAssocDatagram>(64);
-    let _ = ptx.send(first).await;
-    st.assoc_txs.insert(assoc_key.clone(), (task_gen, ptx));
-    let disp = Arc::clone(&st.dispatcher);
+    let (tx, requests) = tokio::sync::mpsc::channel(64);
+    st.assoc_txs.insert(assoc_key.clone(), (task_gen, tx));
+    let dispatcher = Arc::clone(&st.dispatcher);
     let outbound_index = st.outbound_index;
-    let effective_filtering = st.effective_filtering;
+    let filtering = st.effective_filtering;
     let source = st.source;
-    let reply_tx = st.reply_tx.clone();
+    let replies = st.reply_tx.clone();
     let cancel = st.cancel.clone();
-    let use_multi_target = !matches!(assoc_key, ProxyAssocKey::PerTarget(_));
-    let domain_only_assoc = matches!(assoc_key, ProxyAssocKey::PerDomainPort { .. });
+    let allow_multi_target = !matches!(assoc_key, ProxyAssocKey::PerTarget(_));
+    let domain_only = matches!(assoc_key, ProxyAssocKey::PerDomainPort { .. });
     st.tasks.spawn(async move {
-        let Some(first) = prx.recv().await else {
-            return (assoc_key, task_gen);
-        };
         let deadline = Instant::now() + Duration::from_secs(10);
-        let Ok(open) = disp
-            .open_outbound_index(
-                crate::udp_hooks::UdpOutboundOpenRequest {
-                    outbound_index,
-                    logical: first.dest.clone(),
-                    allow_multi_target: use_multi_target,
-                    deadline,
-                    scope: dest_scope,
-                    source,
-                },
-                &cancel,
-            )
-            .await
-        else {
-            return (assoc_key, task_gen);
+        let request = crate::udp_hooks::UdpOutboundOpenRequest {
+            outbound_index,
+            logical: first.dest.clone(),
+            allow_multi_target,
+            deadline,
+            scope: dest_scope,
+            source,
+        };
+        let opened = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return (assoc_key, task_gen),
+            () = tokio::time::sleep_until(deadline.into()) => Err(UdpDispatchError::Dispatch(TcpDispatchError::DeadlineExceeded)),
+            result = dispatcher.open_outbound_index(request, &cancel) => result,
+        };
+        let open = match opened {
+            Ok(open) => open,
+            Err(error) => {
+                first.payload.complete(&Err(error));
+                return (assoc_key, task_gen);
+            }
         };
         let Some(conn) = open.connection else {
+            first.payload.complete(&Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected)));
             return (assoc_key, task_gen);
         };
         let _stream_permit = open.stream;
-        let single_conn = if use_multi_target {
+        let single = if allow_multi_target {
             match conn.try_into_multi_target() {
-                Ok((mut mt_reader, mut mt_writer)) => {
-                    let mut table = ProxyMultiTargetTable::default();
-                    table.record_outbound(first.virtual_dst, &first.dest);
-                    let send = mt_writer.send_to(&first.dest, &first.payload);
-                    if !sent_while_active(&cancel, send).await {
-                        return (assoc_key, task_gen);
-                    }
-                    loop {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => break,
-                            nxt = prx.recv() => match nxt {
-                                Some(dgram) => {
-                                    table.record_outbound(dgram.virtual_dst, &dgram.dest);
-                                    let send = mt_writer.send_to(&dgram.dest, &dgram.payload);
-                                    if !sent_while_active(&cancel, send).await {
-                                        return (assoc_key, task_gen);
-                                    }
-                                }
-                                None => break,
-                            },
-                            res = mt_reader.recv_with_addr() => match res {
-                                Ok((reply_dest, pkt)) => {
-                                    if let Some(reply_source) = table.resolve_reply(
-                                        &reply_dest,
-                                        effective_filtering,
-                                        domain_only_assoc,
-                                    ) {
-                                        let reply = UdpFullConePacket { source: reply_source, payload: pkt };
-                                        if !sent_while_active(&cancel, reply_tx.send(reply)).await {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    crate::udp_hooks::retire_in_background(&cancel, async {
-                        mt_writer.close().await
-                    }).await;
+                Ok(pair) => {
+                    MultiSession { first, requests, replies, cancel, filtering, domain_only }.run(pair).await;
                     return (assoc_key, task_gen);
                 }
                 Err(conn) => conn,
@@ -507,8 +556,7 @@ async fn spawn_proxy_assoc_task(
         } else {
             conn
         };
-        run_single_target_proxy_assoc(single_conn, first, prx, reply_tx, cancel).await;
+        run_single_target_proxy_assoc(single, first, requests, replies, cancel).await;
         (assoc_key, task_gen)
     });
-    Ok(())
 }

@@ -997,11 +997,54 @@ async fn vmess_cancelled_packet_joins_the_ws_driver_while_the_reader_is_alive() 
 }
 
 #[tokio::test]
+async fn a_rejected_addressed_datagram_cannot_redirect_an_earlier_reply() {
+    use super::connections::{MultiTargetProxyWriter, PacketAddrResolver};
+    use crate::vless_raw_io::OwnedRawIo;
+    use crate::vless_raw_state::{RawCounters, RawSessionFacts};
+    use weneed_protocols::adaptive_udp_nat_pool::ProxyReplyReverseTable;
+    use weneed_config_adapter::NativeTunUdpNatPolicy;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let first_addr: SocketAddr = "[2001:db8::1]:53".parse().expect("first address");
+        let second_addr: SocketAddr = "[2001:db8::2]:53".parse().expect("second address");
+        let first_name = DomainName::new("first.invalid".to_owned()).expect("first host");
+        let second_name = DomainName::new("second.invalid".to_owned()).expect("second host");
+        let first = Destination::new(Network::Udp, Host::Domain(first_name), 53);
+        let second = Destination::new(Network::Udp, Host::Domain(second_name.clone()), 53);
+        let alias = Destination::new(Network::Udp, Host::Ip(first_addr.ip()), 53);
+        let resolver = PacketAddrResolver::new(None, None, CancellationToken::new(), &first, first_addr);
+        let nat = resolver.nat();
+        assert_eq!(nat.lock().expect("NAT").resolve_reply(first_addr), alias);
+        nat.lock().expect("NAT").cache_domain(&second_name, 53, second_addr);
+        let (tx, _rx) = tokio::io::duplex(4096);
+        let io = OwnedRawIo::new(
+            RawIo::TestStream(tx),
+            Arc::new(RawSessionFacts::new()),
+            &Arc::new(RawCounters::default()),
+        ).expect("transport");
+        let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
+        let mut writer = MultiTargetProxyWriter::NativeVmessPacketAddr {
+            writer: Box::new(VmessWriter::new(tokio::io::split(io).1, encoder)),
+            resolver,
+        };
+        let mut outer = ProxyReplyReverseTable::default();
+        for target in [&first, &second] {
+            writer.send_to(target, b"query").await.expect("accepted datagram");
+            outer.record_outbound(target, target, false);
+        }
+        let result = writer.send_to(&alias, &vec![0; 65_507]).await;
+        assert!(matches!(result, Err(UdpDispatchError::DatagramTooLarge { .. })), "expected size refusal: {result:?}");
+        let late = nat.lock().expect("NAT").resolve_reply(first_addr);
+        let delivered = outer.resolve_reply(&late, NativeTunUdpNatPolicy::EndpointIndependent, false);
+        assert_eq!(delivered, Some((first, true)), "rejected packet changed prior reply address to {late:?}");
+    }).await.expect("bounded packet routing");
+}
+
+#[tokio::test]
 async fn vmess_empty_and_oversized_datagrams_produce_no_transport_bytes() {
     let (writer_io, mut peer_io) = tokio::io::duplex(128);
     let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
     let mut writer = VmessWriter::new(writer_io, encoder);
-    writer.send(&[]).await.expect("empty datagram is a no-op");
+    assert_eq!(writer.send(&[]).await, Err(UdpDispatchError::EmptyDatagramUnsupported));
     let mut byte = [0];
     assert_pending_once(peer_io.read(&mut byte));
     assert_eq!(

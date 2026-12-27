@@ -22,6 +22,7 @@ use super::{
     AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters, PreopenedProxySeed,
 };
 use crate::ResolverScope;
+use crate::udp_hooks::submission::{Completion, Submission};
 use crate::udp_hooks::{
     ServerProxyUdpAssociation, UdpDispatchError, UdpDispatcher, UdpRouteBucket,
 };
@@ -68,7 +69,7 @@ struct ProxyAssocDatagram {
     original_dest: Destination,
     effective_dest: Destination,
     disable_domain_unmapping: bool,
-    payload: Vec<u8>,
+    payload: Submission,
 }
 
 /// Reverse source-address translation table for multi-target upstream proxy UDP associations
@@ -366,6 +367,7 @@ impl ProxyBucket {
         disable_domain_unmapping: bool,
         scope: Option<ResolverScope>,
         payload: Vec<u8>,
+        completion: Completion,
     ) -> Result<(), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
             return Err(UdpDispatchError::Wire);
@@ -379,13 +381,13 @@ impl ProxyBucket {
             self.assoc_mode,
             &eff_key,
         );
+        let (payload, receipt) = completion.prepare(payload);
         let dgram = ProxyAssocDatagram {
             original_dest,
             effective_dest,
             disable_domain_unmapping,
             payload,
         };
-        self.touch_activity();
 
         // Claim a vacant slot under the same lock as lookup. Two first
         // datagrams for the same destination must share a single opener.
@@ -420,6 +422,9 @@ impl ProxyBucket {
                     .filter(|(_, tx)| !tx.is_closed())
                 else {
                     self.spawn_assoc(&mut inner, assoc_key, packet, scope);
+                    drop(inner);
+                    receipt.wait(&self.cancel).await?;
+                    self.touch_activity();
                     return Ok(());
                 };
                 sender.clone()
@@ -428,7 +433,11 @@ impl ProxyBucket {
                 biased;
                 () = self.cancel.cancelled() => return Err(cancelled()),
                 result = sender.send(packet) => match result {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        receipt.wait(&self.cancel).await?;
+                        self.touch_activity();
+                        return Ok(());
+                    }
                     Err(err) => packet = err.0,
                 }
             }
@@ -547,7 +556,10 @@ impl ProxyBucket {
                     path.fixed(&cancel, input, first.payload, source, reader, writer)
                         .await;
                 }
-                Ok(ServerProxyUdpAssociation::Blackhole) | Err(_) => {}
+                Ok(ServerProxyUdpAssociation::Blackhole) => {
+                    first.payload.complete(&Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteRejected)));
+                }
+                Err(error) => first.payload.complete(&Err(error)),
             }
             (assoc_key, task_gen)
         });
@@ -574,7 +586,7 @@ pub(super) struct FallbackRelay {
 }
 
 struct FallbackInner {
-    entries: HashMap<LogicalDestKey, (usize, mpsc::Sender<Vec<u8>>)>,
+    entries: HashMap<LogicalDestKey, (usize, mpsc::Sender<Submission>)>,
     order: VecDeque<LogicalDestKey>,
     tasks: JoinSet<()>,
 }
@@ -589,7 +601,7 @@ impl FallbackInner {
         &mut self,
         key: LogicalDestKey,
         outbound_index: usize,
-        tx: mpsc::Sender<Vec<u8>>,
+        tx: mpsc::Sender<Submission>,
     ) {
         self.order.retain(|candidate| candidate != &key);
         self.entries.insert(key.clone(), (outbound_index, tx));
@@ -650,10 +662,12 @@ impl FallbackRelay {
         key: LogicalDestKey,
         dest: Destination,
         payload: Vec<u8>,
+        completion: Completion,
     ) -> Result<(usize, bool), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
             return Err(UdpDispatchError::Wire);
         }
+        let (payload, receipt) = completion.prepare(payload);
         let existing = {
             let mut inner = self.inner.lock().await;
             if self.cancel.is_cancelled() {
@@ -679,6 +693,7 @@ impl FallbackRelay {
                 result = tx.send(payload) => result
                     .map_err(|_| UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe))?,
             }
+            receipt.wait(&self.cancel).await?;
             return Ok((idx, false));
         }
 
@@ -711,7 +726,7 @@ impl FallbackRelay {
             return Ok((outbound_index, true));
         };
         let (reader, mut writer) = conn.split();
-        let (tx, packets) = mpsc::channel::<Vec<u8>>(32);
+        let (tx, packets) = mpsc::channel::<Submission>(32);
         let cancel = self.cancel.clone();
         let path = ReplyPath {
             outbound_index,
@@ -750,6 +765,8 @@ impl FallbackRelay {
             )
             .await;
         });
+        drop(inner);
+        receipt.wait(&self.cancel).await?;
         Ok((outbound_index, false))
     }
 }

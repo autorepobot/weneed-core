@@ -40,10 +40,8 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    type Writer = W;
-
-    fn output(&mut self) -> &mut W {
-        &mut self.writer
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.writer.shutdown().await
     }
 
     async fn receive(&mut self, _ended: bool) -> io::Result<Option<Cow<'_, [u8]>>> {
@@ -80,12 +78,16 @@ where
         Ok(Some(Cow::Borrowed(&self.incoming)))
     }
 
-    async fn reply(&mut self, payload: &[u8]) -> io::Result<()> {
+    async fn reply(&mut self, payload: &[u8]) -> io::Result<crate::framed_udp::Delivery> {
+        if payload.len() > usize::from(u16::MAX) {
+            return Ok(crate::framed_udp::Delivery::Rejected);
+        }
         self.outgoing.clear();
         weneed_vless_wire::encode_datagram(&mut self.outgoing, payload)
             .map_err(io::Error::other)?;
         self.writer.write_all(&self.outgoing).await?;
-        self.writer.flush().await
+        self.writer.flush().await?;
+        Ok(crate::framed_udp::Delivery::Sent)
     }
 }
 
@@ -146,6 +148,16 @@ mod tests {
             );
             assert!(channel.receive(false).await.expect("clean EOF").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_addressed_packet_leaves_the_next_length_prefix_intact() {
+        use crate::framed_udp::Delivery;
+        let mut channel = Framing::new(tokio::io::empty(), Vec::new());
+        let oversized = vec![1; usize::from(u16::MAX) + 1];
+        assert_eq!(channel.reply(&oversized).await.expect("local rejection"), Delivery::Rejected);
+        assert_eq!(channel.reply(b"ok").await.expect("valid frame"), Delivery::Sent);
+        assert_eq!(channel.writer, b"\0\x02ok");
     }
 
     #[tokio::test]

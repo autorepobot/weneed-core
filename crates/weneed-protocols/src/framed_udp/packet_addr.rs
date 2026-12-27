@@ -4,7 +4,7 @@
 //! Packet-address associations admit a destination per datagram. Keep all
 //! buckets alive for late replies while the stream still permits writes.
 
-use std::collections::BTreeMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -13,11 +13,50 @@ use weneed_routing_core::{Destination, Host, Network};
 use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
 
 use super::{
-    Association, AsyncRawSocksSessionReport, Channel, RelayEnd, Traffic, UploadEnd, control,
+    Association, AsyncRawSocksSessionReport, Channel, Delivery, RelayEnd,
+    UploadEnd, control,
 };
 use crate::adaptive_udp_nat_pool::{AdaptiveUdpNatConfig, AdaptiveUdpNatPool};
 use weneed_platform_net::connection_budget::InboundUdpSessionPermit;
 use crate::connection_policy::sleep_until_optional;
+
+mod targets;
+use targets::Targets;
+
+/// Protocol adapters retain incomplete framing if another direction wins
+/// the select. Only a clean boundary may return None.
+pub(crate) trait Addressed: Send {
+    fn shutdown(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    fn payload_limit(&self) -> Option<usize> {
+        None
+    }
+    fn receive(&mut self, ended: bool)
+        -> impl Future<Output = io::Result<Option<(Destination, Vec<u8>)>>> + Send;
+    fn reply(&mut self, source: &Destination, data: &[u8])
+        -> impl Future<Output = io::Result<Delivery>> + Send;
+}
+
+struct PacketAddress<'a, C>(&'a mut C);
+
+impl<C: Channel> Addressed for PacketAddress<'_, C> {
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.0.shutdown().await
+    }
+
+    async fn receive(&mut self, ended: bool) -> io::Result<Option<(Destination, Vec<u8>)>> {
+        let Some(data) = self.0.receive(ended).await? else { return Ok(None) };
+        let (address, payload) = decode_packet_addr(&data).map_err(|_| io::ErrorKind::InvalidData)?;
+        let target = Destination::new(Network::Udp, Host::Ip(address.ip().to_canonical()), address.port());
+        Ok(Some((target, payload.to_vec())))
+    }
+
+    async fn reply(&mut self, source: &Destination, data: &[u8]) -> io::Result<Delivery> {
+        let Host::Ip(ip) = source.host() else { return Ok(Delivery::Rejected) };
+        let source = SocketAddr::new(ip.to_canonical(), source.port());
+        let encoded = encode_packet_addr(source, data);
+        self.0.reply(&encoded).await
+    }
+}
 
 impl Association<'_> {
     fn pool_config(
@@ -54,18 +93,28 @@ impl Association<'_> {
         permit: Option<InboundUdpSessionPermit>,
         report: &mut AsyncRawSocksSessionReport,
     ) -> RelayEnd {
+        self.addressed(&mut PacketAddress(channel), permit, report).await
+    }
+
+    pub(super) async fn addressed(
+        &self,
+        channel: &mut impl Addressed,
+        permit: Option<InboundUdpSessionPermit>,
+        report: &mut AsyncRawSocksSessionReport,
+    ) -> RelayEnd {
         let cancel = CancellationToken::new();
-        let (pool, mut replies) = AdaptiveUdpNatPool::new(self.pool_config(cancel.clone(), permit));
-        let mut totals = BTreeMap::<usize, Traffic>::new();
-        let mut tail = self.downlink(None);
+        let mut config = self.pool_config(cancel.clone(), permit);
+        if let Some(limit) = channel.payload_limit() {
+            config = config.with_max_payload_bytes(limit);
+        }
+        let (pool, mut replies) = AdaptiveUdpNatPool::new(config);
+        let mut targets = Targets::default();
         let monitor_close = self.upload_end == UploadEnd::MonitorClose;
         let relay = self.control.run(async {
-            let mut last_reply = Instant::now();
             loop {
                 let idle = pool.next_policy_idle_deadline();
-                let ended = tail.upload_ended();
                 tokio::select! {
-                    () = sleep_until_optional(tail.deadline(last_reply)) => break,
+                    () = sleep_until_optional(targets.last_deadline()) => break,
                     () = sleep_until_optional(idle) => {
                         pool.evict_idle_by_policy().await;
                         if pool.is_session_idle_expired() {
@@ -74,47 +123,50 @@ impl Association<'_> {
                     }
                     packet = replies.recv() => {
                         let Some(reply) = packet else { break };
-                        let Host::Ip(ip) = reply.source.host() else { continue };
-                        let source = SocketAddr::new(ip.to_canonical(), reply.source.port());
-                        let data = encode_packet_addr(source, &reply.payload);
-                        channel.reply(&data).await.map_err(|e| control::write_failure(&e))?;
-                        last_reply = Instant::now();
-                        let entry = totals.entry(reply.outbound_index).or_default();
-                        entry.down = entry.down.saturating_add(reply.payload.len() as u64);
+                        targets.reply(channel, reply, &pool).await?;
                     }
-                    packet = channel.receive(ended), if !ended || monitor_close => {
-                        let Some(data) = packet.map_err(|e| control::read_failure(&e))? else {
-                            if ended || totals.is_empty() || self.upload_end == UploadEnd::Close {
+                    packet = channel.receive(targets.ended), if !targets.ended || monitor_close => {
+                        let Some((destination, payload)) = packet.map_err(|e| control::read_failure(&e))? else {
+                            if targets.ended || targets.active.is_empty() || self.upload_end == UploadEnd::Close {
                                 break;
                             }
-                            tail.end_upload(Instant::now());
+                            #[cfg(feature = "transport-xhttp")]
+                            self.ctx.observer.transport_datagrams_drained();
+                            targets.end_upload();
                             continue;
                         };
-                        let Ok((address, payload)) = decode_packet_addr(&data) else {
-                            return Err(control::read_failure(&std::io::ErrorKind::InvalidData.into()));
-                        };
-                        if address.port() == 0 {
+                        if destination.port() == 0 {
+                            targets.reject(crate::TcpDispatchError::InvalidDestination);
                             continue;
                         }
-                        let destination = Destination::new(
-                            Network::Udp, Host::Ip(address.ip().to_canonical()), address.port(),
-                        );
-                        // A per-destination denial must not close unrelated buckets.
-                        if let Ok(outcome) = pool.send_to(destination, payload.to_vec()).await
-                            && !outcome.blocked
-                        {
-                            let entry = totals.entry(outcome.outbound_index).or_default();
-                            entry.up = entry.up.saturating_add(payload.len() as u64);
-                        }
+                        let bytes = payload.len() as u64;
+                        let deadline = pool.effective_session_idle().and_then(|limit| Instant::now().checked_add(limit));
+                        // Replies from other destinations must still drain when the
+                        // upstream writer is waiting for space in the reply queue.
+                        let upload = pool.send_confirmed(destination, payload);
+                        tokio::pin!(upload);
+                        let result = control::transfer(deadline, async {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    written = &mut upload => return Ok::<_, crate::SocksSessionError>(written),
+                                    reply = replies.recv() => {
+                                        let reply = reply.ok_or_else(|| control::write_failure(&io::ErrorKind::BrokenPipe.into()))?;
+                                        targets.reply(channel, reply, &pool).await?;
+                                    }
+                                }
+                            }
+                        }).await??;
+                        targets.record(self, result, bytes, report)?;
                     }
                 }
             }
-            Ok(())
+            targets.outcome()
         }).await;
         cancel.cancel();
         pool.close().await;
-        for (index, traffic) in totals {
-            self.account(index, &traffic, report);
+        for (index, target) in targets.active {
+            self.account(index, &target.traffic, report);
         }
         relay
     }

@@ -453,14 +453,17 @@ impl XhttpH2LegacyExecutor {
             held
         });
         #[cfg(feature = "transport-xhttp")]
-        let upload_result = upload_result.and_then(|n| {
+        let upload_result = async {
+            let n = upload_result?;
             check_consumption(lease.control(), n)?;
-            if lease.control().upload_boundary().unconfirmed_after_withdrawal(n) {
+            if !lease.control().upload_boundary().confirm_post(n, &self.process_cancellation).await
+                && !lease.control().error_termination()
+            {
                 lease.control().cancel_with_error();
-                return Err(XhttpH2LegacyError::Upload("incomplete POST after GET withdrawal".into()));
+                return Err(XhttpH2LegacyError::Upload("unconfirmed POST".into()));
             }
             Ok(())
-        });
+        }.await;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(trace) = &test_trace {
             trace.select_failure(if upload_result.is_err() {

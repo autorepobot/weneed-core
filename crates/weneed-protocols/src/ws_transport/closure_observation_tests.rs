@@ -164,6 +164,47 @@ async fn close_observation_post_protocol_deadline_is_independent_of_first_failur
 }
 
 #[tokio::test]
+async fn unopened_datagram_carrier_needs_no_close_but_an_interrupted_upgrade_fails() {
+    for started in [false, true] {
+        let (io, state) = scripted(vec![Input::Barrier]);
+        let mut lazy = WsClientIo::new(
+            io, options(), Instant::now() + Duration::from_secs(30), CancellationToken::new(),
+        );
+        if started {
+            let mut byte = [0];
+            let mut first = std::pin::pin!(lazy.read(&mut byte));
+            assert_pending(first.as_mut()).await;
+        }
+        let status = lazy.shutdown().await;
+        assert_eq!(status.is_err(), started);
+        for _ in 0..2 {
+            let joined = poll_fn(|cx| lazy.poll_join_retirement(cx)).await;
+            assert!(joined.snapshot.retired_at.is_none());
+            assert!(joined.snapshot.protocol_closed_at.is_none());
+            assert_eq!(matches!(joined.origin, WsRetirementOrigin::Unused), !started);
+            if started {
+                assert_eq!(joined.require_closed().expect_err("incomplete upgrade").kind(), io::ErrorKind::ConnectionAborted);
+            } else {
+                joined.require_closed().expect("unused owner");
+            }
+        }
+        let observed = state.lock().expect("script");
+        assert_eq!(observed.output.is_empty(), !started);
+        assert!(observed.dropped);
+    }
+}
+
+#[test]
+fn empty_observations_are_not_close_receipts_for_established_streams() {
+    let joined = WsRetirementJoin {
+        snapshot: WsClosureSnapshot::default(),
+        error: None,
+        origin: crate::ws_transport::WsRetirementOrigin::Established,
+    };
+    assert_eq!(joined.require_closed().expect_err("no end").kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
 async fn close_observation_failed_lazy_upgrade_survives_join_without_close_events() {
     let (io, state) = scripted(vec![Input::TypedDataError(
         Vec::new(),

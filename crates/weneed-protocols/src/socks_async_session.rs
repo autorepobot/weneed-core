@@ -73,6 +73,11 @@ pub trait AsyncSocksSessionObserver: AsDynSocksSessionObserver + Send + Sync {
     /// No partial datagram remains at the end of the request body.
     #[cfg(all(feature = "transport-xhttp", feature = "udp-relay"))]
     fn transport_datagrams_drained(&self) {}
+    /// The request and response can end independently at a datagram boundary.
+    #[cfg(feature = "udp-relay")]
+    fn independent_datagram_reply(&self) -> bool {
+        false
+    }
     #[cfg(feature = "transport-ws")]
     fn observe_inbound_ws(&self, _snapshot: &crate::ws_transport::WsClosureSnapshot) {}
     #[cfg(feature = "transport-anytls")]

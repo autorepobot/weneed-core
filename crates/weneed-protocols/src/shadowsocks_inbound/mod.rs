@@ -12,6 +12,8 @@ mod carriers;
 mod transports;
 mod wire_tcp;
 mod udp;
+#[cfg(feature = "udp-relay")]
+mod uot;
 
 pub use prepare::PreparedShadowsocksInbound;
 pub(crate) use carriers::serve_shadowsocks_direct_listener;

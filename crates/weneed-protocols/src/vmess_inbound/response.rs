@@ -191,17 +191,19 @@ impl<W: AsyncWrite + Unpin> VmessServerWriteHalf<W> {
     }
 
     #[cfg(feature = "udp-relay")]
-    pub(super) async fn write_packet(&mut self, pkt: &[u8]) -> io::Result<()> {
+    pub(super) async fn write_packet(&mut self, pkt: &[u8]) -> io::Result<crate::framed_udp::Delivery> {
+        use crate::framed_udp::Delivery;
         self.flush_pending().await?;
         match self.encoder.encode_packet(pkt) {
+            Ok(encoded) if encoded.is_empty() => Ok(Delivery::Rejected),
             Ok(encoded) => {
                 // Retain the encoded frame and its accepted offset across suspension.
                 self.pending = encoded;
                 self.flush_pending().await?;
                 self.pending = Vec::new();
-                Ok(())
+                Ok(Delivery::Sent)
             }
-            Err(VmessError::PacketTooLarge { .. }) => Ok(()),
+            Err(VmessError::PacketTooLarge { .. }) => Ok(Delivery::Rejected),
             Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
         }
     }
@@ -352,7 +354,7 @@ mod tests {
                 assert!(send.await.expect("account revocation").is_none());
                 assert!(
                     !guard
-                        .finish(&mut writer, None)
+                        .finish(tokio::io::AsyncWriteExt::shutdown(&mut writer), None)
                         .await
                         .expect("abort pending header")
                 );
@@ -475,6 +477,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), async {
             tokio::join!(send, read);
         }).await.expect("header and both bodies must drain");
+    }
+
+    #[tokio::test]
+    async fn a_local_datagram_refusal_neither_emits_a_frame_nor_consumes_the_writer() {
+        use crate::framed_udp::Delivery;
+        let (header, _, encoder) = ServerSession::into_parts(&request()).expect("session");
+        let mut writer = VmessServerWriteHalf::new(Vec::new(), encoder, header, ResponseEnd::Stream);
+        writer.flush_pending().await.expect("response head");
+        let before = writer.inner.len();
+        let remote = "[2001:db8::1]:53".parse().expect("address");
+        let oversized = weneed_vmess_wire::encode_packet_addr(remote, &vec![1; 65_507]);
+        for packet in [&[][..], oversized.as_slice()] {
+            assert_eq!(writer.write_packet(packet).await.expect("local refusal"), Delivery::Rejected);
+            assert_eq!(writer.inner.len(), before);
+        }
+        assert_eq!(writer.write_packet(b"next").await.expect("valid datagram"), Delivery::Sent);
+        assert!(writer.inner.len() > before);
     }
 
     #[tokio::test]

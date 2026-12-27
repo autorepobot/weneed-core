@@ -25,9 +25,14 @@ use crate::{NetworkAuthority, PathLease, PlatformNetworkError, ResolverScope, Tc
 /// Shared capacity reserve for packet-oriented listeners.
 pub const MAX_BOUNDED_UDP_SESSIONS: usize = 1024;
 const ASSOCIATION_END_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) mod dns;
 
 #[cfg(feature = "udp-relay")]
+pub(crate) mod direct_send;
+#[cfg(feature = "udp-relay")]
 mod relays;
+#[cfg(feature = "udp-relay")]
+pub(crate) mod submission;
 #[cfg(feature = "udp-relay")]
 pub(crate) use relays::RelaySet;
 
@@ -39,6 +44,10 @@ pub enum UdpDispatchError {
     /// This payload was refused before any frame or stream state was committed.
     /// A later datagram on the same association is still safe to submit.
     DatagramTooLarge { actual: usize, maximum: usize },
+    /// The selected framing reserves an empty body for stream termination.
+    EmptyDatagramUnsupported,
+    /// No per-request DNS capacity was acquired for this datagram.
+    DnsCapacity,
     Wire,
     #[cfg(feature = "experimental-vless-raw-async")]
     Trojan(crate::trojan_udp::TrojanUdpError),
@@ -54,6 +63,33 @@ pub enum UdpDispatchError {
 }
 
 impl UdpDispatchError {
+    /// Only explicit loss of authority prohibits further close traffic.
+    #[must_use]
+    pub fn revoked(&self) -> bool {
+        use crate::NetworkAdmissionError;
+        match self {
+            Self::Dispatch(TcpDispatchError::Cancelled) => true,
+            Self::Dispatch(TcpDispatchError::Platform(reason)) | Self::Platform(reason) => {
+                matches!(reason, PlatformNetworkError::Cancelled | PlatformNetworkError::NetworkAdmission(
+                    NetworkAdmissionError::Stopped | NetworkAdmissionError::StaleCandidate
+                        | NetworkAdmissionError::StaleResolverScope
+                ))
+            }
+            Self::Selected { error, .. } => error.revoked(),
+            _ => false,
+        }
+    }
+
+    /// The carrier has not accepted any bytes and remains usable.
+    #[must_use]
+    pub fn is_packet_rejection(&self) -> bool {
+        match self {
+            Self::EmptyDatagramUnsupported | Self::DatagramTooLarge { .. } | Self::DnsCapacity => true,
+            Self::Selected { error, .. } => error.is_packet_rejection(),
+            _ => false,
+        }
+    }
+
     #[cfg(feature = "experimental-vless-raw-async")]
     #[must_use]
     pub fn from_carrier_failure(failure: crate::vless_raw_state::VlessRawFailure) -> Self {
@@ -85,6 +121,9 @@ impl std::error::Error for UdpDispatchError {}
 
 impl From<io::Error> for UdpDispatchError {
     fn from(error: io::Error) -> Self {
+        if let Some(cause) = error.get_ref().and_then(|source| source.downcast_ref::<Self>()) {
+            return cause.clone();
+        }
         #[cfg(feature = "transport-mkcp")]
         if crate::mkcp::is_peer_write_closed(&error) {
             return Self::MkcpUploadClosed;
@@ -742,53 +781,18 @@ impl UdpConnection {
             user: inbound_user,
             route_id: inbound_route_id,
         } = principal.clone();
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-        let (dn_tx, dn_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-        tokio::spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                let pkt = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    maybe = up_rx.recv() => match maybe {
-                        Some(p) => p,
-                        None => break,
-                    }
-                };
-                while tasks.try_join_next().is_some() {}
-                if tasks.len() >= dns.max_requests() {
-                    dns.capacity_drop();
-                    continue;
-                }
-                let dns_c = dns.clone();
-                let downlink_tx = dn_tx.clone();
-                let cancel_c = cancel.clone();
-                let sniff_protocol = weneed_routing_core::sniff_udp_datagram(
-                    &pkt,
-                    weneed_routing_core::SniffProtocolMask::ALL,
-                )
-                .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
-                .map(|m| m.protocol);
-                let ctx = weneed_dns::tun_dns::DnsHijackContext {
-                    source,
-                    target_port: Some(target_port),
-                    source_rewritten,
-                    inbound_user: inbound_user.clone(),
-                    inbound_route_id,
-                    sniff_protocol,
-                    capture_domain: capture_domain.clone(),
-                };
-                tasks.spawn(async move {
-                    if let Some(reply) = dns_c.query_datagram_with_context(ctx, &pkt, &cancel_c).await {
-                        let _ = downlink_tx.send(reply).await;
-                    }
-                });
-            }
-            tasks.abort_all();
-        });
+        let context = weneed_dns::tun_dns::DnsHijackContext {
+            source,
+            target_port: Some(target_port),
+            source_rewritten,
+            inbound_user,
+            inbound_route_id,
+            sniff_protocol: None,
+            capture_domain,
+        };
         Ok(UdpOpen {
             outbound_index: usize::MAX,
-            connection: Some(Self::from_channel(dn_rx, up_tx)),
+            connection: Some(dns::open(dns, context, cancel)),
             stream: None,
             udp_timeout_secs_override: None,
         })

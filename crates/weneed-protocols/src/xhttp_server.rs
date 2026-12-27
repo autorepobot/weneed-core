@@ -213,7 +213,8 @@ impl Options {
             codec,
         )
         .map_err(|_| "invalid XHTTP HTTP/1.1 admission limits")?
-        .watch_streaming_peer();
+        .watch_streaming_peer()
+        .with_application_lifetime();
         // The H1 loop owns one request at a time, independent of lifetime totals.
         let h1 = if matches!(
             plan.native(),
@@ -314,7 +315,7 @@ impl QueuedApplication {
         if stop.is_cancelled() || boundary.response_aborted().is_cancelled() {
             return;
         }
-        let outcome = self.io.begin_application(stop);
+        let outcome = self.io.begin_application();
         let session = CancellationToken::new();
         let work = handler(self, session.clone());
         tokio::pin!(work);
@@ -650,7 +651,7 @@ where
                     application.supervise(&stop, async move |application, cancel| {
                         let QueuedApplication { io, admitted_at, _permit, handshake: pending } = application;
                         if cancel.is_cancelled() {
-                            return ApplicationOutcome::Cancelled;
+                            return ApplicationOutcome::Failed;
                         }
                         owner.cancel = cancel;
                         owner.peer = io.application_peer();
@@ -676,8 +677,9 @@ where
                                 None,
                             )).await
                         } else {
+                            let boundary = io.upload_boundary();
                             Box::pin(vless_stream_server::run_with_outcome(
-                                io, &service, &owner, deadline, drain, established,
+                                io, &service, &owner, deadline, drain, established, Some(boundary),
                             )).await
                         }
                     }).await;
@@ -1014,7 +1016,7 @@ impl Server {
                 Arc::clone(router),
                 context.cancellation.clone(),
                 context.cancellation.clone(),
-                self.h1_policy,
+                self.h1_policy.with_tls_datagram_end(tls),
                 weneed_xhttp::xhttp_h1_server::H1EndpointPeerContext {
                     peer: context.peer,
                     endpoint: conn_endpoint,

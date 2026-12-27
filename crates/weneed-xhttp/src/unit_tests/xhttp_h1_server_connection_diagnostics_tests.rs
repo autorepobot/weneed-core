@@ -291,7 +291,7 @@ async fn max_h1_chunk_body_and_single_write_streaming_chunk_preserve_diagnostics
             &mut sink,
             &mut bytes_written,
             super::super::connection_io::H1DuplexIo {
-                deadline: Instant::now() + Duration::from_secs(10),
+                lifetime: (Instant::now() + Duration::from_secs(10)).into(),
                 forced: &forced,
                 limits: weneed_stream_transport::http1::H1CodecLimits::default(),
                 upload_finished: None,
