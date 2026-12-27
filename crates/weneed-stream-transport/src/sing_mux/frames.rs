@@ -191,6 +191,23 @@ pub(super) enum Incoming {
     Stream(Framing, Inbound),
     Ping(u32),
     Ignore,
+    End,
+}
+
+/// Only EOF before the very first header byte is a clean carrier end.
+/// Keep one read for a complete header, including on the hot data path.
+async fn read_header(
+    rd: &mut (impl AsyncRead + Unpin),
+    header: &mut [u8],
+) -> io::Result<bool> {
+    let count = rd.read(header).await?;
+    if count == 0 {
+        return Ok(false);
+    }
+    if count < header.len() {
+        rd.read_exact(&mut header[count..]).await?;
+    }
+    Ok(true)
 }
 
 async fn read_payload(rd: &mut (impl AsyncRead + Unpin), length: usize) -> io::Result<BytesMut> {
@@ -206,7 +223,9 @@ pub(super) async fn read_smux(
     raw_v1_only: bool,
 ) -> io::Result<Incoming> {
     let mut header = [0; SMUX_HEADER_LEN];
-    rd.read_exact(&mut header).await?;
+    if !read_header(rd, &mut header).await? {
+        return Ok(Incoming::End);
+    }
     let version = match header[0] {
         SMUX_VERSION_1 => Framing::SmuxV1,
         SMUX_VERSION_2 if !raw_v1_only => Framing::SmuxV2,
@@ -240,7 +259,9 @@ pub(super) async fn read_smux(
 
 pub(super) async fn read_yamux(rd: &mut (impl AsyncRead + Unpin)) -> io::Result<Incoming> {
     let mut header = [0; YAMUX_HEADER_LEN];
-    rd.read_exact(&mut header).await?;
+    if !read_header(rd, &mut header).await? {
+        return Ok(Incoming::End);
+    }
     if header[0] != YAMUX_VERSION {
         return Err(io::ErrorKind::InvalidData.into());
     }

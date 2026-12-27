@@ -17,18 +17,31 @@ pub trait RawNetworkCancellationProbe: Send + Sync {
     fn observe_tun_flow_stop(&self, consumer_cancellation: &CancellationToken) -> bool;
 }
 
+/// A transport may need time to finish its own requests before an empty
+/// carrier reaches a physical idle deadline. Its owner must be held weakly.
+pub(crate) trait CarrierActivity: Send + Sync {
+    fn set_idle(&self, idle: bool);
+    fn idle_budget(&self) -> Option<std::time::Duration>;
+}
+
 /// One eligibility check per physical leg of a proxy multiplex carrier.
 /// A check may only deny a new child. It never cancels an admitted stream.
 #[derive(Default)]
 pub struct CarrierReuse {
     checks: Vec<Box<dyn Fn() -> bool + Send + Sync>>,
-    usage: Vec<Box<dyn Fn(bool) + Send + Sync>>,
+    usage: Vec<Box<dyn CarrierActivity>>,
 }
 
 impl CarrierReuse {
     #[must_use]
     pub fn allows_new_child(&self) -> bool {
         self.checks.iter().all(|check| check())
+            && self.idle_budget().is_none_or(|left| !left.is_zero())
+    }
+
+    #[must_use]
+    pub fn idle_budget(&self) -> Option<std::time::Duration> {
+        self.usage.iter().filter_map(|leg| leg.idle_budget()).min()
     }
 
     #[must_use]
@@ -38,8 +51,8 @@ impl CarrierReuse {
 
     /// Called under the child admission gate, never from a per-packet path.
     pub fn set_idle(&self, idle: bool) {
-        for observe in &self.usage {
-            observe(idle);
+        for leg in &self.usage {
+            leg.set_idle(idle);
         }
     }
 }
@@ -110,7 +123,7 @@ impl RawSessionFacts {
     }
 
     #[cfg(feature = "transport-xhttp-h3")]
-    pub(crate) fn observe_mux_load<F: Fn(bool) + Send + Sync + 'static>(&self, build: impl FnOnce() -> F) {
+    pub(crate) fn observe_mux_load<F: CarrierActivity + 'static>(&self, build: impl FnOnce() -> F) {
         if let Some(checks) = &self.reuse {
             let callback = build();
             checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)

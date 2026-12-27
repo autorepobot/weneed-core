@@ -198,42 +198,40 @@ async fn joining_a_completed_handler_preserves_partial_sibling_headers() {
 }
 
 #[tokio::test]
-async fn cancelled_server_end_is_retryable_and_uses_one_channel_slot() {
+async fn shutdown_reserves_one_end_even_when_the_data_queue_is_full() {
     let (tx, mut rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
-    let mut writer = MuxNatWriteAdapter::new(7, tx.clone(), cancel.clone());
+    let ends = EndQueue::default();
+    let mut writer = MuxNatWriteAdapter::new(7, tx.clone(), cancel.clone(), ends.clone());
     writer.write_all(b"last").await.expect("fill wire queue");
     tokio::select! {
         biased;
-        result = writer.shutdown() => panic!("END cannot be committed yet: {result:?}"),
+        result = writer.write_all(b"pending") => panic!("DATA cannot be committed yet: {result:?}"),
         () = std::future::ready(()) => {}
     }
-    assert_eq!(rx.recv().await.expect("DATA").frame.status, MuxStatus::Keep);
     tokio::time::timeout(LIMIT, writer.shutdown())
         .await
-        .expect("capacity wakes END")
+        .expect("END is independent of DATA capacity")
         .expect("END");
     writer.shutdown().await.expect("idempotent finish");
-    assert_eq!(rx.recv().await.expect("END").frame.status, MuxStatus::End);
+    writer.finish();
+    assert!(ends.contains(7));
+    assert_eq!(rx.recv().await.expect("DATA").frame.status, MuxStatus::Keep);
+    ends.flushed(7).expect("only one END");
+    assert!(!ends.contains(7));
     assert!(matches!(
         rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    let mut blocked = MuxNatWriteAdapter::new(8, tx, cancel.clone());
+    let mut blocked = MuxNatWriteAdapter::new(8, tx, cancel.clone(), ends.clone());
     blocked.write_all(b"held").await.expect("saturate writer");
-    let finish = blocked.shutdown();
-    tokio::pin!(finish);
-    tokio::select! {
-        biased;
-        result = &mut finish => panic!("premature finish {result:?}"),
-        () = std::future::ready(()) => {}
-    }
     cancel.cancel();
-    let failure = tokio::time::timeout(LIMIT, finish)
+    let failure = tokio::time::timeout(LIMIT, blocked.shutdown())
         .await
         .expect("cancelled shutdown")
         .expect_err("channel still full");
     assert_eq!(failure.kind(), std::io::ErrorKind::Interrupted);
+    assert!(!ends.contains(8));
 }
 
 #[tokio::test]
@@ -243,10 +241,19 @@ async fn writer_finishes_after_eof_even_if_a_migration_route_still_has_a_sender(
     route.try_send(mux_end_msg(9)).expect("queue final frame");
     let done = CancellationToken::new();
     done.cancel();
-    tokio::time::timeout(LIMIT, writer::run(io, wire, CancellationToken::new(), done, CancellationToken::new()))
-        .await
-        .expect("route must not pin the detached writer")
-        .expect("clean drain");
+    tokio::time::timeout(
+        LIMIT,
+        writer::run(
+            io,
+            wire,
+            CancellationToken::new(),
+            done,
+            EndQueue::default(),
+        ),
+    )
+    .await
+    .expect("route must not pin the detached writer")
+    .expect("clean drain");
     assert!(route.is_closed());
     let last = read_forward_mux_frame(&mut peer)
         .await
@@ -277,7 +284,13 @@ async fn server_carrier_cancellation_and_idle_deadline_interrupt_the_transport_f
     let (sender, wire) = mpsc::channel(1);
     drop(sender);
     let cancel = CancellationToken::new();
-    let run = writer::run(Stall, wire, cancel.clone(), CancellationToken::new(), CancellationToken::new());
+    let run = writer::run(
+        Stall,
+        wire,
+        cancel.clone(),
+        CancellationToken::new(),
+        EndQueue::default(),
+    );
     tokio::pin!(run);
     tokio::select! {
         biased;
@@ -293,9 +306,10 @@ async fn server_carrier_cancellation_and_idle_deadline_interrupt_the_transport_f
     let (sender, wire) = mpsc::channel(1);
     drop(sender);
     let mut tasks = JoinSet::new();
-    let shutdown = CancellationToken::new();
+    let ends = EndQueue::default();
+    let shutdown = ends.shutdown_started().clone();
     let cancel = CancellationToken::new();
-    tasks.spawn(writer::run(Stall, wire, cancel.clone(), CancellationToken::new(), shutdown.clone()));
+    tasks.spawn(writer::run(Stall, wire, cancel.clone(), CancellationToken::new(), ends));
     tokio::time::timeout(LIMIT, shutdown.cancelled()).await.expect("entered FIN");
     let result = tokio::time::timeout(LIMIT, finish_carrier(
         &mut tokio::io::empty(), &mut tasks, &shutdown, &cancel, true,

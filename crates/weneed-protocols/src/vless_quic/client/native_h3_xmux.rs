@@ -136,25 +136,15 @@ pub(super) struct StreamSlots {
 }
 
 impl StreamSlots {
+    pub(super) fn is_parked(&self) -> bool {
+        self.parked.get().is_some_and(|marker| marker.load(Ordering::Relaxed))
+    }
+
     pub(super) fn track_mux(&self, facts: &crate::vless_raw_state::RawSessionFacts, parent: &Arc<Parent>) {
-        facts.observe_mux_load(|| {
-            let parked = Arc::downgrade(self.parked.get_or_init(Arc::default));
-            let fixed = self.fixed as usize;
-            let owner = Arc::downgrade(parent);
-            move |empty| {
-                if let Some(parent) = owner.upgrade() {
-                    // Upgrading the weak reference and releasing the reservation
-                    // share the activity gate, including packet parent rotation.
-                    parent.activity.send_if_modified(|activity| {
-                        let Some(marker) = parked.upgrade() else { return false };
-                        if marker.swap(empty, Ordering::Relaxed) == empty {
-                            return false;
-                        }
-                        activity.parked.transition(empty, fixed);
-                        true
-                    });
-                }
-            }
+        facts.observe_mux_load(|| super::parked_carriers::Observation {
+            parked: Arc::downgrade(self.parked.get_or_init(Arc::default)),
+            fixed: self.fixed as usize,
+            owner: Arc::downgrade(parent),
         });
     }
 

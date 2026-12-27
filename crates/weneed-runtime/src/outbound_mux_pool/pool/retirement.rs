@@ -82,7 +82,7 @@ impl Pending {
                 let mut ledger = Ledger::lock(&owner);
                 ledger.release(&self);
                 if let Err(error) = outcome {
-                    ledger.failed |= error != EndFailure::Revoked;
+                    ledger.failed |= !matches!(error, EndFailure::Revoked | EndFailure::IdleExpired);
                     drop(ledger);
                     crate::h2_diag_observe::note_lifecycle_event("mux:carrier_end", || {
                         format!("{error:?}")

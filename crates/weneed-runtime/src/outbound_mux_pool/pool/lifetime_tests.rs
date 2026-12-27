@@ -22,6 +22,8 @@ mod retirement;
 mod sing_mux;
 #[cfg(feature = "udp-relay")]
 mod udp_commit;
+#[cfg(feature = "udp-relay")]
+mod udp_shutdown;
 
 fn cool_entry(session: &Arc<MuxCoolClientSession>, total: u32) -> Arc<CarrierEntry> {
     Arc::new(CarrierEntry {

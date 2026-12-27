@@ -774,7 +774,12 @@ impl AdaptiveUdpNatPool {
         self.submit(dest, payload, crate::udp_hooks::submission::Completion::Queued).await
     }
 
-    pub(crate) async fn send_confirmed(
+    /// Wait for the selected writer to finish the datagram before a terminal
+    /// frame can close the association. This does not acknowledge remote delivery.
+    ///
+    /// # Errors
+    /// Propagates planning, cancellation and local writer failures.
+    pub async fn send_confirmed(
         &self,
         dest: Destination,
         payload: Vec<u8>,

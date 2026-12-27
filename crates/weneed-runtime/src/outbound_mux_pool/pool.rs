@@ -179,14 +179,13 @@ impl Drop for AcquiredCarrier {
     }
 }
 
+#[derive(Default)]
 pub(super) struct MuxPoolState {
     pub(super) carriers: Vec<Arc<CarrierEntry>>,
     pub(super) closed: bool,
     idle: idle::IdleWorkers,
     #[cfg(feature = "udp-relay")]
-    udp_drivers: tokio::task::JoinSet<bool>,
-    #[cfg(feature = "udp-relay")]
-    udp_failed: bool,
+    udp_drivers: super::udp_drivers::UdpDrivers,
 }
 
 pub(super) struct WaiterSlot<'a>(&'a AtomicUsize);
@@ -228,15 +227,7 @@ impl OutboundMuxPool {
             #[cfg(feature = "udp-relay")]
             udp_encoding,
             carrier_endpoint: Box::new(carrier_endpoint),
-            state: Arc::new(Mutex::new(MuxPoolState {
-                carriers: Vec::new(),
-                closed: false,
-                idle: idle::IdleWorkers::default(),
-                #[cfg(feature = "udp-relay")]
-                udp_drivers: tokio::task::JoinSet::new(),
-                #[cfg(feature = "udp-relay")]
-                udp_failed: false,
-            })),
+            state: Arc::new(Mutex::new(MuxPoolState::default())),
             connecting_waiters: AtomicUsize::new(0),
             dials: Arc::new(DialSlots::default()),
             idle_drain: CancellationToken::new(),

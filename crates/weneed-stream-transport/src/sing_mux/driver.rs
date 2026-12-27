@@ -274,6 +274,17 @@ impl Accept {
                 }
             };
             match frame {
+                Incoming::End => {
+                    if let Self::Server(requests) = self
+                        && requests.activity.retire_if_empty()
+                    {
+                        // The application owner now drains the writer and
+                        // cancels this receive loop before reclaiming the I/O.
+                        // Returning here would drop the other half first.
+                        return std::future::pending().await;
+                    }
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
                 Incoming::Ignore => {}
                 Incoming::Ping(value) => session.output.reply(0, frames::pong(value))?,
                 Incoming::Stream(framing, inbound) => {

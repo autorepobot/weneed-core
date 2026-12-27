@@ -343,7 +343,10 @@ pub struct VlessRawIoSnapshot {
     pub ws_closure: Option<crate::ws_transport::WsClosureSnapshot>,
 }
 
+mod idle_expiry;
 mod registry;
+#[cfg(feature = "transport-xhttp-h3")]
+pub(crate) use registry::CarrierActivity;
 #[cfg(feature = "tun-tcp")]
 pub use registry::RawNetworkCancellationProbe;
 

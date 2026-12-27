@@ -5,6 +5,7 @@ use super::*;
 use crate::sing_mux::SingMuxProtocol;
 use weneed_routing_core::{Host, Network};
 
+mod abandonment;
 mod transport;
 use transport::{DATA, Mode, Wire};
 

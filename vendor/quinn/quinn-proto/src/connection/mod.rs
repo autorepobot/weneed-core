@@ -203,6 +203,8 @@ pub struct Connection {
     permit_idle_reset: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
+    /// Origin of the current idle interval, before the local three-PTO floor.
+    idle_started: Instant,
     /// Per-connection value, initially inherited from the transport.
     keep_alive_interval: Option<Duration>,
     /// The time we send next bundled ACK
@@ -347,6 +349,7 @@ impl Connection {
                 None | Some(VarInt(0)) => None,
                 Some(dur) => Some(Duration::from_millis(dur.0)),
             },
+            idle_started: now,
             keep_alive_interval: config.keep_alive_interval,
             timers: TimerTable::default(),
             authentication_failures: 0,
@@ -2127,12 +2130,24 @@ impl Connection {
             return;
         }
         let dt = cmp::max(timeout, 3 * self.pto(space));
+        self.idle_started = now;
         self.timers.set(Timer::Idle, now + dt);
     }
 
     /// Effective idle timeout, including the peer's transport parameters when known.
     pub fn idle_timeout(&self) -> Option<Duration> {
         self.idle_timeout
+    }
+
+    /// Time left to start a graceful close and the current application-data PTO.
+    /// The peer may have a shorter PTO, so do not count the local three-PTO
+    /// extension as usable time. Recheck after traffic or a path change.
+    pub fn idle_close_window(&self, now: Instant) -> Option<(Duration, Duration)> {
+        let until = self.timers.get(Timer::Idle)?;
+        let elapsed = now.saturating_duration_since(self.idle_started);
+        let nominal = self.idle_timeout?.saturating_sub(elapsed);
+        let remaining = nominal.min(until.saturating_duration_since(now));
+        Some((remaining, self.pto(SpaceId::Data)))
     }
 
     /// Change only this connection's keep-alive timer. This never moves
@@ -4360,6 +4375,34 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+    #[test]
+    fn the_local_probe_floor_cannot_extend_the_peer_close_window() -> Result<(), Box<dyn std::error::Error>> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone())?;
+        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots))?;
+        let mut endpoint = crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let t = Instant::now();
+        let (_, mut c) = endpoint.connect(t, config, "127.0.0.1:4433".parse()?, "localhost")?;
+        let window = c.pto(SpaceId::Data).min(Duration::from_secs(1));
+        assert!(!window.is_zero());
+        c.idle_timeout = Some(window);
+        c.reset_idle_timeout(t, SpaceId::Data);
+        let armed = c.timers.get(Timer::Idle).ok_or("missing idle deadline")?;
+        assert!(armed > t + window);
+        let partial = window / 2;
+        let remaining = |c: &Connection, now| c.idle_close_window(now).map(|(left, _)| left);
+        assert_eq!(remaining(&c, t + partial), Some(window - partial));
+        assert_eq!(remaining(&c, t + window), Some(Duration::ZERO));
+        assert_eq!(c.timers.get(Timer::Idle), Some(armed));
+        c.reset_idle_timeout(t + window, SpaceId::Data);
+        assert_eq!(remaining(&c, t + window), Some(window));
+        c.timers.stop(Timer::Idle);
+        assert_eq!(remaining(&c, t + window), None);
+        Ok(())
+    }
 
     #[cfg(feature = "rustls-ring")]
     #[test]

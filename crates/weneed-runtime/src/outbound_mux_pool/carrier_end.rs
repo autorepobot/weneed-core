@@ -10,6 +10,7 @@ use crate::socks_async_session::AsyncSocksSessionError;
 use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -23,6 +24,7 @@ pub(super) enum EndFailure {
     Shutdown(io::ErrorKind),
     Panicked,
     Revoked,
+    IdleExpired,
     Aborted,
 }
 
@@ -33,6 +35,8 @@ impl EndFailure {
             == VlessRawFailureKind::Cancelled
         {
             Self::Revoked
+        } else if crate::vless_raw_state::CarrierReuse::is_idle_expiry(error) {
+            Self::IdleExpired
         } else {
             operation(error.kind())
         }
@@ -41,6 +45,11 @@ impl EndFailure {
     pub(super) fn inbound(self) -> AsyncSocksSessionError {
         let (direction, operation, kind) = match self {
             Self::Read(kind) => (SocksRelayDirection::Uplink, SocksRelayOperation::Read, kind),
+            Self::IdleExpired => (
+                SocksRelayDirection::Uplink,
+                SocksRelayOperation::Read,
+                io::ErrorKind::TimedOut,
+            ),
             Self::Write(kind) => (
                 SocksRelayDirection::Downlink,
                 SocksRelayOperation::Write,
@@ -72,6 +81,7 @@ pub(super) struct Returned<T = RawMuxCarrierIo> {
     io: Mutex<Option<Box<T>>>,
     end: CancellationToken,
     driver_error: std::sync::OnceLock<EndFailure>,
+    read_eof: AtomicBool,
     packet_without_fin: bool,
 }
 
@@ -86,6 +96,7 @@ impl<T> Returned<T> {
             io: Mutex::new(None),
             end: CancellationToken::new(),
             driver_error: std::sync::OnceLock::new(),
+            read_eof: AtomicBool::new(false),
             packet_without_fin,
         });
         (
@@ -133,7 +144,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Returned<T> {
             .ok_or(EndFailure::Aborted)?;
         let (mut reader, mut writer) = tokio::io::split(&mut *io);
         let downlink = async {
-            if self.packet_without_fin {
+            if self.packet_without_fin || self.read_eof.load(Ordering::Acquire) {
                 return Ok(());
             }
             // Once the framing owner has left, no payload may silently
@@ -184,7 +195,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for Borrowed<T> {
         let before = output.remaining();
         let result = Pin::new(self.io()?).poll_read(cx, output);
         self.returned.observe(&result, EndFailure::Read);
-        if before != 0 && output.remaining() == before && result.is_ready() {
+        if before != 0 && output.remaining() == before && matches!(result, Poll::Ready(Ok(()))) {
+            self.returned.read_eof.store(true, Ordering::Release);
             self.returned.end.cancel();
         }
         result

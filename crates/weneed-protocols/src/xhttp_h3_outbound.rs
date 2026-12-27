@@ -1474,7 +1474,8 @@ impl AsyncRead for DownloadIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.reader).poll_read(cx, output)
+        let result = Pin::new(&mut self.reader).poll_read(cx, output);
+        result.map_err(|error| self.parent.response_failure(error))
     }
 }
 
@@ -1624,6 +1625,10 @@ impl ClientIo {
         };
         self.post = PostResponse::Inactive;
         if let Err(error) = result {
+            let error = match &self.primary {
+                Some(parent) => parent.response_failure(error),
+                None => error,
+            };
             let error = Arc::new(error);
             self.post = PostResponse::Failed(Arc::clone(&error));
             // The GET receive half and the POST send half are session-local.
@@ -1677,7 +1682,17 @@ impl ClientIo {
             return Poll::Ready(Ok(()));
         }
         let before = output.remaining();
-        ready!(Pin::new(&mut self.download).poll_read(cx, output))?;
+        if let Err(error) = ready!(Pin::new(&mut self.download).poll_read(cx, output)) {
+            // External downloads classify against their own physical leg.
+            let source = match self.download.response {
+                ReadState::External(_) => None,
+                _ => self.download_parent.as_ref().or(self.primary.as_ref()),
+            };
+            return Poll::Ready(Err(match source {
+                Some(parent) => parent.response_failure(error),
+                None => error,
+            }));
+        }
         if output.remaining() == before {
             self.download_finished = true;
             return self.poll_post(cx, Half::Download);

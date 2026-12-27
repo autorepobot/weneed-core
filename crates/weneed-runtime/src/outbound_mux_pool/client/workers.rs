@@ -110,10 +110,12 @@ async fn read_loop(mut input: impl AsyncRead + Unpin, subs: &Substreams) {
             MuxStatus::Keep => subs.lock().await.get(&frame.session_id).cloned(),
         };
         // Do not hold the registry while backpressuring a single receiver.
-        let Some(payload) = frame.payload.filter(|data| !data.is_empty()) else {
+        // Absence of the DATA field is distinct from a zero-byte datagram.
+        let Some(payload) = frame.payload else {
             continue;
         };
         let delivered = match target {
+            Some(MuxCoolSubstreamTx::Tcp(_)) if payload.is_empty() => continue,
             Some(MuxCoolSubstreamTx::Tcp(tx)) => tx.send(payload).await.is_ok(),
             #[cfg(feature = "udp-relay")]
             Some(MuxCoolSubstreamTx::Udp { sender, cancel }) => tokio::select! {

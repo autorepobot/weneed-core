@@ -653,6 +653,9 @@ async fn handle_sing_mux_tcp_substream(
 }
 
 #[cfg(feature = "udp-relay")]
+mod udp_relay;
+
+#[cfg(feature = "udp-relay")]
 async fn handle_sing_mux_udp_packet_addr(
     mut sub: InboundMuxStream,
     ctx: &InboundMuxDispatchContext,
@@ -685,16 +688,16 @@ async fn handle_sing_mux_udp_packet_addr(
         let _ = sub.stream.send_error_and_close("policy expired or evicted").await;
         return;
     }
-    if sub.stream.send_success().await.is_err() {
+    let deadline = Instant::now() + ctx.establishment_timeout;
+    if !udp_relay::acknowledge(&mut sub, deadline, cancellation, policy_watch.as_ref()).await {
         return;
     }
-    let mut udp_io = SingMuxUdpStream::new(sub.stream, true, fixed_vless);
+    let udp_io = SingMuxUdpStream::new(sub.stream, true, fixed_vless);
     let capture_domain = ctx
         .endpoint_context
         .as_ref()
         .and_then(crate::proxy_protocol::InboundEndpointContext::netns_capture_domain);
-    let session_cancel = CancellationToken::new();
-    let (pool, mut reply_rx) = weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
+    let (pool, replies) = weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
         weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
             Arc::clone(udp_dispatcher),
             ctx.resource_budgets.clone(),
@@ -703,7 +706,7 @@ async fn handle_sing_mux_udp_packet_addr(
             None,
             ctx.principal.clone(),
             ctx.udp_nat,
-            session_cancel.clone(),
+            cancellation.clone(),
         )
         .with_dns_hijack(udp_dispatcher.dns_hijack())
         .with_local_addr(Some(ctx.local_addr))
@@ -718,51 +721,13 @@ async fn handle_sing_mux_udp_packet_addr(
         .with_rate_limiter(rate_limiter)
         .with_udp_idle_policy(udp_idle_base, None),
     );
-    loop {
-        let idle_deadline = pool.next_policy_idle_deadline();
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            () = async {
-                match &policy_watch {
-                    Some(w) => w.wait_cancelled_or_expired().await,
-                    None => std::future::pending().await,
-                }
-            } => break,
-            () = weneed_protocols::connection_policy::sleep_until_optional(idle_deadline) => {
-                pool.evict_idle_by_policy().await;
-                if pool.is_session_idle_expired() {
-                    break;
-                }
-            }
-            pkt = reply_rx.recv() => {
-                let Some(reply) = pkt else { break };
-                let vless_src = route_dest_to_vless(&reply.source);
-                if udp_io.send_packet(&vless_src, &reply.payload).await.is_err() {
-                    break;
-                }
-            }
-            rec = udp_io.recv_packet() => {
-                let Ok(Some((dst, data))) = rec else { break };
-                if is_forbidden_nested_mux_vless_dest(&dst)
-                    || (ctx.is_trojan && is_forbidden_trojan_mux_vless_dest(&dst))
-                {
-                    continue;
-                }
-                let Ok(route_dst) = vless_dest_to_route_udp(&dst) else { continue };
-                let _ = pool.send_to(route_dst, data).await;
-            }
-        }
-    }
-    session_cancel.cancel();
-    pool.close().await;
+    let route = udp_relay::Route::Addressed {
+        pool, replies, trojan: ctx.is_trojan, setup: ctx.establishment_timeout,
+    };
+    udp_relay::run(udp_io, route, cancellation, policy_watch.as_ref()).await;
 }
 
 #[cfg(feature = "udp-relay")]
-#[allow(
-    clippy::too_many_lines,
-    reason = "connected sing-mux UDP substream handles policy watch, DNS hijack, rateLimit, and idle timeout in one loop"
-)]
 async fn handle_sing_mux_udp_connected(
     mut sub: InboundMuxStream,
     ctx: &InboundMuxDispatchContext,
@@ -794,15 +759,8 @@ async fn handle_sing_mux_udp_connected(
     let open_fut = ctx.open_udp_destination(udp_dispatcher, route_dst, deadline, cancellation);
     let open = tokio::select! {
         biased;
-        () = async {
-            match &policy_watch {
-                Some(w) => w.wait_cancelled_or_expired().await,
-                None => std::future::pending().await,
-            }
-        } => {
-            let _ = sub.stream.send_error_and_close("policy expired or evicted").await;
-            return;
-        }
+        () = udp_relay::revoked(cancellation, policy_watch.as_ref()) => return,
+        () = tokio::time::sleep_until(deadline.into()) => return,
         res = open_fut => res,
     };
     let open = match open {
@@ -859,56 +817,13 @@ async fn handle_sing_mux_udp_connected(
             Some(weneed_protocols::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT),
             |t| t.udp_idle,
         );
-    if sub.stream.send_success().await.is_err() {
+    if !udp_relay::acknowledge(&mut sub, deadline, cancellation, policy_watch.as_ref()).await {
         return;
     }
-    let mut udp_io = SingMuxUdpStream::new(sub.stream, false, fixed_vless);
-    let (mut r, mut w) = conn.split();
-    let mut last_active = tokio::time::Instant::now();
-    loop {
-        let idle_deadline = udp_idle.map(|d| last_active + d);
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => break,
-            () = async {
-                match &policy_watch {
-                    Some(w) => w.wait_cancelled_or_expired().await,
-                    None => std::future::pending().await,
-                }
-            } => break,
-            () = weneed_protocols::connection_policy::sleep_until_optional(idle_deadline) => break,
-            rec = udp_io.recv_packet() => {
-                match rec {
-                    Ok(Some((_d, data))) => {
-                        if let Some(limiter) = rate_limiter.as_ref()
-                            && limiter.try_consume_udp_upload(data.len()).is_err()
-                        {
-                            continue;
-                        }
-                        if w.send(&data).await.is_err() { break; }
-                        last_active = tokio::time::Instant::now();
-                    }
-                    _ => break,
-                }
-            }
-            dn = r.recv() => {
-                match dn {
-                    Ok(data) => {
-                        if let Some(limiter) = rate_limiter.as_ref()
-                            && limiter.try_consume_udp_download(data.len()).is_err()
-                        {
-                            continue;
-                        }
-                        if udp_io.send_packet(&Destination { address: Address::Ipv4(std::net::Ipv4Addr::UNSPECIFIED), port: 0 }, &data).await.is_err() {
-                            break;
-                        }
-                        last_active = tokio::time::Instant::now();
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
+    let udp_io = SingMuxUdpStream::new(sub.stream, false, fixed_vless);
+    let (reader, writer) = conn.split();
+    let route = udp_relay::Route::Fixed { reader, writer, limiter: rate_limiter, idle: udp_idle };
+    udp_relay::run(udp_io, route, cancellation, policy_watch.as_ref()).await;
 }
 
 #[cfg(feature = "udp-relay")]

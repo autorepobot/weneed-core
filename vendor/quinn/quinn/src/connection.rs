@@ -619,6 +619,13 @@ impl Connection {
         self.0.state.lock("idle_timeout").inner.idle_timeout()
     }
 
+    /// Remaining negotiated idle time and application-data PTO, sampled
+    /// together without extending the idle timer or sending a probe.
+    pub fn idle_close_window(&self) -> Option<(Duration, Duration)> {
+        let conn = self.0.state.lock("idle_close_window");
+        conn.inner.idle_close_window(conn.runtime.now())
+    }
+
     /// Set this connection's keep-alive interval without changing other
     /// connections using the same configuration. Zero and `None` disarm it.
     pub fn set_keep_alive_interval(&self, interval: Option<Duration>) {

@@ -115,14 +115,18 @@ impl Ingress {
         // future when consumption wakes us in the middle of the next read.
         let read = frames::read_smux(reader, raw_v1);
         tokio::pin!(read);
-        tokio::select! {
+        let frame = tokio::select! {
             biased;
             ready = self.retry(session) => {
                 ready?;
                 read.await
             }
             next = &mut read => next,
+        }?;
+        if matches!(frame, Incoming::End) && self.pending.is_some() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        Ok(frame)
     }
 
     pub(super) async fn deliver(

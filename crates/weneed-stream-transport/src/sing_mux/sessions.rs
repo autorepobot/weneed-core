@@ -756,6 +756,9 @@ impl Drop for TrojanGoSmuxServerSession {
 mod companion_tests;
 
 #[cfg(test)]
+mod peer_end_tests;
+
+#[cfg(test)]
 mod bounded_shutdown_tests {
     use super::*;
     use std::time::{Duration, Instant};

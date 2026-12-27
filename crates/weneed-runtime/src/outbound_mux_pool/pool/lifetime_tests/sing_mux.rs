@@ -5,6 +5,77 @@ use super::*;
 use crate::sing_mux::{SingMuxProtocol, SingMuxServerSession};
 use tokio::io::AsyncWriteExt;
 
+#[cfg(feature = "udp-relay")]
+#[tokio::test]
+async fn empty_datagrams_round_trip_on_fixed_and_addressed_sing_mux_streams() {
+    tokio::time::timeout(BOUND, async {
+        for protocol in [
+            SingMuxProtocol::Smux,
+            SingMuxProtocol::Yamux,
+            SingMuxProtocol::H2Mux,
+        ] {
+            for multi in [false, true] {
+                let (entry, mut server) = connected(protocol).await;
+                let CarrierBackend::SingMux(client) = &entry.backend else {
+                    panic!("expected sing-mux")
+                };
+                let target = route_dest_to_vless(&destination());
+                let stream = client
+                    .open_stream(&StreamRequest {
+                        flags: STREAM_FLAG_UDP | if multi { STREAM_FLAG_ADDR } else { 0 },
+                        destination: target.clone(),
+                    })
+                    .await
+                    .expect("datagram stream");
+                let mut outbound = SingMuxUdpStream::new(stream, multi, target.clone());
+                outbound
+                    .send_packet(&target, &[])
+                    .await
+                    .expect("send empty");
+                let inbound = server
+                    .accept_stream()
+                    .await
+                    .expect("accept")
+                    .expect("logical stream");
+                let mut peer = SingMuxUdpStream::new(inbound.stream, multi, target.clone());
+                assert_eq!(
+                    peer.recv_packet()
+                        .await
+                        .expect("read request")
+                        .expect("packet")
+                        .1,
+                    b""
+                );
+                peer.send_packet(&target, &[]).await.expect("empty reply");
+                peer.send_packet(&target, b"next")
+                    .await
+                    .expect("marker reply");
+                assert_eq!(
+                    outbound
+                        .recv_packet()
+                        .await
+                        .expect("read reply")
+                        .expect("packet")
+                        .1,
+                    b""
+                );
+                assert_eq!(
+                    outbound
+                        .recv_packet()
+                        .await
+                        .expect("read marker")
+                        .expect("packet")
+                        .1,
+                    b"next"
+                );
+                assert!(entry.retire(Instant::now() + BOUND).await);
+            }
+        }
+    })
+    .await
+    .expect("empty packet interop");
+}
+
 pub(super) async fn connected(protocol: SingMuxProtocol) -> (CarrierEntry, SingMuxServerSession) {
     let (local, peer) = tokio::io::duplex(256 * 1024);
     let cancel = CancellationToken::new();
@@ -196,7 +267,7 @@ async fn backpressured_datagrams(close_writer: bool) {
         drop(writer);
     }
     assert!(pool.shutdown_bounded(Instant::now() + BOUND).await);
-    assert!(pool.state.lock().await.udp_drivers.is_empty());
+    assert_eq!(pool.state.lock().await.udp_drivers.len(), 0);
 }
 
 #[cfg(feature = "udp-relay")]

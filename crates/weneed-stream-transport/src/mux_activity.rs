@@ -47,6 +47,22 @@ impl MuxActivity {
         matches!(*self.0.lock(), Phase::Retired)
     }
 
+    /// The peer supplied a complete framing end. Never treat loss of a
+    /// carrier with a live child or a pending opening as an idle close.
+    pub(crate) fn retire_if_empty(&self) -> bool {
+        let mut phase = self.0.lock();
+        match *phase {
+            Phase::InUse(_) => false,
+            Phase::Retired => true,
+            Phase::Empty(_) => {
+                *phase = Phase::Retired;
+                drop(phase);
+                self.0.changed.notify_waiters();
+                true
+            }
+        }
+    }
+
     /// A queued opening owns a lease until it is rejected or its handler exits.
     #[must_use]
     pub fn acquire(&self) -> Option<MuxLease> {
@@ -66,9 +82,7 @@ impl MuxActivity {
     /// Polling may be interrupted by control traffic or completed child tasks.
     /// The last release, not the next poll, starts a new empty interval.
     pub async fn retire_when_idle(&self, timeout: Option<Duration>) {
-        let Some(timeout) = timeout.filter(|d| !d.is_zero()) else {
-            return std::future::pending().await;
-        };
+        let timeout = timeout.filter(|d| !d.is_zero());
         loop {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
@@ -79,7 +93,7 @@ impl MuxActivity {
                     Phase::Retired => return,
                     Phase::InUse(_) => None,
                     Phase::Empty(start) => {
-                        let deadline = start.checked_add(timeout);
+                        let deadline = timeout.and_then(|span| start.checked_add(span));
                         if deadline.is_some_and(|limit| limit <= Instant::now()) {
                             *phase = Phase::Retired;
                             return;

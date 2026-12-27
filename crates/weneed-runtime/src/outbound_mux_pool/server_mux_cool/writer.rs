@@ -4,8 +4,9 @@
 //! The server owns the wire writer and each logical upload waits for real
 //! channel capacity. An END is published exactly once, after accepted DATA.
 
-use super::super::{MuxWireMsg, encode_forward_mux_frame, mux_end_msg};
+use super::super::server_outbox::EndQueue;
 use super::super::carrier_end::EndFailure;
+use super::super::{MuxWireMsg, encode_forward_mux_frame};
 use crate::vless_reverse::{MAX_MUX_TCP_CHUNK, MUX_OPT_DATA, MuxFrame, MuxStatus};
 use std::io;
 use std::pin::Pin;
@@ -14,52 +15,85 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use weneed_reality_server_flight::CancellationToken;
 
+#[cfg(test)]
+mod terminal_tests;
+
 pub(super) async fn run(
     mut writer: impl AsyncWrite + Unpin,
     mut receiver: mpsc::Receiver<MuxWireMsg>,
     cancel: CancellationToken,
     drain: CancellationToken,
-    shutting_down: CancellationToken,
-) -> Result<(), EndFailure> {
+    ends: EndQueue,
+) -> io::Result<()> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Ok(()),
+        error = ends.failure() => Err(error),
         result = async {
             let mut finishing = false;
+            let mut data_done = false;
             loop {
+                if data_done && ends.empty() {
+                    break;
+                }
                 let msg = tokio::select! {
                     biased;
                     () = drain.cancelled(), if !finishing => {
                         // An XUDP migration route can retain a sender to this
                         // old carrier. Do not wait for the route to be replaced.
                         receiver.close();
+                        ends.seal();
                         finishing = true;
                         continue;
                     }
-                    msg = receiver.recv() => msg,
+                    end = ends.next() => {
+                        let id = end?;
+                        // Drain only the already admitted prefix. New traffic
+                        // cannot starve a rejection or overtake its deadline.
+                        for _ in 0..receiver.len() {
+                            let frame=receiver.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+                            write_frame(&mut writer,frame).await?;
+                        }
+                        write_frame(&mut writer,ends.message(id)?).await?;
+                        ends.flushed(id)?;
+                        continue;
+                    }
+                    msg = receiver.recv(), if !data_done => msg,
                 };
-                let Some(msg) = msg else { break };
-                let bytes = encode_forward_mux_frame(&msg.frame,msg.global_id)
-                    .map_err(|_| EndFailure::Write(io::ErrorKind::InvalidData))?;
-                writer.write_all(&bytes).await.map_err(|err| EndFailure::Write(err.kind()))?;
-                writer.flush().await.map_err(|err| EndFailure::Write(err.kind()))?;
+                let Some(msg) = msg else {
+                    // An explicit XUDP END remains owned after carrier EOF.
+                    // A migrated route without an END has no reservation.
+                    data_done = true;
+                    continue;
+                };
+                write_frame(&mut writer,msg).await?;
             }
-            shutting_down.cancel();
-            writer.shutdown().await.map_err(|err| EndFailure::Shutdown(err.kind()))
+            ends.check()?;
+            ends.shutdown_started().cancel();
+            writer.shutdown().await
         } => result,
     }
+}
+
+async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), msg: MuxWireMsg) -> io::Result<()> {
+    let bytes = encode_forward_mux_frame(&msg.frame, msg.global_id)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
 }
 
 type Permit = mpsc::OwnedPermit<MuxWireMsg>;
 type Reservation = Pin<Box<dyn Future<Output = io::Result<Permit>> + Send>>;
 
 pub(super) async fn join(
-    tasks: &mut tokio::task::JoinSet<Result<(), EndFailure>>,
+    tasks: &mut tokio::task::JoinSet<io::Result<()>>,
     shutting_down: &CancellationToken,
     deadline: tokio::time::Instant,
 ) -> Result<(), EndFailure> {
     match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-        Ok(Some(Ok(result))) => result,
+        Ok(Some(Ok(Ok(())))) => Ok(()),
+        Ok(Some(Ok(Err(error)))) if shutting_down.is_cancelled() => Err(EndFailure::Shutdown(error.kind())),
+        Ok(Some(Ok(Err(error)))) => Err(EndFailure::Write(error.kind())),
         Ok(Some(Err(error))) if error.is_panic() => Err(EndFailure::Panicked),
         Ok(_) => Err(EndFailure::Aborted),
         Err(_) if shutting_down.is_cancelled() => Err(EndFailure::Shutdown(io::ErrorKind::TimedOut)),
@@ -71,6 +105,7 @@ pub(super) struct MuxNatWriteAdapter {
     sid: u16,
     sender: mpsc::Sender<MuxWireMsg>,
     cancel: CancellationToken,
+    ends: EndQueue,
     reservation: Option<Reservation>,
     ended: bool,
 }
@@ -80,11 +115,13 @@ impl MuxNatWriteAdapter {
         sid: u16,
         sender: mpsc::Sender<MuxWireMsg>,
         cancel: CancellationToken,
+        ends: EndQueue,
     ) -> Self {
         Self {
             sid,
             sender,
             cancel,
+            ends,
             reservation: None,
             ended: false,
         }
@@ -120,12 +157,16 @@ impl MuxNatWriteAdapter {
         Poll::Ready(permit)
     }
 
-    pub(super) async fn finish(&mut self) {
-        if self.shutdown().await.is_err() {
-            // The destination is already closed or the carrier was cancelled.
-            // No remaining upload can reuse this adapter.
-            self.ended = true;
+    pub(super) fn finish(&mut self) {
+        self.reservation = None;
+        if !self.ended && !self.cancel.is_cancelled() && !self.sender.is_closed() {
+            self.request_end();
         }
+    }
+
+    fn request_end(&mut self) {
+        self.ends.enqueue(self.sid);
+        self.ended = true;
     }
 }
 
@@ -158,12 +199,19 @@ impl AsyncWrite for MuxNatWriteAdapter {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.ended {
-            let permit = ready!(self.room(cx))?;
-            permit.send(mux_end_msg(self.sid));
-            self.ended = true;
+            self.reservation = None;
+            if self.cancel.is_cancelled() {
+                return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            if self.sender.is_closed() {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            // Reserve the same terminal as the dispatcher's fallback. The
+            // wire owner flushes the accepted DATA prefix before this END.
+            self.request_end();
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(self.ends.check())
     }
 }

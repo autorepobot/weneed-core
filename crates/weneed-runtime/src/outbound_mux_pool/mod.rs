@@ -518,7 +518,12 @@ mod datagram;
 mod migration;
 mod pool;
 mod server_mux_cool;
+mod server_outbox;
 mod server_sing_mux;
+#[cfg(feature = "udp-relay")]
+mod server_udp;
+#[cfg(feature = "udp-relay")]
+mod udp_drivers;
 
 pub(crate) use client::MuxUploadReady;
 #[cfg(feature = "udp-relay")]

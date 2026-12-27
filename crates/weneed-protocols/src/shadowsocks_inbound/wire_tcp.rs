@@ -457,6 +457,7 @@ async fn serve_shadowsocks_wire_dyn(
                         prepared.runtime.clock_arc(),
                     );
                     let (duplex, bridge) = server_bridge(ss_rd, ss_wr);
+                    let duplex = bridge.track_writes(duplex);
                     let parent_policy = admitted_policy.map(Arc::new);
                     let mut mux_ctx = build_shadowsocks_mux_ctx(
                         prepared,
@@ -493,6 +494,7 @@ async fn serve_shadowsocks_wire_dyn(
                     prepared.runtime.clock_arc(),
                 );
                 let (duplex, bridge) = server_bridge(ss_rd, ss_wr);
+                let duplex = bridge.track_writes(duplex);
                 let pending = PendingSocksConnect::for_inbound(
                     host_to_socks_host(target.destination.host()),
                     target.destination.port(),

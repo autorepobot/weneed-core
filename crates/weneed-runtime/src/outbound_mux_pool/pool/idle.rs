@@ -12,6 +12,61 @@ use tokio::task::JoinSet;
 
 use super::{CarrierBackend, CarrierEntry, DialSlots, MuxPoolState, Ordering, OutboundMuxPool};
 
+/// Idle traffic on a shared transport can move its physical deadline, but
+/// cannot restart this carrier's empty interval. The admission gate is
+/// checked separately before removal.
+async fn idle_interval(timeout: Duration, remaining: impl Fn() -> Option<Duration> + Send) {
+    if timeout.is_zero() {
+        return std::future::pending().await;
+    }
+    let end = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= end {
+            return;
+        }
+        let left = end - now;
+        let wait = remaining().map_or(left, |physical| physical.min(left));
+        if wait.is_zero() {
+            return;
+        }
+        tokio::time::sleep_until(now + wait).await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_refreshed_transport_never_restarts_the_child_idle_timer() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::time::{Instant as Timer, timeout_at};
+
+    let calls = AtomicUsize::new(0);
+    let start = Timer::now();
+    let interval = Duration::from_secs(30);
+    idle_interval(interval, || {
+        Some(if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_secs(29)
+        })
+    })
+    .await;
+    assert_eq!(Timer::now() - start, interval);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let start = Timer::now();
+    idle_interval(interval, || Some(Duration::ZERO)).await;
+    assert_eq!(Timer::now(), start);
+    assert!(
+        timeout_at(
+            start + interval,
+            idle_interval(Duration::ZERO, || Some(Duration::ZERO))
+        )
+        .await
+        .is_err()
+    );
+}
+
 impl CarrierEntry {
     pub(super) async fn wait_for_streams(&self) {
         loop {
@@ -69,7 +124,7 @@ impl CarrierEntry {
                     () = self.wait_transport_end() => {}
                     () = &mut opened => continue,
                     () = drain.cancelled() => {}
-                    () = tokio::time::sleep(timeout), if !timeout.is_zero() => {}
+                    () = idle_interval(timeout, || self.reuse.idle_budget()) => {}
                 }
             }
             let Some(owner) = registry.upgrade() else {

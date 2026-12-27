@@ -1797,6 +1797,7 @@ async fn supervise_established_parent(
             Some(_) => true,
         };
         if failed {
+            parent.observe_h3_failure(driver_failed);
             parent.counters.record_h3_driver_failure();
         }
     }
@@ -3457,11 +3458,14 @@ impl Admission {
 }
 
 impl Parent {
+    #[cfg(feature = "transport-xhttp-h3")]
     fn idle_deadline(&self) -> Instant {
-        let grace = self.conn.idle_timeout().map_or(IDLE_GRACE, |timeout| {
-            IDLE_GRACE.min(timeout / 2)
-        });
-        Instant::now() + grace
+        // Only XHTTP stops its automatic PINGs as soon as the last
+        // request is released. DNS pools retain their existing grace.
+        if self.native_xmux.is_some() && let Some(limit) = self.conn.idle_timeout() {
+            return Instant::now() + IDLE_GRACE.min(limit / 2);
+        }
+        Instant::now() + IDLE_GRACE
     }
 
     async fn abort_unpublished(self: Arc<Self>, close_code: u32) {
@@ -3785,7 +3789,11 @@ impl Drop for StreamReservation {
             }
             activity.streams -= 1;
             if activity.streams == 0 {
-                activity.idle_until = self.parent.idle_deadline();
+                #[cfg(feature = "transport-xhttp-h3")]
+                let deadline = self.parent.idle_deadline();
+                #[cfg(not(feature = "transport-xhttp-h3"))]
+                let deadline = Instant::now() + IDLE_GRACE;
+                activity.idle_until = deadline;
             }
         });
     }

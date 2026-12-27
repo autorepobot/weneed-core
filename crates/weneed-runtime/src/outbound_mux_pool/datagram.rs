@@ -22,11 +22,28 @@ pub(crate) struct Datagram {
 // A completion is single-use and never travels over the wire.
 pub(super) struct Completion(oneshot::Sender<Result<(), io::ErrorKind>>);
 
+pub(super) enum WriteFailure {
+    Transport(io::Error),
+    Abandoned(io::ErrorKind),
+}
+
 impl Completion {
     pub(super) async fn write(
         self,
         operation: impl Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
+        self.deliver(operation)
+            .await
+            .map_err(|failure| match failure {
+                WriteFailure::Transport(error) => error,
+                WriteFailure::Abandoned(kind) => kind.into(),
+            })
+    }
+
+    pub(super) async fn deliver(
+        self,
+        operation: impl Future<Output = io::Result<()>>,
+    ) -> Result<(), WriteFailure> {
         let mut reply = self.0;
         if reply.is_closed() {
             // The request was withdrawn while it was still queued.
@@ -40,7 +57,8 @@ impl Completion {
                 // Never restart a partially written frame. On a shared wire
                 // finish the original operation or fail the carrier closed.
                 return tokio::time::timeout(MUX_DRAIN_LIMIT,operation)
-                    .await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+                    .await.map_err(|_|WriteFailure::Abandoned(io::ErrorKind::TimedOut))?
+                    .map_err(|error|WriteFailure::Abandoned(error.kind()));
             }
         };
         let status = outcome.as_ref().copied().map_err(io::Error::kind);
@@ -48,7 +66,7 @@ impl Completion {
             // The caller left after the write started. Its logical flow
             // has already been revoked. Only the wire result matters here.
         }
-        outcome
+        outcome.map_err(WriteFailure::Transport)
     }
 }
 

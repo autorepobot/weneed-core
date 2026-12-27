@@ -10,28 +10,27 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
 use weneed_protocols::connection_policy::AdmittedPolicyWatch;
 use weneed_protocols::hooks::XudpMigrationTableHandle;
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination;
 
 use super::MuxWireMsg;
+use super::server_outbox::EndQueue;
+use super::udp_drivers::UdpDrivers;
 
 type Key = (Box<str>, [u8; 16], [u8; 8]);
-type Target = (u16, mpsc::Sender<MuxWireMsg>);
-
-/// The writer and its admission move together on a `GlobalID` handoff. A
-/// blocked delivery may retain the sender but must not pin the old carrier.
-pub(super) struct Reply {
-    pub(super) target: Target,
-    pub(super) _lease: weneed_stream_transport::mux_activity::MuxLease,
-}
+pub(super) type Reply = (u16, mpsc::Sender<MuxWireMsg>, EndQueue);
+type Packet = (Destination, Vec<u8>);
+mod ingress;
+pub(super) use ingress::Binding;
 
 pub(super) struct Session {
-    pub(super) uplink: mpsc::Sender<(Destination, Vec<u8>)>,
+    uplink: mpsc::Sender<Packet>,
+    gate: ingress::Gate,
     replies: watch::Sender<Reply>,
     pub(super) cancel: CancellationToken,
+    pub(super) finishing: CancellationToken,
     policy: Option<AdmittedPolicyWatch>,
 }
 
@@ -44,15 +43,17 @@ impl Session {
     ) -> Arc<Self> {
         Arc::new(Self {
             uplink,
+            gate: ingress::Gate::default(),
             replies: watch::channel(replies).0,
             cancel,
+            finishing: CancellationToken::new(),
             policy,
         })
     }
 
     fn owns(&self, id: u16, writer: &mpsc::Sender<MuxWireMsg>) -> bool {
         let current = self.replies.borrow();
-        current.target.0 == id && current.target.1.same_channel(writer)
+        current.0 == id && current.1.same_channel(writer)
     }
 
     fn usable(&self) -> bool {
@@ -64,8 +65,8 @@ impl Session {
                 .is_some_and(AdmittedPolicyWatch::is_cancelled_or_expired)
     }
 
-    pub(super) fn current(&self) -> Target {
-        self.replies.borrow().target.clone()
+    pub(super) fn current(&self) -> Reply {
+        self.replies.borrow().clone()
     }
 
     /// A full writer from the previous carrier must not stall a handoff or
@@ -73,10 +74,11 @@ impl Session {
     pub(super) async fn deliver(&self, message: impl FnOnce(u16) -> MuxWireMsg) {
         let mut route = self.replies.subscribe();
         loop {
-            let (id, writer) = route.borrow_and_update().target.clone();
+            let (id, writer, _ends) = route.borrow_and_update().clone();
             let capacity = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return,
+                () = self.finishing.cancelled() => return,
                 changed = route.changed() => {
                     if changed.is_err(){return;}
                     continue;
@@ -84,11 +86,14 @@ impl Session {
                 slot = writer.reserve() => slot,
             };
             let current = route.borrow();
-            if current.target.0 != id || !current.target.1.same_channel(&writer) {
+            if current.has_changed() || current.0 != id || !current.1.same_channel(&writer) {
                 continue;
             }
             // A detached carrier has no reader. Future datagrams can use a new writer.
-            if let Ok(slot) = capacity {
+            if let Ok(slot) = capacity
+                && !self.finishing.is_cancelled()
+                && !self.cancel.is_cancelled()
+            {
                 slot.send(message(id));
             }
             return;
@@ -99,14 +104,14 @@ impl Session {
 #[derive(Default)]
 struct Registry {
     sessions: HashMap<Key, Arc<Session>>,
-    workers: JoinSet<()>,
+    workers: UdpDrivers,
     closed: bool,
-    failed: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct MigrationOwner {
     registry: Arc<Mutex<Registry>>,
+    retiring: Option<UdpDrivers>,
 }
 
 struct Borrowed(Weak<Mutex<Registry>>);
@@ -142,18 +147,17 @@ impl MigrationOwner {
     }
 
     pub(crate) async fn shutdown(&mut self, budget: Duration) -> bool {
-        let mut retired = self.stop();
-        let drain = async {
-            while let Some(done) = retired.workers.join_next().await {
-                retired.failed |= done.is_err();
-            }
-        };
-        if tokio::time::timeout(budget, drain).await.is_err() {
-            retired.failed = true;
-            retired.workers.abort_all();
-            while retired.workers.join_next().await.is_some() {}
+        let now = std::time::Instant::now();
+        let deadline = now.checked_add(budget).unwrap_or(now);
+        if self.retiring.is_none() {
+            self.retiring = Some(self.stop().workers);
         }
-        !retired.failed
+        // Keep the set on this owner when the caller drops its future or
+        // when an aborted task still needs a poll on another runtime.
+        let Some(workers) = self.retiring.as_mut() else {
+            return false;
+        };
+        workers.join(deadline).await
     }
 }
 
@@ -199,8 +203,9 @@ pub(super) fn attach<F: Future<Output = ()> + Send + 'static>(
     handle: &Arc<dyn XudpMigrationTableHandle>,
     key: Key,
     route: Reply,
+    first: Option<Packet>,
     prepare: impl FnOnce(Reply) -> Option<(Arc<Session>, F)>,
-) -> Option<Arc<Session>> {
+) -> Option<(Arc<Session>, Binding)> {
     let registry = registry(handle)?;
     let mut state = registry
         .lock()
@@ -208,14 +213,12 @@ pub(super) fn attach<F: Future<Output = ()> + Send + 'static>(
     if state.closed {
         return None;
     }
-    while let Some(done) = state.workers.try_join_next() {
-        state.failed |= done.is_err();
-    }
     if let Some(session) = state.sessions.get(&key).filter(|session| session.usable()) {
-        session.replies.send_replace(route);
-        return Some(Arc::clone(session));
+        let binding = session.bind(Some(route), first)?;
+        return Some((Arc::clone(session), binding));
     }
     let (session, work) = prepare(route)?;
+    let binding = session.bind(None, first)?;
     if let Some(old) = state.sessions.insert(key.clone(), Arc::clone(&session)) {
         old.cancel.cancel();
     }
@@ -228,8 +231,9 @@ pub(super) fn attach<F: Future<Output = ()> + Send + 'static>(
             session: active,
         };
         work.await;
+        Ok(())
     });
-    Some(session)
+    Some((session, binding))
 }
 
 pub(super) fn disconnect(
@@ -237,27 +241,26 @@ pub(super) fn disconnect(
     key: &Key,
     id: u16,
     writer: &mpsc::Sender<MuxWireMsg>,
+    binding: &Binding,
+    terminal: Option<(Destination, Vec<u8>)>,
 ) {
     let Some(registry) = registry(handle) else {
         return;
     };
-    let removed = {
-        let mut state = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state
-            .sessions
-            .get(key)
-            .is_some_and(|session| session.owns(id, writer))
-        {
-            return;
-        }
-        state.sessions.remove(key)
-    };
-    if let Some(session) = removed {
-        session.cancel.cancel();
+    let mut state = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Complete revocation and register the terminal before another NEW
+    // can claim this GlobalID, even when the last frame has no DATA.
+    if let Some(session) = state.sessions.get(key)
+        && session.owns(id, writer)
+        && binding.finish(session, terminal)
+    {
+        state.sessions.remove(key);
     }
 }
 
+#[cfg(test)]
+mod ingress_tests;
 #[cfg(test)]
 mod tests;

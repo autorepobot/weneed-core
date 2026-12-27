@@ -27,12 +27,12 @@ pub const MAX_BOUNDED_UDP_SESSIONS: usize = 1024;
 const ASSOCIATION_END_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) mod dns;
 
-#[cfg(feature = "udp-relay")]
+// Adaptive NAT and these helpers share the parent udp_hooks feature gate.
 pub(crate) mod direct_send;
+pub(crate) mod submission;
+
 #[cfg(feature = "udp-relay")]
 mod relays;
-#[cfg(feature = "udp-relay")]
-pub(crate) mod submission;
 #[cfg(feature = "udp-relay")]
 pub(crate) use relays::RelaySet;
 

@@ -46,6 +46,8 @@ mod admission_tests;
 mod close_tests;
 #[cfg(feature = "udp-relay")]
 mod datagram_writer;
+#[cfg(all(test, feature = "udp-relay"))]
+mod empty_packets;
 mod substreams;
 mod workers;
 
@@ -655,7 +657,8 @@ pub(crate) enum MuxUdpWriter {
         target: Destination,
         multi_target: bool,
         cancel: CancellationToken,
-        done: Option<tokio::sync::oneshot::Receiver<()>>,
+        carrier: CancellationToken,
+        done: Option<tokio::sync::oneshot::Receiver<Result<(), io::ErrorKind>>>,
     },
     MuxCool {
         session_id: u16,
@@ -681,16 +684,26 @@ impl Drop for MuxUdpWriter {
 impl MuxUdpWriter {
     pub(crate) async fn close(&mut self) -> Result<(), UdpDispatchError> {
         match self {
-            Self::SingMux { cancel, done, .. } => {
+            Self::SingMux {
+                cancel,
+                done,
+                carrier,
+                ..
+            } => {
+                let abandoned = cancel.is_cancelled();
                 cancel.cancel();
                 if let Some(receiver) = done.as_mut() {
-                    let result = tokio::time::timeout(super::MUX_DRAIN_LIMIT, receiver)
-                        .await
-                        .map_err(|_| UdpDispatchError::Io(io::ErrorKind::TimedOut))?;
+                    let Ok(result) = tokio::time::timeout(super::MUX_DRAIN_LIMIT, receiver).await
+                    else {
+                        if abandoned {
+                            carrier.cancel();
+                        }
+                        return Err(UdpDispatchError::Io(io::ErrorKind::TimedOut));
+                    };
                     *done = None;
-                    if result.is_err() {
-                        return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
-                    }
+                    result
+                        .map_err(|_| UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))?
+                        .map_err(UdpDispatchError::Io)?;
                 }
                 Ok(())
             }

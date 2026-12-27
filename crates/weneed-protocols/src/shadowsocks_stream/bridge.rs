@@ -14,11 +14,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 use weneed_reality_server_flight::CancellationToken;
 use weneed_stream_transport::sing_mux::{SingMuxClientSession, SingMuxProtocol};
 
+#[path = "bridge/progress.rs"]
+mod progress;
+use progress::{BridgeStream, Progress};
+
 type Transfer = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 struct Driver {
     read: Transfer,
     write: Transfer,
+    progress: Progress,
 }
 
 trait PayloadReader: Send + 'static {
@@ -63,10 +68,16 @@ impl<W: AsyncWrite + Unpin + Send + 'static> PayloadWriter for ServerStreamWrite
 fn pair(mut reader: impl PayloadReader, mut writer: impl PayloadWriter) -> (DuplexStream, Driver) {
     let (stream, bridge) = tokio::io::duplex(64 * 1024);
     let (mut input, mut output) = tokio::io::split(bridge);
+    let progress = Progress::default();
+    let incoming = progress.clone();
+    let outgoing = progress.writer();
     let read = Box::pin(async move {
         let mut buffer = vec![0; 32 * 1024];
         loop {
-            let count = reader.receive(&mut buffer).await?;
+            let count = reader
+                .receive(&mut buffer)
+                .await
+                .map_err(|error| incoming.fail(error))?;
             if count == 0 {
                 return output.shutdown().await;
             }
@@ -75,16 +86,28 @@ fn pair(mut reader: impl PayloadReader, mut writer: impl PayloadWriter) -> (Dupl
         }
     });
     let write = Box::pin(async move {
-        let mut buffer = vec![0; 32 * 1024];
-        loop {
-            let count = input.read(&mut buffer).await?;
-            if count == 0 {
-                return writer.finish().await;
+        let result = async {
+            let mut buffer = vec![0; 32 * 1024];
+            loop {
+                let count = input.read(&mut buffer).await?;
+                if count == 0 {
+                    return writer.finish().await;
+                }
+                writer.send(&buffer[..count]).await?;
+                outgoing.sent(count);
             }
-            writer.send(&buffer[..count]).await?;
         }
+        .await;
+        outgoing.finish(result)
     });
-    (stream, Driver { read, write })
+    (
+        stream,
+        Driver {
+            read,
+            write,
+            progress,
+        },
+    )
 }
 
 pub struct ClientMuxBridge {
@@ -112,12 +135,24 @@ impl ClientMuxBridge {
         padding: bool,
         cancel: CancellationToken,
     ) -> io::Result<SingMuxClientSession> {
+        let Driver {
+            read,
+            write,
+            progress,
+        } = self.driver;
+        let stream = BridgeStream::new(self.stream, progress.clone(), Some(cancel.clone()));
+        let status = progress.clone();
         let driver = async move {
-            tokio::try_join!(self.driver.read, self.driver.write)?;
+            if let Err(error) = tokio::try_join!(read, write) {
+                // Signal the failure through the I/O view before revoking the
+                // session. Cancelling first can mask a failed physical flush.
+                status.record(error);
+            }
             Ok(())
         };
-        SingMuxClientSession::connect_with_driver(self.stream, protocol, padding, cancel, driver)
+        SingMuxClientSession::connect_with_driver(stream, protocol, padding, cancel, driver)
             .await
+            .map_err(|error| progress.error().unwrap_or(error))
     }
 }
 
@@ -154,6 +189,10 @@ fn write_error(kind: io::ErrorKind) -> AsyncSocksSessionError {
 }
 
 impl ServerBridge {
+    pub(crate) fn track_writes(&self, stream: DuplexStream) -> BridgeStream {
+        BridgeStream::new(stream, self.0.progress.clone(), None)
+    }
+
     pub(crate) async fn serve(
         self,
         application: impl Future<Output = Result<Termination, AsyncSocksSessionError>>,
@@ -163,6 +202,7 @@ impl ServerBridge {
         let Driver {
             mut read,
             mut write,
+            ..
         } = self.0;
         let mut read_done = false;
         let mut write_done = false;

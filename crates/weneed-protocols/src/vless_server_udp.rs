@@ -238,30 +238,6 @@ struct RelayContext<'a> {
     replies: Option<reply_window::Replies>,
 }
 
-impl RelayContext<'_> {
-    fn progress(&self) {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(replies) = &self.replies {
-            replies.progress();
-        }
-    }
-
-    async fn idle(&self) {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(replies) = &self.replies {
-            return replies.idle().await;
-        }
-        std::future::pending::<()>().await;
-    }
-
-    async fn reply_end(&self) {
-        #[cfg(feature = "transport-xhttp")]
-        if let Some(replies) = &self.replies {
-            replies.after_upload().await;
-        }
-    }
-}
-
 async fn relay(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     prefix: Vec<u8>,
@@ -273,11 +249,23 @@ async fn relay(
         let uplink_closed = CancellationToken::new();
         let deadline = {
             let uplink = send_datagrams(io::Cursor::new(prefix).chain(read), target, &owner);
+            let idle = async {
+                #[cfg(feature = "transport-xhttp")]
+                if let Some(replies) = &owner.replies {
+                    return replies.idle().await;
+                }
+                std::future::pending::<()>().await;
+            };
             let downlink = async {
+                let receive = recv_datagrams(
+                    &mut write, target, &uplink_closed,
+                    #[cfg(feature = "transport-xhttp")]
+                    owner.replies.as_ref(),
+                );
                 tokio::select! {
                     biased;
                     () = peer_close_signal(owner.peer_close) => Ok(true),
-                    result = recv_datagrams(&mut write, target, &uplink_closed, &owner) => {
+                    result = receive => {
                         match result {
                             Err(error) if peer_write_closed(&error) => Ok(true),
                             result => result.map(|()| false),
@@ -286,24 +274,27 @@ async fn relay(
                 }
             };
             tokio::pin!(uplink, downlink);
-            let uploaded = tokio::select! {
+            tokio::select! {
                 biased;
-                result = &mut uplink => { result?; true },
+                result = &mut uplink => {
+                    result?;
+                    // Only split lifetimes retain the independent reply path.
+                    #[cfg(feature = "transport-xhttp")]
+                    if let Some(replies) = &owner.replies {
+                        tokio::select! {
+                            biased;
+                            () = replies.after_upload() => {}
+                            result = &mut downlink => return result.map(|_| ()),
+                        }
+                    }
+                }
                 result = &mut downlink => {
                     // mKCP can close write admission while received bytes
                     // are still draining to the application target.
                     result?;
                     return uplink.await;
                 }
-                () = owner.idle() => false,
-            };
-            if uploaded {
-                // Only split lifetimes retain the independent reply path.
-                tokio::select! {
-                    biased;
-                    () = owner.reply_end() => {}
-                    result = &mut downlink => return result.map(|_| ()),
-                }
+                () = idle => {}
             }
             let deadline = tokio::time::Instant::now()
                 .checked_add(owner.close_budget)
@@ -400,7 +391,10 @@ async fn send_datagrams(
         if target.send(dst).await? != len {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"));
         }
-        owner.progress();
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(replies) = &owner.replies {
+            replies.progress();
+        }
     }
 }
 
@@ -451,7 +445,7 @@ async fn recv_datagrams(
     write: &mut (impl AsyncWrite + Unpin),
     target: &LeasedUdpSocket,
     uplink_closed: &CancellationToken,
-    owner: &RelayContext<'_>,
+    #[cfg(feature = "transport-xhttp")] replies: Option<&reply_window::Replies>,
 ) -> io::Result<()> {
     let mut payload = vec![0; usize::from(u16::MAX)];
     let mut framed = Vec::new();
@@ -469,6 +463,9 @@ async fn recv_datagrams(
             .map_err(io::Error::other)?;
         write.write_all(&framed).await?;
         write.flush().await?;
-        owner.progress();
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(replies) = replies {
+            replies.progress();
+        }
     }
 }

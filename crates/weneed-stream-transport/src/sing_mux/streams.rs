@@ -197,6 +197,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SingMuxUdpStream<S> {
         }
     }
 
+    /// Keep framing state with the reader. A blocked packet flush must not
+    /// prevent a server from observing request EOF on the same substream.
+    #[must_use]
+    pub fn into_split(
+        self,
+    ) -> (
+        SingMuxUdpStream<tokio::io::ReadHalf<S>>,
+        SingMuxUdpStream<tokio::io::WriteHalf<S>>,
+    ) {
+        let (input, output) = tokio::io::split(self.inner);
+        (
+            SingMuxUdpStream {
+                inner: input,
+                packet_addr: self.packet_addr,
+                fixed_dest: self.fixed_dest.clone(),
+                read_buf: self.read_buf,
+                eof: self.eof,
+            },
+            SingMuxUdpStream {
+                inner: output,
+                packet_addr: self.packet_addr,
+                fixed_dest: self.fixed_dest,
+                read_buf: BytesMut::new(),
+                eof: false,
+            },
+        )
+    }
+}
+
+impl<S: AsyncWrite + Unpin> SingMuxUdpStream<S> {
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
@@ -216,7 +246,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SingMuxUdpStream<S> {
         self.inner.write_all(&frame).await?;
         self.inner.flush().await
     }
+}
 
+impl<S: AsyncRead + Unpin> SingMuxUdpStream<S> {
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
