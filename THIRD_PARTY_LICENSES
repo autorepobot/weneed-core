@@ -38,6 +38,11 @@ https://www.iana.org/time-zones
   Debian tzdata_2025b-0+deb12u1_all.deb, usr/share/zoneinfo/right/America/New_York
   https://deb.debian.org/debian/pool/main/t/tzdata/
 
+Mio 1.2.5 (MIT)
+https://github.com/tokio-rs/mio
+  vendor/mio-1.2.5/LICENSE
+  Local modification: directional TCP readiness rearming on Windows.
+
 All components under vendor/ retain
 their original licenses, copyrights and notices.
 
