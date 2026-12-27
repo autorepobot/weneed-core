@@ -103,7 +103,9 @@ impl Association<'_> {
                 tokio::select! {
                     () = crate::connection_policy::sleep_until_optional(deadline) => break,
                     packet = channel.receive(ended), if !ended || monitor_close => {
-                        match packet.map_err(|e| control::read_failure(&e))? {
+                        let packet = packet.map_err(|e| control::read_failure(&e))?;
+                        self.control.check_admission()?;
+                        match packet {
                             Some(data) => {
                                 if limiter.is_some_and(|l| l.try_consume_udp_upload(data.len()).is_err()) {
                                     continue;
@@ -126,6 +128,7 @@ impl Association<'_> {
                     }
                     packet = reader.recv() => {
                         let data = packet.map_err(|e| relay_error(e, Direction::Downlink, Operation::Read))?;
+                        self.control.check_admission()?;
                         if limiter.is_some_and(|l| l.try_consume_udp_download(data.len()).is_err()) {
                             continue;
                         }
@@ -139,6 +142,7 @@ impl Association<'_> {
                     }
                 }
             }
+            self.control.check_admission()?;
             let result = tokio::time::timeout(Duration::from_secs(5), writer.close()).await
                 .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::DeadlineExceeded))?;
             result.map_err(|e| relay_error(e, Direction::Uplink, Operation::HalfClose))

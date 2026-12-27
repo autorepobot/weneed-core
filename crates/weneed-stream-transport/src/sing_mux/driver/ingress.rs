@@ -115,20 +115,16 @@ impl Ingress {
         // future when consumption wakes us in the middle of the next read.
         let read = frames::read_smux(reader, raw_v1);
         tokio::pin!(read);
-        let frame = tokio::select! {
+        // Frame-boundary EOF belongs to the carrier owner. A parked frame
+        // missing FIN fails its own flow after transfer, not sibling replies.
+        tokio::select! {
             biased;
             ready = self.retry(session) => {
                 ready?;
                 read.await
             }
             next = &mut read => next,
-        }?;
-        if matches!(frame, Incoming::End)
-            && self.pending.as_ref().is_some_and(|(_, tail)| !tail.fin)
-        {
-            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(frame)
     }
 
     pub(super) async fn deliver(
@@ -290,8 +286,7 @@ mod tests {
                 tokio::pin!(read);
                 poll_fn(|cx| {
                     assert!(
-                        matches!(read.as_mut().poll(cx), Poll::Ready(Err(ref error))
-                        if error.kind() == io::ErrorKind::UnexpectedEof),
+                        matches!(read.as_mut().poll(cx), Poll::Ready(Ok(Incoming::End))),
                         "dead carrier waited on local consumption, shared={shared}"
                     );
                     Poll::Ready(())
@@ -300,7 +295,9 @@ mod tests {
             }
             drop(ingress);
             let flow = session.peers().get(&1).cloned().expect("registered flow");
-            flow.stop(io::ErrorKind::ConnectionReset);
+            let input = crate::sing_mux::frame_end::InputEnd::tracked();
+            flow.end_carrier_input(&input);
+            assert_eq!(input.failure(), Some(io::ErrorKind::UnexpectedEof));
             assert!(!session.receive_timeout.recorded());
             let mut bytes = Vec::new();
             let end = stream

@@ -219,8 +219,20 @@ impl XhttpSessionRegistry {
         &self,
         session_id: &str,
     ) -> Result<Arc<RegistrySession>, SessionAdmissionError> {
+        self.get_or_create_for_request(session_id, None)
+    }
+
+    pub(super) fn get_or_create_for_request(
+        &self,
+        session_id: &str,
+        request: Option<crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority<'_>>,
+    ) -> Result<Arc<RegistrySession>, SessionAdmissionError> {
+        let revoked = || request.is_some_and(crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority::is_finished);
         let req_auth = current_xhttp_mtls_auth();
         loop {
+            if revoked() {
+                return Err(SessionAdmissionError::Closed);
+            }
             match self.lookup_checked(session_id) {
                 Ok(Some(current)) => return Ok(current),
                 Ok(None) => {}
@@ -231,14 +243,14 @@ impl XhttpSessionRegistry {
                 .map_or(0, |a| a.conn_auth_gen);
             {
                 let mut registry = self.inner.lock_registry();
-                if registry.closed || registry.recent.contains(session_id, generation) {
+                if revoked() || registry.closed || registry.recent.contains(session_id, generation) {
                     return Err(SessionAdmissionError::Closed);
                 }
             }
 
             let candidate = self.create_session(req_auth.as_ref())?;
             let mut registry = self.inner.lock_registry();
-            if registry.closed {
+            if registry.closed || revoked() {
                 drop(registry);
                 candidate.close_application();
                 return Err(SessionAdmissionError::Closed);
@@ -303,6 +315,11 @@ impl XhttpSessionRegistry {
                 drop(registry);
                 candidate.close_application();
                 return Err(SessionAdmissionError::Capacity);
+            }
+            if revoked() {
+                drop(registry);
+                candidate.close_application();
+                return Err(SessionAdmissionError::Closed);
             }
             registry.pending_sessions += 1;
             candidate.pending_quota_held.store(true, Ordering::Release);

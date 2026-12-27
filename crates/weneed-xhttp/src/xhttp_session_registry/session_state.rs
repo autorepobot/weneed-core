@@ -5,9 +5,10 @@ use super::policy_types::{
     RegistryApplicationPhase, RegistryInner, RegistrySession, RegistrySessionState, RegistryState,
     RegistryUploadSource, RegistryUploadTerminal,
 };
+use crate::xhttp_packet_up_server::AdmittedPacket;
 use super::{
     Arc, Duration, Instant, LegacyUploadReader, MutexGuard, Ordering, PacketInboxError,
-    PacketUpAccept, PacketUpServerError, PacketUpServerReader, RetiredSessionRecord,
+    PacketUpServerError, PacketUpServerReader, RetiredSessionRecord,
     RetiredSessionTombstones, SocketAddr, XhttpH2UnifiedUploadReader, XhttpSessionRegistryError,
     io, retired_tombstone_ttl,
 };
@@ -231,23 +232,13 @@ impl RegistrySession {
         self.packet_drain.notify_one();
     }
 
-    pub(super) fn admit_packet(
-        &self,
-        sequence: u64,
-        payload: Vec<u8>,
-        peer: Option<SocketAddr>,
-    ) -> Result<PacketUpAccept, XhttpSessionRegistryError> {
-        self.admit_packet_with_authority(sequence, &mut Some(payload), None, peer)?
-            .ok_or(XhttpSessionRegistryError::ApplicationClosed)
-    }
-
     pub(super) fn admit_packet_with_authority(
         &self,
         sequence: u64,
         payload: &mut Option<Vec<u8>>,
         lifetime: Option<crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority<'_>>,
         peer: Option<SocketAddr>,
-    ) -> Result<Option<PacketUpAccept>, XhttpSessionRegistryError> {
+    ) -> Result<Option<AdmittedPacket>, XhttpSessionRegistryError> {
         let mut state = self.lock_transition();
         if lifetime
             .is_some_and(crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority::is_finished)
@@ -274,9 +265,9 @@ impl RegistrySession {
         let bytes = payload.as_ref().map_or(0, |data| data.len() as u64);
         let accepted = self
             .packet_upload
-            .admit_with_authority(sequence, payload, lifetime, peer)?;
+            .admit_for_response(sequence, payload, lifetime, peer, state.downlink_paired)?;
         #[cfg(feature = "transport-xhttp")]
-        if accepted == Some(PacketUpAccept::New) {
+        if accepted.as_ref().is_some_and(|post| post.accepted == super::PacketUpAccept::New) {
             state.upload.packet_bytes = state.upload.packet_bytes.saturating_add(bytes);
         }
         if accepted.is_some() && state.upload.source == RegistryUploadSource::Unresolved {
@@ -309,7 +300,7 @@ impl RegistrySession {
         payload: Vec<u8>,
         context: crate::xhttp_h2_packet_backpressure::H2PacketAdmissionContext<'_>,
         peer: Option<SocketAddr>,
-    ) -> Result<PacketUpAccept, XhttpSessionRegistryError> {
+    ) -> Result<AdmittedPacket, XhttpSessionRegistryError> {
         let mut payload = Some(payload);
         let mut wait: Option<crate::xhttp_h1_packet_backpressure::H1PacketCapacityWait<'_>> = None;
         loop {
@@ -363,7 +354,7 @@ impl RegistrySession {
         payload: Vec<u8>,
         context: crate::xhttp_h1_packet_backpressure::H1PacketAdmissionContext<'_>,
         peer: Option<SocketAddr>,
-    ) -> Result<PacketUpAccept, XhttpSessionRegistryError> {
+    ) -> Result<AdmittedPacket, XhttpSessionRegistryError> {
         let mut payload = Some(payload);
         let mut wait: Option<crate::xhttp_h1_packet_backpressure::H1PacketCapacityWait<'_>> = None;
         loop {

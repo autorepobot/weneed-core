@@ -116,7 +116,7 @@ struct Association<'a> {
     ctx: &'a Context<'a>,
     ingress: &'a Ingress<'a>,
     udp: &'a Arc<dyn UdpDispatcher>,
-    control: DatagramControl<'a>,
+    control: DatagramControl,
     upload_end: UploadEnd,
 }
 

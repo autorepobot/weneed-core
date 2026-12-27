@@ -288,6 +288,7 @@ impl std::error::Error for PacketInboxError {}
 pub struct PacketInbox {
     limits: PacketInboxLimits,
     next_sequence: u64,
+    first_missing: u64,
     buffered_bytes: usize,
     buffered: BTreeMap<u64, QueuedPacket>,
     digests: BTreeMap<u64, [u8; 32]>,
@@ -300,6 +301,7 @@ impl PacketInbox {
         Self {
             limits,
             next_sequence: 0,
+            first_missing: 0,
             buffered_bytes: 0,
             buffered: BTreeMap::new(),
             digests: BTreeMap::new(),
@@ -403,6 +405,14 @@ impl PacketInbox {
         self.digests.insert(sequence, payload_digest);
         self.buffered_bytes = new_byte_total;
         self.prune_digests()?;
+        // Each accepted position is crossed at most once. Advance before
+        // empty records can be removed, including an empty gap filler.
+        if sequence == self.first_missing {
+            while self.buffered.contains_key(&self.first_missing) {
+                // u64::MAX is rejected before admission.
+                self.first_missing += 1;
+            }
+        }
         self.advance_empty_packets()?;
         Ok(PacketUpAccept::New)
     }
@@ -464,9 +474,22 @@ impl PacketInbox {
         self.next_sequence
     }
 
+    /// First missing request, which may be ahead of the application's
+    /// first unread request. Later packets do not close an earlier hole.
+    #[must_use]
+    pub const fn first_missing(&self) -> u64 {
+        self.first_missing
+    }
+
     #[must_use]
     pub fn buffered_packets(&self) -> usize {
         self.buffered.len()
+    }
+
+    /// True when the application can make progress without another POST.
+    #[must_use]
+    pub fn has_next_packet(&self) -> bool {
+        self.buffered.contains_key(&self.next_sequence)
     }
 
     #[must_use]
@@ -516,6 +539,7 @@ impl fmt::Debug for PacketInbox {
             .debug_struct("PacketInbox")
             .field("limits", &self.limits)
             .field("next_sequence", &self.next_sequence)
+            .field("first_missing", &self.first_missing)
             .field("buffered_packets", &self.buffered.len())
             .field("buffered_bytes", &self.buffered_bytes)
             .field("tracked_sequences", &self.digests.len())

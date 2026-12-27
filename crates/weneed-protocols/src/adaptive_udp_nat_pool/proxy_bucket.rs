@@ -22,7 +22,7 @@ use super::{
     AdaptiveUdpReply, LogicalDestKey, LogicalHostKey, PoolCounters, PreopenedProxySeed,
 };
 use crate::ResolverScope;
-use crate::udp_hooks::submission::{Completion, Submission};
+use crate::udp_hooks::submission::{Submission, credit::Routed};
 use crate::udp_hooks::{
     ServerProxyUdpAssociation, UdpDispatchError, UdpDispatcher, UdpRouteBucket,
 };
@@ -338,8 +338,8 @@ impl ProxyBucket {
 
     pub(super) fn touch_activity(&self) {
         let ns = super::duration_ns(self.created_at.elapsed());
-        self.bucket_last_active_ns.store(ns, Ordering::Release);
-        self.last_active_ns.store(ns, Ordering::Release);
+        self.bucket_last_active_ns.fetch_max(ns, Ordering::Release);
+        self.last_active_ns.fetch_max(ns, Ordering::Release);
     }
 
     pub(super) fn last_active_elapsed_ns(&self) -> u64 {
@@ -348,6 +348,15 @@ impl ProxyBucket {
 
     pub(super) fn bucket_last_active_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bucket_last_active_ns)
+    }
+
+    pub(super) fn active_write(&self) -> super::active_write::ActiveWrite<'_> {
+        super::active_write::ActiveWrite::new(
+            self.created_at,
+            &self.effective_idle_ns,
+            &self.bucket_last_active_ns,
+            &self.cancel,
+        )
     }
 
     pub(super) fn set_effective_idle(&self, idle: Option<Duration>) {
@@ -367,7 +376,7 @@ impl ProxyBucket {
         disable_domain_unmapping: bool,
         scope: Option<ResolverScope>,
         payload: Vec<u8>,
-        completion: Completion,
+        completion: Routed<'_>,
     ) -> Result<(), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
             return Err(UdpDispatchError::Wire);
@@ -395,7 +404,7 @@ impl ProxyBucket {
         for _ in 0..2 {
             let sender = {
                 let mut inner = self.inner.lock().await;
-                if self.cancel.is_cancelled() {
+                if self.cancel.is_cancelled() || packet.payload.abandoned() {
                     return Err(cancelled());
                 }
                 while let Some(result) = inner.tasks.try_join_next() {
@@ -423,7 +432,7 @@ impl ProxyBucket {
                 else {
                     self.spawn_assoc(&mut inner, assoc_key, packet, scope);
                     drop(inner);
-                    receipt.wait(&self.cancel).await?;
+                    receipt.wait(&self.cancel, self.bucket.outbound_index).await?;
                     self.touch_activity();
                     return Ok(());
                 };
@@ -434,7 +443,7 @@ impl ProxyBucket {
                 () = self.cancel.cancelled() => return Err(cancelled()),
                 result = sender.send(packet) => match result {
                     Ok(()) => {
-                        receipt.wait(&self.cancel).await?;
+                        receipt.wait(&self.cancel, self.bucket.outbound_index).await?;
                         self.touch_activity();
                         return Ok(());
                     }
@@ -506,6 +515,9 @@ impl ProxyBucket {
                     domain_only,
                 };
                 path.addressed(&cancel, input, reader, writer).await;
+                return (assoc_key, task_gen);
+            }
+            if first.payload.abandoned() {
                 return (assoc_key, task_gen);
             }
             let Some(deadline) = Instant::now().checked_add(est_timeout) else {
@@ -662,7 +674,7 @@ impl FallbackRelay {
         key: LogicalDestKey,
         dest: Destination,
         payload: Vec<u8>,
-        completion: Completion,
+        completion: Routed<'_>,
     ) -> Result<(usize, bool), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
             return Err(UdpDispatchError::Wire);
@@ -670,7 +682,7 @@ impl FallbackRelay {
         let (payload, receipt) = completion.prepare(payload);
         let existing = {
             let mut inner = self.inner.lock().await;
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || payload.abandoned() {
                 return Err(cancelled());
             }
             while let Some(result) = inner.tasks.try_join_next() {
@@ -693,7 +705,7 @@ impl FallbackRelay {
                 result = tx.send(payload) => result
                     .map_err(|_| UdpDispatchError::Io(std::io::ErrorKind::BrokenPipe))?,
             }
-            receipt.wait(&self.cancel).await?;
+            receipt.wait(&self.cancel, idx).await?;
             return Ok((idx, false));
         }
 
@@ -739,7 +751,7 @@ impl FallbackRelay {
             created_at: self.created_at,
         };
         let mut inner = self.inner.lock().await;
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || payload.abandoned() {
             drop(inner);
             path.finish(writer.close()).await;
             return Err(cancelled());
@@ -766,7 +778,7 @@ impl FallbackRelay {
             .await;
         });
         drop(inner);
-        receipt.wait(&self.cancel).await?;
+        receipt.wait(&self.cancel, outbound_index).await?;
         Ok((outbound_index, false))
     }
 }

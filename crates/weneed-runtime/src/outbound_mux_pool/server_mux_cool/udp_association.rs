@@ -82,6 +82,7 @@ impl Association {
             &ctx,
             &dispatcher,
             session.cancel.clone(),
+            session.finishing.clone(),
             udp_permit,
             policy.as_ref(),
         );

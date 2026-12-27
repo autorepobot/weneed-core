@@ -157,9 +157,28 @@ impl CoreRequests {
                     ));
                 }
             };
-            let response = router
-                .route_packet(&headers, &body, metadata, response_headers, resolved_peer)
-                .await;
+            let mut stopped = request.stopped();
+            let admission = crate::xhttp_h2_packet_backpressure::PacketAdmissionWaitContext::H3(&shared.stop);
+            let mut response = tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => return Ok(()),
+                end = &mut stopped => return stopped_response(end),
+                result = router.route_packet(&headers, &body, metadata, response_headers, resolved_peer, Some(admission)) => result,
+            };
+            drop(body);
+            drop(headers);
+            if let Some(turn) = response.turn.take() {
+                tokio::select! {
+                    biased;
+                    () = shared.stop.cancelled() => return Ok(()),
+                    end = &mut stopped => return stopped_response(end),
+                    released = turn.wait() => {
+                        if !released {
+                            response.status = StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                    }
+                }
+            }
             if response.status == StatusCode::OK {
                 self.modes
                     .lock()
@@ -232,4 +251,34 @@ impl CoreRequests {
             )
             .await
     }
+}
+
+fn stopped_response(
+    result: Result<Option<u64>, weneed_h3_transport::h3::quic::StreamErrorIncoming>,
+) -> Result<(), RequestOperationError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => response_failure(
+            H3RequestOperation::ResponseStop,
+            weneed_h3_transport::error::H3Error::H3SendCompletion(error),
+        ),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn losing_a_waiting_request_does_not_end_the_listener() {
+    use weneed_h3_transport::h3::quic::{ConnectionErrorIncoming, StreamErrorIncoming};
+
+    for connection_error in [
+        ConnectionErrorIncoming::Timeout,
+        ConnectionErrorIncoming::ApplicationClose { error_code: 0 },
+    ] {
+        assert!(stopped_response(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error,
+        })).is_ok());
+    }
+    assert!(stopped_response(Ok(Some(0x10c))).is_ok());
+    let unknown = StreamErrorIncoming::Unknown(Box::new(std::io::Error::other("unknown transport failure")));
+    assert!(stopped_response(Err(unknown)).is_err());
 }

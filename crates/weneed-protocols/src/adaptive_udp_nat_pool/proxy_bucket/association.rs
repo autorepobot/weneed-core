@@ -107,9 +107,9 @@ impl ReplyPath {
         counter.fetch_add(1, Ordering::Relaxed);
         let ns = super::super::duration_ns(self.created_at.elapsed());
         if let Some(active) = &self.bucket_active {
-            active.store(ns, Ordering::Release);
+            active.fetch_max(ns, Ordering::Release);
         }
-        self.last_active.store(ns, Ordering::Release);
+        self.last_active.fetch_max(ns, Ordering::Release);
         self.replies
             .send(AdaptiveUdpReply {
                 source,
@@ -182,7 +182,7 @@ impl ReplyPath {
         if packet.abandoned() {
             return Ok(false);
         }
-        let result = writer.send(&packet.bytes).await;
+        let result = packet.write(writer.send(&packet.bytes)).await;
         packet.complete(&result);
         self.sent(result)
     }
@@ -203,7 +203,8 @@ impl ReplyPath {
                     if data.payload.abandoned() {
                         continue;
                     }
-                    let result = writer.send_to(&data.effective_dest, &data.payload.bytes).await;
+                    let send = writer.send_to(&data.effective_dest, &data.payload.bytes);
+                    let result = data.payload.write(send).await;
                     data.payload.complete(&result);
                     match self.sent(result) {
                         Ok(true) => table.record_outbound(

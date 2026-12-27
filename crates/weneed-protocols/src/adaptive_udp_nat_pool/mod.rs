@@ -13,6 +13,7 @@
 //!   invalidation;
 //! - Deterministic zero-leak teardown on close, idle eviction, or `maxSessions` cap enforcement.
 
+mod active_write;
 mod direct_bucket;
 mod proxy_bucket;
 
@@ -31,6 +32,7 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal};
 
 use crate::ResolverScope;
+use crate::udp_hooks::submission::{Completion, credit::Routed};
 use weneed_platform_net::connection_budget::{
     CoreResourceBudgets, InboundUdpSessionPermit, StreamPermit, UdpDestKey, UdpDestinationTracker,
 };
@@ -410,6 +412,8 @@ pub struct AdaptiveUdpNatPool {
     created_at: Instant,
     last_active_ns: Arc<AtomicU64>,
     cancel: CancellationToken,
+    upload_drain: Option<CancellationToken>,
+    retiring: active_write::Retiring,
     dest_tracker: Mutex<UdpDestinationTracker>,
     route_cache: Mutex<RouteCacheState>,
     direct_buckets: tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<DirectBucket>>>,
@@ -450,6 +454,23 @@ impl AdaptiveUdpNatPool {
     /// Creates one [`AdaptiveUdpNatPool`] and its bounded reply receiver.
     #[must_use]
     pub fn new(config: AdaptiveUdpNatConfig) -> (Arc<Self>, mpsc::Receiver<AdaptiveUdpReply>) {
+        Self::build(config, None)
+    }
+
+    /// Track the selected route's idle clock through each framed write.
+    /// An explicit end hands the same send to the owner's bounded drain.
+    #[must_use]
+    pub fn new_with_write_idle(
+        config: AdaptiveUdpNatConfig,
+        upload_drain: CancellationToken,
+    ) -> (Arc<Self>, mpsc::Receiver<AdaptiveUdpReply>) {
+        Self::build(config, Some(upload_drain))
+    }
+
+    fn build(
+        config: AdaptiveUdpNatConfig,
+        upload_drain: Option<CancellationToken>,
+    ) -> (Arc<Self>, mpsc::Receiver<AdaptiveUdpReply>) {
         let cap = config.reply_channel_capacity.max(1);
         let (reply_tx, reply_rx) = mpsc::channel(cap);
         let counters = Arc::new(PoolCounters::default());
@@ -521,6 +542,8 @@ impl AdaptiveUdpNatPool {
             created_at,
             last_active_ns,
             cancel,
+            upload_drain,
+            retiring: active_write::Retiring::default(),
             dest_tracker: Mutex::new(UdpDestinationTracker::new(config.resource_budgets)),
             route_cache: Mutex::new(RouteCacheState {
                 epoch: initial_epoch,
@@ -569,7 +592,7 @@ impl AdaptiveUdpNatPool {
     /// Touches session activity timestamp (monotonically relative to pool creation).
     pub fn touch_activity(&self) {
         let ns = duration_ns(self.created_at.elapsed());
-        self.last_active_ns.store(ns, Ordering::Release);
+        self.last_active_ns.fetch_max(ns, Ordering::Release);
     }
 
     /// Returns the elapsed idle duration since the last sent or received datagram.
@@ -771,7 +794,7 @@ impl AdaptiveUdpNatPool {
         dest: Destination,
         payload: Vec<u8>,
     ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
-        self.submit(dest, payload, crate::udp_hooks::submission::Completion::Queued).await
+        self.submit(dest, payload, Completion::Queued.into()).await
     }
 
     /// Wait for the selected writer to finish the datagram before a terminal
@@ -784,7 +807,18 @@ impl AdaptiveUdpNatPool {
         dest: Destination,
         payload: Vec<u8>,
     ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
-        self.submit(dest, payload, crate::udp_hooks::submission::Completion::Written).await
+        self.submit(dest, payload, Completion::Written.into()).await
+    }
+
+    #[cfg(feature = "udp-relay")]
+    pub(crate) async fn send_metered(
+        &self,
+        dest: Destination,
+        payload: Vec<u8>,
+        unclaimed: &mut crate::udp_hooks::submission::credit::Unclaimed,
+        admission: &Arc<crate::udp_hooks::submission::admission::WriteAdmission>,
+    ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
+        self.submit(dest, payload, Routed::metered(unclaimed).with_admission(admission)).await
     }
 
     #[allow(
@@ -795,8 +829,9 @@ impl AdaptiveUdpNatPool {
         &self,
         dest: Destination,
         payload: Vec<u8>,
-        completion: crate::udp_hooks::submission::Completion,
+        completion: Routed<'_>,
     ) -> Result<AdaptiveUdpSendOutcome, UdpDispatchError> {
+        completion.check()?;
         if self.cancel.is_cancelled() {
             return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
         }
@@ -883,6 +918,7 @@ impl AdaptiveUdpNatPool {
                     Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::DnsIntercept))
                         if self.dns_hijack.is_some() =>
                     {
+                        completion.check()?;
                         let Some(hijack) = self.dns_hijack.as_ref() else {
                             return Err(UdpDispatchError::Dispatch(
                                 crate::TcpDispatchError::DnsIntercept,
@@ -964,7 +1000,7 @@ impl AdaptiveUdpNatPool {
                                     })
                                     .await.is_ok()
                                 {
-                                    last_active_ns.store(duration_ns(created_at.elapsed()), Ordering::Release);
+                                    last_active_ns.fetch_max(duration_ns(created_at.elapsed()), Ordering::Release);
                                 }
                             }
                         });
@@ -996,6 +1032,8 @@ impl AdaptiveUdpNatPool {
             }
         };
 
+        // A planner can return a usable route in the poll that revoked it.
+        completion.check()?;
         if let Some(plan) = maybe_plan.as_ref()
             && matches!(plan.outbound_kind, ServerUdpOutboundKind::Blackhole)
         {
@@ -1098,6 +1136,7 @@ impl AdaptiveUdpNatPool {
                 let bucket = {
                     let mut map = self.direct_buckets.lock().await;
                     self.ensure_open()?;
+                    completion.check()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(DirectBucket::new(
                             plan.bucket,
@@ -1125,8 +1164,8 @@ impl AdaptiveUdpNatPool {
                     st.bucket_idles
                         .insert(plan.bucket, (bucket_idle, bucket.bucket_last_active_handle()));
                 }
-                bucket
-                    .send_to(
+                let progress = {
+                    let write = std::pin::pin!(bucket.send_to(
                         logical_key,
                         dest,
                         real_remote,
@@ -1136,7 +1175,14 @@ impl AdaptiveUdpNatPool {
                         plan.udp_disable_domain_unmapping,
                         deadline,
                         &payload,
-                    )
+                        &completion,
+                    ));
+                    bucket.active_write()
+                        .submit(self.upload_drain.as_ref(), write)
+                        .await?
+                };
+                progress
+                    .finish(self, plan.bucket, active_write::Slot::Direct(&bucket))
                     .await?;
                 Ok(AdaptiveUdpSendOutcome {
                     outbound_index,
@@ -1153,6 +1199,7 @@ impl AdaptiveUdpNatPool {
                 let bucket = {
                     let mut map = self.proxy_buckets.lock().await;
                     self.ensure_open()?;
+                    completion.check()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(ProxyBucket::new(
                             plan.bucket,
@@ -1195,15 +1242,21 @@ impl AdaptiveUdpNatPool {
                 } else {
                     plan.effective_target
                 };
-                bucket
-                    .send_to(
+                let progress = {
+                    let write = std::pin::pin!(bucket.send_to(
                         dest,
                         effective_target,
                         plan.udp_disable_domain_unmapping,
                         plan.resolver_scope,
                         payload,
                         completion,
-                    )
+                    ));
+                    bucket.active_write()
+                        .submit(self.upload_drain.as_ref(), write)
+                        .await?
+                };
+                progress
+                    .finish(self, plan.bucket, active_write::Slot::Proxy(&bucket))
                     .await?;
                 Ok(AdaptiveUdpSendOutcome {
                     outbound_index,
@@ -1219,6 +1272,7 @@ impl AdaptiveUdpNatPool {
                 let bucket = {
                     let mut map = self.proxy_buckets.lock().await;
                     self.ensure_open()?;
+                    completion.check()?;
                     let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
                         Arc::new(ProxyBucket::new(
                             plan.bucket,
@@ -1250,15 +1304,21 @@ impl AdaptiveUdpNatPool {
                     st.bucket_idles
                         .insert(plan.bucket, (bucket_idle, bucket.bucket_last_active_handle()));
                 }
-                bucket
-                    .send_to(
+                let progress = {
+                    let write = std::pin::pin!(bucket.send_to(
                         dest,
                         plan.effective_target,
                         plan.udp_disable_domain_unmapping,
                         plan.resolver_scope,
                         payload,
                         completion,
-                    )
+                    ));
+                    bucket.active_write()
+                        .submit(self.upload_drain.as_ref(), write)
+                        .await?
+                };
+                progress
+                    .finish(self, plan.bucket, active_write::Slot::Proxy(&bucket))
                     .await?;
                 Ok(AdaptiveUdpSendOutcome {
                     outbound_index,
@@ -1360,6 +1420,7 @@ impl AdaptiveUdpNatPool {
             b.close().await;
         }
         proxy_bucket::close_associations(proxy, Some(&self.fallback)).await;
+        self.retiring.drain(self).await;
         let unclaimed_seed = self
             .preopened_seed
             .lock()

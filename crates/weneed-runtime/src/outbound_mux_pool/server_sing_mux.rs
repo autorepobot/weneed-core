@@ -708,7 +708,8 @@ async fn handle_sing_mux_udp_packet_addr(
         .endpoint_context
         .as_ref()
         .and_then(crate::proxy_protocol::InboundEndpointContext::netns_capture_domain);
-    let (pool, replies) = weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
+    let drain = CancellationToken::new();
+    let (pool, replies) = weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new_with_write_idle(
         weneed_protocols::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
             Arc::clone(udp_dispatcher),
             ctx.resource_budgets.clone(),
@@ -731,9 +732,14 @@ async fn handle_sing_mux_udp_packet_addr(
         .with_session_permit(udp_session_permit)
         .with_rate_limiter(rate_limiter)
         .with_udp_idle_policy(udp_idle_base, None),
+        drain.clone(),
     );
     let route = udp_relay::Route::Addressed {
-        pool, replies, trojan: ctx.is_trojan, setup: ctx.establishment_timeout,
+        pool,
+        replies,
+        drain,
+        trojan: ctx.is_trojan,
+        setup: ctx.establishment_timeout,
     };
     udp_relay::run(udp_io, route, cancellation, policy_watch.as_ref()).await;
 }

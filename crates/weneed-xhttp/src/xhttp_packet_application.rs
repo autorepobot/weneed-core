@@ -119,7 +119,7 @@ impl XhttpPacketApplication {
         .await
     }
 
-    async fn admit_packet_up_with_wait(
+    pub(crate) async fn admit_packet_up_with_wait(
         &self,
         metadata: ExtractedMetadata,
         payload: Vec<u8>,
@@ -137,26 +137,12 @@ impl XhttpPacketApplication {
         };
         let offered_bytes = payload.len();
         let offered_capacity = payload.capacity();
-        let admitted = match wait_for_capacity {
-            Some(crate::xhttp_h2_packet_backpressure::PacketAdmissionWaitContext::H1(context)) => {
-                self.registry
-                    .admit_packet_up_h1(&metadata.session_id, sequence, payload, context, peer)
-                    .await
-            }
-            Some(crate::xhttp_h2_packet_backpressure::PacketAdmissionWaitContext::H2(context)) => {
-                self.registry
-                    .admit_packet_up_h2(&metadata.session_id, sequence, payload, context, peer)
-                    .await
-            }
-            None => {
-                self.registry
-                    .admit_packet_up_from(&metadata.session_id, sequence, payload, peer)
-                    .await
-            }
-        };
+        let admitted = self.registry
+            .admit_for_response(&metadata.session_id, sequence, payload, wait_for_capacity, peer)
+            .await;
         let native = self.plan.is_native();
-        let accepted = match admitted {
-            Ok(accepted) => accepted,
+        let post = match admitted {
+            Ok(post) => post,
             Err(error) => {
                 let mut response = XhttpPacketApplicationResponse::rejected(
                     packet_up_rejection_status(&error, native),
@@ -172,21 +158,23 @@ impl XhttpPacketApplication {
                 return response;
             }
         };
-        if native && accepted != PacketUpAccept::New {
+        if native && post.accepted != PacketUpAccept::New {
             return XhttpPacketApplicationResponse::rejected(StatusCode::CONFLICT, response_headers);
         }
 
         response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         XhttpPacketApplicationResponse {
+            turn: if native { post.turn } else { None },
             rejection: None,
             status: StatusCode::OK,
             headers: response_headers,
-            outcome: XhttpPacketApplicationOutcome::Admitted(accepted),
+            outcome: XhttpPacketApplicationOutcome::Admitted(post.accepted),
         }
     }
 }
 
 pub struct XhttpPacketApplicationResponse {
+    turn: Option<crate::xhttp_packet_up_server::ResponseTurn>,
     rejection: Option<PacketAdmissionRejection>,
     status: StatusCode,
     headers: HeaderMap,
@@ -194,12 +182,32 @@ pub struct XhttpPacketApplicationResponse {
 }
 
 impl XhttpPacketApplicationResponse {
+    pub(crate) const fn waiting_for_space(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    pub(crate) async fn finish_on_wire(&mut self) {
+        if let Some(turn) = self.take_turn()
+            && !turn.wait().await
+        {
+            // Already admitted: never return a capacity refusal that could
+            // invite a retry of these bytes.
+            self.status = StatusCode::INTERNAL_SERVER_ERROR;
+            self.outcome = XhttpPacketApplicationOutcome::Rejected;
+        }
+    }
+
+    pub(crate) fn take_turn(&mut self) -> Option<crate::xhttp_packet_up_server::ResponseTurn> {
+        self.turn.take()
+    }
+
     pub fn take_rejection(&mut self) -> Option<PacketAdmissionRejection> {
         self.rejection.take()
     }
 
     fn rejected(status: StatusCode, headers: HeaderMap) -> Self {
         Self {
+            turn: None,
             rejection: None,
             status,
             headers,

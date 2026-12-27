@@ -49,6 +49,8 @@ impl H2PacketAdmissionLifetime {
 pub enum PacketAdmissionAuthority<'a> {
     H1(&'a H1PacketAdmissionLifetime),
     H2(&'a H2PacketAdmissionLifetime),
+    #[cfg(feature = "transport-xhttp-h3")]
+    H3(&'a CancellationToken),
 }
 impl PacketAdmissionAuthority<'_> {
     #[must_use]
@@ -56,6 +58,8 @@ impl PacketAdmissionAuthority<'_> {
         match self {
             Self::H1(value) => value.is_finished(),
             Self::H2(value) => value.is_finished(),
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::H3(stop) => stop.is_cancelled(),
         }
     }
 }
@@ -68,6 +72,19 @@ pub struct H2PacketAdmissionContext<'a> {
 pub enum PacketAdmissionWaitContext<'a> {
     H1(H1PacketAdmissionContext<'a>),
     H2(H2PacketAdmissionContext<'a>),
+    #[cfg(feature = "transport-xhttp-h3")]
+    H3(&'a CancellationToken),
+}
+
+impl<'a> PacketAdmissionWaitContext<'a> {
+    pub(crate) fn authority(self) -> PacketAdmissionAuthority<'a> {
+        match self {
+            Self::H1(context) => PacketAdmissionAuthority::H1(context.lifetime),
+            Self::H2(context) => PacketAdmissionAuthority::H2(context.lifetime),
+            #[cfg(feature = "transport-xhttp-h3")]
+            Self::H3(stop) => PacketAdmissionAuthority::H3(stop),
+        }
+    }
 }
 
 #[derive(Debug)]

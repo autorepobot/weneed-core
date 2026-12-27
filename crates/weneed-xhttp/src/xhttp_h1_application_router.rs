@@ -697,7 +697,7 @@ impl XhttpH1PacketApplicationRouter {
         };
         drop(request);
         let response = if let Some(lifetime) = lifetime.as_ref() {
-            self.application
+            let mut response = self.application
                 .admit_packet_up_h1(
                     metadata,
                     payload,
@@ -708,7 +708,16 @@ impl XhttpH1PacketApplicationRouter {
                     },
                     peer,
                 )
-                .await
+                .await;
+            if response.waiting_for_space() {
+                tokio::select! {
+                    biased;
+                    () = lifetime.forced.cancelled() => return empty_response(StatusCode::INTERNAL_SERVER_ERROR, true),
+                    () = tokio::time::sleep_until(lifetime.deadline.into()) => return empty_response(StatusCode::REQUEST_TIMEOUT, true),
+                    () = response.finish_on_wire() => {}
+                }
+            }
+            response
         } else {
             // Direct handler callers without an owned request lifetime keep
             // the old immediate admission; only the real H1 owner may wait.

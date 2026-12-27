@@ -5,8 +5,13 @@
 //! A carrier that confirms an HTTP upload needs the writer result.
 //! Queue-only callers keep their existing asynchronous contract.
 
+pub(crate) mod admission;
+pub(crate) mod credit;
+
 use super::{CancellationToken, TcpDispatchError, UdpDispatchError};
+use admission::WriteAdmission;
 use std::io::ErrorKind;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 type ResultOfSend = Result<(), UdpDispatchError>;
@@ -21,6 +26,7 @@ pub(crate) enum Completion {
 pub(crate) struct Submission {
     pub bytes: Vec<u8>,
     receipt: Option<oneshot::Sender<ResultOfSend>>,
+    admission: Option<Arc<WriteAdmission>>,
 }
 
 pub(crate) struct Receipt(Option<oneshot::Receiver<ResultOfSend>>);
@@ -34,7 +40,10 @@ impl Completion {
                 (Some(tx), Some(rx))
             }
         };
-        (Submission { bytes, receipt }, Receipt(pending))
+        (
+            Submission { bytes, receipt, admission: None },
+            Receipt(pending),
+        )
     }
 }
 
@@ -49,16 +58,40 @@ impl Submission {
 
     pub(crate) fn abandoned(&self) -> bool {
         self.receipt.as_ref().is_some_and(oneshot::Sender::is_closed)
+            || self.admission.as_ref().is_some_and(|watch| watch.revoked())
+    }
+
+    pub(crate) async fn write(&self, write: impl Future<Output = ResultOfSend>) -> ResultOfSend {
+        let Some(watch) = &self.admission else { return write.await };
+        let mut write = std::pin::pin!(write);
+        // The task already listens for pool cancellation. Do not advance
+        // a newly writable frame while the owner's cancellation propagates.
+        std::future::poll_fn(|cx| {
+            watch.check()?;
+            if self.receipt.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                return std::task::Poll::Ready(Err(UdpDispatchError::Dispatch(
+                    TcpDispatchError::Cancelled,
+                )));
+            }
+            write.as_mut().poll(cx)
+        }).await
     }
 }
 
 impl Receipt {
-    pub(crate) async fn wait(self, cancel: &CancellationToken) -> ResultOfSend {
-        let Some(pending) = self.0 else { return Ok(()) };
+    pub(crate) async fn wait(mut self, cancel: &CancellationToken) -> ResultOfSend {
+        self.receive(cancel).await
+    }
+
+    async fn receive(&mut self, cancel: &CancellationToken) -> ResultOfSend {
+        let Some(pending) = self.0.as_mut() else { return Ok(()) };
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
-            result = pending => result.unwrap_or(Err(UdpDispatchError::Io(ErrorKind::BrokenPipe))),
+            result = pending => {
+                self.0 = None;
+                result.unwrap_or(Err(UdpDispatchError::Io(ErrorKind::BrokenPipe)))
+            }
         }
     }
 }

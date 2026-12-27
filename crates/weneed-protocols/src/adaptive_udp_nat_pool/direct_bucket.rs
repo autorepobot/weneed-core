@@ -217,8 +217,8 @@ impl DirectBucket {
 
     pub(super) fn touch_activity(&self) {
         let ns = super::duration_ns(self.created_at.elapsed());
-        self.bucket_last_active_ns.store(ns, Ordering::Release);
-        self.last_active_ns.store(ns, Ordering::Release);
+        self.bucket_last_active_ns.fetch_max(ns, Ordering::Release);
+        self.last_active_ns.fetch_max(ns, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -234,6 +234,15 @@ impl DirectBucket {
 
     pub(super) fn bucket_last_active_handle(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.bucket_last_active_ns)
+    }
+
+    pub(super) fn active_write(&self) -> super::active_write::ActiveWrite<'_> {
+        super::active_write::ActiveWrite::new(
+            self.created_at,
+            &self.effective_idle_ns,
+            &self.bucket_last_active_ns,
+            &self.cancel,
+        )
     }
 
     pub(super) fn set_effective_idle(&self, idle: Option<Duration>) {
@@ -343,8 +352,8 @@ impl DirectBucket {
                         }
 
                         let elapsed = super::duration_ns(created_at.elapsed());
-                        bucket_last_active_ns.store(elapsed, Ordering::Release);
-                        last_active_ns.store(elapsed, Ordering::Release);
+                        bucket_last_active_ns.fetch_max(elapsed, Ordering::Release);
+                        last_active_ns.fetch_max(elapsed, Ordering::Release);
 
                         let Some(payload) = buf.get(..n) else {
                             counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
@@ -571,6 +580,7 @@ impl DirectBucket {
         disable_domain_unmapping: bool,
         deadline: Instant,
         payload: &[u8],
+        admission: &super::Routed<'_>,
     ) -> Result<(), UdpDispatchError> {
         if payload.len() > self.max_payload_bytes {
             return Err(UdpDispatchError::Wire);
@@ -579,10 +589,12 @@ impl DirectBucket {
         // Only a race before the first successful syscall can require
         // another selection. Already submitted application data is final.
         for _ in 0..=MAX_ISOLATION_SOCKETS_PER_FAMILY + 1 {
+            admission.check()?;
             let (handle, send_remote) = self.select_socket(
                 &logical_key, real_remote, resolved_bind_opt,
                 route_network_selection.clone(), route_udp_noise.clone(), deadline,
             ).await?;
+            admission.check()?;
             let binding = (handle.id, send_remote);
             let write = DirectWrite {
                 socket: &handle.socket,
@@ -595,13 +607,26 @@ impl DirectBucket {
                 None => None,
             };
             if let Some(sender) = noise.as_mut() {
+                admission.check()?;
                 write.check_path()?;
-                sender.send_noise_if_needed(send_remote.ip(), |packet| {
+                let emitted = sender.send_noise_if_needed(send_remote.ip(), |packet| {
                     let socket = Arc::clone(&handle.socket);
-                    async move { socket.send_to(&packet, send_remote).await.map(|_| ()) }
-                }).await?;
+                    async move {
+                        if admission.check().is_err() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        socket.send_to(&packet, send_remote).await.map(|_| ())
+                    }
+                }).await;
+                if emitted.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
+                    admission.check()?;
+                }
+                emitted?;
             }
             let sent = write.commit(payload, &self.table, |table| {
+                if admission.check().is_err() {
+                    return false;
+                }
                 if let Some(current) = table.flows.get(&logical_key) {
                     return *current == binding;
                 }
@@ -624,6 +649,7 @@ impl DirectBucket {
                 self.touch_activity();
                 return Ok(());
             }
+            admission.check()?;
         }
         Err(UdpDispatchError::Io(io::ErrorKind::WouldBlock))
     }

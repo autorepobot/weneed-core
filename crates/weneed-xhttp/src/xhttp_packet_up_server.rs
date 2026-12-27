@@ -14,6 +14,9 @@ use weneed_transport_core::{
     PacketDrain, PacketInbox, PacketInboxError, PacketInboxLimits, PacketUpAccept,
 };
 
+mod response;
+pub(crate) use response::{AdmittedPacket, ResponseTurn};
+
 const DEFAULT_CANCELLATION_POLL: Duration = Duration::from_millis(100);
 
 /// Internal blocking-reader policy for one packet-up application stream.
@@ -181,6 +184,9 @@ struct PacketUpServerShared {
     // H1 admission futures remain owned by their bounded HTTP requests. This
     // notification owns neither payloads nor detached producers.
     admission_ready: tokio::sync::Notify,
+    // New arrivals and partial byte reads can unblock pre-admission
+    // checks. A response only needs a whole slot release or termination.
+    response_ready: tokio::sync::Notify,
     #[cfg(any(feature = "experimental-h1-async", feature = "transport-xhttp"))]
     async_ready: tokio::sync::Notify,
 }
@@ -254,6 +260,7 @@ impl PacketUpServerInbox {
             }),
             ready: Condvar::new(),
             admission_ready: tokio::sync::Notify::new(),
+            response_ready: tokio::sync::Notify::new(),
             #[cfg(any(feature = "experimental-h1-async", feature = "transport-xhttp"))]
             async_ready: tokio::sync::Notify::new(),
         });
@@ -306,6 +313,18 @@ impl PacketUpServerInbox {
         lifetime: Option<crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority<'_>>,
         peer: Option<SocketAddr>,
     ) -> Result<Option<PacketUpAccept>, PacketUpServerError> {
+        Ok(self.admit_for_response(sequence, payload, lifetime, peer, false)?
+            .map(|admission| admission.accepted))
+    }
+
+    pub(crate) fn admit_for_response(
+        &self,
+        sequence: u64,
+        payload: &mut Option<Vec<u8>>,
+        lifetime: Option<crate::xhttp_h2_packet_backpressure::PacketAdmissionAuthority<'_>>,
+        peer: Option<SocketAddr>,
+        paired: bool,
+    ) -> Result<Option<AdmittedPacket>, PacketUpServerError> {
         let shared = &self.owner.shared;
         let mut state = shared.lock_state();
         // Check after obtaining the original lock: waiting for that lock must
@@ -335,6 +354,7 @@ impl PacketUpServerInbox {
         }
 
         let has_data = payload.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let fills_gap = paired && state.inbox.first_missing() == sequence;
         let advances = has_data && state.inbox.next_sequence() == sequence;
         let bytes_before = state.inbox.buffered_bytes();
         let mut reserved_bytes = 0usize;
@@ -379,16 +399,31 @@ impl PacketUpServerInbox {
                 {
                     shared.anchored_first_data.store(true, Ordering::Release);
                 }
+                let turn = if fills_gap && accepted == PacketUpAccept::New {
+                    ResponseTurn::capture(shared, &state.inbox)
+                } else {
+                    None
+                };
                 drop(state);
                 if accepted == PacketUpAccept::New {
-                    shared.notify_readers();
+                    shared.notify_input();
                 }
-                Ok(Some(accepted))
+                Ok(Some(AdmittedPacket { accepted, turn }))
             }
             Err(error @ PacketInboxError::InvariantViolation) => {
                 PacketUpServerShared::fail_locked(&mut state, shared.listener_budget.as_ref(), error);
                 drop(state);
                 shared.notify_readers();
+                Err(PacketUpServerError::Inbox(error))
+            }
+            Err(error @ (PacketInboxError::ByteBudgetExceeded | PacketInboxError::PacketBudgetExceeded)) => {
+                let first = state.inbox.next_sequence();
+                let ready = state.inbox.has_next_packet();
+                let buffered = state.inbox.buffered_packets();
+                drop(state);
+                weneed_transport_core::diag_observe::note_lifecycle_event("xhttp:packet_capacity", || {
+                    format!("{error:?}/incoming-{sequence}/next-{first}/ready-{ready}/packets-{buffered}/bytes-{bytes_before}")
+                });
                 Err(PacketUpServerError::Inbox(error))
             }
             Err(error) => Err(PacketUpServerError::Inbox(error)),
@@ -591,6 +626,11 @@ impl PacketUpServerShared {
     }
 
     fn notify_readers(&self) {
+        self.response_ready.notify_waiters();
+        self.notify_input();
+    }
+
+    fn notify_input(&self) {
         self.ready.notify_all();
         // Includes successful empty-packet advancement and terminal changes.
         self.admission_ready.notify_waiters();
@@ -635,7 +675,11 @@ impl PacketUpServerShared {
                 budget.release(freed);
             }
         }
-        if state.inbox.buffered_packets() < packets_before || bytes_after < bytes_before {
+        let released_slot = state.inbox.buffered_packets() < packets_before;
+        if released_slot {
+            self.response_ready.notify_waiters();
+        }
+        if released_slot || bytes_after < bytes_before {
             self.admission_ready.notify_waiters();
         }
         match copied {
@@ -648,6 +692,7 @@ impl PacketUpServerShared {
             Ok(PacketDrain::Pending) => Ok(None),
             Err(PacketInboxError::Closed) => {
                 state.termination = PacketUpServerTermination::Closed;
+                self.response_ready.notify_waiters();
                 Ok(Some(0))
             }
             Err(error) => {

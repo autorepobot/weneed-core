@@ -338,13 +338,15 @@ impl XhttpH2ApplicationRouter {
             observation: &self.packet_backpressure,
         };
         let mut application_response = {
-            let admission = self.application.admit_packet_up_h2(
-                metadata,
-                payload,
-                response_headers,
-                context,
-                parts.extensions.get::<XhttpRequestPeer>().and_then(|peer| peer.0),
-            );
+            let peer = parts.extensions.get::<XhttpRequestPeer>().and_then(|peer| peer.0);
+            drop(parts);
+            let admission = async {
+                let mut response = self.application
+                    .admit_packet_up_h2(metadata, payload, response_headers, context, peer)
+                    .await;
+                response.finish_on_wire().await;
+                response
+            };
             tokio::pin!(admission);
             tokio::select! { biased;
                 end = lifetime.cancelled() => { lifetime.finish(); self.packet_backpressure.ended(&end); return Err(XhttpH2ApplicationRouterError::PacketAdmissionEnded(end)); }

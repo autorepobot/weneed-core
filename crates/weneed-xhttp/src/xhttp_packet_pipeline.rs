@@ -3,6 +3,7 @@
 
 //! Session-owned capacity and failure publication for native packet-up POSTs.
 
+use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,11 @@ pub struct PacketFlights {
 
 #[derive(Default)]
 struct State {
+    // Completed requests release their HTTP resources immediately, but a
+    // hole must not move the sequence window past the oldest pending POST.
+    // Keep one flag per issued position, never a payload or a transport.
+    completed: VecDeque<bool>,
+    oldest: usize,
     active: usize,
     failure: Option<Arc<io::Error>>,
     read_waiter: Option<Waker>,
@@ -77,11 +83,16 @@ impl PacketFlights {
         let mut state = self.lock();
         state.check()?;
         register(&mut state.write_waiter, cx.waker());
-        if state.active == self.limit.get() {
+        if state.completed.len() >= self.limit.get() {
             return Poll::Pending;
         }
+        state.completed.try_reserve(1).map_err(io::Error::other)?;
+        // Local queue positions are independent of the u64 wire sequence.
+        // The bounded live range stays unique across a machine-word wrap.
+        let position = state.oldest.wrapping_add(state.completed.len());
+        state.completed.push_back(false);
         state.active += 1;
-        Poll::Ready(Ok(PacketFlight { owner: Arc::clone(self), handed_off: false }))
+        Poll::Ready(Ok(PacketFlight { owner: Arc::clone(self), position, handed_off: false }))
     }
 
     pub fn drained(&self, cx: &Context<'_>) -> Poll<io::Result<()>> {
@@ -118,6 +129,22 @@ impl PacketFlights {
 }
 
 impl State {
+    fn complete(&mut self, position: usize) -> io::Result<Option<Waker>> {
+        let offset = position.wrapping_sub(self.oldest);
+        let Some(done @ false) = self.completed.get_mut(offset) else {
+            return Err(io::Error::other("unknown packet completion"));
+        };
+        *done = true;
+        self.active -= 1;
+        if offset != 0 {
+            return Ok(None);
+        }
+        let count = self.completed.iter().take_while(|&&done| done).count();
+        self.completed.drain(..count);
+        self.oldest = self.oldest.wrapping_add(count);
+        Ok(self.write_waiter.take())
+    }
+
     fn check(&self) -> io::Result<()> {
         match &self.failure {
             Some(error) => Err(io::Error::new(error.kind(), Arc::clone(error))),
@@ -135,6 +162,7 @@ fn register(waiter: &mut Option<Waker>, current: &Waker) {
 
 pub struct PacketFlight {
     owner: Arc<PacketFlights>,
+    position: usize,
     handed_off: bool,
 }
 
@@ -150,13 +178,11 @@ impl PacketFlight {
 
 impl Drop for PacketFlight {
     fn drop(&mut self) {
-        let waiter = {
-            let mut state = self.owner.lock();
-            state.active -= 1;
-            state.write_waiter.take()
-        };
-        if let Some(waiter) = waiter {
-            waiter.wake();
+        let result = self.owner.lock().complete(self.position);
+        match result {
+            Ok(Some(waiter)) => waiter.wake(),
+            Ok(None) => {}
+            Err(error) => drop(self.owner.fail(error)),
         }
     }
 }
@@ -235,6 +261,54 @@ mod flight_tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn position_wrap_and_abandonment_do_not_strand_the_oldest_waiter() {
+        let notices = Arc::<Notifications>::default();
+        let wake = Waker::from(Arc::clone(&notices));
+        let cx = Context::from_waker(&wake);
+        let pool = PacketFlights::new(NonZeroUsize::new(2).expect("positive depth"));
+        pool.lock().oldest = usize::MAX;
+        let Poll::Ready(Ok(first)) = pool.reserve(&cx) else { panic!("first") };
+        let Poll::Ready(Ok(next)) = pool.reserve(&cx) else { panic!("second") };
+        assert!(pool.reserve(&cx).is_pending());
+        drop(next);
+        assert_eq!(notices.0.load(Ordering::Relaxed), 0);
+        drop(first);
+        assert_eq!(notices.0.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.lock().oldest, 1);
+        assert_eq!(pool.handoffs(), 0);
+        assert!(matches!(pool.drained(&cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn late_earlier_posts_bound_the_sequence_span_without_retaining_a_payload() {
+        let notices = Arc::<Notifications>::default();
+        let wake = Waker::from(Arc::clone(&notices));
+        let cx = Context::from_waker(&wake);
+        let pool = PacketFlights::new(NonZeroUsize::new(3).expect("positive depth"));
+        let send = || {
+            let Poll::Ready(Ok(mut entry)) = pool.reserve(&cx) else {
+                panic!("expected space in the send window")
+            };
+            entry.handoff();
+            entry
+        };
+        let first = send();
+        let second = send();
+        let third = send();
+        assert!(pool.reserve(&cx).is_pending());
+        drop(third);
+        drop(second);
+        assert_eq!(pool.lock().active, 1);
+        assert!(pool.reserve(&cx).is_pending(), "the first response is still missing");
+        assert!(pool.drained(&cx).is_pending());
+        drop(first);
+        let new = [send(), send(), send()];
+        assert_eq!(pool.handoffs(), 6);
+        drop(new);
+        assert!(matches!(pool.drained(&cx), Poll::Ready(Ok(()))));
     }
 
     #[test]

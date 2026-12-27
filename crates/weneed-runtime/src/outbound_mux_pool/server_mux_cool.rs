@@ -403,6 +403,7 @@ fn build_mux_udp_nat_pool(
     sub_ctx: &InboundMuxDispatchContext,
     udp_dispatcher: &Arc<dyn UdpDispatcher>,
     cancel: CancellationToken,
+    upload_drain: CancellationToken,
     udp_session_permit: Option<InboundUdpSessionPermit>,
     admitted_policy: Option<&AdmittedPolicySession>,
 ) -> (Arc<AdaptiveUdpNatPool>, mpsc::Receiver<AdaptiveUdpReply>) {
@@ -425,7 +426,7 @@ fn build_mux_udp_nat_pool(
             Some(weneed_protocols::connection_policy::DEFAULT_UDP_IDLE_TIMEOUT),
             |t| t.udp_idle,
         );
-    AdaptiveUdpNatPool::new(
+    AdaptiveUdpNatPool::new_with_write_idle(
         AdaptiveUdpNatConfig::new(
             Arc::clone(udp_dispatcher),
             sub_ctx.resource_budgets.clone(),
@@ -449,6 +450,7 @@ fn build_mux_udp_nat_pool(
         .with_session_permit(udp_session_permit)
         .with_rate_limiter(rate_limiter)
         .with_udp_idle_policy(udp_idle_base, None),
+        upload_drain,
     )
 }
 

@@ -103,31 +103,59 @@ impl Targets {
         latest
     }
 
-    pub(super) async fn reply(
-        &mut self,
-        channel: &mut impl Addressed,
+    pub(super) fn prepare_reply(
+        &self,
         reply: AdaptiveUdpReply,
         pool: &AdaptiveUdpNatPool,
-    ) -> Result<(), SocksSessionError> {
-        let Some(entry) = self.active.get_mut(&reply.outbound_index) else {
-            return Ok(());
-        };
+    ) -> Option<PendingReply> {
+        let entry = self.active.get(&reply.outbound_index)?;
         if entry.tail.deadline(entry.last).is_some_and(|at| Instant::now() >= at) {
-            return Ok(());
+            return None;
         }
         let now = Instant::now();
         let deadline = match (entry.tail.deadline(entry.last), pool.effective_session_idle().and_then(|d| now.checked_add(d))) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let send = channel.reply(&reply.source, &reply.payload);
-        let delivered = control::transfer(deadline, send).await?
-            .map_err(|e| control::write_failure(&e))?;
-        if delivered == Delivery::Sent {
+        Some(PendingReply { reply, deadline })
+    }
+
+    pub(super) fn delivered(&mut self, sent: Option<Delivered>) {
+        if let Some(Delivered { index, bytes }) = sent
+            && let Some(entry) = self.active.get_mut(&index)
+        {
             entry.last = Instant::now();
-            entry.traffic.down = entry.traffic.down.saturating_add(reply.payload.len() as u64);
+            entry.traffic.down = entry.traffic.down.saturating_add(bytes);
         }
-        Ok(())
+    }
+}
+
+// No borrow of the traffic table may span a carrier write. Another
+// destination can commit an upload while this reply still owns the wire.
+pub(super) struct PendingReply {
+    reply: AdaptiveUdpReply,
+    deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Delivered {
+    index: usize,
+    bytes: u64,
+}
+
+impl PendingReply {
+    pub(super) async fn send(
+        self,
+        channel: &mut impl Addressed,
+    ) -> Result<Option<Delivered>, SocksSessionError> {
+        let send = channel.reply(&self.reply.source, &self.reply.payload);
+        let delivered = control::transfer(self.deadline, send)
+            .await?
+            .map_err(|e| control::write_failure(&e))?;
+        Ok((delivered == Delivery::Sent).then_some(Delivered {
+            index: self.reply.outbound_index,
+            bytes: self.reply.payload.len() as u64,
+        }))
     }
 }
 

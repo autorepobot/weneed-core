@@ -146,6 +146,82 @@ async fn empty_smux_frames_before_carrier_eof_preserve_the_tail_and_sibling() {
 }
 
 #[tokio::test]
+async fn parked_smux_tail_without_fin_does_not_abort_a_complete_sibling_reply() {
+    use crate::sing_mux::frame_end::InputEnd;
+    use crate::sing_mux::wire::{SMUX_MAX_FRAME_SIZE, STREAM_CHANNEL_CAPACITY};
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let framing = Framing::SmuxV1;
+        let session = FramedSession::new(framing, None);
+        let blocked = session.incoming(framing, 5).expect("stalled stream");
+        for _ in 0..STREAM_CHANNEL_CAPACITY {
+            blocked
+                .receive(Inbound {
+                    data: bytes::BytesMut::zeroed(SMUX_MAX_FRAME_SIZE),
+                    ..Inbound::default()
+                })
+                .await
+                .expect("fill receive queue");
+        }
+        let mut stalled = FramedStream::new(Arc::clone(&session), blocked);
+        let sibling = session.incoming(framing, 7).expect("live sibling");
+        let mut reply = FramedStream::new(Arc::clone(&session), sibling);
+        let (sender, _receiver) = mpsc::channel(2);
+        let mut requests = Requests::new(sender, Duration::from_secs(20), None);
+        let input = InputEnd::tracked();
+        requests.input = input.clone();
+        let activity = requests.activity.clone();
+        let lease = activity.acquire().expect("reply in progress");
+        let cancel = CancellationToken::new();
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let mut driver = session.spawn(
+            Box::new(io),
+            Accept::Server(requests),
+            Arc::new(AtomicBool::new(false)),
+            cancel.clone(),
+        );
+        peer.write_all(&framing.data(5, b"x"))
+            .await
+            .expect("park tail");
+        peer.write_all(&framing.finish(7))
+            .await
+            .expect("complete sibling");
+        peer.shutdown().await.expect("carrier input EOF");
+        tokio::select! {
+            () = activity.wait_input_sealed() => {}
+            outcome = &mut driver => panic!("carrier closed before reply: {outcome:?}"),
+        }
+        assert_eq!(input.failure(), Some(io::ErrorKind::UnexpectedEof));
+        assert!(activity.acquire().is_none());
+        assert!(!activity.retired());
+        assert_eq!(reply.read(&mut [0]).await.expect("valid FIN"), 0);
+        reply.write_all(b"delivered").await.expect("send reply");
+        reply.flush().await.expect("flush reply");
+        let expected = framing.data(7, b"delivered");
+        let mut wire = vec![0; expected.len()];
+        peer.read_exact(&mut wire).await.expect("receive reply");
+        assert_eq!(wire, expected);
+        let mut bytes = Vec::new();
+        let end = stalled
+            .read_to_end(&mut bytes)
+            .await
+            .expect_err("missing FIN");
+        assert_eq!(end.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(bytes.pop(), Some(b'x'));
+        assert_eq!(
+            bytes,
+            vec![0; SMUX_MAX_FRAME_SIZE * STREAM_CHANNEL_CAPACITY]
+        );
+        drop(lease);
+        assert!(activity.retired());
+        cancel.cancel();
+        driver.await.expect("join driver");
+    })
+    .await
+    .expect("a parked tail must not block a complete reply");
+}
+
+#[tokio::test]
 async fn reset_retracts_only_unstarted_frames_and_never_a_new_owner() {
     tokio::time::timeout(Duration::from_secs(20), async {
         for started in [false, true] {

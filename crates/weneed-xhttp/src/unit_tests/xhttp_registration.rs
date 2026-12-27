@@ -4,6 +4,90 @@
 use super::*;
 use std::time::Duration;
 
+fn immediate() -> XhttpSessionRegistry {
+    XhttpSessionRegistry::spawn_with_application_policy(
+        CancellationToken::new(),
+        XhttpSessionRegistryPolicy::default().with_reject_buffer_overflow_immediately(true),
+        XhttpH2ApplicationPolicy::default(),
+    )
+    .expect("native immediate admission")
+}
+
+#[tokio::test]
+async fn immediate_h1_admission_respects_the_original_deadline_and_stop() {
+    use crate::xhttp_h1_packet_backpressure::{
+        H1PacketAdmissionContext, H1PacketAdmissionLifetime, H1PacketBackpressureObserver,
+    };
+    for elapsed in [true, false] {
+        let registry = immediate();
+        let forced = CancellationToken::new();
+        let mut deadline = std::time::Instant::now();
+        if !elapsed {
+            deadline += Duration::from_secs(60);
+            forced.cancel();
+        }
+        let lifetime = H1PacketAdmissionLifetime { deadline, forced };
+        let context = H1PacketAdmissionContext {
+            lifetime: &lifetime,
+            observation: &H1PacketBackpressureObserver::default(),
+        };
+        let result = registry.admit_packet_up_h1("cancelled", 0, vec![1], context, None).await;
+        assert!(result.is_err(), "revoked H1 request admitted: {result:?}");
+        assert_eq!(registry.session_count(), 0);
+        assert_eq!(registry.admit_packet_up("cancelled", 0, vec![2]).await.expect("replacement"), PacketUpAccept::New);
+        registry.close_all();
+    }
+}
+
+#[tokio::test]
+async fn immediate_h2_admission_does_not_publish_bytes_after_revocation() {
+    use crate::xhttp_h2_packet_backpressure::{
+        H2PacketAdmissionContext, H2PacketAdmissionLifetime, H2PacketBackpressureObserver,
+    };
+    for source in 0..3 {
+        let registry = immediate();
+        let _binding = registry.claim_legacy_application("paired").expect("paired GET");
+        let stop = CancellationToken::new();
+        let connection = CancellationToken::new();
+        let lifetime = H2PacketAdmissionLifetime::new(stop.clone(), Some(connection.clone()));
+        match source {
+            0 => stop.cancel(),
+            1 => connection.cancel(),
+            _ => lifetime.finish(),
+        }
+        let context = H2PacketAdmissionContext {
+            lifetime: &lifetime,
+            observation: &H2PacketBackpressureObserver::default(),
+        };
+        let result = registry.admit_packet_up_h2("paired", 0, vec![1], context, None).await;
+        assert!(result.is_err(), "revoked H2 request admitted: {result:?}");
+        assert_eq!(registry.session_count(), 1);
+        assert_eq!(registry.admit_packet_up("paired", 0, vec![2]).await.expect("replacement"), PacketUpAccept::New);
+        registry.close_all();
+    }
+}
+
+#[cfg(feature = "transport-xhttp-h3")]
+#[tokio::test]
+async fn a_stopped_h3_request_cannot_create_a_pending_session() {
+    use crate::xhttp_h2_packet_backpressure::PacketAdmissionWaitContext;
+    let stop = CancellationToken::new();
+    let registry = immediate();
+    stop.cancel();
+    let result = registry
+        .admit_for_response(
+            "unused",
+            0,
+            vec![1],
+            Some(PacketAdmissionWaitContext::H3(&stop)),
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(XhttpSessionRegistryError::ApplicationClosed)));
+    assert_eq!(registry.session_count(), 0);
+    registry.close_all();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_reentry_after_owner_exit_never_acquires_a_slot() {
     let registry = XhttpSessionRegistry::spawn(CancellationToken::new()).expect("registry");

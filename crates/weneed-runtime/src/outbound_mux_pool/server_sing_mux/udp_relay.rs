@@ -28,6 +28,7 @@ pub(super) enum Route {
     Addressed {
         pool: Arc<AdaptiveUdpNatPool>,
         replies: mpsc::Receiver<AdaptiveUdpReply>,
+        drain: CancellationToken,
         trojan: bool,
         setup: Duration,
     },
@@ -81,7 +82,10 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     // Keep both halves owned until the upstream terminal has settled.
     let (mut reader, mut writer) = wire.into_split();
     let (tx, rx) = mpsc::channel(MUX_CHANNEL_CAP);
-    let drain = CancellationToken::new();
+    let drain = match &route {
+        Route::Addressed { drain, .. } => drain.clone(),
+        Route::Fixed { .. } => CancellationToken::new(),
+    };
     let mut expiry = None;
     // Keep the two transport branches off the caller's stack. This is one
     // allocation per association, shared by all packets until retirement.
@@ -177,6 +181,7 @@ impl Route {
                 replies,
                 trojan,
                 setup,
+                ..
             } => tokio::select! {
                 biased;
                 end = send_addressed(pool, &mut rx, *trojan, *setup, drain) => end,

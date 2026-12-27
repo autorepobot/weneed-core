@@ -126,7 +126,7 @@ impl XhttpH3PacketApplicationRouter {
         if metadata.session_id.is_empty() || metadata.sequence.is_empty() {
             return XhttpH3RouterResponse::finite(StatusCode::BAD_REQUEST, response_headers);
         }
-        self.route_packet(&headers, &body, metadata, response_headers, None).await
+        self.route_packet(&headers, &body, metadata, response_headers, None, None).await
     }
 
     fn metadata(&self, uri: &http::Uri, headers: &HeaderMap) -> Result<ExtractedMetadata, StatusCode> {
@@ -147,6 +147,7 @@ impl XhttpH3PacketApplicationRouter {
         metadata: ExtractedMetadata,
         response_headers: HeaderMap,
         peer: Option<SocketAddr>,
+        lifetime: Option<crate::xhttp_h2_packet_backpressure::PacketAdmissionWaitContext<'_>>,
     ) -> XhttpH3RouterResponse {
         let payload = match self.application.plan().finite_packet(headers, body) {
             Ok(payload) => payload,
@@ -166,12 +167,13 @@ impl XhttpH3PacketApplicationRouter {
                 );
             }
         };
-        let response = self
+        let mut response = self
             .application
-            .admit_packet_up(metadata, payload, response_headers, peer)
+            .admit_packet_up_with_wait(metadata, payload, response_headers, lifetime, peer)
             .await;
+        let turn = response.take_turn();
         let (status, headers, _) = response.into_parts();
-        XhttpH3RouterResponse::finite(status, headers)
+        XhttpH3RouterResponse { status, headers, turn }
     }
 }
 
@@ -179,11 +181,12 @@ impl XhttpH3PacketApplicationRouter {
 pub struct XhttpH3RouterResponse {
     status: StatusCode,
     headers: HeaderMap,
+    turn: Option<crate::xhttp_packet_up_server::ResponseTurn>,
 }
 
 impl XhttpH3RouterResponse {
     fn finite(status: StatusCode, headers: HeaderMap) -> Self {
-        Self { status, headers }
+        Self { status, headers, turn: None }
     }
 }
 
@@ -2067,6 +2070,8 @@ async fn write_response(
     response: XhttpH3RouterResponse,
     observer: &XhttpH3PacketEndpointObserver,
 ) -> Result<(), RequestOperationError> {
+    // The standalone packet router has no independently driven application.
+    drop(response.turn);
     let mut head = http::Response::new(());
     *head.status_mut() = response.status;
     *head.headers_mut() = response.headers;

@@ -19,6 +19,7 @@ use super::{
 use crate::adaptive_udp_nat_pool::{AdaptiveUdpNatConfig, AdaptiveUdpNatPool};
 use weneed_platform_net::connection_budget::InboundUdpSessionPermit;
 use crate::connection_policy::sleep_until_optional;
+use crate::udp_hooks::submission::credit::Unclaimed;
 
 mod targets;
 use targets::Targets;
@@ -96,6 +97,47 @@ impl Association<'_> {
         self.addressed(&mut PacketAddress(channel), permit, report).await
     }
 
+    async fn submit_addressed(
+        &self,
+        channel: &mut impl Addressed,
+        targets: &mut Targets,
+        pool: &AdaptiveUdpNatPool,
+        replies: &mut tokio::sync::mpsc::Receiver<crate::adaptive_udp_nat_pool::AdaptiveUdpReply>,
+        (destination, payload, unclaimed): (Destination, Vec<u8>, &mut Unclaimed),
+        report: &mut AsyncRawSocksSessionReport,
+    ) -> Result<(), crate::SocksSessionError> {
+        let bytes = payload.len() as u64;
+        let mut upload = std::pin::pin!(pool.send_metered(
+            destination, payload, unclaimed, self.control.admission(),
+        ));
+        loop {
+            let reply = tokio::select! {
+                biased;
+                written = &mut upload => return targets.record(self, written, bytes, report),
+                item = replies.recv() => item.ok_or_else(|| {
+                    control::write_failure(&io::ErrorKind::BrokenPipe.into())
+                })?,
+            };
+            let Some(pending) = targets.prepare_reply(reply, pool) else {
+                continue;
+            };
+            self.control.check_admission()?;
+            // Poll the same upload through backpressure in the opposite
+            // direction. Account a confirmed upload immediately while
+            // preserving a partially written reply until it settles.
+            let mut delivery = std::pin::pin!(pending.send(channel));
+            tokio::select! {
+                biased;
+                written = &mut upload => {
+                    targets.record(self, written, bytes, report)?;
+                    targets.delivered(delivery.await?);
+                    return Ok(());
+                }
+                sent = &mut delivery => targets.delivered(sent?),
+            }
+        }
+    }
+
     pub(super) async fn addressed(
         &self,
         channel: &mut impl Addressed,
@@ -107,10 +149,14 @@ impl Association<'_> {
         if let Some(limit) = channel.payload_limit() {
             config = config.with_max_payload_bytes(limit);
         }
-        let (pool, mut replies) = AdaptiveUdpNatPool::new(config);
+        let (pool, mut replies) = AdaptiveUdpNatPool::new_with_write_idle(
+            config,
+            CancellationToken::new(),
+        );
         let mut targets = Targets::default();
+        let mut unclaimed = Unclaimed::default();
         let monitor_close = self.upload_end == UploadEnd::MonitorClose;
-        let relay = self.control.run(async {
+        let relay = self.control.run(std::pin::pin!(async {
             loop {
                 let idle = pool.next_policy_idle_deadline();
                 tokio::select! {
@@ -123,10 +169,15 @@ impl Association<'_> {
                     }
                     packet = replies.recv() => {
                         let Some(reply) = packet else { break };
-                        targets.reply(channel, reply, &pool).await?;
+                        self.control.check_admission()?;
+                        if let Some(pending) = targets.prepare_reply(reply, &pool) {
+                            targets.delivered(pending.send(channel).await?);
+                        }
                     }
                     packet = channel.receive(targets.ended), if !targets.ended || monitor_close => {
-                        let Some((destination, payload)) = packet.map_err(|e| control::read_failure(&e))? else {
+                        let packet = packet.map_err(|e| control::read_failure(&e))?;
+                        self.control.check_admission()?;
+                        let Some((destination, payload)) = packet else {
                             if targets.ended || targets.active.is_empty() || self.upload_end == UploadEnd::Close {
                                 break;
                             }
@@ -139,34 +190,34 @@ impl Association<'_> {
                             targets.reject(crate::TcpDispatchError::InvalidDestination);
                             continue;
                         }
-                        let bytes = payload.len() as u64;
-                        let deadline = pool.effective_session_idle().and_then(|limit| Instant::now().checked_add(limit));
-                        // Replies from other destinations must still drain when the
-                        // upstream writer is waiting for space in the reply queue.
-                        let upload = pool.send_confirmed(destination, payload);
-                        tokio::pin!(upload);
-                        let result = control::transfer(deadline, async {
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    written = &mut upload => return Ok::<_, crate::SocksSessionError>(written),
-                                    reply = replies.recv() => {
-                                        let reply = reply.ok_or_else(|| control::write_failure(&io::ErrorKind::BrokenPipe.into()))?;
-                                        targets.reply(channel, reply, &pool).await?;
-                                    }
-                                }
-                            }
-                        }).await??;
-                        targets.record(self, result, bytes, report)?;
+                        // The selected bucket watches real activity. Keep a separate
+                        // ceiling for establishment and a stuck unlimited writer.
+                        let budget = self.ctx.services.establishment_timeout
+                            .saturating_add(std::time::Duration::from_secs(5));
+                        let hard = Instant::now().checked_add(budget).ok_or(
+                            crate::SocksSessionError::Dispatch(crate::TcpDispatchError::DeadlineExceeded),
+                        )?;
+                        let submit = self.submit_addressed(
+                            channel, &mut targets, &pool, &mut replies,
+                            (destination, payload, &mut unclaimed), report,
+                        );
+                        control::transfer(Some(hard), std::pin::pin!(submit)).await??;
                     }
                 }
             }
             targets.outcome()
-        }).await;
+        })).await;
         cancel.cancel();
         pool.close().await;
+        // A ready writer receipt can outlive the transfer that was awaiting
+        // it. Merge only completed bytes, without reopening a reply window.
         for (index, target) in targets.active {
-            self.account(index, &target.traffic, report);
+            let mut traffic = target.traffic;
+            traffic.up = traffic.up.saturating_add(unclaimed.take(index));
+            self.account(index, &traffic, report);
+        }
+        for (index, bytes) in unclaimed.into_totals() {
+            self.account(index, &super::Traffic { up: bytes, down: 0 }, report);
         }
         relay
     }

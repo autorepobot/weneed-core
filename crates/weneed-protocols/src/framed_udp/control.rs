@@ -5,57 +5,56 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_reality_server_flight::CancellationToken;
 
-use crate::connection_policy::{AdmittedPolicySession, AdmittedPolicyWatch};
+use crate::connection_policy::AdmittedPolicySession;
+use crate::udp_hooks::submission::admission::WriteAdmission;
 use crate::{SocksRelayDirection, SocksRelayOperation, SocksSessionError, TcpDispatchError};
 
-pub(crate) struct DatagramControl<'a> {
-    session: &'a CancellationToken,
-    account: Option<&'a CancellationToken>,
-    kick: &'a CancellationToken,
-    policy: Option<AdmittedPolicyWatch>,
+pub(crate) struct DatagramControl {
+    admission: Arc<WriteAdmission>,
 }
 
-impl<'a> DatagramControl<'a> {
+impl DatagramControl {
     pub(crate) fn new(
-        session: &'a CancellationToken,
-        account: Option<&'a CancellationToken>,
-        kick: &'a CancellationToken,
+        session: &CancellationToken,
+        account: Option<&CancellationToken>,
+        kick: &CancellationToken,
         policy: Option<&AdmittedPolicySession>,
     ) -> Self {
         Self {
-            session,
-            account,
-            kick,
-            policy: policy.map(AdmittedPolicySession::watch),
+            admission: Arc::new(WriteAdmission::new(
+                session,
+                account,
+                kick,
+                policy.map(AdmittedPolicySession::watch),
+            )),
         }
+    }
+
+    pub(super) fn admission(&self) -> &Arc<WriteAdmission> {
+        &self.admission
     }
 
     /// Include the work done inside each select arm in the cancellation boundary.
     pub(super) async fn run<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
-            () = self.session.cancelled() => None,
-            () = async {
-                if let Some(account) = self.account {
-                    account.cancelled().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => None,
-            () = self.kick.cancelled() => None,
-            () = async {
-                if let Some(policy) = &self.policy {
-                    policy.wait_cancelled_or_expired().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => None,
+            () = self.admission.cancelled() => None,
             result = work => Some(result),
         }
+    }
+
+    // A receive operation can withdraw the session in the very poll that
+    // produces a packet. The outer select has already checked its tokens.
+    pub(super) fn check_admission(&self) -> Result<(), SocksSessionError> {
+        if self.admission.revoked() {
+            return Err(SocksSessionError::Dispatch(TcpDispatchError::Cancelled));
+        }
+        Ok(())
     }
 
     pub(crate) async fn establish<T>(
@@ -87,6 +86,16 @@ impl<'a> DatagramControl<'a> {
         let Some(result) = relay else {
             return Ok(false);
         };
+        if matches!(
+            result,
+            Err(SocksSessionError::Dispatch(
+                TcpDispatchError::Cancelled
+                    | TcpDispatchError::Platform(crate::PlatformNetworkError::Cancelled)
+            ))
+        ) && self.admission.revoked()
+        {
+            return Ok(false);
+        }
         result?;
         // Match the raw stream writer's shutdown budget. This deadline covers
         // the remaining encoded bytes, the terminal frame and the carrier.
@@ -134,6 +143,8 @@ fn response_error(operation: SocksRelayOperation, kind: io::ErrorKind) -> SocksS
     }
 }
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
