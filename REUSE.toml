@@ -15,8 +15,13 @@ SPDX-License-Identifier = "CC0-1.0"
 [[annotations]]
 path = [
     ".gitattributes",
+    ".github/ISSUE_TEMPLATE/01_bug_report.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/workflows/build-beta.ymll",
+    ".github/workflows/issue-review.yml",
     ".gitignore",
     "LICENSE",
+    "README.md",
     "REUSE.toml",
     "tools/data/public_suffix_list.meta.json",
     "crates/weneed-routing-core/data/tzdb.meta.json",
