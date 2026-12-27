@@ -595,6 +595,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn tcp_response_eof_cannot_invent_a_rejection_or_complete_a_partial_reply() {
+        for status in [0, 1] {
+            let wire = [status, 2, b'o', b'k', 2, 0, 0];
+            for split in 0..wire.len() {
+                let mut partial = &wire[..split];
+                let error = read_tcp_response(&mut partial).await.expect_err("truncated reply");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "split {split}");
+            }
+            let mut complete = wire.as_slice();
+            let (ok, message) = read_tcp_response(&mut complete).await.expect("complete reply");
+            assert_eq!(ok, status == 0);
+            assert_eq!(message, "ok");
+            assert!(complete.is_empty(), "padding must be consumed");
+        }
+    }
+
+    #[tokio::test]
     async fn tcp_request_and_response_roundtrip() {
         let encoded = encode_tcp_request("example.com:443").unwrap();
         let mut cursor = io::Cursor::new(encoded.to_vec());

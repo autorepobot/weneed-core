@@ -59,6 +59,12 @@ pub(super) struct Stream {
     pub codec_send_data: usize,
     pub codec_send_epoch: u64,
 
+    /// Empty terminal DATA has no byte count. Track its queue and codec
+    /// ownership separately until the stream's codec epoch is flushed.
+    pub queued_empty_end: bool,
+    pub codec_empty_end: bool,
+    pub discarded_empty_end: bool,
+
     /// First terminal source for accepted DATA retained after protocol unlink.
     pub observed_send_error: Option<proto::Error>,
 
@@ -242,6 +248,9 @@ impl Stream {
             discarded_send_data: 0,
             codec_send_data: 0,
             codec_send_epoch: 0,
+            queued_empty_end: false,
+            codec_empty_end: false,
+            discarded_empty_end: false,
             observed_send_error: None,
             send_drain_task: None,
             send_task: None,

@@ -72,7 +72,7 @@ impl IncomingUni {
         Cursor::new(self.early).chain(self.recv)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "udp-relay"))]
     pub(super) fn buffered_len(&self) -> usize {
         self.early.len()
     }

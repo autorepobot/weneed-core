@@ -148,13 +148,10 @@ async fn serve_mini_hy2_connection(
     }
 }
 
-fn spawn_mini_hy2_echo_server(
-    password: &'static str,
-) -> (
-    SocketAddr,
-    CancellationToken,
-    tokio::task::JoinHandle<()>,
-) {
+#[path = "tcp_cancellation_tests.rs"]
+mod tcp_cancellation;
+
+fn mini_hy2_endpoint() -> quinn::Endpoint {
     use quinn::crypto::rustls::QuicServerConfig;
     use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -174,8 +171,18 @@ fn spawn_mini_hy2_echo_server(
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(srv_tls).expect("quinn server crypto"),
     ));
-    let endpoint = quinn::Endpoint::server(srv_cfg, (std::net::Ipv4Addr::LOCALHOST, 0).into())
-        .expect("bind mini hy2 server");
+    quinn::Endpoint::server(srv_cfg, (std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind mini hy2 server")
+}
+
+fn spawn_mini_hy2_echo_server(
+    password: &'static str,
+) -> (
+    SocketAddr,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let endpoint = mini_hy2_endpoint();
     let addr = endpoint.local_addr().expect("hy2 server local addr");
     let stop = CancellationToken::new();
     let stop_c = stop.clone();

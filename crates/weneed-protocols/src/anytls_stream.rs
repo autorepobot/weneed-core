@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::anytls_client::{AnyTlsSessionInner, io_error};
+use crate::anytls_client::{AnyTlsSessionInner, UploadFin, io_error};
 use crate::native_socks_transport::{
     CaptureNativeWrite, NativeSocksRead, NativeSocksWrite,
     NativeStreamingWrite, StreamingRelayReport,
@@ -159,6 +159,7 @@ impl AnyTlsUploadReady {
                 control,
                 session_id,
                 finished_upload: None,
+                half_close: false,
                 closed: false,
             },
             network_lease_id,
@@ -224,17 +225,23 @@ pub struct AnyTlsStreamWriter {
     control: Arc<AnyTlsStreamControl>,
     session_id: String,
     finished_upload: Option<VlessRawUploadEnd>,
+    half_close: bool,
     closed: bool,
 }
 
 impl AnyTlsStreamWriter {
+    #[cfg(test)]
+    pub(crate) fn enable_half_close(&mut self) {
+        self.half_close = true;
+    }
+
     fn closed_observation(&mut self) -> VlessRawUploadEnd {
         *self
             .finished_upload
             .get_or_insert_with(|| VlessRawUploadEnd::AnyTlsStreamClosed { at: Instant::now() })
     }
 
-    async fn send_fin(&mut self) -> io::Result<VlessRawUploadEnd> {
+    async fn send_fin(&mut self, keep_receiving: bool) -> io::Result<VlessRawUploadEnd> {
         if let Some(observation) = self.finished_upload {
             return Ok(observation);
         }
@@ -247,21 +254,28 @@ impl AnyTlsStreamWriter {
         let result = self
             .control
             .session
-            .close_stream(self.control.sid, &self.control.facts)
+            .close_stream(self.control.sid, keep_receiving, &self.control.facts)
             .await;
         match result {
-            Ok(()) => {
-                let at = Instant::now();
-                self.control
-                    .facts
-                    .update(|state| state.write_shutdown_at = Some(at));
-                let observation = VlessRawUploadEnd::AnyTlsStreamClosed { at };
+            Ok(UploadFin::Retired) => {
+                // Removal and publication of the terminal reason are separate.
+                // The reader owns the reason, including a rejected SYNACK.
+                self.control.terminated().await;
+                Ok(self.closed_observation())
+            }
+            Ok(UploadFin::Flushed(at)) => {
+                let observation = if keep_receiving {
+                    VlessRawUploadEnd::RequestTerminalFlushed { at }
+                } else {
+                    VlessRawUploadEnd::AnyTlsStreamClosed { at }
+                };
                 self.finished_upload = Some(observation);
                 Ok(observation)
             }
             Err(failure) => {
                 self.control.facts.fail(failure);
-                Err(io_error(failure))
+                let first = self.control.facts.inspect_io(|state| state.first_failure);
+                Err(io_error(first.unwrap_or(failure)))
             }
         }
     }
@@ -280,7 +294,7 @@ impl NativeSocksWrite for AnyTlsStreamWriter {
         if input.is_empty() {
             return Ok(0);
         }
-        if self.closed || self.control.is_closed() {
+        if self.closed || self.finished_upload.is_some() || self.control.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if self.control.session.is_closed() || self.control.facts.cancellation.is_cancelled() {
@@ -317,14 +331,13 @@ impl NativeSocksWrite for AnyTlsStreamWriter {
         if self.closed {
             return Ok(());
         }
-        let result = self.send_fin().await.map(|_| ());
+        let result = self.send_fin(false).await.map(|_| ());
         self.closed = true;
-        if result.is_err() {
-            self.control.session.poison(
-                crate::vless_raw_state::VlessRawPhase::Shutdown,
-                crate::vless_raw_state::VlessRawFailureKind::Cancelled,
-            );
-        }
+        // A completed half-close left the inbound slot with this owner.
+        // The FIN claim prevents a second frame when retiring it early.
+        self.control.session.drop_stream(self.control.sid);
+        // Only the physical writer retires a failed transport. Replacing
+        // its error with a caller-side cancellation loses the first cause.
         self.control.owner_retired();
         result
     }
@@ -339,7 +352,7 @@ impl NativeStreamingWrite for AnyTlsStreamWriter {
     type EndObservation = VlessRawUploadEnd;
 
     fn whole_connection_close(&self) -> bool {
-        true
+        !self.half_close
     }
 
     fn response_end_stops_upload(&self) -> bool {
@@ -347,7 +360,18 @@ impl NativeStreamingWrite for AnyTlsStreamWriter {
     }
 
     async fn finish_upload(&mut self) -> io::Result<VlessRawUploadEnd> {
-        self.send_fin().await
+        if self.finished_upload.is_none() && !self.control.is_closed()
+            && let Some(failure) = self.control.session.terminal_failure()
+        {
+            self.control.facts.fail(failure);
+        }
+        let end = self.send_fin(self.half_close).await?;
+        if matches!(end, VlessRawUploadEnd::AnyTlsStreamClosed { .. })
+            && let Some(failure) = self.control.facts.inspect_io(|state| state.first_failure)
+        {
+            return Err(io_error(failure));
+        }
+        Ok(end)
     }
 }
 

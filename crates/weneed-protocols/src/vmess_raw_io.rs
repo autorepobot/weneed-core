@@ -96,6 +96,10 @@ impl VmessRawReader {
         self.response.is_terminated()
     }
 
+    pub(crate) fn saw_trailing_bytes(&self) -> bool {
+        self.response.saw_trailing_bytes()
+    }
+
     /// Returns buffered plaintext, terminal EOF, or `None` when another socket
     /// fragment is needed to finish a body frame.
     pub fn read(&mut self, output: &mut [u8]) -> Option<usize> {
@@ -125,6 +129,8 @@ impl VmessRawReader {
 
 pub struct VmessRawWriter {
     encoder: BodyEncoder,
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    pub(crate) response_end: Option<std::sync::Arc<crate::vless_raw_io::FramedResponse>>,
     pending: Vec<u8>,
     pending_offset: usize,
 }
@@ -134,6 +140,8 @@ impl VmessRawWriter {
     pub const fn new(encoder: BodyEncoder) -> Self {
         Self {
             encoder,
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            response_end: None,
             pending: Vec::new(),
             pending_offset: 0,
         }

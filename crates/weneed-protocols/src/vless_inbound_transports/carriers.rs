@@ -4,7 +4,11 @@
 #[cfg(feature = "transport-grpc")]
 use std::io;
 use std::net::SocketAddr;
-use std::time::{Duration,Instant};
+#[cfg(feature = "transport-legacy-http")]
+use crate::legacy_http::h2_server::{self, Exit};
+#[cfg(feature = "transport-grpc")]
+use std::time::Duration;
+use std::time::Instant;
 use bytes::Bytes;
 use tokio::io::{AsyncRead,AsyncWrite};
 #[cfg(feature = "transport-legacy-http")]
@@ -114,13 +118,13 @@ where
     let mut tasks = JoinSet::new();
     let parent = super::reverse_h2::Parent::new(&services.portal_registry, &prepared.tag);
     let mut handed_off = false;
-    let graceful = loop {
+    let exit = loop {
         if handed_off && tasks.is_empty() {
             if parent.active() {
                 parent.transfer(connection, &reverse_cancel).map_err(|e| handshake_read_err(e.kind()))?;
                 return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
             }
-            break true;
+            break Exit::Local;
         }
         tokio::select! {
             biased;
@@ -134,22 +138,22 @@ where
                     // We reached the retiring generation's deadline. The shared
                     // carrier is driven by the reverse owner; give cancelled
                     // ordinary streams a short bounded drain before aborting.
-                    if tokio::time::timeout(Duration::from_millis(250), async {
-                        while tasks.join_next().await.is_some() {}
-                    })
-                    .await
-                    .is_err()
-                    {
-                        tasks.shutdown().await;
-                    }
+                    let joined = h2_server::join_cancelled_children(&mut tasks, Some(&prepared.state.raw)).await;
                     transfer.map_err(|e| handshake_read_err(e.kind()))?;
+                    if !joined {
+                        return Err(crate::SocksSessionError::RelayAborted.into());
+                    }
                     return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
                 }
-                break true;
+                break Exit::Local;
             }
-            _ = tasks.join_next(), if !tasks.is_empty() => {}
-            req = connection.accept() => match req {
-                Some(Ok((request, mut send))) => {
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    break Exit::Child(error);
+                }
+            }
+            req = h2_server::accept(&mut connection) => match req {
+                Ok((request, mut send)) => {
                     if handed_off {
                         send.send_reset(h2::Reason::REFUSED_STREAM);
                         continue;
@@ -238,28 +242,13 @@ where
                         }
                     });
                 }
-                Some(Err(_)) | None => break false,
+                Err(exit) => break exit,
             },
-            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && !parent.active() && idle_timeout.is_some() => break true,
+            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && !parent.active() && idle_timeout.is_some() => break Exit::Local,
         }
     };
-    child_cancel.cancel();
     reverse_cancel.cancel();
-    if graceful {
-        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            std::future::poll_fn(|cx| connection.poll_closed(cx)),
-        )
-        .await;
-    }
-    drop(connection);
-    while tasks.join_next().await.is_some() {}
-    if cancellation.is_cancelled() {
-        Ok(AsyncRawSocksSessionTermination::Cancelled)
-    } else {
-        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-    }
+    h2_server::finish(connection, &mut tasks, &child_cancel, cancellation, exit, Some(&prepared.state.raw)).await
 }
 
 #[cfg(feature = "transport-grpc")]

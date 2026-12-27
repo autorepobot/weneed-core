@@ -255,6 +255,8 @@ pub struct VmessProtocolSessionContext<'a, D: ?Sized, O: ?Sized> {
 }
 
 pub(crate) struct VmessDynSessionContext<'a> {
+    #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+    pub legacy_h2_closed: Option<&'a CancellationToken>,
     #[cfg(feature = "transport-xhttp")]
     pub upload_boundary: Option<weneed_xhttp::upload_boundary::UploadBoundary>,
     pub raw_tcp_plain: bool,
@@ -543,6 +545,8 @@ impl<IO: crate::hooks::BoxedAsyncIo> crate::inbound::transport::StreamHandler<IO
         Box::pin(serve_vmess_protocol_io_inner(
             Box::new(app.io),
             VmessDynSessionContext {
+                #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+                legacy_h2_closed: None,
                 #[cfg(feature = "transport-xhttp")]
                 upload_boundary: app.upload_boundary,
                 response_end: ResponseEnd::Stream,
@@ -572,6 +576,8 @@ impl crate::inbound::transport::MkcpHandler for PreparedVmessInbound {
     ) -> crate::inbound::transport::SessionFuture<'a> {
         let (stream, retirement) = crate::mkcp::framed_tls::Inbound::new(app.io);
         let context = VmessDynSessionContext {
+            #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+            legacy_h2_closed: None,
             #[cfg(feature = "transport-xhttp")]
             upload_boundary: None,
             raw_tcp_plain: false,
@@ -626,6 +632,8 @@ where
         serve_vmess_protocol_io_inner(
             Box::new(io),
             VmessDynSessionContext {
+                #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+                legacy_h2_closed: None,
                 #[cfg(feature = "transport-xhttp")]
                 upload_boundary: None,
                 raw_tcp_plain,

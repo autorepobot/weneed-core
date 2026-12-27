@@ -40,6 +40,9 @@ use lifetime::{PhysicalOwner, SessionNetwork};
 
 const COMMAND_CAPACITY: usize = 64;
 const CONTROL_CAPACITY: usize = 64;
+// A physical session has one borrower. A submitted Close can race a
+// reader-side rejection or owner drop, which share a single FIN claim.
+const CLOSE_RESERVE: usize = 2;
 const INBOUND_CAPACITY: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -773,10 +776,16 @@ enum SessionCommand {
     },
 }
 
+pub(crate) enum UploadFin {
+    Flushed(Instant),
+    Retired,
+}
+
 enum ControlCommand {
     Close {
         sid: u32,
-        response: oneshot::Sender<Result<(), VlessRawFailure>>,
+        keep_receiving: bool,
+        response: oneshot::Sender<Result<UploadFin, VlessRawFailure>>,
     },
     Fin {
         sid: u32,
@@ -1099,6 +1108,10 @@ impl AnyTlsSessionInner {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    pub(crate) fn terminal_failure(&self) -> Option<VlessRawFailure> {
+        self.is_closed().then(|| self.failure(Phase::Shutdown))
     }
 
     fn failure(&self, phase: Phase) -> VlessRawFailure {
@@ -1479,13 +1492,14 @@ impl AnyTlsSessionInner {
     ///
     /// # Errors
     /// Returns [`VlessRawFailure`] if the session is closed or writing the FIN fails.
-    pub async fn close_stream(
+    pub(crate) async fn close_stream(
         self: &Arc<Self>,
         sid: u32,
+        keep_receiving: bool,
         facts: &Arc<RawSessionFacts>,
-    ) -> Result<(), VlessRawFailure> {
+    ) -> Result<UploadFin, VlessRawFailure> {
         let (response, received) = oneshot::channel();
-        let send = self.controls.send(ControlCommand::Close { sid, response });
+        let send = self.controls.send(ControlCommand::Close { sid, keep_receiving, response });
         tokio::pin!(send);
         let enqueue_result = tokio::select! {
             biased;
@@ -1584,22 +1598,18 @@ impl AnyTlsSessionInner {
     }
 
     fn synack_error(&self, sid: u32, failure: VlessRawFailure) -> Result<(), VlessRawFailure> {
-        let Some(control) = self.stream_control(sid) else {
+        let Some(slot) = self.take_slot(sid) else {
             return Ok(());
         };
+        let control = slot.control;
         control.facts.fail(failure);
         control.terminate(false, Some(failure_kind(failure)));
-        let (response, _) = oneshot::channel();
-        self.controls
-            .try_send(ControlCommand::Close { sid, response })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    VlessRawFailure::new(Phase::Shutdown, Kind::Io(io::ErrorKind::WouldBlock))
-                }
-                mpsc::error::TrySendError::Closed(_) => self.failure(Phase::Shutdown),
-            })?;
-        if let Some(waiter) = self.take_synack(sid) {
-            let _ = waiter.send(Err(failure));
+        if let Some(waiter) = slot.synack {
+            // First streams and cancelled openers have no waiting receiver.
+            let _undelivered = waiter.send(Err(failure)).err();
+        }
+        if control.try_mark_fin() {
+            self.try_queue_fin(sid, control)?;
         }
         Ok(())
     }
@@ -1861,15 +1871,24 @@ async fn dispatch_frame(
             }
         }
         Command::HeartRequest => {
-            session
-                .controls
-                .try_send(ControlCommand::HeartResponse { sid })
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => {
-                        VlessRawFailure::new(Phase::Write, Kind::Io(io::ErrorKind::WouldBlock))
-                    }
-                    mpsc::error::TrySendError::Closed(_) => session.failure(Phase::Write),
-                })?;
+            // Never park the only frame reader behind a blocked writer.
+            // This reader is the sole heartbeat producer. Other producers
+            // can consume their reserved slots between this check and send.
+            if session.controls.is_closed() {
+                return Err(session.failure(Phase::Write));
+            }
+            if session.controls.capacity() <= CLOSE_RESERVE {
+                return Ok(());
+            }
+            match session.controls.try_reserve() {
+                Ok(permit) => {
+                    permit.send(ControlCommand::HeartResponse { sid });
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    return Err(session.failure(Phase::Write));
+                }
+            }
         }
         Command::ServerSettings => {
             let settings = ServerSettings::decode(&payload)
@@ -1912,11 +1931,16 @@ async fn run_writer(
             command = commands.recv() => WriterEvent::Command(command),
         };
         let failure = match event {
-            WriterEvent::Control(Some(ControlCommand::Close { sid, response })) => {
-                let result = owner.close(sid).await;
-                let failure = result.as_ref().err().copied();
-                let _ = response.send(result);
-                failure
+            WriterEvent::Control(Some(ControlCommand::Close { sid, keep_receiving, response })) => {
+                let result = owner.close(sid, keep_receiving).await;
+                if let Err(failure) = result {
+                    // Publish the physical cause before waking the borrower.
+                    session.fail(failure);
+                    let _undelivered = response.send(Err(session.failure(Phase::Shutdown))).err();
+                    return;
+                }
+                let _undelivered = response.send(result).err();
+                None
             }
             WriterEvent::Control(Some(ControlCommand::Fin { sid, control })) => {
                 let result = owner.fin(sid).await;
@@ -2070,22 +2094,34 @@ impl WriterOwner {
         self.write_conn(&encoded).await
     }
 
-    async fn close(&mut self, sid: u32) -> Result<(), VlessRawFailure> {
-        let Some(control) = self.session.stream_control(sid) else {
-            return Ok(());
+    async fn close(&mut self, sid: u32, keep_receiving: bool) -> Result<UploadFin, VlessRawFailure> {
+        // Claim FIN under the same lock as remote removal. A queued Close
+        // owns no bytes if the reader retired this slot first.
+        let (control, claimed) = {
+            let slots = self.session.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(slot) = slots.get(&sid) else {
+                return Ok(UploadFin::Retired);
+            };
+            if slot.control.is_closed() {
+                return Ok(UploadFin::Retired);
+            }
+            (Arc::clone(&slot.control), slot.control.try_mark_fin())
         };
-        if control.remote_closed() {
-            self.session.remove_stream(sid, false, None);
-            return Ok(());
-        }
-        if !control.try_mark_fin() {
-            self.session.remove_stream(sid, false, None);
-            return Ok(());
+        if !claimed {
+            return control.facts.inspect_io(|state| state.write_shutdown_at)
+                .map(UploadFin::Flushed)
+                .ok_or_else(|| VlessRawFailure::new(Phase::Shutdown, Kind::Internal));
         }
         self.fin(sid).await?;
+        let at = Instant::now();
+        control.facts.update(|state| {
+            state.write_shutdown_at.get_or_insert(at);
+        });
         control.wire_retired();
-        self.session.remove_stream(sid, false, None);
-        Ok(())
+        if !keep_receiving {
+            self.session.remove_stream(sid, false, None);
+        }
+        Ok(UploadFin::Flushed(at))
     }
 
     async fn fin(&mut self, sid: u32) -> Result<(), VlessRawFailure> {

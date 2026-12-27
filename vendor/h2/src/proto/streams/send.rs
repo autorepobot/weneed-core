@@ -436,6 +436,9 @@ impl Send {
                 0
             },
             discarded_data_bytes: stream.discarded_send_data,
+            pending_empty_end: stream.queued_empty_end
+                || (stream.codec_empty_end && stream.codec_send_epoch == self.prioritize.flush_epoch()),
+            discarded_empty_end: stream.discarded_empty_end,
         }
     }
 
@@ -445,11 +448,11 @@ impl Send {
         stream: &mut Stream,
     ) -> Poll<crate::SendState> {
         let state = self.send_state(stream);
-        if state.discarded_data_bytes != 0
+        if state.has_discarded_data()
             || state.remote_reset.is_some()
             || stream.observed_send_error.is_some()
             || stream.state.send_error(stream.id).is_some()
-            || state.queued_data_bytes == 0 && state.codec_pending_data_bytes == 0
+            || !state.has_pending_data()
         {
             return Poll::Ready(state);
         }

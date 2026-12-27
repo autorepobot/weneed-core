@@ -3,8 +3,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+#[cfg(feature = "transport-grpc")]
 use std::time::Duration;
 use std::time::Instant;
+#[cfg(feature = "transport-legacy-http")]
+use crate::legacy_http::h2_server::{self, Exit};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
@@ -36,11 +39,12 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
     services: &Arc<InboundServices>,
     streams: &StreamBudget,
     cancellation: &CancellationToken,
-) where
+) -> Result<crate::socks_raw_async_session::AsyncRawSocksSessionTermination, crate::socks_async_session::AsyncSocksSessionError>
+where
     IO: AsyncRead + AsyncWrite + weneed_platform_net::RecordPlaintextBudget + Unpin + Send + 'static,
 {
     let (InboundTransport::Http1(http_plan) | InboundTransport::H2(http_plan)) = &prepared.transport else {
-        return;
+        return Err(crate::SocksSessionError::RelayAborted.into());
     };
     let outer_plaintext = io.effective_max_plaintext();
     let max_data_frame = crate::h2_receive_windows::h2_aligned_data_payload(outer_plaintext);
@@ -51,9 +55,8 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
     {
         builder.max_send_frame_size(cap);
     }
-    let Ok(mut connection) = builder.handshake::<_, Bytes>(io).await else {
-        return;
-    };
+    let mut connection = builder.handshake::<_, Bytes>(io).await
+        .map_err(|error| super::carriers::handshake_read_err(crate::legacy_http::h2_stream::h2_error(error).kind()))?;
     let active = Arc::new(tokio::sync::Semaphore::new(
         prepared.limits.max_active_connections().max(1),
     ));
@@ -61,14 +64,20 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
     let is_plain_security = matches!(prepared.security, InboundSecurity::None);
     let mut tasks = JoinSet::new();
     let local_stop = CancellationToken::new();
-    loop {
+    let exit = loop {
         tokio::select! {
             biased;
-            () = cancellation.cancelled() => break,
-            () = local_stop.cancelled() => break,
-            joined = tasks.join_next(), if !tasks.is_empty() => { let _ = joined; }
-            accepted = connection.accept() => {
-                let Some(Ok((request, mut send))) = accepted else { break };
+            () = cancellation.cancelled() => break Exit::Local,
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    break Exit::Child(error);
+                }
+            }
+            accepted = h2_server::accept(&mut connection) => {
+                let (request, mut send) = match accepted {
+                    Ok(stream) => stream,
+                    Err(exit) => break exit,
+                };
                 let status = crate::legacy_http::validate_h2_request(
                     http_plan,
                     &request,
@@ -101,7 +110,7 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);
                 let st = streams.clone();
-                let cancel = cancellation.clone();
+                let cancel = local_stop.clone();
                 let _ = (&conn_sni, &conn_alpn);
                 let hs = prepared.establishment_timeout;
                 tasks.spawn(async move {
@@ -130,18 +139,10 @@ pub(super) async fn run_shadowsocks_legacy_http_h2<IO>(
                     .await;
                 });
             }
-            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break,
+            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break Exit::Local,
         }
-    }
-    local_stop.cancel();
-    connection.abrupt_shutdown(h2::Reason::NO_ERROR);
-    let _ = tokio::time::timeout(
-        Duration::from_millis(250),
-        std::future::poll_fn(|cx| connection.poll_closed(cx)),
-    )
-    .await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    };
+    h2_server::finish(connection, &mut tasks, &local_stop, cancellation, exit, None).await
 }
 
 #[cfg(feature = "transport-grpc")]

@@ -167,13 +167,12 @@ impl AsyncWrite for BodyIo {
         let state = ready!(self.send.poll_send_drain(cx));
         if let Some(error) = self.send.send_error()
             && (!self.peer_finished_response(&error)
-                || state.queued_data_bytes != 0
-                || state.codec_pending_data_bytes != 0
-                || state.discarded_data_bytes != 0)
+                || state.has_pending_data()
+                || state.has_discarded_data())
         {
             return Poll::Ready(Err(self.map_h2_error(error)));
         }
-        if state.discarded_data_bytes != 0 {
+        if state.has_discarded_data() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "legacy HTTP/2 DATA was discarded",
@@ -183,29 +182,38 @@ impl AsyncWrite for BodyIo {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.send_closed {
-            return Poll::Ready(Ok(()));
+        if !self.send_closed {
+            ready!(self.as_mut().poll_flush(cx))?;
+            if self.send.send_error().is_none() {
+                self.send
+                    .send_data(Bytes::new(), true)
+                    .map_err(|error| self.map_h2_error(error))?;
+            }
+            // Once submitted, never enqueue a second END_STREAM on repoll.
+            self.send_closed = true;
         }
-        ready!(self.as_mut().poll_flush(cx))?;
-        if self.send.send_error().is_none() {
-            self.send
-                .send_data(Bytes::new(), true)
-                .map_err(|error| self.map_h2_error(error))?;
-        }
-        self.send_closed = true;
-        Poll::Ready(Ok(()))
+        self.poll_flush(cx)
     }
 }
 
 pub struct ClientIo {
-    body: BodyIo,
+    body: Option<BodyIo>,
+    response_terminal: Option<Arc<crate::vless_raw_io::FramedResponse>>,
+    upload_flushed: bool,
+    retirement: Option<Pin<Box<tokio::time::Sleep>>>,
+    goaway_wait: Option<Pin<Box<tokio::time::Sleep>>>,
     driver: Option<h2::client::Connection<H2ActivityIo<RawIo>>>,
     keepalive: Option<H2Keepalive>,
     lease: Option<crate::PathLease>,
-    driver_failure: Option<Arc<io::Error>>,
+    driver_failure: Option<io::Error>,
 }
 
 impl ClientIo {
+    /// A framed reader can publish protocol EOF before HTTP response EOF.
+    pub(crate) fn framed_response_terminal(&mut self) -> Arc<crate::vless_raw_io::FramedResponse> {
+        Arc::clone(self.response_terminal.get_or_insert_with(Arc::default))
+    }
+
     /// Opens a legacy HTTP/2 client stream over `io` according to `plan`.
     ///
     /// # Errors
@@ -234,6 +242,10 @@ impl ClientIo {
             .handshake(io)
             .await
             .map_err(|error| map_h2_error_with_lease(lease.as_ref(), error))?;
+        // A single poll can receive the response, GOAWAY and an unclean
+        // transport EOF. Configure this dedicated driver before its first poll.
+        driver.enable_peer_close_wait();
+        driver.set_peer_goaway_wait(true);
         let keepalive = if plan.idle_timeout_secs() > 0 {
             let ping = driver
                 .ping_pong()
@@ -295,13 +307,17 @@ impl ClientIo {
         Ok(Self {
             driver: Some(driver),
             keepalive,
-            body: BodyIo::new(
+            upload_flushed: false,
+            response_terminal: None,
+            retirement: None,
+            goaway_wait: None,
+            body: Some(BodyIo::new(
                 response.into_body(),
                 send,
                 true,
                 lease.clone(),
                 max_data_frame,
-            ),
+            )),
             lease,
             driver_failure: None,
         })
@@ -309,7 +325,10 @@ impl ClientIo {
 
     #[must_use]
     pub const fn preferred_write_chunk(&self) -> Option<usize> {
-        self.body.preferred_write_chunk()
+        match &self.body {
+            Some(body) => body.preferred_write_chunk(),
+            None => None,
+        }
     }
 
     pub fn network_lease(&self) -> Option<&crate::PathLease> {
@@ -317,6 +336,27 @@ impl ClientIo {
     }
 
     fn drive(&mut self, cx: &mut Context<'_>) {
+        // A dropped shutdown future may resume with every peer frame ready.
+        // Check the absolute limit before polling the driver on every entry.
+        // Poll the timer too so an idle peer cannot strand this task.
+        if self.driver_failure.is_none()
+            && let Some(timer) = &mut self.retirement
+            && (tokio::time::Instant::now() >= timer.deadline()
+                || timer.as_mut().poll(cx).is_ready())
+        {
+            // The timer only starts after application EOF or when the
+            // request owner has already relinquished both body handles.
+            self.body = None;
+            self.driver = None;
+            self.keepalive = None;
+            self.goaway_wait = None;
+            self.retirement = None;
+            self.driver_failure = Some(
+                revoked_lease_error(self.lease.as_ref())
+                    .unwrap_or_else(|| io::ErrorKind::TimedOut.into()),
+            );
+            return;
+        }
         if let Some(driver) = &mut self.driver
             && let Poll::Ready(result) = Pin::new(driver).poll(cx)
         {
@@ -324,7 +364,7 @@ impl ClientIo {
             self.keepalive = None;
             self.driver_failure = result
                 .err()
-                .map(|error| Arc::new(map_h2_error_with_lease(self.lease.as_ref(), error)));
+                .map(|error| map_h2_error_with_lease(self.lease.as_ref(), error));
         }
         if self.driver.is_some()
             && let Some(keepalive) = &mut self.keepalive
@@ -336,7 +376,7 @@ impl ClientIo {
                         self.driver = None;
                         self.keepalive = None;
                         self.driver_failure =
-                            Some(Arc::new(io::Error::new(io::ErrorKind::TimedOut, error)));
+                            Some(io::Error::new(io::ErrorKind::TimedOut, error));
                         break;
                     }
                     Poll::Pending => break,
@@ -345,9 +385,43 @@ impl ClientIo {
         }
     }
 
-    fn check_driver(&self) -> io::Result<()> {
-        if let Some(error) = &self.driver_failure {
-            return Err(io::Error::new(error.kind(), Arc::clone(error)));
+    fn poll_retirement(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.body.take().is_some() {
+            // This client owns one request. Drop both stream handles so the
+            // driver can initiate GOAWAY, then keep consuming peer control
+            // frames. Dropping a socket with unread credits can reset it.
+            self.keepalive = None;
+            if self.driver.is_some() {
+                self.goaway_wait = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
+                self.retirement
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_secs(5))));
+            }
+        }
+        // A reciprocal GOAWAY is optional. If the peer waits for our FIN,
+        // proceed with write shutdown while retaining the strict EOF check.
+        if let Some(timer) = &mut self.goaway_wait
+            && timer.as_mut().poll(cx).is_ready()
+            && let Some(driver) = &mut self.driver
+        {
+            driver.set_peer_goaway_wait(false);
+            self.goaway_wait = None;
+        }
+        self.drive(cx);
+        self.check_driver()?;
+        if self.driver.is_none() {
+            self.goaway_wait = None;
+            self.retirement = None;
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+
+    fn check_driver(&mut self) -> io::Result<()> {
+        if let Some(error) = &mut self.driver_failure {
+            // The first observer needs the typed TLS or lease error. A
+            // wrapper would hide its source from the session classifier.
+            let kind = error.kind();
+            return Err(std::mem::replace(error, kind.into()));
         }
         Ok(())
     }
@@ -360,11 +434,16 @@ impl AsyncRead for ClientIo {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.drive(cx);
+        let Some(body) = &mut self.body else {
+            return self.poll_retirement(cx);
+        };
         let before = output.filled().len();
-        let result = Pin::new(&mut self.body).poll_read(cx, output);
+        let result = Pin::new(&mut *body).poll_read(cx, output);
+        if body.recv_closed && self.upload_flushed {
+            return self.poll_retirement(cx);
+        }
         // A terminal transport error cannot discard previously accepted DATA.
-        if !self.body.recv_closed
-            && output.filled().len() == before
+        if output.filled().len() == before
             && !matches!(result, Poll::Ready(Err(_)))
         {
             self.check_driver()?;
@@ -381,7 +460,10 @@ impl AsyncWrite for ClientIo {
     ) -> Poll<io::Result<usize>> {
         self.drive(cx);
         self.check_driver()?;
-        let result = Pin::new(&mut self.body).poll_write(cx, data);
+        let Some(body) = &mut self.body else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        let result = Pin::new(body).poll_write(cx, data);
         if matches!(result, Poll::Ready(Ok(_))) {
             self.drive(cx);
         }
@@ -391,15 +473,62 @@ impl AsyncWrite for ClientIo {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.drive(cx);
         self.check_driver()?;
-        Pin::new(&mut self.body).poll_flush(cx)
+        match &mut self.body {
+            Some(body) => Pin::new(body).poll_flush(cx),
+            None => self.poll_retirement(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.drive(cx);
         self.check_driver()?;
-        ready!(Pin::new(&mut self.body).poll_shutdown(cx))?;
-        self.drive(cx);
-        Poll::Ready(self.check_driver())
+        let Some(body) = &mut self.body else {
+            return self.poll_retirement(cx);
+        };
+        let submitted = body.send_closed;
+        let result = Pin::new(&mut *body).poll_shutdown(cx);
+        if !submitted && body.send_closed && result.is_pending() {
+            // The client owns the driver. Poll it after queuing the empty
+            // terminal frame, even when the stream is waiting for its flush.
+            self.drive(cx);
+            self.check_driver()?;
+            let body = self.body.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+            ready!(Pin::new(body).poll_shutdown(cx))?;
+        } else {
+            ready!(result)?;
+        }
+        self.upload_flushed = true;
+        if self.body.as_ref().is_some_and(|body| body.recv_closed) {
+            return self.poll_retirement(cx);
+        }
+        #[cfg(feature = "udp-relay")]
+        if self.response_terminal.as_ref().is_some_and(|end| end.withdrawn()) {
+            // The association owner no longer accepts late datagrams.
+            // Relinquish the response only after the upload end was flushed.
+            return self.poll_retirement(cx);
+        }
+        if let Some(end) = &self.response_terminal
+            && let Some(deadline) = end.begin()
+        {
+            end.check()?;
+            self.retirement
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline.into())));
+            // Both protocol directions are done. Consume only the pending
+            // HTTP end, then let poll_read drive normal carrier retirement.
+            let mut byte = [0];
+            let mut tail = ReadBuf::new(&mut byte);
+            ready!(self.as_mut().poll_read(cx, &mut tail))?;
+            if !tail.filled().is_empty() {
+                self.driver = None;
+                self.keepalive = None;
+                self.driver_failure = Some(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP/2 DATA after framed response terminal",
+                ));
+                return Poll::Ready(self.check_driver());
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -415,29 +544,24 @@ fn early_client_close(
 
 fn map_h2_error_with_lease(lease: Option<&crate::PathLease>, error: h2::Error) -> io::Error {
     if error.is_io()
-        && let Some(lease) = lease
-        && lease.is_revoked()
+        && let Some(revoked) = revoked_lease_error(lease)
     {
-        lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
-        return io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            crate::vless_raw_state::NetworkPathLeaseInvalidated,
-        );
+        return revoked;
     }
     h2_error(error)
 }
 
 fn map_send_closed_with_lease(lease: Option<&crate::PathLease>) -> io::Error {
-    if let Some(lease) = lease
-        && lease.is_revoked()
-    {
-        lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
-        return io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            crate::vless_raw_state::NetworkPathLeaseInvalidated,
-        );
-    }
-    io::ErrorKind::BrokenPipe.into()
+    revoked_lease_error(lease).unwrap_or_else(|| io::ErrorKind::BrokenPipe.into())
+}
+
+fn revoked_lease_error(lease: Option<&crate::PathLease>) -> Option<io::Error> {
+    let lease = lease.filter(|lease| lease.is_revoked())?;
+    lease.observe_cancellation(crate::NetworkOwnerKind::RawIo);
+    Some(io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        crate::vless_raw_state::NetworkPathLeaseInvalidated,
+    ))
 }
 
 pub fn h2_error(error: h2::Error) -> io::Error {
@@ -488,6 +612,8 @@ mod tests {
             .unwrap()
             .clone()
     }
+
+    mod retirement;
 
     #[tokio::test]
     async fn non_success_status_is_an_establishment_error() {

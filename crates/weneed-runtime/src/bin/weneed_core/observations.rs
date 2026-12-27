@@ -90,6 +90,7 @@ fn request_end(end: Option<GrpcRequestEnd>, origin: Instant) -> Value {
 
 fn upload_end(end: Option<VlessRawUploadEnd>, origin: Instant) -> Value {
     let (kind, at) = match end {
+        Some(VlessRawUploadEnd::Http2UploadClosed { at }) => ("http2_upload_closed", at),
         Some(VlessRawUploadEnd::GrpcRequestEndStream { at }) => ("grpc_request_end_stream", at),
         Some(VlessRawUploadEnd::GrpcPeerStopped { at }) => ("grpc_peer_stopped", at),
         Some(VlessRawUploadEnd::XhttpRequestBodyFinished { at }) => ("xhttp_request_body_finished", at),

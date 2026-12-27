@@ -38,6 +38,11 @@ where
 
     /// Opt-in client retirement: keep the original decoder alive after write shutdown.
     wait_for_peer_close: bool,
+    /// Opt-in for a retiring client while its caller's GOAWAY budget is live.
+    wait_for_peer_goaway: bool,
+    // Dedicated clients must not tolerate transport truncation after GOAWAY,
+    // even before write shutdown or after the reciprocal wait expires.
+    strict_client_eof: bool,
     server_peer_close_started_at: Option<std::time::Instant>,
 
     /// An error to report back once complete.
@@ -126,7 +131,7 @@ enum State {
     Closing(Reason, Initiator),
 
     /// Existing control queues drained; only transport shutdown may be polled.
-    PeerWriteClose(Reason, Initiator),
+    PeerWriteClose(Reason, Initiator, bool),
 
     /// The write side is closed; validate the peer's remaining frames until EOF.
     PeerReadClose(Reason, Initiator),
@@ -180,6 +185,8 @@ where
             inner: ConnectionInner {
                 state: State::Open,
                 wait_for_peer_close: false,
+                wait_for_peer_goaway: false,
+                strict_client_eof: false,
                 server_peer_close_started_at: None,
                 error: None,
                 go_away: GoAway::new(),
@@ -275,6 +282,11 @@ where
         self.inner.wait_for_peer_close = true;
     }
 
+    pub(crate) fn set_peer_goaway_wait(&mut self, enabled: bool) {
+        self.inner.strict_client_eof |= enabled;
+        self.inner.wait_for_peer_goaway = enabled;
+    }
+
     pub(crate) fn disable_peer_close_wait_before_start(&mut self) {
         if self.inner.server_peer_close_started_at.is_none() {
             self.inner.wait_for_peer_close = false;
@@ -295,7 +307,7 @@ where
         }
         let normal = match self.inner.state {
             State::Open => self.inner.error.is_some() || self.inner.go_away.is_going_away(),
-            State::Closing(Reason::NO_ERROR, _) | State::PeerWriteClose(Reason::NO_ERROR, _)
+            State::Closing(Reason::NO_ERROR, _) | State::PeerWriteClose(Reason::NO_ERROR, _, _)
                 | State::PeerReadClose(Reason::NO_ERROR, _) => true,
             _ => false,
         };
@@ -413,7 +425,8 @@ where
                         }
                     }
 
-                    let strict_peer_close = self.inner.server_peer_close_started_at.is_some();
+                    let strict_peer_close = self.inner.strict_client_eof
+                        || self.inner.server_peer_close_started_at.is_some();
                     self.inner.as_dyn().handle_poll2_result(result, strict_peer_close)?
                 }
                 State::Closing(reason, initiator) => {
@@ -430,7 +443,14 @@ where
                         let _ = ready!(self.poll_go_away(cx)?);
                         ready!(self.poll_ready(cx))?;
                         ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
-                        self.inner.state = State::PeerWriteClose(reason, initiator);
+                        // A peer may be writing its reciprocal GOAWAY. Give it
+                        // a chance to finish before transport shutdown races it.
+                        let peer_eof = if self.inner.wait_for_peer_goaway && self.inner.error.is_none() {
+                            ready!(self.poll_peer_read_close(cx, true))?
+                        } else {
+                            false
+                        };
+                        self.inner.state = State::PeerWriteClose(reason, initiator, peer_eof);
                     } else {
                         // Default-off and non-normal close keep the old operation.
                         ready!(self.codec.shutdown(cx)).map_err(|err| {
@@ -439,18 +459,22 @@ where
                         self.inner.state = State::Closed(reason, initiator);
                     }
                 }
-                State::PeerWriteClose(reason, initiator) => {
+                State::PeerWriteClose(reason, initiator, peer_eof) => {
                     // If shutdown is Pending, re-enter only this phase. TLS may
                     // already have emitted close_notify; never queue more data.
                     ready!(self.codec.shutdown(cx)).map_err(|err| {
                         self.remote_go_away_if_idle().unwrap_or_else(|| err.into())
                     })?;
-                    self.inner.state = State::PeerReadClose(reason, initiator);
+                    self.inner.state = if peer_eof {
+                        State::Closed(reason, initiator)
+                    } else {
+                        State::PeerReadClose(reason, initiator)
+                    };
                 }
                 State::PeerReadClose(reason, initiator) => {
                     // Do not use handle_poll2_result: its legacy EOF tolerance must
                     // not turn an incomplete TLS/transport close into success here.
-                    ready!(self.poll_peer_read_close(cx))?;
+                    ready!(self.poll_peer_read_close(cx, false))?;
                     self.inner.state = State::Closed(reason, initiator);
                 }
                 State::Closed(reason, initiator) => {
@@ -520,7 +544,13 @@ where
         self.inner.streams.clear_expired_reset_streams();
     }
 
-    fn poll_peer_read_close(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+    // Returns true only for EOF. A reciprocal GOAWAY can end the first
+    // phase but never substitutes for EOF during the final receive phase.
+    fn poll_peer_read_close(
+        &mut self,
+        cx: &mut Context,
+        until_goaway: bool,
+    ) -> Poll<Result<bool, Error>> {
         self.clear_expired_reset_streams();
         loop {
             // Keep the original control queues and their flushing obligations.
@@ -530,6 +560,9 @@ where
             ready!(self.poll_ready(cx))?;
             ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
 
+            if until_goaway && self.inner.error.is_some() {
+                return Poll::Ready(Ok(false));
+            }
             let frame = ready!(Pin::new(&mut self.codec).poll_next(cx)?);
             if frame.is_none() && self.codec.has_incomplete_header_block() {
                 return Poll::Ready(Err(Error::library_go_away(Reason::PROTOCOL_ERROR)));
@@ -547,12 +580,12 @@ where
                     self.inner.pending_refusal = Some(id);
                 }
                 ReceivedFrame::Continue => (),
-                ReceivedFrame::Done => return Poll::Ready(Ok(())),
+                ReceivedFrame::Done => return Poll::Ready(Ok(true)),
             }
             if self.inner.error.as_ref().map_or(false, |frame| {
                 frame.reason() != Reason::NO_ERROR
             }) {
-                return Poll::Ready(self.take_error(Reason::NO_ERROR, Initiator::Library));
+                return Poll::Ready(self.take_error(Reason::NO_ERROR, Initiator::Library).map(|()| false));
             }
         }
     }

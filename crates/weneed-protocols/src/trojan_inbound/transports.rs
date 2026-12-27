@@ -3,9 +3,9 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-#[cfg(feature = "transport-legacy-http")]
-use std::time::Duration;
 use std::time::Instant;
+#[cfg(feature = "transport-legacy-http")]
+use crate::legacy_http::h2_server::{self, Exit};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
@@ -51,14 +51,19 @@ where
     let is_plain_security = matches!(prepared.security, InboundSecurity::None);
     let mut tasks = JoinSet::new();
     let local_stop = CancellationToken::new();
-    loop {
+    let exit = loop {
         tokio::select! {
             biased;
-            () = cancellation.cancelled() => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => {}
-            req = connection.accept() => {
-                let Some(Ok((request, mut send))) = req else {
-                    break;
+            () = cancellation.cancelled() => break Exit::Local,
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    break Exit::Child(error);
+                }
+            }
+            accepted = h2_server::accept(&mut connection) => {
+                let (request, mut send) = match accepted {
+                    Ok(stream) => stream,
+                    Err(exit) => break exit,
                 };
                 let status = crate::legacy_http::validate_h2_request(
                     http_plan,
@@ -92,7 +97,7 @@ where
                 let prep = Arc::clone(prepared);
                 let svcs = Arc::clone(services);
                 let st = streams.clone();
-                let cancel = cancellation.clone();
+                let cancel = local_stop.clone();
                 let sni = conn_sni.to_owned();
                 let alpn = conn_alpn.to_owned();
                 let hs = prepared.establishment_timeout;
@@ -124,23 +129,10 @@ where
                     .await;
                 });
             }
-            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break,
+            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break Exit::Local,
         }
-    }
-    local_stop.cancel();
-    connection.abrupt_shutdown(h2::Reason::NO_ERROR);
-    let _ = tokio::time::timeout(
-        Duration::from_millis(250),
-        std::future::poll_fn(|cx| connection.poll_closed(cx)),
-    )
-    .await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    if cancellation.is_cancelled() {
-        Ok(AsyncRawSocksSessionTermination::Cancelled)
-    } else {
-        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-    }
+    };
+    h2_server::finish(connection, &mut tasks, &local_stop, cancellation, exit, None).await
 }
 
 #[cfg(feature = "transport-grpc")]

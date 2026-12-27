@@ -1109,10 +1109,12 @@ async fn serve_tuic_connection(connecting: quinn::Connecting, launch: TuicConnec
         conn.close(CLOSE_ERR_CODE_OK.into(), b"");
     };
 
-    crate::quic_endpoint::supervise_server_session(&conn, &session_cancel, revoke_fut, async {
+    // Keep the combined driver state out of the admission future. Allocate once
+    // per authenticated connection, never per packet or stream.
+    let drivers = Box::pin(async {
         tokio::join!(bi_fut, uni_fut, dgram_fut, udp_worker_fut, hb_fut);
-    })
-    .await;
+    });
+    crate::quic_endpoint::supervise_server_session(&conn, &session_cancel, revoke_fut, drivers).await;
 }
 
 async fn run_server_heartbeat_and_migration_loop(

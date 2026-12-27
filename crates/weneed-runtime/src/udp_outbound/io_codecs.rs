@@ -9,6 +9,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_config_adapter::InboundAccessControl;
 use weneed_protocols::udp_hooks::UdpDispatchError;
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+use weneed_protocols::vless_raw_io::FramedResponse;
 use weneed_routing_core::{EgressDecision, EgressFilter};
 use weneed_vmess_wire::{BodyEncoder, ClientResponse};
 use weneed_vmess_wire::{decode_packet_addr, encode_packet_addr};
@@ -263,6 +265,14 @@ pub(super) const MAX_VMESS_RESPONSE_HEADER_PLAINTEXT: usize = 4 + 255;
 pub(super) const MAX_VMESS_RESPONSE_HEADER: usize = 18 + MAX_VMESS_RESPONSE_HEADER_PLAINTEXT + 16;
 pub(super) const VMESS_BODY_READ_SIZE: usize = 8192;
 
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+struct HttpRetirement {
+    end: Arc<FramedResponse>,
+    cancel: weneed_reality_server_flight::CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+    result: Option<Result<(), UdpDispatchError>>,
+}
+
 pub(crate) struct VmessWriter<W> {
     pub(super) io: W,
     pub(super) encoder: BodyEncoder,
@@ -270,6 +280,8 @@ pub(crate) struct VmessWriter<W> {
     pub(super) finish_offset: usize,
     pub(super) finished: bool,
     sending: bool,
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    http: Option<HttpRetirement>,
     #[cfg(feature = "transport-xhttp")]
     request_shutdown: Option<weneed_reality_server_flight::CancellationToken>,
     #[cfg(feature = "transport-ws")]
@@ -284,6 +296,8 @@ impl<W> VmessWriter<W> {
             finish_offset: 0,
             finished: false,
             sending: false,
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            http: None,
             #[cfg(feature = "transport-xhttp")]
             request_shutdown: None,
             #[cfg(feature = "transport-ws")]
@@ -311,6 +325,10 @@ impl<W> VmessWriter<W> {
 }
 impl<W: AsyncWrite + Unpin> VmessWriter<W> {
     pub(super) async fn send(&mut self, payload: &[u8]) -> Result<(), UdpDispatchError> {
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        if let Some(http) = &self.http {
+            http.end.check()?;
+        }
         if self.sending || self.finish_frame.is_some() || self.finished {
             return Err(UdpDispatchError::Wire);
         }
@@ -338,6 +356,46 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
     // A directional finish still permits late datagrams. Only a full
     // association close can give up the independent download.
     pub(super) async fn close(&mut self) -> Result<(), UdpDispatchError> {
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        if let Some(http) = &mut self.http {
+            http.end.check()?;
+            if let Some(result) = &http.result {
+                return result.clone();
+            }
+            let end = Arc::clone(&http.end);
+            let cancel = http.cancel.clone();
+            let deadline = *http.deadline.get_or_insert_with(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5)
+            });
+            let shutdown = async {
+                if end.has_terminal() {
+                    // The decoder has released the read direction. Submit
+                    // the upload before switching to HTTP tail validation.
+                    self.finish().await?;
+                    end.begin().ok_or(UdpDispatchError::Wire)?;
+                    self.io.shutdown().await.map_err(Into::into)
+                } else {
+                    self.close_carrier().await
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(UdpDispatchError::Io(io::ErrorKind::Interrupted)),
+                () = tokio::time::sleep_until(deadline) => Err(UdpDispatchError::Io(io::ErrorKind::TimedOut)),
+                result = shutdown => result,
+            };
+            if let Err(UdpDispatchError::Io(kind)) = &result {
+                end.fail(*kind);
+            }
+            if let Some(http) = &mut self.http {
+                http.result = Some(result.clone());
+            }
+            return result;
+        }
+        self.close_carrier().await
+    }
+
+    async fn close_carrier(&mut self) -> Result<(), UdpDispatchError> {
         #[cfg(feature = "transport-xhttp")]
         if let Some(end) = &self.request_shutdown {
             end.cancel();
@@ -347,6 +405,12 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
             return self.finish().await;
         }
         self.finish().await?;
+        #[cfg(feature = "transport-legacy-http")]
+        if let Some(http) = &self.http && !http.end.has_terminal() {
+            // The full close owns the abandoned read half. A directional
+            // finish alone must still permit a reply on this association.
+            http.end.datagram_withdrawal().cancel();
+        }
         #[cfg(feature = "transport-ws")]
         if self.websocket.is_some() {
             return Ok(());
@@ -355,6 +419,10 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
     }
 
     pub(super) async fn finish(&mut self) -> Result<(), UdpDispatchError> {
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        if let Some(http) = &self.http {
+            http.end.check()?;
+        }
         if self.finished {
             return Ok(());
         }
@@ -399,12 +467,18 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
         if self.request_shutdown.is_some() {
             return self.io.shutdown().await.map_err(Into::into);
         }
+        #[cfg(feature = "transport-legacy-http")]
+        if self.http.is_some() {
+            return self.io.shutdown().await.map_err(Into::into);
+        }
         self.io.flush().await?;
         Ok(())
     }
 }
 
 pub(crate) struct VmessReader<R> {
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    http_end: Option<Arc<FramedResponse>>,
     pub(super) io: R,
     pub(super) response: ClientResponse,
     facts: Arc<crate::vless_raw_state::RawSessionFacts>,
@@ -423,9 +497,29 @@ impl<R> VmessReader<R> {
             response,
             facts,
             prefix: Vec::with_capacity(MAX_VMESS_RESPONSE_HEADER),
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            http_end: None,
             packets: VecDeque::new(),
             end: None,
         }
+    }
+
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    pub(super) fn bind_http_response<W>(
+        mut self,
+        mut writer: VmessWriter<W>,
+        end: Option<Arc<FramedResponse>>,
+    ) -> (Self, VmessWriter<W>) {
+        if let Some(end) = end {
+            writer.http = Some(HttpRetirement {
+                end: Arc::clone(&end),
+                cancel: self.facts.cancellation.clone(),
+                deadline: None,
+                result: None,
+            });
+            self.http_end = Some(end);
+        }
+        (self, writer)
     }
 
     pub(super) fn decode_body(&mut self, input: &[u8]) -> Result<(), UdpDispatchError> {
@@ -434,6 +528,19 @@ impl<R> VmessReader<R> {
             .decode_body(input)
             .map_err(|_| UdpDispatchError::Wire)?;
         self.packets.extend(decoded);
+        if self.response.is_terminated() {
+            let trailing = self.response.saw_trailing_bytes();
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            if let Some(end) = &self.http_end {
+                if trailing {
+                    end.fail(io::ErrorKind::InvalidData);
+                }
+                end.received();
+            }
+            if trailing {
+                return Err(UdpDispatchError::Io(io::ErrorKind::InvalidData));
+            }
+        }
         Ok(())
     }
 }
@@ -445,10 +552,28 @@ impl<R: AsyncRead + Unpin> VmessReader<R> {
             if let Some(packet) = self.packets.pop_front() {
                 return Ok(packet);
             }
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            if let Some(end) = &self.http_end {
+                end.check()?;
+            }
             if let Some(error) = &self.end {
                 return Err(error.clone());
             }
-            if let Err(error) = self.advance().await {
+            #[cfg(feature = "transport-legacy-http")]
+            let step = if let Some(end) = self.http_end.clone() {
+                tokio::select! {
+                    biased;
+                    () = end.datagram_withdrawal().cancelled() => {
+                        Err(UdpDispatchError::Io(io::ErrorKind::ConnectionAborted))
+                    }
+                    result = self.advance() => result,
+                }
+            } else {
+                self.advance().await
+            };
+            #[cfg(not(feature = "transport-legacy-http"))]
+            let step = self.advance().await;
+            if let Err(error) = step {
                 self.end = Some(error);
             }
         }

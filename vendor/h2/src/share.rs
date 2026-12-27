@@ -43,6 +43,22 @@ pub struct SendState {
     /// Accepted queued DATA withdrawn by reset or connection cleanup. This
     /// monotonic counter is never cleared when the queue becomes empty.
     pub discarded_data_bytes: usize,
+    /// An accepted zero-length DATA END_STREAM is queued or not yet flushed.
+    pub pending_empty_end: bool,
+    /// An accepted empty END_STREAM was removed from the queue before encoding.
+    pub discarded_empty_end: bool,
+}
+
+impl SendState {
+    /// Includes ownership of an empty terminal frame without inventing bytes.
+    pub fn has_pending_data(&self) -> bool {
+        self.queued_data_bytes != 0 || self.codec_pending_data_bytes != 0 || self.pending_empty_end
+    }
+
+    /// Whether any accepted DATA, including an empty terminal, was withdrawn.
+    pub fn has_discarded_data(&self) -> bool {
+        self.discarded_data_bytes != 0 || self.discarded_empty_end
+    }
 }
 
 /// Sends the body stream and trailers to the remote peer.
@@ -420,7 +436,8 @@ impl<B: Buf> SendStream<B> {
         self.inner.send_error()
     }
 
-    /// Waits until accepted DATA has drained through a successful carrier flush
+    /// Waits until accepted DATA, including an empty END_STREAM frame,
+    /// has drained through a successful carrier flush
     /// or a terminal condition invalidates further drainage. The returned
     /// snapshot preserves pending and discarded DATA; callers decide whether a
     /// particular reset is acceptable. This never consumes a terminal error.

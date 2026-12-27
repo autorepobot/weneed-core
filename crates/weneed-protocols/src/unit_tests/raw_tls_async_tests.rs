@@ -17,6 +17,10 @@ use crate::vless_raw_state::{VlessRawFailureKind, VlessRawPhase};
 #[path = "tls_post_close_memory_tests.rs"]
 mod tls_post_close_memory;
 
+#[cfg(feature = "transport-legacy-http")]
+#[path = "legacy_h2_tls_retirement.rs"]
+mod legacy_h2_tls_retirement;
+
 #[cfg(feature = "transport-xhttp")]
 #[path = "tls_reader_eof.rs"]
 mod tls_reader_eof;

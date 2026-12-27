@@ -550,6 +550,13 @@ impl ClientResponse {
     pub fn is_terminated(&self) -> bool {
         self.body.as_ref().is_some_and(BodyDecoder::is_terminated)
     }
+
+    /// Whether the input containing the authenticated terminal also included
+    /// a suffix. Already verified frames remain available to the consumer.
+    #[must_use]
+    pub fn saw_trailing_bytes(&self) -> bool {
+        self.body.as_ref().is_some_and(BodyDecoder::saw_trailing_bytes)
+    }
 }
 
 /// Decoded inbound header length stage.

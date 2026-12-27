@@ -53,19 +53,28 @@ impl VmessUdpSession {
         VmessWriter<tokio::io::WriteHalf<crate::vless_raw_io::OwnedRawIo>>,
     ) {
         let facts = self.io.facts();
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        let (io, response_end) = {
+            let mut io = self.io;
+            let end = if self.encoder.has_terminal_frame() { io.vmess_http_response() } else { None };
+            (io, end)
+        };
         #[cfg(feature = "transport-xhttp")]
         let (io, http) = {
-            let mut io = self.io;
+            let mut io = io;
             let http = io.xhttp_datagram_close();
             (io, http)
         };
-        #[cfg(not(feature = "transport-xhttp"))]
+        #[cfg(not(any(feature = "transport-legacy-http", feature = "transport-xhttp")))]
         let io = self.io;
         let (read, write) = tokio::io::split(io);
         let writer = VmessWriter::new(write, self.encoder);
         #[cfg(feature = "transport-xhttp")]
         let writer = writer.with_request_shutdown(http);
-        (VmessReader::new(read, self.response, facts), writer)
+        let reader = VmessReader::new(read, self.response, facts);
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        let (reader, writer) = reader.bind_http_response(writer, response_end);
+        (reader, writer)
     }
 }
 

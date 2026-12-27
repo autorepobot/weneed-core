@@ -5315,6 +5315,7 @@ fn hysteria2_config_contract_tests() {
     assert!(!format!("{hy2_out:?}").contains("gecko-secret-password"));
 
     let OutboundProtocolPlan::Hysteria2(hy2_hop) = plan.outbounds()[1].protocol() else { panic!() };
+    assert!(!hy2_hop.fast_open(), "omitted fastOpen preserves the response barrier");
     assert!(hy2_hop.disable_sni());
     assert!(hy2_hop.tls().server_name.is_none());
     assert!(hy2_hop.hopping().is_some());

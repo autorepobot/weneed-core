@@ -299,6 +299,7 @@ fn drain_client_records(
                 VlessRawUploadEnd::XhttpRequestBodyFinished { at } => ("XhttpRequestBodyFinished", at),
                 VlessRawUploadEnd::XhttpPacketUploadsDrained { at } => ("XhttpPacketUploadsDrained", at),
                 VlessRawUploadEnd::TcpWriteShutdown { at } => ("TcpWriteShutdown", at),
+                VlessRawUploadEnd::Http2UploadClosed { at } => ("Http2UploadClosed", at),
                 VlessRawUploadEnd::GrpcRequestEndStream { at } => ("GrpcRequestEndStream", at),
                 VlessRawUploadEnd::GrpcPeerStopped { at } => ("GrpcPeerStopped", at),
                 VlessRawUploadEnd::TlsCloseNotifyFlushed { at } => ("TlsCloseNotifyFlushed", at),

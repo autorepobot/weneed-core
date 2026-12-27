@@ -1478,6 +1478,15 @@ where
         self.inner.enable_peer_close_wait();
     }
 
+    /// When peer-close waiting is enabled, optionally wait for reciprocal
+    /// GOAWAY or EOF before shutting down writes. The caller must poll with a
+    /// deadline and turn this off if the peer waits for transport shutdown.
+    /// Enabling the reciprocal wait opts this connection into strict EOF
+    /// validation immediately. Turning the wait off does not undo that policy.
+    pub fn set_peer_goaway_wait(&mut self, enabled: bool) {
+        self.inner.set_peer_goaway_wait(enabled);
+    }
+
     /// Returns the maximum number of concurrent streams that may be initiated
     /// by this client.
     ///

@@ -136,7 +136,10 @@ impl Prioritize {
         let mut waiting = false;
         store.for_each_retained(|stream| {
             if stream.has_send_drain_waiter() {
-                if stream.buffered_send_data == 0 && stream.codec_send_epoch != epoch {
+                if stream.buffered_send_data == 0
+                    && !stream.queued_empty_end
+                    && stream.codec_send_epoch != epoch
+                {
                     stream.notify_send_drain();
                 } else {
                     waiting = true;
@@ -228,6 +231,7 @@ impl Prioritize {
         }
 
         if frame.is_end_stream() {
+            stream.queued_empty_end = sz == 0;
             stream.state.send_close();
             self.reserve_capacity(0, stream, counts);
         }
@@ -735,6 +739,8 @@ impl Prioritize {
             .discarded_send_data
             .saturating_add(stream.buffered_send_data);
         stream.buffered_send_data = 0;
+        stream.discarded_empty_end |= stream.queued_empty_end;
+        stream.queued_empty_end = false;
         stream.notify_send_drain();
         stream.requested_send_capacity = 0;
         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
@@ -863,6 +869,10 @@ impl Prioritize {
                     }
                     stream.codec_send_data =
                         stream.codec_send_data.saturating_add(len as usize);
+                    if sz == 0 && frame.is_end_stream() {
+                        stream.queued_empty_end = false;
+                        stream.codec_empty_end = true;
+                    }
 
                     // Update the flow control
                     tracing::trace_span!("updating stream flow").in_scope(|| {

@@ -593,6 +593,18 @@ mod server_wire_helpers {
 #[cfg(feature = "transport-legacy-http")]
 #[test]
 fn legacy_h2_standalone_server_handshake_first_flight_advertises_receive_windows() {
+    check_legacy_h2_standalone_server(false);
+}
+
+#[cfg(feature = "transport-legacy-http")]
+#[test]
+fn legacy_h2_standalone_server_counts_a_connection_error_once() {
+    check_legacy_h2_standalone_server(true);
+}
+
+#[cfg(feature = "transport-legacy-http")]
+fn check_legacy_h2_standalone_server(send_error: bool) {
+    use tokio::io::AsyncWriteExt;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
     use std::time::Instant;
@@ -716,7 +728,7 @@ fn legacy_h2_standalone_server_handshake_first_flight_advertises_receive_windows
                     accepted_at: Instant::now(),
                     peer: Some(peer_addr),
                     cancellation: CancellationToken::new(),
-                    observer,
+                    observer: observer.clone(),
                     bridge: bridge.handle(),
                 };
 
@@ -738,9 +750,22 @@ fn legacy_h2_standalone_server_handshake_first_flight_advertises_receive_windows
                                 "standalone legacy H2 server should emit valid first-flight frames",
                             );
                     server_wire_helpers::assert_data_plane_server_first_flight(&flight);
+                    if send_error {
+                        // GOAWAY with last stream zero and INTERNAL_ERROR.
+                        wire_client.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+                            .await.expect("send peer connection failure");
+                        wire_client.shutdown().await.expect("finish peer writes");
+                        wire_client.read_to_end(&mut Vec::new()).await.expect("server EOF");
+                    }
                     drop(wire_client);
                 };
                 tokio::join!(server_future, client_future);
+                if send_error {
+                    let snapshot = observer.snapshot();
+                    assert_eq!(snapshot.handshake_failures, 0);
+                    assert_eq!(snapshot.relay_failures, 1, "{:?}", snapshot.first_relay_failure);
+                    assert!(snapshot.first_relay_failure.is_some());
+                }
             })
             .await
         })

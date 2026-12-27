@@ -16,11 +16,14 @@ use tokio::io::AsyncWriteExt as _;
 /// A framed protocol can signal EOF while its streaming HTTP response is
 /// still open. The reader publishes EOF, but only the session owner can start
 /// draining after the independent request has also been submitted.
-#[cfg(feature = "transport-xhttp")]
+#[cfg(any(feature = "transport-xhttp", feature = "transport-legacy-http"))]
 #[derive(Default)]
-pub(super) struct FramedResponse {
+pub struct FramedResponse {
     received: std::sync::atomic::AtomicBool,
     deadline: std::sync::OnceLock<Instant>,
+    failure: std::sync::OnceLock<io::ErrorKind>,
+    #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+    withdrawal: std::sync::OnceLock<crate::CancellationToken>,
 }
 
 #[cfg(feature = "transport-xhttp")]
@@ -44,24 +47,58 @@ pub(super) fn poll_response_end(
     std::task::Poll::Ready(Ok(()))
 }
 
-#[cfg(feature = "transport-xhttp")]
+#[cfg(any(feature = "transport-xhttp", feature = "transport-legacy-http"))]
 impl FramedResponse {
-    pub(super) fn received(&self) {
+    /// Publish an authenticated protocol end after all preceding frames were decoded.
+    pub fn received(&self) {
         self.received
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn begin(&self) -> Option<Instant> {
-        self.received
-            .load(std::sync::atomic::Ordering::Acquire)
-            .then(|| {
+    #[must_use]
+    pub fn has_terminal(&self) -> bool {
+        self.received.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Only a full datagram close withdraws an unfinished download. TCP
+    /// readers and directional UDP finishes never arm this signal.
+    #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+    pub fn datagram_withdrawal(&self) -> &crate::CancellationToken {
+        self.withdrawal.get_or_init(crate::CancellationToken::new)
+    }
+
+    #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+    pub(crate) fn withdrawn(&self) -> bool {
+        self.withdrawal.get().is_some_and(crate::CancellationToken::is_cancelled)
+            && !self.has_terminal()
+    }
+
+    /// Retain the first framing or carrier failure across both halves and retries.
+    pub fn fail(&self, kind: io::ErrorKind) {
+        self.failure.get_or_init(|| kind);
+    }
+
+    /// # Errors
+    /// Returns the first failure seen after the last verified frame.
+    pub fn check(&self) -> io::Result<()> {
+        match self.failure.get() {
+            Some(kind) => Err((*kind).into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Start a nonrenewable drain only after the upload has been submitted.
+    #[must_use]
+    pub fn begin(&self) -> Option<Instant> {
+        self.has_terminal().then(|| {
                 *self.deadline.get_or_init(|| {
-                    // Read the same monotonic clock that enforces timeout_at.
+                    // Use the runtime's monotonic clock for the entire drain.
                     (tokio::time::Instant::now() + Duration::from_secs(5)).into_std()
                 })
             })
     }
 
+    #[cfg(feature = "transport-xhttp")]
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline.get().copied()
     }
@@ -86,6 +123,30 @@ impl RawWriter {
     #[cfg(all(feature = "transport-ws", feature = "udp-relay"))]
     pub fn require_datagram_retirement(&mut self) {
         self.datagram_owner = true;
+    }
+
+    #[cfg(feature = "transport-legacy-http")]
+    pub(super) async fn retire_framed_h2(&mut self) -> io::Result<()> {
+        let RawBodyWriter::Vmess(codec) = &self.body else {
+            return Ok(());
+        };
+        if !codec
+            .response_end
+            .as_ref()
+            .is_some_and(|end| end.has_terminal())
+        {
+            return Ok(());
+        }
+        let Some(io) = self.io.as_mut() else {
+            return Ok(());
+        };
+        // The dedicated H2 owner keeps one deadline across the HTTP end,
+        // GOAWAY and EOF, even when this shutdown future is dropped.
+        tokio::select! {
+            biased;
+            () = self.facts.cancellation.cancelled() => Ok(()),
+            result = observed(io.shutdown(), &self.counters.shutdowns) => result,
+        }.inspect_err(|error| io_failure(&self.facts, VlessRawPhase::Shutdown, error))
     }
 
     fn directional_terminal(&self) -> bool {
@@ -221,7 +282,7 @@ impl RawWriter {
     }
 
     fn observe_end(&self, at: Instant) -> io::Result<VlessRawUploadEnd> {
-        if self.grpc {
+        if self.http2 == super::Http2Carrier::Grpc {
             return match self.facts.snapshot().grpc_request_end {
                 Some(crate::GrpcRequestEnd::LocalEndSubmitted { at }) => {
                     self.facts
@@ -248,6 +309,9 @@ impl RawWriter {
     }
 
     fn end_observation(&self, at: Instant) -> VlessRawUploadEnd {
+        if self.http2 == super::Http2Carrier::Legacy {
+            return VlessRawUploadEnd::Http2UploadClosed { at };
+        }
         #[cfg(feature = "transport-xhttp")]
         if let Some(session) = &self.xhttp {
             return match session.mode {
@@ -323,7 +387,7 @@ impl NativeStreamingWrite for RawWriter {
         if self.mkcp_peer_close.is_some() {
             return !self.directional_terminal();
         }
-        self.whole_connection_close() || self.grpc
+        self.whole_connection_close() || self.http2 == super::Http2Carrier::Grpc
     }
     #[cfg(feature = "transport-grpc")]
     fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {

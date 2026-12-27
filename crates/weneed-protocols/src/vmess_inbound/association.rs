@@ -24,6 +24,8 @@ type Stream = NonSpinningAsyncIo<Box<dyn crate::hooks::BoxedAsyncIo>>;
 struct Channel {
     reader: VmessServerReadHalf<ReadHalf<Stream>>,
     writer: VmessServerWriteHalf<WriteHalf<Stream>>,
+    #[cfg(feature = "transport-legacy-http")]
+    upload_done: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
 impl framed_udp::Channel for Channel {
@@ -32,11 +34,12 @@ impl framed_udp::Channel for Channel {
     }
 
     async fn receive(&mut self, ended: bool) -> io::Result<Option<Cow<'_, [u8]>>> {
-        Ok(self
-            .reader
-            .read_datagram_or_close(ended)
-            .await?
-            .map(Cow::Owned))
+        let packet = self.reader.read_datagram_or_close(ended).await?;
+        #[cfg(feature = "transport-legacy-http")]
+        if packet.is_none() && let Some(done) = &self.upload_done {
+            done.notify_one();
+        }
+        Ok(packet.map(Cow::Owned))
     }
 
     async fn reply(&mut self, payload: &[u8]) -> io::Result<framed_udp::Delivery> {
@@ -72,6 +75,12 @@ pub(super) async fn serve(
         boundary.track_datagrams();
     }
     let user = &stream.auth_user;
+    #[cfg(feature = "transport-legacy-http")]
+    let tail = ctx.legacy_h2_closed.map(LegacyTail::new);
+    #[cfg(feature = "transport-legacy-http")]
+    let cancellation = tail.as_ref().map_or(ctx.cancellation, |state| &state.stop);
+    #[cfg(not(feature = "transport-legacy-http"))]
+    let cancellation = ctx.cancellation;
     let context = Context {
         services: ctx.services,
         dispatcher: ctx.dispatcher,
@@ -79,7 +88,7 @@ pub(super) async fn serve(
         observer: ctx.observer,
         admitted_at: ctx.admitted_at,
         deadline: ctx.deadline,
-        cancellation: ctx.cancellation,
+        cancellation,
         account_cancel: Some(&user.account_cancel),
         policy: stream.admitted_policy.as_ref(),
     };
@@ -103,6 +112,8 @@ pub(super) async fn serve(
     let handshake = async {
         let (reader, writer) = tokio::io::split(NonSpinningAsyncIo(stream.io));
         let mut channel = Channel {
+            #[cfg(feature = "transport-legacy-http")]
+            upload_done: tail.as_ref().map(|state| state.upload_done.clone()),
             reader: VmessServerReadHalf::new(reader, stream.decoder),
             writer: VmessServerWriteHalf::new(
                 writer,
@@ -114,5 +125,88 @@ pub(super) async fn serve(
         channel.writer.flush_header().await?;
         Ok(channel)
     };
-    framed_udp::serve(context, ingress, destination, end, handshake, report).await
+    let relay = framed_udp::serve(context, ingress, destination, end, handshake, report);
+    #[cfg(feature = "transport-legacy-http")]
+    if let Some(tail) = &tail {
+        tokio::pin!(relay);
+        return tail.run(ctx.cancellation, relay).await;
+    }
+    relay.await
+}
+
+/// A `VMess` terminal still permits late datagrams. Only give up that wait
+/// after the H2 owner has also observed the end of the physical connection.
+#[cfg(feature = "transport-legacy-http")]
+struct LegacyTail<'a> {
+    carrier_closed: &'a crate::CancellationToken,
+    upload_done: std::sync::Arc<tokio::sync::Notify>,
+    stop: crate::CancellationToken,
+}
+
+#[cfg(feature = "transport-legacy-http")]
+impl<'a> LegacyTail<'a> {
+    fn new(carrier_closed: &'a crate::CancellationToken) -> Self {
+        Self {
+            carrier_closed,
+            upload_done: std::sync::Arc::default(),
+            stop: crate::CancellationToken::new(),
+        }
+    }
+
+    async fn run<T>(&self, shutdown: &crate::CancellationToken, relay: impl Future<Output = T>) -> T {
+        let withdrawn = async {
+            self.carrier_closed.cancelled().await;
+            self.upload_done.notified().await;
+        };
+        tokio::pin!(relay);
+        tokio::select! {
+            biased;
+            result = &mut relay => return result,
+            () = shutdown.cancelled() => {}
+            () = withdrawn => {}
+        }
+        self.stop.cancel();
+        relay.await
+    }
+}
+
+#[cfg(all(test, feature = "transport-legacy-http"))]
+mod tests {
+    use super::LegacyTail;
+    use crate::CancellationToken;
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_h2_udp_waits_for_both_ends_but_local_shutdown_preempts() {
+        for carrier_first in [false, true] {
+            for local in [false, true] {
+                let parent = CancellationToken::new();
+                let carrier = CancellationToken::new();
+                let tail = LegacyTail::new(&carrier);
+                if carrier_first {
+                    carrier.cancel();
+                } else {
+                    tail.upload_done.notify_one();
+                }
+                let relay = tail.run(&parent, tail.stop.cancelled());
+                tokio::pin!(relay);
+                poll_fn(|cx| {
+                    assert!(relay.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }).await;
+                assert!(!tail.stop.is_cancelled());
+                if local {
+                    parent.cancel();
+                } else if carrier_first {
+                    tail.upload_done.notify_one();
+                } else {
+                    carrier.cancel();
+                }
+                tokio::time::timeout(Duration::from_secs(30), relay).await.expect("release UDP owner");
+                assert!(tail.stop.is_cancelled());
+            }
+        }
+    }
 }

@@ -7,6 +7,8 @@
 //! reconnect, optional Salamander/Gecko UDP obfuscation, source-port/IP hopping, ECH/mTLS/pinning
 //! TLS 1.3 `["h3"]` configuration, Brutal/BBR TX negotiation, eager/deferred `fastOpen` TCP `0x401`
 //! dialing, and RFC 9221 fragmented UDP relay sessions.
+mod tcp_establishment;
+
 use crate::dial_detour_hooks::PlatformNetworkDetourExt as _;
 
 #[cfg(feature = "udp-relay")]
@@ -1748,45 +1750,31 @@ impl Hysteria2OutboundEndpoint {
             if !self.inner.plan.tcp_relay() {
                 return Err(failure(Phase::Connect, Kind::Internal));
             }
+            let target_str = format_destination(target);
+            let req_wire = encode_tcp_request(&target_str)
+                .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
             let session = self.get_or_connect(deadline, cancel, scope).await?;
-            let (session, (mut send, mut recv)) = if let Ok(pair) = session.conn.open_bi().await {
+            let budget = tcp_establishment::Budget {
+                deadline,
+                caller: cancel,
+                stopping: self.inner.pool.stop_signal(),
+            };
+            let opened = budget.wait(Phase::Connect, session.conn.open_bi()).await?;
+            let (session, (mut send, mut recv)) = if let Ok(pair) = opened {
                 (session, pair)
             } else {
                 session.retired.store(true, Ordering::Release);
                 let retry_session = self.get_or_connect(deadline, cancel, scope).await?;
-                let pair = retry_session
-                    .conn
-                    .open_bi()
-                    .await
+                let pair = budget
+                    .wait(Phase::Connect, retry_session.conn.open_bi())
+                    .await?
                     .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
                 (retry_session, pair)
             };
-            let target_str = format_destination(target);
-            let req_wire = encode_tcp_request(&target_str)
-                .map_err(|e| VlessRawFailure::io(Phase::Connect, &e))?;
-            send.write_all(&req_wire)
-                .await
-                .map_err(|e| VlessRawFailure::io(Phase::Connect, &io::Error::other(e.to_string())))?;
-
-            let established = if self.inner.plan.fast_open() {
-                false
-            } else {
-                let (ok, msg) = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(failure(Phase::Authentication, Kind::Cancelled)),
-                    res = tokio::time::timeout_at(deadline.into(), read_tcp_response(&mut recv)) => match res {
-                        Ok(Ok(tuple)) => tuple,
-                        Ok(Err(e)) => return Err(VlessRawFailure::io(Phase::Authentication, &e)),
-                        Err(_) => return Err(failure(Phase::Authentication, Kind::Deadline)),
-                    },
-                };
-                if !ok {
-                    let _ = send.reset(0u32.into());
-                    let _ = msg;
-                    return Err(failure(Phase::Authentication, Kind::Authentication));
-                }
-                true
-            };
+            let request = tcp_establishment::PendingRequest::new(&mut send);
+            let established = request
+                .submit(&budget, &mut recv, &req_wire, self.inner.plan.fast_open())
+                .await?;
 
             let sid = send.id().index();
             let flow = Arc::new(self.inner.pool.retain_stream(session));

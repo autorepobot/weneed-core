@@ -3,8 +3,8 @@
 
 //! VLESS HTTP listener sessions on the existing raw server owner and bridge.
 
-use std::future::poll_fn;
 use std::io;
+use crate::legacy_http::h2_server::{self, Exit};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -595,15 +595,15 @@ async fn run_h2<R, D, S, IO>(
     };
     let idle_timeout = h2_idle_timeout(&server.plan);
     let mut tasks = JoinSet::new();
-    let graceful = loop {
+    let exit = loop {
         tokio::select! {
             biased;
-            () = owner.cancel.cancelled() => break true,
+            () = owner.cancel.cancelled() => break Exit::Local,
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 report_join(joined, &owner.observer);
             }
-            request = connection.accept() => match request {
-                Some(Ok((request, mut send))) => {
+            request = h2_server::accept(&mut connection) => match request {
+                Ok((request, mut send)) => {
                     let Some(deadline) = server.deadline(Instant::now()) else {
                         owner.observer.handshake_failure("invalid legacy HTTP establishment budget".to_owned());
                         send.send_reset(h2::Reason::INTERNAL_ERROR);
@@ -643,28 +643,14 @@ async fn run_h2<R, D, S, IO>(
                         });
                     }
                 }
-                Some(Err(error)) => {
-                    owner.observer.relay_failure(error.to_string());
-                    break false;
-                }
-                None => break false,
+                Err(exit) => break exit,
             },
-            () = wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break true,
+            () = wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break Exit::Local,
         }
     };
-    session.cancel.cancel();
-    if graceful {
-        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            poll_fn(|cx| connection.poll_closed(cx)),
-        )
-        .await;
-    }
-    drop(connection);
-    while let Some(joined) = tasks.join_next().await {
-        report_join(Some(joined), &owner.observer);
-    }
+    h2_server::retire(connection, &mut tasks, &session.cancel, &owner.cancel, exit)
+        .await
+        .record(&owner.observer);
 }
 
 async fn run_legacy_vless_session<R, D, S, IO, F>(

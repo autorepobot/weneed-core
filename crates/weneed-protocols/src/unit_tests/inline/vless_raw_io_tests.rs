@@ -396,7 +396,7 @@ async fn dropped_pending_response_read_retains_prefix_without_replay() {
 
 #[cfg(feature = "transport-xhttp")]
 #[test]
-fn framed_response_owners_are_dedicated_h1_legs_and_all_split_stream_uploads() {
+fn framed_response_validation_requires_an_inner_terminal_in_every_http_mode() {
     use weneed_xhttp::xhttp_client_request::XhttpClientMode;
     for mode in [
         XhttpClientMode::StreamOne,
@@ -410,7 +410,7 @@ fn framed_response_owners_are_dedicated_h1_legs_and_all_split_stream_uploads() {
                 metadata.prepare_framed_response(terminal);
                 assert_eq!(
                     metadata.framed_response.is_some(),
-                    terminal && (dedicated || mode == XhttpClientMode::StreamUp),
+                    terminal,
                     "unexpected response owner for {mode:?}"
                 );
                 assert!(metadata.retirement_deadline().is_none());

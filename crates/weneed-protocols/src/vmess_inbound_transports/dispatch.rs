@@ -9,12 +9,11 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-#[cfg(any(
-    feature = "transport-legacy-http",
-    feature = "transport-grpc",
-))]
+#[cfg(feature = "transport-grpc")]
 use std::time::Duration;
 use std::time::Instant;
+#[cfg(feature = "transport-legacy-http")]
+use crate::legacy_http::h2_server::{self, Exit};
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(any(
     feature = "transport-legacy-http",
@@ -43,10 +42,9 @@ use crate::inbound::transport::InboundTransport;
 feature = "transport-legacy-http",
 feature = "transport-grpc",
 ))]
-use crate::{
-    native_socks_transport::NativeFrontendReport,
-    vmess_inbound::{VmessProtocolSessionContext, serve_vmess_protocol_io},
-};
+use crate::native_socks_transport::NativeFrontendReport;
+#[cfg(feature = "transport-grpc")]
+use crate::vmess_inbound::{VmessProtocolSessionContext, serve_vmess_protocol_io};
 #[cfg(any(
     feature = "transport-legacy-http",
     feature = "transport-grpc",
@@ -92,6 +90,8 @@ impl<'a> VmessDynCarrierContext<'a> {
         endpoint: Option<weneed_stream_transport::proxy_protocol::InboundEndpointContext>,
     ) -> VmessDynSessionContext<'a> {
         VmessDynSessionContext {
+            #[cfg(all(feature = "transport-legacy-http", feature = "udp-relay"))]
+            legacy_h2_closed: None,
             #[cfg(feature = "transport-xhttp")]
             upload_boundary: None,
             raw_tcp_plain,
@@ -481,15 +481,21 @@ pub(super) async fn serve_legacy_h2(
         crate::inbound::InboundSecurity::None
     );
     let child_cancel = CancellationToken::new();
+    #[cfg(feature = "udp-relay")]
+    let carrier_closed = CancellationToken::new();
     let idle_timeout = crate::legacy_http::h2_idle_timeout(plan);
     let mut tasks = JoinSet::new();
-    let graceful = loop {
+    let exit = loop {
         tokio::select! {
             biased;
-            () = cancellation.cancelled() => break true,
-            _ = tasks.join_next(), if !tasks.is_empty() => {}
-            req = connection.accept() => match req {
-                Some(Ok((request, mut send))) => {
+            () = cancellation.cancelled() => break Exit::Local,
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    break Exit::Child(error);
+                }
+            }
+            req = h2_server::accept(&mut connection) => match req {
+                Ok((request, mut send)) => {
                     let status = crate::legacy_http::validate_h2_request(
                         plan,
                         &request,
@@ -522,15 +528,22 @@ pub(super) async fn serve_legacy_h2(
                     let prep = prepared.clone();
                     let svc = services.clone();
                     let cancel = child_cancel.clone();
+                    #[cfg(feature = "udp-relay")]
+                    let closed = carrier_closed.clone();
                     let st = streams.clone();
                     let admitted = Instant::now();
                     tasks.spawn(async move {
                         let obs = ChildSession::register(&svc.registry);
                         let mut rep = AsyncRawSocksSessionReport::new_report();
                         let guard = HandshakeDropGuard::new(&obs);
-                        let _ = serve_vmess_protocol_io(
-                            body_io,
-                            VmessProtocolSessionContext {
+                        let session = crate::vmess_inbound::serve_vmess_protocol_io_inner(
+                            Box::new(body_io),
+                            VmessDynSessionContext {
+                                #[cfg(feature = "udp-relay")]
+                                legacy_h2_closed: Some(&closed),
+                                #[cfg(feature = "transport-xhttp")]
+                                upload_boundary: None,
+                                response_end: crate::vmess_inbound::ResponseEnd::Stream,
                                 raw_tcp_plain: false,
                                 endpoint: stream_endpoint,
                                 local_addr,
@@ -544,32 +557,28 @@ pub(super) async fn serve_legacy_h2(
                                 streams: &st,
                             },
                             &mut rep,
-                            guard,
+                            guard.into_dyn(),
                         )
                         .await;
+                        if session.is_err() {
+                            svc.log_runtime.emit_runtime(
+                                weneed_config_adapter::NativeLogLevel::Debug,
+                                "vmess",
+                                "legacy HTTP/2 stream ended with a session error",
+                            );
+                        }
                     });
                 }
-                Some(Err(_)) | None => break false,
+                Err(exit) => break exit,
             },
-            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break true,
+            () = crate::legacy_http::wait_h2_idle(idle_timeout), if tasks.is_empty() && idle_timeout.is_some() => break Exit::Local,
         }
     };
-    child_cancel.cancel();
-    if graceful {
-        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
-        let _ = tokio::time::timeout(
-            Duration::from_millis(250),
-            std::future::poll_fn(|cx| connection.poll_closed(cx)),
-        )
-        .await;
+    #[cfg(feature = "udp-relay")]
+    if matches!(exit, Exit::Peer) {
+        carrier_closed.cancel();
     }
-    drop(connection);
-    while tasks.join_next().await.is_some() {}
-    if cancellation.is_cancelled() {
-        Ok(AsyncRawSocksSessionTermination::Cancelled)
-    } else {
-        Ok(AsyncRawSocksSessionTermination::DirectionsClosed)
-    }
+    h2_server::finish(connection, &mut tasks, &child_cancel, cancellation, exit, None).await
 }
 
 #[cfg(feature = "transport-grpc")]

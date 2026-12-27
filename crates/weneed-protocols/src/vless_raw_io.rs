@@ -3,6 +3,8 @@
 
 //! One raw socket/TLS owner, borrowed directional IO, and bounded metadata.
 mod termination;
+#[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+pub use termination::FramedResponse;
 mod write_chunk;
 use termination::Upload;
 use write_chunk::WriteChunk;
@@ -80,11 +82,10 @@ impl XhttpSessionMetadata {
     }
 
     fn prepare_framed_response(&mut self, terminal: bool) {
-        // Use the session mode, including when a path lease wraps the H3
-        // stream. The inner EOF can precede both the GET and the POST end.
-        let split_post = self.mode == weneed_xhttp::xhttp_client_request::XhttpClientMode::StreamUp;
-        if terminal && (self.dedicated_h1 || split_post) {
-            self.framed_response = Some(Arc::default());
+        // Only an authenticated inner terminal permits checking for an
+        // HTTP suffix. It can precede END_STREAM on a shared carrier too.
+        if terminal {
+            self.framed_response.get_or_insert_default();
         }
     }
 
@@ -1164,6 +1165,22 @@ impl OwnedRawIo {
         Some(session.datagram_close.get_or_insert_default().clone())
     }
 
+    /// Bind the `VMess` decoder and HTTP owner before splitting their I/O.
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    pub fn vmess_http_response(&mut self) -> Option<Arc<FramedResponse>> {
+        let inner = self.inner.as_mut()?;
+        #[cfg(feature = "transport-legacy-http")]
+        if let RawIo::LegacyH2(stream) = inner {
+            return Some(stream.framed_response_terminal());
+        }
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(session) = inner.xhttp_session_mut() {
+            session.prepare_framed_response(true);
+            return session.framed_response.clone();
+        }
+        None
+    }
+
     pub fn network_lease(&self) -> Option<&crate::PathLease> {
         self.inner.as_ref().and_then(RawIo::network_lease)
     }
@@ -1275,14 +1292,13 @@ impl OwnedRawIo {
         }
     }
 
-    pub fn is_grpc(&self) -> bool {
-        #[cfg(feature = "transport-grpc")]
-        {
-            matches!(self.inner, Some(RawIo::Grpc(_)))
-        }
-        #[cfg(not(feature = "transport-grpc"))]
-        {
-            false
+    pub(crate) fn http2_carrier(&self) -> Http2Carrier {
+        match self.inner.as_ref() {
+            #[cfg(feature = "transport-grpc")]
+            Some(RawIo::Grpc(_)) => Http2Carrier::Grpc,
+            #[cfg(feature = "transport-legacy-http")]
+            Some(RawIo::LegacyH2(_)) => Http2Carrier::Legacy,
+            _ => Http2Carrier::Other,
         }
     }
 
@@ -1759,16 +1775,24 @@ pub struct RawReader {
     facts: Arc<RawSessionFacts>,
     counters: Arc<RawCounters>,
     body: RawBodyReader,
-    #[cfg(feature = "transport-xhttp")]
-    framed_response: Option<Arc<termination::FramedResponse>>,
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    framed_response: Option<Arc<FramedResponse>>,
     fill: Vec<u8>,
     /// Sole cross-direction Vision state, held for the session lifetime.
     _vision_classification: Option<TlsClassification>,
     direct: Option<RealityDirectControl>,
     encryption_direct: Option<EncryptionDirectControl>,
     whole_connection_close: bool,
-    grpc: bool,
+    http2: Http2Carrier,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Http2Carrier {
+    Other,
+    Grpc,
+    Legacy,
+}
+
 pub struct RawWriter {
     io: Option<WriteHalf<OwnedRawIo>>,
     facts: Arc<RawSessionFacts>,
@@ -1782,7 +1806,7 @@ pub struct RawWriter {
     direct: Option<RealityDirectControl>,
     encryption_direct: Option<EncryptionDirectControl>,
     whole_connection_close: bool,
-    grpc: bool,
+    http2: Http2Carrier,
     outer_max_plaintext: Option<usize>,
     carrier_preferred_write_chunk: WriteChunk,
     #[cfg(feature = "transport-ws")]
@@ -1848,6 +1872,8 @@ impl Drop for WriteWaitGuard {
 /// physical parent closure. Local submission and peer termination stay distinct.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VlessRawUploadEnd {
+    /// Legacy HTTP/2 request upload ended independently of the TLS carrier.
+    Http2UploadClosed { at: Instant },
     /// Queued gRPC request DATA drained and request `END_STREAM` submitted.
     /// The response and reusable HTTP/2 parent remain independent owners.
     GrpcRequestEndStream {
@@ -2074,12 +2100,16 @@ pub fn split_body(
     } else {
         None
     };
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    let framed_response = match &mut body_write {
+        RawBodyWriter::Vmess(codec) if codec.has_terminal_frame() => {
+            codec.response_end = io.vmess_http_response();
+            codec.response_end.clone()
+        }
+        _ => None,
+    };
     #[cfg(feature = "transport-xhttp")]
-    let xhttp = io.inner.as_mut().and_then(RawIo::xhttp_session_mut).map(|session| {
-        let terminal = matches!(&body_write, RawBodyWriter::Vmess(codec) if codec.has_terminal_frame());
-        session.prepare_framed_response(terminal);
-        session.clone()
-    });
+    let xhttp = io.inner.as_mut().and_then(RawIo::xhttp_session_mut).cloned();
     #[cfg(feature = "transport-xhttp")]
     let xhttp_carrier = xhttp.is_some();
     #[cfg(not(feature = "transport-xhttp"))]
@@ -2093,10 +2123,9 @@ pub fn split_body(
         Some(RawIo::Ws(stream)) => Some(stream.maintenance()),
         _ => None,
     };
+    let http2 = io.http2_carrier();
     #[cfg(feature = "transport-grpc")]
-    let grpc = matches!(io.inner, Some(RawIo::Grpc(_)));
-    #[cfg(not(feature = "transport-grpc"))]
-    let grpc = false;
+    let grpc = http2 == Http2Carrier::Grpc;
     let network_lease_id = io.network_lease_id.or_else(|| {
         io.inner
             .as_ref()
@@ -2135,14 +2164,14 @@ pub fn split_body(
             facts: Arc::clone(&facts),
             counters: Arc::clone(&counters),
             body: body_read,
-            #[cfg(feature = "transport-xhttp")]
-            framed_response: xhttp.as_ref().and_then(|session| session.framed_response.clone()),
+            #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+            framed_response,
             fill,
             _vision_classification: vision_classification,
             direct: direct.clone(),
             encryption_direct: encryption_direct.clone(),
             whole_connection_close: whole_connection_close || xhttp_carrier,
-            grpc,
+            http2,
         },
         RawWriter {
             io: Some(writer),
@@ -2161,7 +2190,7 @@ pub fn split_body(
             whole_connection_close,
             #[cfg(feature = "transport-xhttp")]
             xhttp,
-            grpc,
+            http2,
             outer_max_plaintext,
             carrier_preferred_write_chunk,
             #[cfg(feature = "transport-ws")]
@@ -2336,16 +2365,25 @@ impl RawReader {
 
     async fn read_vmess_body(&mut self, output: &mut [u8]) -> io::Result<usize> {
         loop {
-            let buffered = match &mut self.body {
-                RawBodyReader::Vmess(body) => body.read(output),
-                _ => unreachable!("VMess body decoder"),
+            let RawBodyReader::Vmess(body) = &mut self.body else {
+                return Err(io::ErrorKind::InvalidData.into());
             };
-            if let Some(count) = buffered {
-                #[cfg(feature = "transport-xhttp")]
+            if let Some(count) = body.read(output) {
+                if body.saw_trailing_bytes() {
+                    // Publish the violation to the close owner immediately,
+                    // but deliver every authenticated byte before the error.
+                    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+                    if let Some(end) = &self.framed_response {
+                        end.fail(io::ErrorKind::InvalidData);
+                    }
+                    if count == 0 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+                #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
                 if count == 0 && let Some(end) = &self.framed_response {
-                    // All decoded bytes preceding the authenticated terminal
-                    // have been handed to the application.
                     end.received();
+                    end.check()?;
                 }
                 return Ok(count);
             }
@@ -2476,7 +2514,7 @@ impl NativeSocksRead for RawReader {
         self.facts.update(|s| {
             s.payload_read_bytes += n as u64;
             if n == 0
-                && !self.grpc
+                && self.http2 == Http2Carrier::Other
                 && !self.whole_connection_close
                 && !matches!(&self.body, RawBodyReader::Vmess(codec) if codec.received_terminal())
                 && s.security == Some(VlessRawSecurity::Tls)
@@ -2905,7 +2943,31 @@ impl NativeSocksWrite for RawWriter {
         .then_some(Duration::from_millis(100))
     }
     async fn close_session(&mut self) -> io::Result<()> {
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        if let RawBodyWriter::Vmess(codec) = &self.body
+            && let Some(end) = &codec.response_end
+            && (self.io.is_none() || end.check().is_err())
+        {
+            drop(self.io.take());
+            return end.check();
+        }
         let result = self.finish_carrier().await;
+        #[cfg(feature = "transport-legacy-http")]
+        let result = if result.is_ok() && self.http2 == Http2Carrier::Legacy
+            && matches!(self.body, RawBodyWriter::Vmess(_))
+            && matches!(self.upload, Upload::Finished(_))
+        {
+            self.retire_framed_h2().await
+        } else {
+            result
+        };
+        #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+        if let Err(error) = &result
+            && let RawBodyWriter::Vmess(codec) = &self.body
+            && let Some(end) = &codec.response_end
+        {
+            end.fail(error.kind());
+        }
         drop(self.io.take());
         result
     }

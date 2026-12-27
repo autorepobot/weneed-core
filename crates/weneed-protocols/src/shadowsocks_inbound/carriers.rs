@@ -587,7 +587,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                         return Err(handshake_read_err(io::ErrorKind::InvalidData));
                     };
                     if is_h2 {
-                        Box::pin(run_shadowsocks_legacy_http_h2(
+                        return Box::pin(run_shadowsocks_legacy_http_h2(
                             prefixed,
                             conn_sni,
                             conn_alpn,
@@ -599,7 +599,6 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                             cancellation,
                         ))
                         .await;
-                        return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
                     }
                     let Ok((h1_io, xff_headers)) = select_establishment(
                         crate::legacy_http::accept_h1_with_xff(prefixed, http_plan),
@@ -639,7 +638,7 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                 }
             };
             if use_h2 {
-                Box::pin(run_shadowsocks_legacy_http_h2(
+                return Box::pin(run_shadowsocks_legacy_http_h2(
                     io,
                     conn_sni,
                     conn_alpn,
@@ -651,7 +650,6 @@ async fn serve_shadowsocks_carrier_stream_dyn(
                     cancellation,
                 ))
                 .await;
-                return Ok(AsyncRawSocksSessionTermination::DirectionsClosed);
             }
             let Ok((h1_io, xff_headers)) = select_establishment(
                 crate::legacy_http::accept_h1_with_xff(io, http_plan),

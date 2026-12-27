@@ -45,7 +45,7 @@ use crate::shadowsocks_stream::{
 #[cfg(feature = "udp-relay")]
 use crate::shadowsocks_udp::ShadowsocksUdpClientState;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
-use crate::vless_raw_io::{EstablishmentAdmission, OwnedRawIo, VlessRawUploadEnd};
+use crate::vless_raw_io::{EstablishmentAdmission, Http2Carrier, OwnedRawIo, VlessRawUploadEnd};
 use crate::vless_raw_state::{RawSessionFacts, VlessRawFailure, VlessRawFailureKind, VlessRawPhase};
 use weneed_reality_server_flight::CancellationToken;
 
@@ -108,7 +108,7 @@ impl ShadowsocksUploadReady {
         let network_lease_id = io.network_lease_id();
         let facts = io.facts();
         let whole_connection_close = io.is_ws();
-        let grpc = io.is_grpc();
+        let http2 = io.http2_carrier();
         #[cfg(feature = "transport-ws")]
         let ws_retirement = io.ws_retirement();
         #[cfg(feature = "transport-mkcp")]
@@ -134,7 +134,7 @@ impl ShadowsocksUploadReady {
             facts,
             admission,
             whole_connection_close,
-            grpc,
+            http2,
             #[cfg(feature = "transport-ws")]
             ws_retirement,
             #[cfg(feature = "transport-mkcp")]
@@ -258,7 +258,7 @@ pub struct ShadowsocksClientStreamWriter {
     facts: Arc<RawSessionFacts>,
     admission: EstablishmentAdmission,
     whole_connection_close: bool,
-    grpc: bool,
+    http2: Http2Carrier,
     #[cfg(feature = "transport-ws")]
     ws_retirement: Option<ShadowsocksWsRetirement>,
     #[cfg(feature = "transport-mkcp")]
@@ -330,7 +330,10 @@ impl ShadowsocksClientStreamWriter {
         if self.mkcp_peer_close.is_some() {
             return VlessRawUploadEnd::MkcpUploadClosed { at };
         }
-        if self.grpc {
+        if self.http2 == Http2Carrier::Legacy {
+            return VlessRawUploadEnd::Http2UploadClosed { at };
+        }
+        if self.http2 == Http2Carrier::Grpc {
             return VlessRawUploadEnd::GrpcRequestEndStream { at };
         }
         if self.whole_connection_close {
@@ -472,12 +475,12 @@ impl NativeStreamingWrite for ShadowsocksClientStreamWriter {
     }
 
     fn response_end_stops_upload(&self) -> bool {
-        self.whole_connection_close || self.grpc
+        self.whole_connection_close || self.http2 == Http2Carrier::Grpc
     }
 
     #[cfg(feature = "transport-grpc")]
     fn response_drain_budget(&self) -> Option<crate::grpc_response_drain::GrpcResponseDrainBudget> {
-        self.grpc.then(|| {
+        (self.http2 == Http2Carrier::Grpc).then(|| {
             crate::grpc_response_drain::GrpcResponseDrainBudget::new(Arc::clone(&self.facts))
         })
     }

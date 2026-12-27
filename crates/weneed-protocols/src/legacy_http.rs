@@ -24,6 +24,7 @@ use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::raw_server_async_session::select_establishment;
 use crate::vless_raw_io::RawIo;
 
+pub(crate) mod h2_server;
 pub mod h2_stream;
 
 const NATIVE_MAX_HEAD_BYTES: usize = 32 * 1024;

@@ -550,6 +550,15 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for RawTlsAsyncStream<IO> {
                 },
             }
         };
+        if matches!(&result, Poll::Ready(Ok(())))
+            && output.filled().len() == before
+            && let Some(at) = this.inner.closure_snapshot().peer_close_notify_at
+        {
+            // HTTP/2 END_STREAM is independent of the TLS record layer.
+            this.facts.update(|state| {
+                state.tls_peer_close_notify_at.get_or_insert(at);
+            });
+        }
         if matches!(&result, Poll::Ready(Err(_))) {
             this.failed = true;
         }

@@ -1034,6 +1034,9 @@ async fn slow_inbound_flow_keeps_other_session_and_heartbeat_live() {
     client.shutdown().await;
 }
 
+#[path = "anytls_fin_tests.rs"]
+mod fin;
+
 #[tokio::test]
 async fn dropping_writer_releases_slot_and_queues_exactly_one_fin() {
     let (fixture, _) = test_client();

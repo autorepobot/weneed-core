@@ -202,7 +202,7 @@ where
             let send = &me.actions.send;
             me.store.for_each_retained(|stream| {
                 let pending = send.send_state(stream);
-                if pending.queued_data_bytes != 0 || pending.codec_pending_data_bytes != 0 {
+                if pending.has_pending_data() {
                     stream.observe_send_error(&source);
                 }
             });
@@ -900,7 +900,7 @@ impl Inner {
 
         self.store.for_each_retained(|stream| {
             let pending = actions.send.send_state(stream);
-            if pending.queued_data_bytes != 0 || pending.codec_pending_data_bytes != 0 {
+            if pending.has_pending_data() {
                 stream.observe_send_error(&err);
             }
         });
@@ -937,7 +937,7 @@ impl Inner {
         self.store.for_each_retained(|stream| {
             if stream.id > last_stream_id && peer.is_local_init(stream.id) {
                 let pending = actions.send.send_state(stream);
-                if pending.queued_data_bytes != 0 || pending.codec_pending_data_bytes != 0 {
+                if pending.has_pending_data() {
                     stream.observe_send_error(&err);
                 }
             }
@@ -1089,7 +1089,7 @@ impl Inner {
         .into();
         self.store.for_each_retained(|stream| {
             let pending = actions.send.send_state(stream);
-            if pending.queued_data_bytes != 0 || pending.codec_pending_data_bytes != 0 {
+            if pending.has_pending_data() {
                 stream.observe_send_error(&eof_error);
             }
         });
