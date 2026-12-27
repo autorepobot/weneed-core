@@ -182,7 +182,11 @@ impl PostPacing {
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn ready(&self) -> io::Result<PostStart<'_>> {
         let next = self.next.lock().await;
-        if let Some(when) = *next {
+        // Keep the FIFO gate even with no spacing. Creating an expired
+        // Sleep can still defer a ready request until the next timer tick.
+        if let Some(when) = *next
+            && when > Instant::now()
+        {
             tokio::time::sleep_until(when).await;
         }
         let interval = sample_post_interval(self.interval, &mut SystemPacketRequestRandom::new())
@@ -194,16 +198,30 @@ impl PostPacing {
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.
     pub async fn ready_before(&self, deadline: Instant) -> io::Result<PostStart<'_>> {
-        tokio::time::timeout_at(deadline, self.ready()).await.map_err(|_| io::ErrorKind::TimedOut)?
+        // A ready lock can win timeout_at even when the caller's deadline
+        // has expired. A retry must not receive a new submission window.
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let start = tokio::time::timeout_at(deadline, self.ready())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(start)
     }
 }
 
 impl PostStart<'_> {
     /// Set the next permissible HEADERS submission time and release the gate.
     pub fn submitted(mut self) {
-        *self.next = Some(Instant::now() + self.interval);
+        *self.next = (!self.interval.is_zero()).then(|| Instant::now() + self.interval);
     }
 }
+
+#[cfg(test)]
+mod pacing_tests;
 
 #[cfg(test)]
 mod flight_tests {

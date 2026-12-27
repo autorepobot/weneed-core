@@ -3,6 +3,7 @@
 
 //! Shared stream state. The driver changes credit and terminal state under
 //! the same short lock in which the stream registers its read/write wakers.
+use super::frame_end::InputEnd;
 use super::frames::{Credit, Framing, Inbound};
 use super::wire::{
     SMUX_DEFAULT_WINDOW, SMUX_MAX_FRAME_SIZE, STREAM_CHANNEL_CAPACITY, YAMUX_INITIAL_WINDOW,
@@ -126,6 +127,9 @@ struct State {
     receive_credit: usize,
     producer: Option<Waker>,
     remote_fin: bool,
+    // A stream FIN alone does not stop peer window updates. Only a complete
+    // carrier input end seals the remaining response credit.
+    sealed_input: Option<InputEnd>,
     error: Option<io::ErrorKind>,
     reader: Option<Waker>,
     writer: Option<Waker>,
@@ -170,6 +174,7 @@ impl Flow {
                 },
                 producer: None,
                 remote_fin: false,
+                sealed_input: None,
                 error: None,
                 reader: None,
                 writer: None,
@@ -263,6 +268,25 @@ impl Flow {
         Poll::Ready(Ok(()))
     }
 
+    pub(super) fn end_carrier_input(&self, input: &InputEnd) {
+        let mut state = self.state();
+        if state.error.is_some() {
+            return;
+        }
+        if !state.remote_fin {
+            // Preserve buffered bytes and any independent, completed
+            // sibling. No further data can finish this particular request.
+            drop(state);
+            input.fail(io::ErrorKind::UnexpectedEof);
+            self.stop(io::ErrorKind::ConnectionReset);
+            return;
+        }
+        state.sealed_input = Some(input.clone());
+        let writer = state.writer.take();
+        drop(state);
+        wake(writer);
+    }
+
     pub(super) fn retain_decoded_tail(&self, frame: Inbound) {
         let mut state = self.state();
         if self.framing != Framing::SmuxV1 || state.error.is_some() || state.remote_fin {
@@ -272,7 +296,11 @@ impl Flow {
             state.decoded_tail.get_or_insert_default().push(frame.data);
         }
         state.remote_fin = frame.fin;
-        // Owner::drop immediately wakes all readers through Flow::stop.
+        // A peer half-close can leave the writer alive until a final reply.
+        // Owner::drop is no longer the only wakeup for this decoded tail.
+        let reader = state.reader.take();
+        drop(state);
+        wake(reader);
     }
 
     pub(super) fn poll_read(
@@ -376,6 +404,13 @@ impl Flow {
             .min(limit)
             .min(state.outbound.available() as usize);
         if take == 0 {
+            if let Some(input) = &state.sealed_input {
+                // The exact last byte and a subsequent FIN need no grant.
+                // Only a real attempt to send more data is a failure.
+                input.fail(io::ErrorKind::UnexpectedEof);
+                state.error = Some(io::ErrorKind::BrokenPipe);
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }

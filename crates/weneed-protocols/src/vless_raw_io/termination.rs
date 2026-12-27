@@ -370,6 +370,12 @@ impl NativeStreamingWrite for RawWriter {
         false
     }
 
+    #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
+    fn close_after_framed_response(&self) -> bool {
+        matches!(&self.body, RawBodyWriter::Vmess(codec)
+            if codec.has_terminal_frame() && codec.response_end.is_some())
+    }
+
     #[cfg(feature = "transport-xhttp")]
     fn split_upload_idle_fallback(&self, explicit_unbounded: bool) -> Option<Duration> {
         use weneed_xhttp::xhttp_client_request::XhttpClientMode;

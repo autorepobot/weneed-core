@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+mod split_driver;
+use split_driver::{DriverWake, Half};
+
 use bytes::Bytes;
 use http::{
     Request, StatusCode, Uri,
@@ -197,6 +200,7 @@ impl AsyncWrite for BodyIo {
 }
 
 pub struct ClientIo {
+    schedule: DriverWake,
     body: Option<BodyIo>,
     response_terminal: Option<Arc<crate::vless_raw_io::FramedResponse>>,
     upload_flushed: bool,
@@ -305,6 +309,7 @@ impl ClientIo {
             ));
         }
         Ok(Self {
+            schedule: DriverWake::default(),
             driver: Some(driver),
             keepalive,
             upload_flushed: false,
@@ -433,6 +438,16 @@ impl AsyncRead for ClientIo {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.poll_with_driver(Half::Read, cx, |io, shared| io.read_response(shared, output))
+    }
+}
+
+impl ClientIo {
+    fn read_response(
+        &mut self,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         self.drive(cx);
         let Some(body) = &mut self.body else {
             return self.poll_retirement(cx);
@@ -458,6 +473,20 @@ impl AsyncWrite for ClientIo {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.poll_with_driver(Half::Write, cx, |io, shared| io.write_request(shared, data))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_with_driver(Half::Write, cx, Self::flush_request)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_with_driver(Half::Write, cx, Self::shutdown_request)
+    }
+}
+
+impl ClientIo {
+    fn write_request(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         self.drive(cx);
         self.check_driver()?;
         let Some(body) = &mut self.body else {
@@ -470,7 +499,7 @@ impl AsyncWrite for ClientIo {
         result
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn flush_request(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.drive(cx);
         self.check_driver()?;
         match &mut self.body {
@@ -479,7 +508,7 @@ impl AsyncWrite for ClientIo {
         }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn shutdown_request(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.drive(cx);
         self.check_driver()?;
         let Some(body) = &mut self.body else {
@@ -517,7 +546,7 @@ impl AsyncWrite for ClientIo {
             // HTTP end, then let poll_read drive normal carrier retirement.
             let mut byte = [0];
             let mut tail = ReadBuf::new(&mut byte);
-            ready!(self.as_mut().poll_read(cx, &mut tail))?;
+            ready!(self.read_response(cx, &mut tail))?;
             if !tail.filled().is_empty() {
                 self.driver = None;
                 self.keepalive = None;
@@ -614,6 +643,7 @@ mod tests {
     }
 
     mod retirement;
+    mod split_io;
 
     #[tokio::test]
     async fn non_success_status_is_an_establishment_error() {

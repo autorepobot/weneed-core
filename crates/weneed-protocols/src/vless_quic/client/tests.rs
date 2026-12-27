@@ -1371,7 +1371,8 @@ async fn quic_cancelled_protection_joins_worker_without_publishing_driver() {
 
 #[tokio::test]
 async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
-    tokio::time::timeout(BOUND, async {
+    // Both client generations and the blocked prepare stay live across shutdown.
+    let scenario = async {
         let (client, endpoint, server_tasks) = pair();
         let next = Client {
             config: client.config.clone(),
@@ -1422,7 +1423,7 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
         tokio::pin!(pending);
         tokio::select! {
             result = &mut pending => panic!("second dial returned before host release: {:?}", result.err()),
-            thread = entered => assert_eq!(thread.unwrap(), "weneed-quic-udp-prepare"),
+            thread = entered => assert_eq!(thread.expect("protect callback entered"), "weneed-quic-udp-prepare"),
         }
         exchange(&mut old.stream, &mut peer).await;
         drop(old);
@@ -1458,12 +1459,15 @@ async fn quic_reports_late_protect_and_joins_it_before_stop_returns() {
         assert_eq!(terminal.sockets_opened, 1, "{terminal:?}");
         assert_eq!(terminal.sockets_closed, 1, "{terminal:?}");
         assert_eq!(platform.network_authority().snapshot().active_leases, 0);
-        assert_eq!(pending.await.err().unwrap().kind, Kind::Cancelled);
+        assert_eq!(pending.await.err().expect("late dial cancelled").kind, Kind::Cancelled);
         println!("QUIC preparation exceeded the stop budget, joined after release, late bind fenced and prior UDP socket closed");
         drop(peer);
         drop(upstream);
         server_tasks.close_endpoint(endpoint, 0, Instant::now() + BOUND, true, std::future::pending()).await;
-    }).await.unwrap();
+    };
+    tokio::time::timeout(BOUND, Box::pin(scenario))
+        .await
+        .expect("late preparation and shutdown must converge");
 }
 
 #[tokio::test]

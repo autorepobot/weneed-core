@@ -11,18 +11,26 @@ use weneed_platform_net::buffered_write::BufferedWrite;
 
 const MAX_BUFFER: usize = 32 * 1024;
 
+type SubmitEnd<W> = Pin<Box<dyn Future<Output = io::Result<Option<Box<W>>>> + Send>>;
+
+enum Shutdown<W> {
+    Open,
+    Submitting(SubmitEnd<W>),
+    AwaitingResponse(Box<W>),
+    Closed,
+    Failed(io::ErrorKind),
+}
+
 pub(super) struct CarrierWriter<W> {
     output: BufferedWrite<W>,
-    shutdown: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
-    failed_shutdown: Option<io::ErrorKind>,
+    shutdown: Shutdown<W>,
 }
 
 impl<W: NativeStreamingWrite + Send + Unpin + 'static> CarrierWriter<W> {
     pub(super) const fn new(writer: W) -> Self {
         Self {
             output: BufferedWrite::new(writer),
-            shutdown: None,
-            failed_shutdown: None,
+            shutdown: Shutdown::Open,
         }
     }
 
@@ -49,19 +57,41 @@ impl<W: NativeStreamingWrite + Send + Unpin + 'static> CarrierWriter<W> {
     }
 
     fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(kind) = self.failed_shutdown {
-            return Poll::Ready(Err(kind.into()));
-        }
-        if let Some(future) = &mut self.shutdown {
-            let result = ready!(future.as_mut().poll(cx));
-            self.shutdown = None;
-            if let Err(error) = result {
-                let error = weneed_platform_net::buffered_write::terminal_io_error(error);
-                self.failed_shutdown = Some(error.kind());
-                return Poll::Ready(Err(error));
+        match &mut self.shutdown {
+            Shutdown::Open | Shutdown::AwaitingResponse(_) | Shutdown::Closed => {}
+            Shutdown::Failed(kind) => return Poll::Ready(Err((*kind).into())),
+            Shutdown::Submitting(future) => {
+                self.shutdown = match ready!(future.as_mut().poll(cx)) {
+                    Ok(Some(owner)) => Shutdown::AwaitingResponse(owner),
+                    Ok(None) => Shutdown::Closed,
+                    Err(error) => return Poll::Ready(Err(self.fail(error))),
+                };
             }
         }
         Poll::Ready(Ok(()))
+    }
+
+    fn fail(&mut self, error: io::Error) -> io::Error {
+        let error = weneed_platform_net::buffered_write::terminal_io_error(error);
+        self.shutdown = Shutdown::Failed(error.kind());
+        error
+    }
+
+    /// Only the returned carrier owner can call this, after joining the
+    /// decoder and request end. Never resubmit an already accepted upload.
+    pub(super) async fn finish_response(&mut self) -> io::Result<()> {
+        match &mut self.shutdown {
+            Shutdown::Closed => Ok(()),
+            Shutdown::Failed(kind) => Err((*kind).into()),
+            Shutdown::AwaitingResponse(owner) => {
+                if let Err(error) = owner.close_session().await {
+                    return Err(self.fail(error));
+                }
+                self.shutdown = Shutdown::Closed;
+                Ok(())
+            }
+            Shutdown::Open | Shutdown::Submitting(_) => Err(io::ErrorKind::NotConnected.into()),
+        }
     }
 }
 
@@ -123,12 +153,17 @@ impl<W: NativeStreamingWrite + Send + Unpin + 'static> AsyncWrite for CarrierWri
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.output.poll_drain(cx))?;
         if let Some(mut writer) = self.output.take_idle() {
-            self.shutdown = Some(Box::pin(async move {
+            self.shutdown = Shutdown::Submitting(Box::pin(async move {
+                let deferred = writer.close_after_framed_response();
                 if let Err(error) = writer.finish_upload().await {
                     writer.abort_session();
                     return Err(error);
                 }
-                writer.close_session().await
+                if deferred {
+                    return Ok(Some(Box::new(writer)));
+                }
+                writer.close_session().await?;
+                Ok(None)
             }));
         }
         self.poll_closing(cx)

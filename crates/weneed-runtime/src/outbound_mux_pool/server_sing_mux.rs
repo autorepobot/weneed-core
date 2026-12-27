@@ -248,6 +248,7 @@ where
     let mut rejections = JoinSet::new();
     let mut brutal_exchanged = false;
     let idle_timeout = ctx.carrier_idle_timeout();
+    let mut admission_failure = None;
     loop {
         while tasks.try_join_next().is_some() {}
         while rejections.try_join_next().is_some() {}
@@ -260,8 +261,13 @@ where
             }
             res = session.accept_stream_until_idle(idle_timeout) => res,
         };
-        let Ok(Some(sub)) = next else {
-            break;
+        let sub = match next {
+            Ok(Some(stream)) => stream,
+            Ok(None) => break,
+            Err(error) => {
+                admission_failure = Some(error.kind());
+                break;
+            }
         };
         if sub.request.flags == 0
             && crate::sing_mux::is_brutal_exchange_destination(&sub.request.destination)
@@ -326,6 +332,11 @@ where
     session.close();
     rejections.shutdown().await;
     while tasks.join_next().await.is_some() {}
+    if let Some(kind) = admission_failure.or_else(|| session.framing_failure())
+        && !cancellation.is_cancelled()
+    {
+        return Err(super::carrier_end::EndFailure::Read(kind).inbound());
+    }
     end?;
     if session.receive_timed_out() {
         return Err(crate::SocksSessionError::RelayIo {

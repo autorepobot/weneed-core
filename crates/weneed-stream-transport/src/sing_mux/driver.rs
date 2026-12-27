@@ -260,24 +260,36 @@ impl Accept {
     async fn run(
         &mut self,
         session: &Arc<FramedSession>,
-        mut reader: impl tokio::io::AsyncRead + Unpin,
+        reader: impl tokio::io::AsyncRead + Unpin,
     ) -> io::Result<()> {
+        let input = match self {
+            Self::Server(requests) => requests.input.clone(),
+            Self::Client | Self::RawV1(_) => super::frame_end::InputEnd::default(),
+        };
+        let mut reader = input.reader(reader);
         let mut ingress = Ingress::default();
         loop {
             tokio::task::consume_budget().await;
             let frame = match session.framing {
-                Framing::Yamux => frames::read_yamux(&mut reader).await?,
+                Framing::Yamux => frames::read_yamux(&mut reader).await,
                 _ => {
                     ingress
                         .read_smux(session, &mut reader, matches!(self, Self::RawV1(_)))
-                        .await?
+                        .await
                 }
             };
-            match frame {
+            match reader.decoded(frame)? {
                 Incoming::End => {
-                    if let Self::Server(requests) = self
-                        && requests.activity.retire_if_empty()
-                    {
+                    if let Self::Server(requests) = self {
+                        // Publish complete buffered FINs before deciding if
+                        // this is a half-close. Avoid nesting the flow and
+                        // registry locks while checking individual streams.
+                        drop(ingress);
+                        let peers: Vec<_> = session.peers().values().cloned().collect();
+                        for flow in peers {
+                            flow.end_carrier_input(&input);
+                        }
+                        requests.activity.finish_after_replies();
                         // The application owner now drains the writer and
                         // cancels this receive loop before reclaiming the I/O.
                         // Returning here would drop the other half first.
@@ -289,7 +301,7 @@ impl Accept {
                 Incoming::Ping(value) => session.output.reply(0, frames::pong(value))?,
                 Incoming::Stream(framing, inbound) => {
                     self.dispatch(session, &mut ingress, framing, inbound)
-                        .await?;
+                        .await.inspect_err(|error| input.fail(error.kind()))?;
                 }
             }
         }

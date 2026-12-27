@@ -8,6 +8,74 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[test]
+fn only_physical_eof_seals_credit_and_wakes_an_already_waiting_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Event(AtomicBool);
+    impl std::task::Wake for Event {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    for kind in [Framing::Yamux, Framing::SmuxV2] {
+        let output = WriteQueue::new();
+        let flow = Flow::new(kind, 1);
+        {
+            let mut state = flow.state();
+            state.remote_fin = true;
+            let available = state.outbound.available();
+            state.outbound.charge(available);
+        }
+        let event = Arc::new(Event(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&event));
+        let mut cx = Context::from_waker(&waker);
+        let mut capacity = CapacityWait::default();
+        assert!(
+            flow.poll_write(&mut cx, &output, &mut capacity, 32, b"x")
+                .is_pending()
+        );
+        let end = InputEnd::tracked();
+        flow.end_carrier_input(&end);
+        assert!(event.0.load(Ordering::Acquire));
+        assert!(end.failure().is_none());
+        assert!(
+            matches!(flow.poll_write(&mut cx,&output,&mut capacity,32,b"x"),
+            Poll::Ready(Err(error)) if error.kind()==io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(end.failure(), Some(io::ErrorKind::UnexpectedEof));
+    }
+}
+
+#[test]
+fn a_broken_request_does_not_discard_the_remaining_credit_of_its_sibling() {
+    let end = InputEnd::tracked();
+    let live = Flow::new(Framing::Yamux, 3);
+    let done = Flow::new(Framing::Yamux, 5);
+    {
+        let mut state = done.state();
+        state.remote_fin = true;
+        state.outbound = Window::Yamux(1);
+    }
+    done.end_carrier_input(&end);
+    let output = WriteQueue::new();
+    let mut capacity = CapacityWait::default();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        done.poll_write(&mut cx, &output, &mut capacity, 1, b"z"),
+        Poll::Ready(Ok(1))
+    ));
+    done.send_fin(&output)
+        .expect("FIN needs no additional credit");
+    assert!(end.failure().is_none());
+    live.end_carrier_input(&end);
+    assert_eq!(
+        live.check_write().expect_err("missing request FIN").kind(),
+        io::ErrorKind::ConnectionReset
+    );
+    assert_eq!(end.failure(), Some(io::ErrorKind::UnexpectedEof));
+    done.check_write().expect("no sibling reset");
+}
+
+#[test]
 fn many_tiny_frames_preserve_fifo_without_exhausting_descriptors() {
     let mut buffer = ReceiveBuffer::default();
     let payload: Vec<u8> = (0_u8..=255)

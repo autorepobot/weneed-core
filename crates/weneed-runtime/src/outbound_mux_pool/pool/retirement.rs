@@ -75,7 +75,7 @@ impl Pending {
             {
                 outcome = match transport.driver_error() {
                     Some(error) => Err(error),
-                    None => transport.finish(deadline.into()).await,
+                    None => transport.finish_outbound(deadline.into()).await,
                 };
             }
             if let Some(owner) = registry.upgrade() {

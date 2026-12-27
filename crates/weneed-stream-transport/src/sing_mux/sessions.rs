@@ -414,6 +414,7 @@ pub enum IdleCloseError {
 
 pub struct SingMuxServerSession {
     activity: crate::mux_activity::MuxActivity,
+    input: super::frame_end::InputEnd,
     framed: Option<Arc<FramedSession>>,
     receive_timeout: Option<ReceiveTimeout>,
     pub(super) accept_rx: mpsc::Receiver<io::Result<InboundMuxStream>>,
@@ -493,8 +494,15 @@ impl SingMuxServerSession {
                     "sing-mux requirePadding rejected unpadded session",
                 ));
             }
+            let input = if req.protocol == SingMuxProtocol::H2Mux {
+                super::frame_end::InputEnd::default()
+            } else {
+                super::frame_end::InputEnd::tracked()
+            };
             let io: Box<dyn MuxSubStream> = if req.padding {
-                Box::new(SingMuxPaddingStream::new(io))
+                let mut padded = SingMuxPaddingStream::new(io);
+                padded.input = input.clone();
+                Box::new(padded)
             } else {
                 Box::new(io)
             };
@@ -505,6 +513,7 @@ impl SingMuxServerSession {
                 timeout,
                 limit,
                 cancel.clone(),
+                input,
             )
             .await
         };
@@ -522,6 +531,7 @@ impl SingMuxServerSession {
         timeout: std::time::Duration,
         pending: usize,
         cancel: CancellationToken,
+        input: super::frame_end::InputEnd,
     ) -> io::Result<Self> {
         let (accept_tx, accept_rx) = mpsc::channel(pending);
         let activity;
@@ -594,7 +604,8 @@ impl SingMuxServerSession {
                 let session = FramedSession::new(framing, preferred_write_chunk);
                 receive_timeout = Some(session.receive_timeout.clone());
                 framed = Some(Arc::clone(&session));
-                let requests = Requests::new(accept_tx, timeout, preferred_write_chunk);
+                let mut requests = Requests::new(accept_tx, timeout, preferred_write_chunk);
+                requests.input = input.clone();
                 activity = requests.activity.clone();
                 tasks.push(session.spawn(
                     io,
@@ -606,6 +617,7 @@ impl SingMuxServerSession {
         }
         Ok(Self {
             activity,
+            input,
             framed,
             receive_timeout,
             accept_rx,
@@ -637,9 +649,16 @@ impl SingMuxServerSession {
             res = self.accept_rx.recv() => match res {
                 Some(Ok(stream)) => Ok(Some(stream)),
                 Some(Err(err)) => Err(err),
-                None => Ok(None),
+                None => self.framing_failure().map_or(Ok(None), |kind| Err(kind.into())),
             }
         }
+    }
+
+    /// An interrupted frame may only become visible when the reader is
+    /// joined for retirement. Query again after that join.
+    #[must_use]
+    pub fn framing_failure(&self) -> Option<io::ErrorKind> {
+        self.input.failure()
     }
 
     /// A blocked inbound delivery expired, even if sibling streams later

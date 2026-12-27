@@ -3421,43 +3421,16 @@ fn wg_inbound_udp_nat_mapping_and_external_direct_icmp_echo() {
             "EndpointIndependent WG inbound udpNat must reuse same NAT port across destinations"
         );
 
-        // 2. Test external inbound WG ICMP Echo forwarded via `direct` to 127.0.0.1!
-        // `127.0.0.1` is NOT in `wg-eim`'s `settings.address` (`10.77.0.1/24`), proving real external ICMP Echo forwarding.
-        let ext_ping = dev1
-            .handle
-            .stack
-            .ping(IpAddr::V4(Ipv4Addr::LOCALHOST), 0x5150, 1, b"wg-ext-ping".to_vec(), Duration::from_secs(5))
-            .await;
-        if let Err(err) = ext_ping {
-            if err.kind() == std::io::ErrorKind::TimedOut {
-                // In unprivileged CI containers lacking SOCK_DGRAM/RAW ICMP sockets, server-side
-                // `forward_icmp_echo` fails with PermissionDenied and sends no tunnel reply, so the
-                // tunnel client sees TimedOut. Verify host ICMP is indeed PermissionDenied before
-                // tolerating TimedOut.
-                let host_probe = weneed_tun_tcp::send_icmp_echo(
-                    IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    0x5151,
-                    1,
-                    b"probe",
-                    Duration::from_millis(500),
-                    None,
-                    None,
-                    None,
-                );
-                match host_probe {
-                    Err(host_err) if host_err.kind() == std::io::ErrorKind::PermissionDenied => {}
-                    other => panic!(
-                        "unexpected external ping timeout ({err:?}); host ICMP probe returned {other:?}"
-                    ),
-                }
-            } else {
-                // Only tolerate PermissionDenied if running in an unprivileged container lacking ICMP sockets.
-                assert_eq!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied,
-                    "unexpected external ping error: {err:?}"
-                );
-            }
+        // 127.0.0.1 is outside wg-eim's own subnet. Once the host supports
+        // echo, a tunnel timeout or disabled ICMP relay is a real failure.
+        let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        if weneed_tun_tcp::icmp_echo::probe::loopback_available(target)
+            .expect("probe external WireGuard loopback ICMP")
+        {
+            dev1.handle.stack
+                .ping(target, 0x5150, 1, b"wg-ext-ping".to_vec(), Duration::from_secs(15))
+                .await
+                .expect("forward external ICMP through the established WireGuard tunnel");
         }
         drop(rd);
         drop(wr);

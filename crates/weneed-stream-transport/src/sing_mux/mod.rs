@@ -26,6 +26,7 @@ use weneed_vless_wire::{Address, Destination};
 mod admission;
 mod driver;
 mod feedback;
+mod frame_end;
 mod flow;
 mod frames;
 mod h2_stream;

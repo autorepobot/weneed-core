@@ -40,6 +40,11 @@ use crate::routing_resolution::{IngressRequest, NativeRoutePlan};
 use crate::tcp_dispatcher::{DirectSocketTarget, check_dispatch_lifetime};
 use crate::{PlatformNetworkError, TcpDispatchError};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static REJECT_DELAY_STARTED: tokio::sync::watch::Sender<Duration>;
+}
+
 struct DirectFullConeContext<'a> {
     self_arc: Arc<dyn UdpDispatcher>,
     index: usize,
@@ -693,6 +698,10 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                 _ => Duration::ZERO,
             }
         };
+        #[cfg(test)]
+        if let Ok(entered) = REJECT_DELAY_STARTED.try_get() {
+            entered.send_replace(delay);
+        }
         sleep_bounded_delay(delay, Some(deadline), cancel).await;
     }
 

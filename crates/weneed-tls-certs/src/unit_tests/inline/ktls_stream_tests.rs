@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 fn kernel_receive_never_supplies_userspace_record_eof_evidence() {
     let active = ActiveKtlsState {
         rx: RxBackend::Kernel {
+            version: TlsProtoVersion::Tls13,
             plain_buf: Vec::new(),
             plain_pos: 0,
             scratch: Vec::new(),

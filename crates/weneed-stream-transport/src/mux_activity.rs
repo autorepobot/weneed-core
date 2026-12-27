@@ -12,6 +12,7 @@ use tokio::time::Instant;
 enum Phase {
     Empty(Instant),
     InUse(usize),
+    Finishing(usize),
     Retired,
 }
 
@@ -47,19 +48,27 @@ impl MuxActivity {
         matches!(*self.0.lock(), Phase::Retired)
     }
 
-    /// The peer supplied a complete framing end. Never treat loss of a
-    /// carrier with a live child or a pending opening as an idle close.
-    pub(crate) fn retire_if_empty(&self) -> bool {
+    /// The physical reader is closed. Outstanding parsers and responses
+    /// retain their existing ownership, including any final error handling.
+    pub(crate) fn finish_after_replies(&self) {
         let mut phase = self.0.lock();
-        match *phase {
-            Phase::InUse(_) => false,
-            Phase::Retired => true,
-            Phase::Empty(_) => {
-                *phase = Phase::Retired;
-                drop(phase);
-                self.0.changed.notify_waiters();
-                true
+        *phase = match *phase {
+            Phase::InUse(count) => Phase::Finishing(count),
+            Phase::Empty(_) => Phase::Retired,
+            Phase::Finishing(_) | Phase::Retired => return,
+        };
+        drop(phase);
+        self.0.changed.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_input_sealed(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            if matches!(*self.0.lock(), Phase::Finishing(_) | Phase::Retired) {
+                return;
             }
+            changed.await;
         }
     }
 
@@ -68,7 +77,7 @@ impl MuxActivity {
     pub fn acquire(&self) -> Option<MuxLease> {
         let mut phase = self.0.lock();
         match &mut *phase {
-            Phase::Retired => return None,
+            Phase::Finishing(_) | Phase::Retired => return None,
             Phase::Empty(_) => {
                 *phase = Phase::InUse(1);
                 drop(phase);
@@ -91,7 +100,7 @@ impl MuxActivity {
                 let mut phase = self.0.lock();
                 match *phase {
                     Phase::Retired => return,
-                    Phase::InUse(_) => None,
+                    Phase::InUse(_) | Phase::Finishing(_) => None,
                     Phase::Empty(start) => {
                         let deadline = timeout.and_then(|span| start.checked_add(span));
                         if deadline.is_some_and(|limit| limit <= Instant::now()) {
@@ -120,13 +129,16 @@ pub struct MuxLease(Arc<Activity>);
 impl Drop for MuxLease {
     fn drop(&mut self) {
         let mut phase = self.0.lock();
-        if let Phase::InUse(count) = &mut *phase {
-            if *count > 1 {
-                *count -= 1;
-                return;
-            }
-            *phase = Phase::Empty(Instant::now());
-            drop(phase);
+        *phase = match *phase {
+            Phase::InUse(1) => Phase::Empty(Instant::now()),
+            Phase::Finishing(1) => Phase::Retired,
+            Phase::InUse(count) => Phase::InUse(count - 1),
+            Phase::Finishing(count) => Phase::Finishing(count - 1),
+            Phase::Empty(_) | Phase::Retired => return,
+        };
+        let notify = matches!(*phase, Phase::Empty(_) | Phase::Retired);
+        drop(phase);
+        if notify {
             self.0.changed.notify_waiters();
         }
     }

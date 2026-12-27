@@ -730,6 +730,11 @@ pub trait NativeStreamingWrite: NativeSocksWrite {
     fn packet_upload_without_fin(&self) -> bool {
         false
     }
+    /// An inner response end must be consumed before the transport owner
+    /// can verify the remaining HTTP framing and release its two halves.
+    fn close_after_framed_response(&self) -> bool {
+        false
+    }
     /// Split HTTP legs may outlive their response. Embedded callers are
     /// allowed to run without an application timeout monitor. An explicit
     /// unbounded policy is distinct from a missing policy.

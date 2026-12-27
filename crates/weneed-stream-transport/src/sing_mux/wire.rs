@@ -267,6 +267,7 @@ pub(super) async fn skip_exact<R: AsyncRead + Unpin>(reader: &mut R, mut remaini
 /// First 16 reads and first 16 writes independently frame `[len: u16 BE][pad_len: u16 BE][data][0; pad_len]`.
 pub struct SingMuxPaddingStream<S> {
     pub(super) inner: S,
+    pub(super) input: super::frame_end::InputEnd,
     pub(super) reads_remaining: usize,
     pub(super) read_hdr_buf: [u8; 4],
     pub(super) read_hdr_filled: usize,
@@ -282,6 +283,7 @@ impl<S> SingMuxPaddingStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            input: super::frame_end::InputEnd::default(),
             reads_remaining: PADDING_FRAME_LIMIT,
             read_hdr_buf: [0u8; 4],
             read_hdr_filled: 0,
@@ -291,6 +293,15 @@ impl<S> SingMuxPaddingStream<S> {
             write_frame: Vec::new(),
             write_pos: 0,
             drain: weneed_platform_net::buffered_write::DrainState::default(),
+        }
+    }
+}
+
+impl<S> Drop for SingMuxPaddingStream<S> {
+    fn drop(&mut self) {
+        // A partial envelope may not have yielded a single framing byte.
+        if self.read_hdr_filled != 0 || self.read_data_rem != 0 || self.read_pad_rem != 0 {
+            self.input.fail(io::ErrorKind::UnexpectedEof);
         }
     }
 }

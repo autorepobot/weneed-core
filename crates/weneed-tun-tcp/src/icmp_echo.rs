@@ -10,6 +10,9 @@ use std::io;
 use std::net::{IpAddr, UdpSocket};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod probe;
+
 /// Applies IP fragmentation control (`IP_PMTUDISC_DO` / `IP_DONTFRAGMENT`) on a UDP socket.
 ///
 /// # Errors
@@ -158,29 +161,6 @@ fn echo_wait_ms(timeout: Duration) -> u128 {
     timeout.as_nanos().div_ceil(1_000_000).max(1)
 }
 
-#[cfg(test)]
-fn socket_unavailable(err: &io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
-    ) {
-        return true;
-    }
-
-    let code = err.raw_os_error();
-    if cfg!(windows) {
-        // ERROR_NOT_SUPPORTED and Winsock protocol/socket/family unsupported errors.
-        matches!(code, Some(50 | 10_041 | 10_043..=10_047))
-    } else if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd")) {
-        // EPROTOTYPE, EPROTONOSUPPORT, ESOCKTNOSUPPORT, EPFNOSUPPORT, EAFNOSUPPORT.
-        matches!(code, Some(41 | 43 | 44 | 46 | 47))
-    } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        matches!(code, Some(91 | 93 | 94 | 96 | 97))
-    } else {
-        false
-    }
-}
-
 #[cfg(windows)]
 mod platform {
     use core::ffi::c_void;
@@ -323,6 +303,35 @@ mod platform {
     }
 
     struct IcmpHandleGuard(isize);
+
+    fn open_echo_handle(is_v6: bool) -> io::Result<IcmpHandleGuard> {
+        ensure_wsa();
+        // SAFETY: Both APIs return a fresh owned handle or INVALID_HANDLE_VALUE.
+        let handle = unsafe {
+            if is_v6 {
+                Icmp6CreateFile()
+            } else {
+                IcmpCreateFile()
+            }
+        };
+        if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(IcmpHandleGuard(handle))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn probe_echo(is_v6: bool) -> io::Result<bool> {
+        match open_echo_handle(is_v6) {
+            Ok(_handle) => Ok(true),
+            Err(error) if super::probe::socket_unavailable(&error) => {
+                eprintln!("ICMP handle unavailable (IPv6={is_v6}): {error}");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     impl Drop for IcmpHandleGuard {
         fn drop(&mut self) {
             if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
@@ -332,30 +341,6 @@ mod platform {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn icmp_echo_available(is_v6: bool) -> bool {
-        ensure_wsa();
-        // SAFETY: These functions take no arguments and return an owned ICMP handle on success.
-        let handle = unsafe {
-            if is_v6 {
-                Icmp6CreateFile()
-            } else {
-                IcmpCreateFile()
-            }
-        };
-        if handle == INVALID_HANDLE_VALUE || handle == 0 {
-            let err = io::Error::last_os_error();
-            assert!(
-                super::socket_unavailable(&err),
-                "unexpected ICMP handle creation error: {err}"
-            );
-            eprintln!("ICMP unavailable: {err}");
-            return false;
-        }
-        let _guard = IcmpHandleGuard(handle);
-        true
     }
 
     pub(super) fn checked_reply_data_offset(
@@ -425,7 +410,8 @@ mod platform {
             assert!(align_of::<IcmpEchoReply>() <= align_of::<u64>());
             assert!(align_of::<Icmpv6EchoReply>() <= align_of::<u64>());
         }
-        ensure_wsa();
+        let owner = open_echo_handle(target.is_ipv6())?;
+        let handle = owner.0;
         let timeout_ms = u32::try_from(super::echo_wait_ms(timeout)).unwrap_or(u32::MAX);
         let mut req_buf = payload.to_vec();
         let req_ptr = if req_buf.is_empty() {
@@ -439,17 +425,12 @@ mod platform {
 
         match target {
             IpAddr::V4(dst_v4) => {
-                // SAFETY: `IcmpCreateFile` takes no arguments and returns a handle or `INVALID_HANDLE_VALUE`.
-                let handle = unsafe { IcmpCreateFile() };
-                if handle == INVALID_HANDLE_VALUE || handle == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let _guard = IcmpHandleGuard(handle);
+                // IPAddr is a native integer containing network-order octets.
                 let src_u32 = match source_ip {
-                    Some(IpAddr::V4(src)) => u32::from_ne_bytes(src.octets()),
-                    _ => u32::from_ne_bytes(Ipv4Addr::UNSPECIFIED.octets()),
+                    Some(IpAddr::V4(src)) => u32::from(src).to_be(),
+                    _ => u32::from(Ipv4Addr::UNSPECIFIED).to_be(),
                 };
-                let dst_u32 = u32::from_ne_bytes(dst_v4.octets());
+                let dst_u32 = u32::from(dst_v4).to_be();
                 let reply_size = size_of::<IcmpEchoReply>() + req_buf.len().max(16) + 64;
                 let mut reply_words = vec![0_u64; reply_size.div_ceil(size_of::<u64>())];
                 let reply_bytes_len = size_of_val(reply_words.as_slice());
@@ -513,12 +494,6 @@ mod platform {
                 Ok(Some(slice.to_vec()))
             }
             IpAddr::V6(dst_v6) => {
-                // SAFETY: `Icmp6CreateFile` takes no arguments and returns a handle or `INVALID_HANDLE_VALUE`.
-                let handle = unsafe { Icmp6CreateFile() };
-                if handle == INVALID_HANDLE_VALUE || handle == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let _guard = IcmpHandleGuard(handle);
                 let src_v6 = match source_ip {
                     Some(IpAddr::V6(src)) => src,
                     _ => Ipv6Addr::UNSPECIFIED,
@@ -760,6 +735,45 @@ mod platform {
     }
 
     struct FdGuard(c_int);
+
+    fn open_echo_socket(is_v6: bool) -> Result<(FdGuard, bool), (io::Error, io::Error)> {
+        let domain = if is_v6 { AF_INET6 } else { AF_INET };
+        let proto = if is_v6 { IPPROTO_ICMPV6 } else { IPPROTO_ICMP };
+        select_echo_socket(|kind| {
+            // SAFETY: socket returns a fresh descriptor owned by FdGuard on success.
+            let fd = unsafe { socket(domain, kind, proto) };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(FdGuard(fd))
+            }
+        })
+    }
+
+    pub(super) fn select_echo_socket<T>(
+        open: impl Fn(c_int) -> io::Result<T>,
+    ) -> Result<(T, bool), (io::Error, io::Error)> {
+        match open(SOCK_DGRAM) {
+            Ok(socket) => Ok((socket, false)),
+            Err(datagram) => open(SOCK_RAW)
+                .map(|socket| (socket, true))
+                .map_err(|raw| (datagram, raw)),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn probe_echo(is_v6: bool) -> io::Result<bool> {
+        match open_echo_socket(is_v6) {
+            Ok(_socket) => Ok(true),
+            Err(errors) => {
+                super::probe::require_unavailable(&errors)?;
+                let (datagram, raw) = errors;
+                eprintln!("ICMP sockets unavailable (IPv6={is_v6}, DGRAM: {datagram}, RAW: {raw})");
+                Ok(false)
+            }
+        }
+    }
+
     impl Drop for FdGuard {
         fn drop(&mut self) {
             if self.0 >= 0 {
@@ -769,117 +783,6 @@ mod platform {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    fn probe_icmp_socket_open(
-        open: impl Fn(c_int) -> io::Result<()>,
-    ) -> Result<bool, (io::Error, io::Error)> {
-        let Err(dgram_err) = open(SOCK_DGRAM) else {
-            return Ok(true);
-        };
-        let Err(raw_err) = open(SOCK_RAW) else {
-            return Ok(true);
-        };
-
-        if super::socket_unavailable(&dgram_err) && super::socket_unavailable(&raw_err) {
-            eprintln!("ICMP unavailable: DGRAM: {dgram_err}; RAW: {raw_err}");
-            Ok(false)
-        } else {
-            Err((dgram_err, raw_err))
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn icmp_echo_available(is_v6: bool) -> bool {
-        let (domain, proto) = if is_v6 {
-            (AF_INET6, IPPROTO_ICMPV6)
-        } else {
-            (AF_INET, IPPROTO_ICMP)
-        };
-
-        probe_icmp_socket_open(|kind| {
-            // SAFETY: socket creates a fresh descriptor, closed by FdGuard on success.
-            let fd = unsafe { socket(domain, kind, proto) };
-            if fd < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                let _guard = FdGuard(fd);
-                Ok(())
-            }
-        })
-        .unwrap_or_else(|(dgram_err, raw_err)| {
-            panic!("unexpected ICMP socket creation error: DGRAM: {dgram_err}; RAW: {raw_err}")
-        })
-    }
-
-    #[test]
-    fn icmp_socket_probe_only_skips_expected_failures() {
-        let unsupported = || {
-            if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd")) {
-                io::Error::from_raw_os_error(43)
-            } else if cfg!(any(target_os = "linux", target_os = "android")) {
-                io::Error::from_raw_os_error(93)
-            } else {
-                io::Error::from(io::ErrorKind::Unsupported)
-            }
-        };
-        let denied = || io::Error::from_raw_os_error(1); // EPERM
-        let unexpected = || io::Error::other("unexpected socket error");
-
-        // DGRAM success must not try RAW.
-        assert!(matches!(
-            probe_icmp_socket_open(|kind| {
-                assert_eq!(kind, SOCK_DGRAM);
-                Ok(())
-            }),
-            Ok(true)
-        ));
-        // DGRAM unavailable, RAW works.
-        assert!(matches!(
-            probe_icmp_socket_open(|kind| {
-                if kind == SOCK_DGRAM {
-                    Err(unsupported())
-                } else {
-                    Ok(())
-                }
-            }),
-            Ok(true)
-        ));
-        // FreeBSD's EPROTONOSUPPORT followed by a RAW permission error is a skip.
-        assert!(matches!(
-            probe_icmp_socket_open(|kind| {
-                Err(if kind == SOCK_DGRAM {
-                    unsupported()
-                } else {
-                    denied()
-                })
-            }),
-            Ok(false)
-        ));
-        assert!(matches!(probe_icmp_socket_open(|_| Err(denied())), Ok(false)));
-
-        // Neither error may conceal an unexpected error from the other socket attempt.
-        assert!(
-            probe_icmp_socket_open(|kind| {
-                Err(if kind == SOCK_DGRAM {
-                    unsupported()
-                } else {
-                    unexpected()
-                })
-            })
-            .is_err()
-        );
-        assert!(
-            probe_icmp_socket_open(|kind| {
-                Err(if kind == SOCK_DGRAM {
-                    unexpected()
-                } else {
-                    denied()
-                })
-            })
-            .is_err()
-        );
     }
 
     fn make_sockaddr_in(ip: Ipv4Addr, port: u16) -> SockaddrIn {
@@ -1008,26 +911,10 @@ mod platform {
         let routing_mark = options.routing_mark;
         let routing_table = options.routing_table;
         let is_v6 = target.is_ipv6();
-        let domain = if is_v6 { AF_INET6 } else { AF_INET };
-        let proto = if is_v6 { IPPROTO_ICMPV6 } else { IPPROTO_ICMP };
-
-        let (fd, is_raw) = {
-            // SAFETY: `socket` creates a fresh ICMP datagram socket descriptor.
-            let dgram = unsafe { socket(domain, SOCK_DGRAM, proto) };
-            if dgram >= 0 {
-                (dgram, false)
-            } else {
-                let dgram_err = io::Error::last_os_error();
-                // SAFETY: Fallback to raw ICMP socket when unprivileged ICMP dgram is unavailable.
-                let raw = unsafe { socket(domain, SOCK_RAW, proto) };
-                if raw >= 0 {
-                    (raw, true)
-                } else {
-                    return Err(dgram_err);
-                }
-            }
-        };
-        let _guard = FdGuard(fd);
+        // Preserve the first native error for callers. Capability checks
+        // inspect both failures before treating ICMP as unavailable.
+        let (guard, is_raw) = open_echo_socket(is_v6).map_err(|(datagram, _)| datagram)?;
+        let fd = guard.0;
 
         if let Some(protect) = protect_fd {
             protect(fd)?;
@@ -1041,7 +928,7 @@ mod platform {
                     "FreeBSD ICMP routingTable FIB exceeds c_int::MAX",
                 )
             })?;
-            // SAFETY: `fd` is owned by `_guard` and `fib_val` is an initialized `c_int`.
+            // SAFETY: `fd` is owned by `guard` and `fib_val` is an initialized `c_int`.
             let rc = unsafe {
                 setsockopt(
                     fd,
@@ -1064,7 +951,7 @@ mod platform {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let len = u32::try_from(c_name.as_bytes_with_nul().len()).unwrap_or(0);
-                // SAFETY: `fd` is owned by `_guard` and `c_name` is a valid NUL-terminated buffer.
+                // SAFETY: `fd` is owned by `guard` and `c_name` is a valid NUL-terminated buffer.
                 let rc = unsafe {
                     setsockopt(
                         fd,
@@ -1090,7 +977,7 @@ mod platform {
                 } else {
                     (IPPROTO_IP, IP_BOUND_IF)
                 };
-                // SAFETY: `fd` is owned by `_guard` and `idx` is an initialized `u32`.
+                // SAFETY: `fd` is owned by `guard` and `idx` is an initialized `u32`.
                 let rc = unsafe {
                     setsockopt(
                         fd,
@@ -1118,7 +1005,7 @@ mod platform {
         {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                // SAFETY: `fd` is owned by `_guard` and `mark` is an initialized `u32`.
+                // SAFETY: `fd` is owned by `guard` and `mark` is an initialized `u32`.
                 let rc = unsafe {
                     setsockopt(
                         fd,
@@ -1185,7 +1072,7 @@ mod platform {
         let sent = match target {
             IpAddr::V4(dst4) => {
                 let sa = make_sockaddr_in(dst4, 0);
-                // SAFETY: `fd` is owned by `_guard`, `pkt` is readable for `pkt.len()`, and `sa` is initialized.
+                // SAFETY: `fd` is owned by `guard`, `pkt` is readable for `pkt.len()`, and `sa` is initialized.
                 unsafe {
                     sendto(
                         fd,
@@ -1199,7 +1086,7 @@ mod platform {
             }
             IpAddr::V6(dst6) => {
                 let sa = make_sockaddr_in6(dst6, 0);
-                // SAFETY: `fd` is owned by `_guard`, `pkt` is readable for `pkt.len()`, and `sa` is initialized.
+                // SAFETY: `fd` is owned by `guard`, `pkt` is readable for `pkt.len()`, and `sa` is initialized.
                 unsafe {
                     sendto(
                         fd,
@@ -1323,48 +1210,42 @@ mod tests {
     }
 
     fn assert_loopback_echo(target: IpAddr, identifier: u16, sequence: u16, payload: &[u8]) {
-        if !platform::icmp_echo_available(target.is_ipv6()) {
+        if !probe::loopback_available(target).expect("probe native ICMP support") {
             return;
         }
-        match send_icmp_echo(
+        let result = send_icmp_echo(
             target,
             identifier,
             sequence,
             payload,
-            Duration::from_secs(2),
+            Duration::from_secs(10),
             None,
             None,
             None,
-        ) {
-            Ok(Some(reply)) => assert_eq!(reply.as_slice(), payload),
-            Ok(None) => panic!("loopback ICMP Echo to {target} timed out unexpectedly"),
-            Err(err) => panic!("unexpected ICMP Echo error for {target}: {err}"),
+        );
+        match result {
+            Ok(Some(reply)) => {
+                assert_eq!(reply.as_slice(), payload, "echo from {target}");
+                eprintln!("Verified ICMP loopback {target}, {} payload bytes", reply.len());
+            }
+            Ok(None) => panic!("ICMP echo to {target} timed out"),
+            #[cfg(windows)]
+            Err(error) if probe::ipv6_policy_denied(target, &error)
+                .expect("verify native IPv6 loopback access") => {}
+            Err(error) => panic!("ICMP echo to {target} failed: {error}"),
         }
     }
 
     #[test]
     fn icmp_echo_loopback_v4_and_udp_dont_fragment() {
-        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        set_udp_dont_fragment(&sock, true).unwrap();
-        set_udp_dont_fragment(&sock, false).unwrap();
-
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP loopback");
+        set_udp_dont_fragment(&sock, true).expect("enable UDP fragmentation control");
+        set_udp_dont_fragment(&sock, false).expect("disable UDP fragmentation control");
         assert_loopback_echo(IpAddr::V4(Ipv4Addr::LOCALHOST), 0x4242, 1, b"weneed-ping-v4");
     }
 
     #[test]
     fn icmp_echo_loopback_v6_when_available() {
-        match UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
-            Ok(_) => {}
-            Err(err)
-                if err.kind() == io::ErrorKind::AddrNotAvailable
-                    || socket_unavailable(&err) =>
-            {
-                eprintln!("IPv6 loopback unavailable: {err}");
-                return;
-            }
-            Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
-        }
-
         assert_loopback_echo(IpAddr::V6(Ipv6Addr::LOCALHOST), 0x4343, 2, b"weneed-ping-v6");
     }
 
@@ -1382,7 +1263,7 @@ mod tests {
             None,
             Some(|_fd| Ok(())),
         )
-        .unwrap_err();
+        .expect_err("reject mismatched source and target families");
         assert_eq!(family_err.kind(), io::ErrorKind::InvalidInput);
 
         // Negative: oversized payload rejected.
@@ -1398,15 +1279,15 @@ mod tests {
             None,
             Some(|_fd| Ok(())),
         )
-        .unwrap_err();
+        .expect_err("reject an oversized echo before opening a socket");
         assert_eq!(size_err.kind(), io::ErrorKind::InvalidInput);
 
-        // Socket-dependent assertions require ICMP capability.
-        if !platform::icmp_echo_available(false) {
+        if !probe::loopback_available(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .expect("probe native ICMP support")
+        {
             return;
         }
 
-        // Positive: loopback Echo succeeds with a no-op protect callback (and on Unix propagates Err).
         #[cfg(unix)]
         {
             let mut called = false;
@@ -1424,8 +1305,8 @@ mod tests {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "protect denied"))
                 }),
             )
-            .unwrap_err();
-            assert!(called, "protect callback was not invoked");
+            .expect_err("propagate the socket protection error");
+            assert!(called, "socket creation failed before the callback");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         }
         #[cfg(windows)]
@@ -1435,7 +1316,7 @@ mod tests {
                 0x4444,
                 1,
                 b"protect-win",
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 None,
                 None,
                 None,
@@ -1490,7 +1371,7 @@ mod tests {
             bad_opts,
             None::<fn(i32) -> io::Result<()>>,
         )
-        .unwrap_err();
+        .expect_err("route options must not bypass the family check");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

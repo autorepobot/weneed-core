@@ -1478,10 +1478,6 @@ async fn full_cone_filtering_and_secondary_egress_return_guard() {
 }
 
 #[tokio::test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end direct ICMP echo forwarding and reject delay contract test"
-)]
 async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
     let build_disp = |egress_filter: Value| -> Arc<dyn UdpDispatcher> {
         let cfg_json = json!({
@@ -1499,7 +1495,8 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
             }],
             "route": {"final": "direct"}
         });
-        let config = weneed_config_adapter::parse_native_config_json(&cfg_json.to_string()).unwrap();
+        let config = weneed_config_adapter::parse_native_config_json(&cfg_json.to_string())
+            .expect("valid ICMP egress fixture");
         let dispatch = crate::tcp_outbound::raw::prepare_packet_frontend(
             &config,
             NoDns,
@@ -1511,102 +1508,85 @@ async fn direct_icmp_echo_forwarding_and_reject_delay_contract() {
                 Arc::new(std::sync::OnceLock::new()),
             )),
         )
-        .unwrap();
-        Arc::clone(dispatch.udp.as_ref().unwrap())
+        .expect("prepare ICMP dispatch");
+        Arc::clone(dispatch.udp.as_ref().expect("UDP dispatcher"))
     };
 
-    // 1. Default deny on UDP, explicit allow on `networks: ["icmp"]` -> ICMP Echo succeeds over 127.0.0.1!
-    let disp_icmp_ok = build_disp(json!({
-        "defaultAction": "deny",
-        "rules": [
-            { "action": "allow", "networks": ["icmp"], "ips": ["127.0.0.1"] }
-        ]
-    }));
+    let target = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let request = |identifier, payload: &[u8], timeout| IcmpEchoRequest {
+        source: Some("198.18.0.2:0".parse().expect("source address")),
+        inbound: None,
+        principal: weneed_routing_core::InboundPrincipal::default(),
+        dst_ip: target,
+        identifier,
+        sequence: 7,
+        payload: payload.to_vec(),
+        timeout,
+        explicit_outbound: Some(0),
+        dscp: None,
+    };
     let cancel = CancellationToken::new();
-    let reply = disp_icmp_ok
-        .forward_icmp_echo(
-            IcmpEchoRequest {
-                source: Some("198.18.0.2:0".parse().unwrap()),
-                inbound: None,
-                principal: weneed_routing_core::InboundPrincipal::default(),
-                dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                identifier: 0x3344,
-                sequence: 7,
-                payload: b"direct-icmp-ok".to_vec(),
-                timeout: Duration::from_secs(3),
-                explicit_outbound: Some(0),
-                dscp: None,
-            },
-            &cancel,
-        )
-        .await;
-    match reply {
-        Ok(Some(data)) => assert_eq!(data, b"direct-icmp-ok"),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            // Unprivileged sandboxed kernels without SOCK_DGRAM ICMP permission are allowed to skip raw echo check.
-        }
-        other => panic!("unexpected direct ICMP Echo outcome: {other:?}"),
+    if weneed_tun_tcp::icmp_echo::probe::loopback_available(target)
+        .expect("probe direct ICMP before testing the allow rule")
+    {
+        let allowed = build_disp(json!({
+            "defaultAction": "deny",
+            "rules": [{ "action": "allow", "networks": ["icmp"], "ips": ["127.0.0.1"] }]
+        }));
+        let reply = allowed
+            .forward_icmp_echo(request(0x3344, b"direct-icmp-ok", Duration::from_secs(10)), &cancel)
+            .await
+            .expect("allowed direct ICMP echo")
+            .expect("allowed echo timed out");
+        assert_eq!(reply, b"direct-icmp-ok");
     }
 
-    // 2. Deny with rejectDelaySecs: 1 stalls for ~1s cleanly and returns None, and cancels immediately when aborted.
-    let disp_delay = build_disp(json!({
-        "defaultAction": "deny",
-        "rejectDelaySecs": 1
-    }));
+    // These decisions precede socket creation and must run even on restricted hosts.
+    let delayed = build_disp(json!({ "defaultAction": "deny", "rejectDelaySecs": 1 }));
     let started = Instant::now();
-    let denied = disp_delay
-        .forward_icmp_echo(
-            IcmpEchoRequest {
-                source: Some("198.18.0.2:0".parse().unwrap()),
-                inbound: None,
-                principal: weneed_routing_core::InboundPrincipal::default(),
-                dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                identifier: 1,
-                sequence: 1,
-                payload: b"blocked".to_vec(),
-                timeout: Duration::from_secs(5),
-                explicit_outbound: Some(0),
-                dscp: None,
-            },
-            &cancel,
-        )
+    let denied = delayed
+        .forward_icmp_echo(request(1, b"blocked", Duration::from_secs(5)), &cancel)
         .await
-        .unwrap();
+        .expect("delayed rejection");
     assert_eq!(denied, None);
     assert!(
         started.elapsed() >= Duration::from_millis(750),
-        "rejectDelaySecs: 1 must delay before dropping; elapsed={:?}",
+        "rejection elapsed={:?}",
         started.elapsed()
     );
 
+    let long = build_disp(json!({ "defaultAction": "deny", "rejectDelaySecs": 120 }));
+    assert_icmp_reject_cancellation(
+        long.as_ref(),
+        request(2, b"cancel", Duration::from_secs(150)),
+    )
+    .await;
+}
+
+async fn assert_icmp_reject_cancellation(dispatcher: &dyn UdpDispatcher, request: IcmpEchoRequest) {
+    // An earlier suspension may be the route planner, where cancellation
+    // correctly returns Interrupted instead of finishing the reject delay.
     let early_cancel = CancellationToken::new();
-    let cancel_trigger = early_cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        cancel_trigger.cancel();
-    });
-    let cancel_started = Instant::now();
-    let _ = disp_delay
-        .forward_icmp_echo(
-            IcmpEchoRequest {
-                source: Some("198.18.0.2:0".parse().unwrap()),
-                inbound: None,
-                principal: weneed_routing_core::InboundPrincipal::default(),
-                dst_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                identifier: 2,
-                sequence: 2,
-                payload: b"cancel".to_vec(),
-                timeout: Duration::from_secs(5),
-                explicit_outbound: Some(0),
-                dscp: None,
-            },
-            &early_cancel,
-        )
-        .await;
-    assert!(
-        cancel_started.elapsed() < Duration::from_millis(500),
-        "rejectDelaySecs sleep must release immediately upon cancellation"
+    let (entered, mut observed) = tokio::sync::watch::channel(Duration::ZERO);
+    let pending = super::dispatcher_open::REJECT_DELAY_STARTED.scope(
+        entered,
+        dispatcher.forward_icmp_echo(request, &early_cancel),
     );
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("delay finished before cancellation: {result:?}"),
+        event = tokio::time::timeout(Duration::from_secs(30), observed.changed()) => {
+            event.expect("reach rejection after routing").expect("delay observer");
+        }
+    }
+    assert_eq!(*observed.borrow(), Duration::from_secs(120));
+    early_cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(20), pending)
+        .await
+        .expect("cancellation must interrupt the long reject delay")
+        .expect("cancelled reject path");
+    assert_eq!(cancelled, None);
 }
 
 #[tokio::test]

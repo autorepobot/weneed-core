@@ -123,7 +123,9 @@ impl Ingress {
             }
             next = &mut read => next,
         }?;
-        if matches!(frame, Incoming::End) && self.pending.is_some() {
+        if matches!(frame, Incoming::End)
+            && self.pending.as_ref().is_some_and(|(_, tail)| !tail.fin)
+        {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(frame)

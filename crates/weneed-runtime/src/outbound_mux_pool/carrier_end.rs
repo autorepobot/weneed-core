@@ -136,6 +136,10 @@ impl<T> Returned<T> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Returned<T> {
     pub(super) async fn finish(&self, deadline: Instant) -> Result<(), EndFailure> {
+        self.drain(deadline).await.map(drop)
+    }
+
+    async fn drain(&self, deadline: Instant) -> Result<Box<T>, EndFailure> {
         let mut io = self
             .io
             .lock()
@@ -163,7 +167,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Returned<T> {
                 .map_err(|error| EndFailure::classify(&error, EndFailure::Shutdown))
         };
         tokio::try_join!(biased; uplink, downlink)?;
-        Ok(())
+        Ok(io)
+    }
+}
+
+impl Returned<RawMuxCarrierIo> {
+    pub(super) async fn finish_outbound(&self, deadline: Instant) -> Result<(), EndFailure> {
+        let mut io = self.drain(deadline).await?;
+        timeout_at(deadline, io.writer.finish_response())
+            .await
+            .map_err(|_| EndFailure::Shutdown(io::ErrorKind::TimedOut))?
+            .map_err(|error| EndFailure::classify(&error, EndFailure::Shutdown))
     }
 }
 

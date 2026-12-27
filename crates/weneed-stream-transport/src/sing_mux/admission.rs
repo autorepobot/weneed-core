@@ -17,6 +17,7 @@ pub(super) struct Slot {
 
 pub(super) struct Requests {
     pub(super) activity: crate::mux_activity::MuxActivity,
+    pub(super) input: super::frame_end::InputEnd,
     sender: mpsc::Sender<io::Result<InboundMuxStream>>,
     tasks: JoinSet<()>,
     timeout: Duration,
@@ -31,6 +32,7 @@ impl Requests {
     ) -> Self {
         Self {
             activity: crate::mux_activity::MuxActivity::default(),
+            input: super::frame_end::InputEnd::default(),
             sender,
             tasks: JoinSet::new(),
             timeout,
@@ -55,17 +57,22 @@ impl Requests {
     pub(super) fn start(&mut self, slot: Slot, mut sub: Box<dyn MuxSubStream>) {
         let preferred = self.preferred;
         let timeout = self.timeout;
+        let input = self.input.clone();
         self.tasks.spawn(async move {
-            if let Ok(Ok(request)) =
-                tokio::time::timeout(timeout, StreamRequest::read_from(&mut sub)).await
-            {
-                let stream = SingMuxServerStream::new_with_preferred_write_chunk(sub, preferred);
-                slot.queue.send(Ok(InboundMuxStream {
-                    request,
-                    stream,
-                    _lease: slot.lease,
-                }));
-            }
+            let request = match tokio::time::timeout(timeout, StreamRequest::read_from(&mut sub)).await {
+                Ok(Ok(request)) => request,
+                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    input.fail(error.kind());
+                    return;
+                }
+                Ok(Err(_)) | Err(_) => return,
+            };
+            let stream = SingMuxServerStream::new_with_preferred_write_chunk(sub, preferred);
+            slot.queue.send(Ok(InboundMuxStream {
+                request,
+                stream,
+                _lease: slot.lease,
+            }));
         });
     }
 

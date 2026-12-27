@@ -19,6 +19,8 @@ struct TestWriter {
     observed: Arc<Mutex<Observed>>,
     gate: Option<oneshot::Receiver<io::Result<()>>>,
     fail_finish: bool,
+    deferred: bool,
+    fail_close: bool,
 }
 
 impl NativeSocksWrite for TestWriter {
@@ -41,7 +43,11 @@ impl NativeSocksWrite for TestWriter {
 
     fn close_session(&mut self) -> impl Future<Output = io::Result<()>> {
         self.observed.lock().expect("close").closes += 1;
-        std::future::ready(Ok(()))
+        std::future::ready(if self.fail_close {
+            Err(io::ErrorKind::InvalidData.into())
+        } else {
+            Ok(())
+        })
     }
 
     fn abort_session(&self) {
@@ -51,6 +57,10 @@ impl NativeSocksWrite for TestWriter {
 
 impl NativeStreamingWrite for TestWriter {
     type EndObservation = ();
+
+    fn close_after_framed_response(&self) -> bool {
+        self.deferred
+    }
 
     fn finish_upload(&mut self) -> impl Future<Output = io::Result<()>> {
         self.observed.lock().expect("finish").finishes += 1;
@@ -73,8 +83,33 @@ fn gated() -> (
         observed: Arc::clone(&observed),
         gate: Some(gate),
         fail_finish: false,
+        deferred: false,
+        fail_close: false,
     });
     (writer, observed, release)
+}
+
+#[tokio::test]
+async fn a_framed_carrier_retains_the_http_owner_after_upload_shutdown() {
+    for failed in [false, true] {
+        let (mut writer, observed, _release) = gated();
+        let inner = writer.output.idle_mut().expect("ready");
+        inner.deferred = true;
+        inner.fail_close = failed;
+        writer.shutdown().await.expect("request submitted");
+        writer.shutdown().await.expect("idempotent request end");
+        assert_eq!(observed.lock().expect("progress").closes, 0);
+        for _ in 0..2 {
+            let result = writer.finish_response().await;
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                failed.then_some(io::ErrorKind::InvalidData)
+            );
+        }
+        let state = observed.lock().expect("final observation");
+        assert_eq!(state.finishes, 1);
+        assert_eq!(state.closes, 1);
+    }
 }
 
 #[tokio::test]
