@@ -998,16 +998,21 @@ async fn vmess_empty_and_oversized_datagrams_produce_no_transport_bytes() {
     let (writer_io, mut peer_io) = tokio::io::duplex(128);
     let (_, encoder, _) = vmess_session(vmess_material()).into_parts();
     let mut writer = VmessWriter::new(writer_io, encoder);
-    writer.send(&[]).await.unwrap();
+    writer.send(&[]).await.expect("empty datagram is a no-op");
     let mut byte = [0];
     assert_pending_once(peer_io.read(&mut byte));
-    assert!(matches!(
+    assert_eq!(
         writer
             .send(&vec![0; weneed_vmess_wire::MAX_PACKET_PLAINTEXT + 1])
             .await,
-        Err(UdpDispatchError::Wire)
-    ));
+        Err(UdpDispatchError::DatagramTooLarge {
+            actual: weneed_vmess_wire::MAX_PACKET_PLAINTEXT + 1,
+            maximum: weneed_vmess_wire::MAX_PACKET_PLAINTEXT,
+        })
+    );
     assert_pending_once(peer_io.read(&mut byte));
+    writer.send(b"next").await.expect("valid datagram on the same writer");
+    peer_io.read_exact(&mut byte).await.expect("valid frame started");
 }
 
 #[tokio::test]

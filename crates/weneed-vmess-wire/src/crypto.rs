@@ -425,6 +425,14 @@ impl ShakeMask {
         self.next_u16() % 64
     }
 
+    /// Inspect a near-limit datagram without consuming the stream mask on rejection.
+    pub(crate) fn peek_padding(&self) -> u16 {
+        Self {
+            reader: self.reader.clone(),
+        }
+        .next_padding()
+    }
+
     pub(crate) fn encode_size(&mut self, size: u16) -> [u8; 2] {
         (size ^ self.next_u16()).to_be_bytes()
     }

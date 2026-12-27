@@ -35,6 +35,27 @@ impl AsyncWrite for CountedIo {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn owner_cancellation_can_only_shorten_the_original_peer_close_deadline() {
+    let started = Instant::now();
+    let timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
+    let mut budget = Budget::default();
+    let original = Duration::from_secs(600);
+    budget.observe(Some(started), timer.as_mut(), original);
+    let deadline = TokioInstant::from_std(started) + original;
+    budget.limit_after_cancellation(timer.as_mut(), original * 2);
+    assert_eq!(budget.deadline, Some(deadline));
+    budget.limit_after_cancellation(timer.as_mut(), Duration::from_secs(4));
+    let shortened = budget.deadline.expect("armed cancellation limit");
+    assert!(shortened < deadline);
+    assert_eq!(timer.deadline(), shortened);
+    budget.observe(Some(Instant::now()), timer.as_mut(), original);
+    budget.limit_after_cancellation(timer.as_mut(), original);
+    assert_eq!(timer.deadline(), shortened);
+    assert_eq!(budget.started_at, Some(started));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn expired_accept_budget_does_not_poll_original_duplex_h2_io() {
     let (server_io, mut peer) = tokio::io::duplex(4096);
     peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
@@ -71,6 +92,52 @@ impl Drop for RequestDropped {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn owner_stop_during_peer_join_keeps_the_original_phase_and_aborts_once() {
+    let mut requests = JoinSet::<RequestCompletion>::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let tracked = RequestDropped(dropped.clone());
+    let (entered, entry) = tokio::sync::oneshot::channel();
+    requests.spawn(async move {
+        let _guard = tracked;
+        entered.send(()).expect("waiting test");
+        std::future::pending::<RequestCompletion>().await
+    });
+    entry.await.expect("pending request");
+    let timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
+    let started = Instant::now();
+    let mut budget = Budget::default();
+    budget.observe(Some(started), timer.as_mut(), Duration::from_secs(600));
+    let original = timer.deadline();
+    let mut cancelled = std::future::ready(());
+    let policy = XhttpH2ConnectionPolicy::default().with_cancellation_limit(Duration::ZERO);
+    let mut report = XhttpH2ConnectionReport::default();
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        join_requests(
+            &mut requests,
+            &mut report,
+            timer.as_mut(),
+            &mut budget,
+            Some((&mut cancelled, policy)),
+        ),
+    )
+    .await
+    .expect("cancellation must not wait for the original peer timeout");
+    assert!(matches!(
+        result,
+        Err(ConnectionLoopFailure::NormalCloseTimedOut { started: actual, deadline })
+            if actual == started && deadline == timer.deadline().into_std()
+    ));
+    assert!(timer.deadline() < original);
+    assert!(requests.is_empty());
+    assert_eq!(dropped.load(Ordering::Acquire), 1);
+    assert_eq!(report.requests_aborted(), 1);
+    assert_eq!(report.drain_timeouts(), 1);
+    assert_eq!(report.request_panics(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn request_join_reuses_partly_consumed_original_close_deadline() {
     let timeout = super::super::XhttpH2ConnectionPolicy::default().shutdown_timeout();
     let remaining = Duration::from_secs(1);
@@ -101,7 +168,7 @@ async fn request_join_reuses_partly_consumed_original_close_deadline() {
     // Fixture watchdog is shorter than a renewed default5s, longer than the
     // original1s remainder. It never causes the product task abortion.
     let result = tokio::time::timeout(Duration::from_secs(3),
-        join_requests(&mut requests, &mut report, timer.as_mut(), &budget)).await
+        join_requests(&mut requests, &mut report, timer.as_mut(), &mut budget, None)).await
         .expect("request join replaced the remaining budget with a fresh timeout");
     match result {
         Err(ConnectionLoopFailure::NormalCloseTimedOut { started: actual_start, deadline }) => {

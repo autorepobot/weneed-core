@@ -64,6 +64,7 @@ fn udp_node_fault(error: &UdpDispatchError) -> bool {
                 | PlatformNetworkError::PolicyDenied { .. })
         }
         UdpDispatchError::Unsupported
+        | UdpDispatchError::DatagramTooLarge { .. }
         | UdpDispatchError::Dispatch(TcpDispatchError::Cancelled
             | TcpDispatchError::LogicalStreamLimit
             | TcpDispatchError::InvalidDestination
@@ -80,6 +81,10 @@ fn quic_memory_limits_are_neutral_for_udp_health_under_both_wrappers() {
         assert!(!udp_node_fault(&UdpDispatchError::Dispatch(TcpDispatchError::Platform(limit))));
     }
     assert!(udp_node_fault(&UdpDispatchError::Wire));
+    assert!(!udp_node_fault(&UdpDispatchError::DatagramTooLarge {
+        actual: 65_520,
+        maximum: 65_519,
+    }));
 }
 
 

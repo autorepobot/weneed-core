@@ -115,6 +115,8 @@ pub enum VlessRawFailureKind {
     /// Trojan request address or precomputed authentication data is invalid.
     MalformedTrojan,
     MalformedVmess,
+    /// The negotiated `VMess` frame counter cannot advance safely.
+    VmessNonceExhausted,
     UnexpectedAddons,
     Internal,
 }
@@ -177,6 +179,12 @@ impl VlessRawFailure {
         for source in io_error_chain(error) {
             if let Some(failure) = source.downcast_ref::<Self>() {
                 return *failure;
+            }
+            if matches!(
+                source.downcast_ref::<weneed_vmess_wire::VmessError>(),
+                Some(weneed_vmess_wire::VmessError::NonceExhausted)
+            ) {
+                return Self::new(phase, VlessRawFailureKind::VmessNonceExhausted);
             }
             if source.is::<NetworkPathLeaseInvalidated>() {
                 return Self::new(phase, VlessRawFailureKind::Cancelled);

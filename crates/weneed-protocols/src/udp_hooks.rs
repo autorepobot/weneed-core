@@ -30,6 +30,9 @@ pub enum UdpDispatchError {
     Dispatch(TcpDispatchError),
     Platform(PlatformNetworkError),
     Unsupported,
+    /// This payload was refused before any frame or stream state was committed.
+    /// A later datagram on the same association is still safe to submit.
+    DatagramTooLarge { actual: usize, maximum: usize },
     Wire,
     #[cfg(feature = "experimental-vless-raw-async")]
     Trojan(crate::trojan_udp::TrojanUdpError),

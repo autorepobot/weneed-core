@@ -291,7 +291,12 @@ impl<W: AsyncWrite + Unpin> VmessWriter<W> {
         let framed = self
             .encoder
             .encode_packet(payload)
-            .map_err(|_| UdpDispatchError::Wire)?;
+            .map_err(|error| match error {
+                weneed_vmess_wire::VmessError::PacketTooLarge { actual, maximum } => {
+                    UdpDispatchError::DatagramTooLarge { actual, maximum }
+                }
+                _ => UdpDispatchError::Wire,
+            })?;
         if !framed.is_empty() {
             self.sending = true;
             self.io.write_all(&framed).await?;

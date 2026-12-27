@@ -9,6 +9,8 @@ use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{ProtocolUdpReader, ProtocolUdpWriter};
 use weneed_routing_core::Network;
 
+mod rejection;
+
 enum CloseBehavior {
     Finish,
     Fail,

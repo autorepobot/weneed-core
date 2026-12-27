@@ -3,11 +3,15 @@
 
 //! Prepare a single HTTP application for all configured XHTTP versions.
 
+#[cfg(test)]
+mod tests;
+
 use super::prepare::Parameters;
 use super::xhttp::{XhttpInbound, XhttpTcpMode};
 use super::{InboundTransport, InboundTransportError};
 use crate::inbound::InboundSecurity;
 use std::sync::Arc;
+use std::time::Duration;
 use weneed_config_adapter::{
     NativeXhttpPlan, StreamSecurityPlan, XhttpHttpVersion as Version, XhttpMode, XhttpVersions,
 };
@@ -38,7 +42,7 @@ pub(super) fn prepare(
         return Err("a Unix listener cannot serve HTTP/3 without TCP".into());
     }
     let fallback_h1 = matches!(plan.mode(), XhttpMode::Auto | XhttpMode::PacketUp);
-    let options = crate::xhttp_server::Options::new(
+    let mut options = crate::xhttp_server::Options::new(
         plan,
         params.limits,
         fallback_h1,
@@ -46,6 +50,7 @@ pub(super) fn prepare(
         params.policy.listener().shutdown_timeout(),
     )?
     .with_trusted_proxies(stream.trusted_proxies().cloned());
+    options.h2 = options.h2.with_cancellation_limit(cancellation_budget(params.policy));
     let security = super::security::prepare_security(stream, params.requirements, false)?;
     #[cfg(feature = "transport-xhttp-h3")]
     let h3_config = if h3 {
@@ -101,6 +106,16 @@ pub(super) fn prepare(
         live: std::sync::OnceLock::new(),
     };
     Ok((security, InboundTransport::Xhttp(Arc::new(transport))))
+}
+
+// The host can spend the entire configured grace period before cancelling
+// sessions. Reserve time inside both owner bounds to join the cancelled tasks.
+fn cancellation_budget(policy: crate::CoreHostPolicy) -> Duration {
+    let remaining = policy
+        .shutdown_timeout()
+        .saturating_sub(policy.shutdown_drain().unwrap_or_default())
+        .min(policy.listener().shutdown_timeout());
+    remaining.saturating_sub((remaining / 4).min(Duration::from_secs(2)))
 }
 
 #[cfg(feature = "transport-xhttp-h3")]

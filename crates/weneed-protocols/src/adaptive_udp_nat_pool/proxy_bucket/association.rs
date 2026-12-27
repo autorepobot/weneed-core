@@ -70,6 +70,19 @@ pub(super) struct AddressedInput {
 }
 
 impl ReplyPath {
+    // Only a pre-write refusal leaves the writer and all earlier replies usable.
+    // A partially submitted frame, cancellation or I/O failure ends the association.
+    fn sent(&self, result: Result<(), UdpDispatchError>) -> Result<bool, UdpDispatchError> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(UdpDispatchError::DatagramTooLarge { .. }) => {
+                self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn deliver(&self, origin: Option<(Destination, bool)>, payload: Vec<u8>) -> bool {
         let Some((source, mapped)) = origin else {
             self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
@@ -131,19 +144,21 @@ impl ReplyPath {
         mut writer: UdpWriter,
     ) {
         let relay = async {
-            if writer.send(&first).await.is_err() {
+            let Ok(mut sent_any) = self.sent(writer.send(&first).await) else {
                 return;
-            }
+            };
             loop {
                 tokio::task::consume_budget().await;
                 tokio::select! {
                     packet = input.next(&self.counters) => {
                         let Some(data) = packet else { break };
-                        if writer.send(&data).await.is_err() { break; }
+                        let Ok(sent) = self.sent(writer.send(&data).await) else { break };
+                        sent_any |= sent;
                     }
                     packet = reader.recv() => {
                         let Ok(data) = packet else { break };
-                        if !self.deliver(Some((source.clone(), true)), data).await { break; }
+                        let reply = sent_any.then(|| (source.clone(), true));
+                        if !self.deliver(reply, data).await { break; }
                     }
                 }
             }
@@ -169,17 +184,15 @@ impl ReplyPath {
             loop {
                 tokio::task::consume_budget().await;
                 if let Some(data) = next.take() {
-                    table.record_outbound(
-                        &data.original_dest,
-                        &data.effective_dest,
-                        data.disable_domain_unmapping,
-                    );
-                    if writer
-                        .send_to(&data.effective_dest, &data.payload)
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    let result = writer.send_to(&data.effective_dest, &data.payload).await;
+                    match self.sent(result) {
+                        Ok(true) => table.record_outbound(
+                            &data.original_dest,
+                            &data.effective_dest,
+                            data.disable_domain_unmapping,
+                        ),
+                        Ok(false) => {}
+                        Err(_) => break,
                     }
                 }
                 tokio::select! {

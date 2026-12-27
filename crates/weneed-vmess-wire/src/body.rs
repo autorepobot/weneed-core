@@ -18,9 +18,10 @@ const MAX_DECODER_FRAME_SIZE: usize = (u16::MAX as usize) + AEAD_OVERHEAD;
 
 /// Standard `VMess` AEAD stream payload capacity after length, tag, and maximum padding.
 pub const MAX_STREAM_PLAINTEXT: usize = BUFFER_SIZE - 2 - AEAD_OVERHEAD - MAX_PADDING;
-/// Largest possible UDP plaintext when the actual random padding length is
-/// zero. Every packet is still checked against its real padded frame length.
-pub const MAX_PACKET_PLAINTEXT: usize = BUFFER_SIZE - 2 - AEAD_OVERHEAD;
+/// Largest AEAD datagram with an ordinary two-byte length and no padding.
+/// The length field does not include itself. Authenticated lengths also
+/// exclude the payload tag. The stream batching limit is independent.
+pub const MAX_PACKET_PLAINTEXT: usize = (u16::MAX as usize) - AEAD_OVERHEAD;
 
 /// Per-connection framing options governing chunk sizes, SHAKE masking, random padding,
 /// and authenticated length headers.
@@ -299,10 +300,13 @@ impl BodyEncoder {
     }
 
     const fn max_packet_plaintext(&self) -> usize {
-        BUFFER_SIZE - self.length_bytes() - self.security.aead_overhead()
+        match self.options.auth_len {
+            VmessAuthLengthMode::Off => (u16::MAX as usize) - self.security.aead_overhead(),
+            VmessAuthLengthMode::Legacy | VmessAuthLengthMode::Strict => u16::MAX as usize,
+        }
     }
 
-    fn seal_frame(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, VmessError> {
+    fn seal_frame(&mut self, plaintext: &[u8], wire_limit: usize) -> Result<Vec<u8>, VmessError> {
         let padding_length = if self.options.global_padding {
             // Single SHAKE128 read per chunk for padding; when auth_len is Off and
             // chunk_masking is true, encode_size reads the second SHAKE128 u16.
@@ -310,14 +314,23 @@ impl BodyEncoder {
         } else {
             0
         };
-        self.seal_frame_with_padding(plaintext, padding_length)
+        self.seal_frame_with_padding(plaintext, padding_length, wire_limit)
     }
 
     fn seal_frame_with_padding(
         &mut self,
         plaintext: &[u8],
         padding_length: usize,
+        wire_limit: usize,
     ) -> Result<Vec<u8>, VmessError> {
+        let len_field_bytes = self.length_bytes();
+        let unpadded_limit = wire_limit - len_field_bytes - self.security.aead_overhead();
+        if plaintext.len() > unpadded_limit.saturating_sub(padding_length) {
+            return Err(VmessError::PacketTooLarge {
+                actual: plaintext.len(),
+                maximum: unpadded_limit,
+            });
+        }
         let strict_nonce = self.options.auth_len == VmessAuthLengthMode::Strict;
         let current_counter = self.counter;
         let encrypted = if self.security.is_aead() {
@@ -327,14 +340,7 @@ impl BodyEncoder {
             plaintext.to_vec()
         };
         let frame_size = encrypted.len() + padding_length;
-        let len_field_bytes = self.length_bytes();
         let total_size = len_field_bytes + frame_size;
-        if total_size > BUFFER_SIZE {
-            return Err(VmessError::PacketTooLarge {
-                actual: plaintext.len(),
-                maximum: self.max_packet_plaintext(),
-            });
-        }
         let mut output = Vec::with_capacity(total_size);
         match self.options.auth_len {
             VmessAuthLengthMode::Off => {
@@ -403,7 +409,7 @@ impl BodyEncoder {
             let Some((chunk, rest)) = plaintext.split_at_checked(length) else {
                 return Err(VmessError::InvalidHeader);
             };
-            output.extend_from_slice(&self.seal_frame(chunk)?);
+            output.extend_from_slice(&self.seal_frame(chunk, BUFFER_SIZE)?);
             plaintext = rest;
         }
         Ok(output)
@@ -431,7 +437,19 @@ impl BodyEncoder {
         if plaintext.is_empty() {
             return Ok(Vec::new());
         }
-        self.seal_frame(plaintext)
+        // A rejected UDP datagram can be followed by another on this stream.
+        // Only inspect a copy of the mask in the last 63 bytes of the budget.
+        if self.options.global_padding && max_packet - plaintext.len() < MAX_PADDING {
+            let available = max_packet - usize::from(self.mask.peek_padding());
+            if plaintext.len() > available {
+                return Err(VmessError::PacketTooLarge {
+                    actual: plaintext.len(),
+                    maximum: available,
+                });
+            }
+        }
+        let wire_limit = max_packet + self.length_bytes() + self.security.aead_overhead();
+        self.seal_frame(plaintext, wire_limit)
     }
 
     /// Emits the authenticated empty termination frame (or marks unchunked `Zero` finished).
@@ -446,7 +464,7 @@ impl BodyEncoder {
             self.terminated = true;
             return Ok(Vec::new());
         }
-        let frame = self.seal_frame(&[])?;
+        let frame = self.seal_frame(&[], BUFFER_SIZE)?;
         self.terminated = true;
         Ok(frame)
     }
@@ -662,6 +680,9 @@ impl BodyDecoder {
         self.terminated
     }
 }
+
+#[cfg(test)]
+mod datagrams;
 
 #[cfg(test)]
 mod tests {
@@ -953,18 +974,19 @@ mod tests {
     }
 
     #[test]
-    fn packet_budget_includes_length_field_and_actual_padding() {
-        let plaintext = vec![0x5a; MAX_PACKET_PLAINTEXT];
+    fn stream_budget_includes_length_field_and_actual_padding() {
+        let maximum = BUFFER_SIZE - 2 - AEAD_OVERHEAD;
+        let plaintext = vec![0x5a; maximum];
         let mut exact = BodyEncoder::new(Security::Aes128Gcm, [3; 16], [4; 16]);
-        let frame = exact.seal_frame_with_padding(&plaintext, 0).unwrap();
+        let frame = exact.seal_frame_with_padding(&plaintext, 0, BUFFER_SIZE).expect("exact fit");
         assert_eq!(frame.len(), BUFFER_SIZE);
 
         let mut excessive = BodyEncoder::new(Security::Aes128Gcm, [3; 16], [4; 16]);
         assert_eq!(
-            excessive.seal_frame_with_padding(&plaintext, 1),
+            excessive.seal_frame_with_padding(&plaintext, 1, BUFFER_SIZE),
             Err(VmessError::PacketTooLarge {
-                actual: MAX_PACKET_PLAINTEXT,
-                maximum: MAX_PACKET_PLAINTEXT,
+                actual: maximum,
+                maximum,
             })
         );
     }

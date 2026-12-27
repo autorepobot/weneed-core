@@ -200,6 +200,43 @@ fn bulk_upload_accepts_only_a_bounded_batch_of_complete_vmess_frames() {
 }
 
 #[test]
+fn exhausted_upload_preserves_the_typed_cause_without_accepting_more_bytes() {
+    use crate::vless_raw_state::{VlessRawFailure, VlessRawFailureKind, VlessRawPhase};
+
+    let (_, upload, _) = session(Security::Aes128Gcm).into_parts();
+    let mut writer = VmessRawWriter::new(upload);
+    for _ in 0..=u16::MAX {
+        assert_eq!(writer.encode(b"x").expect("available frame"), 1);
+        writer.consume(writer.front().len());
+    }
+    for (phase, result) in [
+        (VlessRawPhase::Write, writer.encode(b"x").map(|_| ())),
+        (VlessRawPhase::Shutdown, writer.finish()),
+    ] {
+        let error = result.expect_err("exhausted writer");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(
+            error.get_ref().and_then(|source| source.downcast_ref::<VmessError>()),
+            Some(VmessError::NonceExhausted)
+        ));
+        assert_eq!(writer.front(), &[] as &[u8]);
+        assert_eq!(
+            VlessRawFailure::io(phase, &error).kind,
+            VlessRawFailureKind::VmessNonceExhausted
+        );
+        let nested = io::Error::other(error);
+        let failure = VlessRawFailure::tls(phase, &nested);
+        assert_eq!(failure.phase, phase);
+        assert_eq!(failure.kind, VlessRawFailureKind::VmessNonceExhausted);
+    }
+    let generic = io::Error::new(io::ErrorKind::InvalidData, "NonceExhausted");
+    assert_eq!(
+        VlessRawFailure::io(VlessRawPhase::Write, &generic).kind,
+        VlessRawFailureKind::Io(io::ErrorKind::InvalidData)
+    );
+}
+
+#[test]
 fn termination_and_partial_drain_never_regenerate_or_replay_frames() {
     let (_header, upload, _response) = session(Security::Aes128Gcm).into_parts();
     let mut writer = VmessRawWriter::new(upload);

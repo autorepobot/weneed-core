@@ -2147,6 +2147,9 @@ impl RawReader {
         error: weneed_vmess_wire::VmessError,
     ) -> io::Error {
         let failure_kind = match error {
+            weneed_vmess_wire::VmessError::NonceExhausted => {
+                VlessRawFailureKind::VmessNonceExhausted
+            }
             weneed_vmess_wire::VmessError::ResponseAuthenticationMismatch
             | weneed_vmess_wire::VmessError::AuthenticationFailed => {
                 VlessRawFailureKind::Authentication

@@ -18,7 +18,7 @@ use weneed_reality_server_flight::CancellationToken;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
+use tokio::time::{Instant as TokioInstant, timeout};
 use weneed_config_adapter::XhttpPlan;
 
 use crate::xhttp_mtls_auth::{XhttpMtlsRequestAuth, scope_xhttp_mtls_auth};
@@ -117,6 +117,7 @@ pub struct XhttpH2ConnectionPolicy {
     handshake_timeout: Duration,
     first_settings_timeout: Duration,
     shutdown_timeout: Duration,
+    cancellation_limit: Duration,
     cancellation_poll_interval: Duration,
 }
 
@@ -158,6 +159,7 @@ impl XhttpH2ConnectionPolicy {
             handshake_timeout,
             first_settings_timeout,
             shutdown_timeout,
+            cancellation_limit: shutdown_timeout,
             cancellation_poll_interval,
         })
     }
@@ -182,6 +184,14 @@ impl XhttpH2ConnectionPolicy {
         self.shutdown_timeout
     }
 
+    /// Cap the drain after owner cancellation. Ordinary peer close and
+    /// certificate rotation keep their independent deadlines.
+    #[must_use]
+    pub fn with_cancellation_limit(mut self, limit: Duration) -> Self {
+        self.cancellation_limit = self.cancellation_limit.min(limit);
+        self
+    }
+
     #[must_use]
     pub const fn cancellation_poll_interval(self) -> Duration {
         self.cancellation_poll_interval
@@ -195,6 +205,7 @@ impl Default for XhttpH2ConnectionPolicy {
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             first_settings_timeout: DEFAULT_FIRST_SETTINGS_TIMEOUT,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            cancellation_limit: DEFAULT_SHUTDOWN_TIMEOUT,
             cancellation_poll_interval: DEFAULT_CANCELLATION_POLL_INTERVAL,
         }
     }
@@ -1036,12 +1047,13 @@ impl XhttpH2ConnectionService {
             }
         };
         tokio::pin!(mtls_wait);
-        loop {
+        let terminal = loop {
             tokio::select! {
                 biased;
                 () = &mut cancellation => {
                     if connection.peer_close_started_at().is_some() {
                         normal_close.observe(connection.peer_close_started_at(), normal_timer.as_mut(), self.policy.shutdown_timeout());
+                        normal_close.limit_after_cancellation(normal_timer.as_mut(), self.policy.cancellation_limit);
                         return normal_close::drain(connection, requests, (envelope, legacy), report,
                             &mut normal_close, normal_timer.as_mut(), self.policy.shutdown_timeout(), aligned_data_frame).await;
                     }
@@ -1055,7 +1067,7 @@ impl XhttpH2ConnectionService {
                         envelope,
                         legacy,
                         report,
-                        self.policy.shutdown_timeout(),
+                        self.policy.cancellation_limit,
                         aligned_data_frame,
                     ).await;
                     return Ok(());
@@ -1106,12 +1118,7 @@ impl XhttpH2ConnectionService {
                             || format!("accepted={}", report.accepted_requests),
                         );
                         connection.abrupt_shutdown(Reason::SETTINGS_TIMEOUT);
-                        drain_request_tasks(
-                            requests,
-                            report,
-                            self.policy.shutdown_timeout(),
-                        ).await;
-                        return Err(ConnectionLoopFailure::FirstSettingsTimedOut);
+                        break Err(ConnectionLoopFailure::FirstSettingsTimedOut);
                     }
                     *awaiting_first_settings = false;
                 }
@@ -1178,25 +1185,9 @@ impl XhttpH2ConnectionService {
                         Self::observe_accept_error(&source, report,
                             #[cfg(any(test, feature = "test-support"))] self.soak_tcp,
                         );
-                        if normal_close.started() {
-                            let _ = normal_close::join_requests(requests, report, normal_timer.as_mut(), &normal_close).await;
-                        } else {
-                            drain_request_tasks(requests, report, self.policy.shutdown_timeout()).await;
-                        }
-                        return Err(ConnectionLoopFailure::Connection(source));
-
+                        break Err(ConnectionLoopFailure::Connection(source));
                     }
-                    Ok(None) => {
-                        if normal_close.started() {
-                            return normal_close::join_requests(requests, report, normal_timer.as_mut(), &normal_close).await;
-                        }
-                        drain_request_tasks(
-                            requests,
-                            report,
-                            self.policy.shutdown_timeout(),
-                        ).await;
-                        return Ok(());
-                    }
+                    Ok(None) => break Ok(()),
                 },
                 completed = requests.join_next(), if !requests.is_empty() => {
                     if let Some(result) = completed {
@@ -1212,7 +1203,18 @@ impl XhttpH2ConnectionService {
                     }
                 }
             }
-        }
+        };
+        // The owner may stop while a handler still holds the last request.
+        // Join it even after a connection error, keeping that error primary.
+        let joined = normal_close::join_requests(
+            requests,
+            report,
+            normal_timer.as_mut(),
+            &mut normal_close,
+            Some((cancellation, self.policy)),
+        )
+        .await;
+        terminal.and(joined)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1312,10 +1314,8 @@ type FirstSettingsFuture<'a> = &'a mut (dyn Future<
     Output = Result<Result<(), oneshot::error::RecvError>, tokio::time::error::Elapsed>,
 > + Unpin
          + Send);
-type ConnectionWaiters<'a> = (
-    &'a mut (dyn Future<Output = ()> + Unpin + Send),
-    FirstSettingsFuture<'a>,
-);
+type CancellationWaiter<'a> = &'a mut (dyn Future<Output = ()> + Unpin + Send);
+type ConnectionWaiters<'a> = (CancellationWaiter<'a>, FirstSettingsFuture<'a>);
 type ConnectionLoopRefs<'a> = (
     &'a mut XhttpH2ConnectionReport,
     &'a mut bool,
@@ -1592,22 +1592,12 @@ async fn drain_connection(
     }
 }
 
-async fn drain_request_tasks(
+async fn collect_request_tasks(
     requests: &mut JoinSet<RequestCompletion>,
     report: &mut XhttpH2ConnectionReport,
-    shutdown_timeout: Duration,
 ) {
-    let deadline = TokioInstant::now() + shutdown_timeout;
-    while !requests.is_empty() {
-        match timeout_at(deadline, requests.join_next()).await {
-            Ok(Some(result)) => report.record_join(result),
-            Ok(None) => return,
-            Err(_) => {
-                report.drain_timeouts += 1;
-                abort_request_tasks(requests, report).await;
-                return;
-            }
-        }
+    while let Some(result) = requests.join_next().await {
+        report.record_join(result);
     }
 }
 
@@ -1616,9 +1606,7 @@ async fn abort_request_tasks(
     report: &mut XhttpH2ConnectionReport,
 ) {
     requests.abort_all();
-    while let Some(result) = requests.join_next().await {
-        report.record_join(result);
-    }
+    collect_request_tasks(requests, report).await;
 }
 
 async fn wait_for_any_cancellation(

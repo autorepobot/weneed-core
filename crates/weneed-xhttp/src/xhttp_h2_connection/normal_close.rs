@@ -3,8 +3,9 @@
 
 //! One original-policy absolute budget, armed by the library's real close phase.
 use super::{
-    ConnectionLoopFailure, ConnectionRouteRefs, FirstSettingsIo, H2HandshakeIo, RequestCompletion,
-    XhttpH2ConnectionReport, abort_request_tasks, spawn_request,
+    CancellationWaiter, ConnectionLoopFailure, ConnectionRouteRefs, FirstSettingsIo, H2HandshakeIo,
+    RequestCompletion, XhttpH2ConnectionPolicy, XhttpH2ConnectionReport, abort_request_tasks,
+    collect_request_tasks, spawn_request,
 };
 use bytes::Bytes;
 use std::{pin::Pin, sync::Arc, task::Poll, time::{Duration, Instant}};
@@ -24,6 +25,36 @@ pub(super) struct Budget {
 
 impl Budget {
     pub(super) fn started(&self) -> bool { self.deadline.is_some() }
+
+    pub(super) fn limit_after_cancellation(&mut self, timer: Pin<&mut Sleep>, remaining: Duration) {
+        let cap = TokioInstant::now() + remaining;
+        if cap < timer.deadline() {
+            if self.started() {
+                self.deadline = Some(cap);
+            }
+            timer.reset(cap);
+        }
+    }
+
+    async fn wait_for_join_limit(
+        &mut self,
+        mut timer: Pin<&mut Sleep>,
+        owner: Option<(CancellationWaiter<'_>, XhttpH2ConnectionPolicy)>,
+    ) {
+        if let Some((cancelled, policy)) = owner {
+            // Only an actual peer-close phase carries a typed peer deadline.
+            // EOF without that phase starts a handler join, not a peer close.
+            if !self.started() {
+                timer.as_mut().reset(TokioInstant::now() + policy.shutdown_timeout());
+            }
+            tokio::select! {
+                biased;
+                () = timer.as_mut() => return,
+                () = cancelled => self.limit_after_cancellation(timer.as_mut(), policy.cancellation_limit),
+            }
+        }
+        timer.await;
+    }
 
     pub(super) fn observe(&mut self, started: Option<Instant>, mut timer: Pin<&mut Sleep>, timeout: Duration) {
         if self.deadline.is_none() && let Some(started) = started {
@@ -68,7 +99,7 @@ impl Budget {
 
 async fn expired(requests: &mut JoinSet<RequestCompletion>, report: &mut XhttpH2ConnectionReport, budget: &Budget) -> ConnectionLoopFailure {
     report.drain_timeouts += 1;
-    report.record_shutdown_failure("normal H2 peer close exceeded original shutdown_timeout".into());
+    report.record_shutdown_failure("normal H2 peer close exceeded its shutdown budget".into());
     // No GOAWAY/PING/RST is newly queued by the connection owner after write close.
     abort_request_tasks(requests, report).await;
     let now = Instant::now();
@@ -79,18 +110,25 @@ async fn expired(requests: &mut JoinSet<RequestCompletion>, report: &mut XhttpH2
 }
 
 pub(super) async fn join_requests(
-    requests: &mut JoinSet<RequestCompletion>, report: &mut XhttpH2ConnectionReport,
-    mut timer: Pin<&mut Sleep>, budget: &Budget,
+    requests: &mut JoinSet<RequestCompletion>,
+    report: &mut XhttpH2ConnectionReport,
+    timer: Pin<&mut Sleep>,
+    budget: &mut Budget,
+    owner: Option<(CancellationWaiter<'_>, XhttpH2ConnectionPolicy)>,
 ) -> Result<(), ConnectionLoopFailure> {
-    while !requests.is_empty() {
-        tokio::select! {
-            biased;
-            () = timer.as_mut() => return Err(expired(requests, report, budget).await),
-            completed = requests.join_next() => {
-                if let Some(completed) = completed { report.record_join(completed); }
-            }
-        }
+    if requests.is_empty() {
+        return Ok(());
     }
+    tokio::select! {
+        biased;
+        () = budget.wait_for_join_limit(timer, owner) => {}
+        () = collect_request_tasks(requests, report) => return Ok(()),
+    }
+    if budget.started() {
+        return Err(expired(requests, report, budget).await);
+    }
+    report.drain_timeouts += 1;
+    abort_request_tasks(requests, report).await;
     Ok(())
 }
 
@@ -113,16 +151,15 @@ pub(super) async fn drain(
     aligned_data_frame: Option<usize>,
 ) -> Result<(), ConnectionLoopFailure> {
     let (envelope, legacy) = routes;
-    loop {
+    let terminal = loop {
         tokio::select! {
             biased;
             accepted = budget.accept(connection, timer.as_mut(), shutdown_timeout) => match accepted {
                 Err(Failure::TimedOut) => return Err(expired(requests, report, budget).await),
-                Ok(None) => return join_requests(requests, report, timer.as_mut(), budget).await,
+                Ok(None) => break Ok(()),
                 Err(Failure::Connection(source)) => {
                     report.record_shutdown_failure(format!("XHTTP H2 normal shutdown failed: {source}"));
-                    let _ = join_requests(requests, report, timer.as_mut(), budget).await;
-                    return Err(ConnectionLoopFailure::Connection(source));
+                    break Err(ConnectionLoopFailure::Connection(source));
                 }
                 Ok(Some((request, respond))) => {
                     report.accepted_requests += 1;
@@ -134,7 +171,8 @@ pub(super) async fn drain(
                 if let Some(completed) = completed { report.record_join(completed); }
             }
         }
-    }
+    };
+    terminal.and(join_requests(requests, report, timer.as_mut(), budget, None).await)
 }
 
 #[cfg(test)]
