@@ -16,6 +16,43 @@ use crate::native_socks_transport::{StreamEndPolicy, StreamUploadEnd};
 use crate::native_socks_transport::ResponseRetirement;
 use tokio::io::AsyncWriteExt as _;
 
+/// Preserve the transport's submission or validation instant. Only a local
+/// `END_STREAM` can populate the local shutdown observation.
+pub(crate) fn grpc_upload_end(facts: &super::RawSessionFacts) -> io::Result<StreamUploadEnd> {
+    match facts.inspect_io(|state| state.grpc_request_end) {
+        Some(crate::GrpcRequestEnd::LocalEndSubmitted { at }) => {
+            facts.update(|state| state.write_shutdown_at = Some(at));
+            Ok(StreamUploadEnd::GrpcRequestEndStream { at })
+        }
+        Some(crate::GrpcRequestEnd::PeerStoppedAfterCompleteResponse { at }) => {
+            Ok(StreamUploadEnd::GrpcPeerStopped { at })
+        }
+        None => {
+            facts.fail(VlessRawFailure::new(
+                VlessRawPhase::Shutdown,
+                VlessRawFailureKind::Internal,
+            ));
+            Err(io::Error::other(
+                "gRPC shutdown did not publish its request terminal",
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "transport-xhttp")]
+pub(crate) const fn xhttp_upload_end(
+    mode: weneed_xhttp::xhttp_client_request::XhttpClientMode,
+    at: Instant,
+) -> StreamUploadEnd {
+    use weneed_xhttp::xhttp_client_request::XhttpClientMode;
+    match mode {
+        XhttpClientMode::PacketUp => StreamUploadEnd::XhttpPacketUploadsDrained { at },
+        XhttpClientMode::StreamOne | XhttpClientMode::StreamUp => {
+            StreamUploadEnd::XhttpRequestBodyFinished { at }
+        }
+    }
+}
+
 /// A framed protocol can signal EOF while its streaming HTTP response is
 /// still open. The reader publishes EOF, but only the session owner can start
 /// draining after the independent request has also been submitted.
@@ -286,25 +323,7 @@ impl RawWriter {
 
     fn observe_end(&self, at: Instant) -> io::Result<StreamUploadEnd> {
         if self.http2 == super::Http2Carrier::Grpc {
-            return match self.facts.snapshot().grpc_request_end {
-                Some(crate::GrpcRequestEnd::LocalEndSubmitted { at }) => {
-                    self.facts
-                        .update(|state| state.write_shutdown_at = Some(at));
-                    Ok(StreamUploadEnd::GrpcRequestEndStream { at })
-                }
-                Some(crate::GrpcRequestEnd::PeerStoppedAfterCompleteResponse { at }) => {
-                    Ok(StreamUploadEnd::GrpcPeerStopped { at })
-                }
-                None => {
-                    self.facts.fail(VlessRawFailure::new(
-                        VlessRawPhase::Shutdown,
-                        VlessRawFailureKind::Internal,
-                    ));
-                    Err(io::Error::other(
-                        "gRPC shutdown did not publish its request terminal",
-                    ))
-                }
-            };
+            return grpc_upload_end(&self.facts);
         }
         self.facts
             .update(|state| state.write_shutdown_at = Some(at));
@@ -317,12 +336,7 @@ impl RawWriter {
         }
         #[cfg(feature = "transport-xhttp")]
         if let Some(session) = &self.xhttp {
-            return match session.mode {
-                weneed_xhttp::xhttp_client_request::XhttpClientMode::PacketUp => {
-                    StreamUploadEnd::XhttpPacketUploadsDrained { at }
-                }
-                _ => StreamUploadEnd::XhttpRequestBodyFinished { at },
-            };
+            return xhttp_upload_end(session.mode, at);
         }
         #[cfg(feature = "transport-mkcp")]
         if self.mkcp_peer_close.is_some() {

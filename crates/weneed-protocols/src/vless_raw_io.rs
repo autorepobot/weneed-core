@@ -5,6 +5,9 @@
 mod termination;
 #[cfg(any(feature = "transport-legacy-http", feature = "transport-xhttp"))]
 pub use termination::FramedResponse;
+pub(crate) use termination::grpc_upload_end;
+#[cfg(feature = "transport-xhttp")]
+pub(crate) use termination::xhttp_upload_end;
 mod write_chunk;
 use termination::Upload;
 use write_chunk::WriteChunk;
@@ -1290,6 +1293,16 @@ impl OwnedRawIo {
         {
             false
         }
+    }
+
+    #[cfg(feature = "transport-xhttp")]
+    pub(crate) fn xhttp_mode(
+        &mut self,
+    ) -> Option<weneed_xhttp::xhttp_client_request::XhttpClientMode> {
+        self.inner
+            .as_mut()?
+            .xhttp_session_mut()
+            .map(|session| session.mode)
     }
 
     pub(crate) fn http2_carrier(&self) -> Http2Carrier {

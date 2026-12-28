@@ -54,6 +54,9 @@ const FIRST_PAYLOAD_COALESCE_WAIT: Duration = Duration::from_millis(100);
 #[cfg(feature = "udp-relay")]
 const MAX_UDP_READ_FRAME: usize = 65_536;
 
+#[cfg(test)]
+pub(crate) mod stream_tests;
+
 #[cfg(feature = "udp-relay")]
 fn uot_v2_destination() -> io::Result<Destination> {
     let domain = weneed_routing_core::DomainName::new("sp.v2.udp-over-tcp.arpa")
@@ -110,6 +113,10 @@ impl ShadowsocksUploadReady {
         let facts = io.facts();
         let whole_connection_close = io.is_ws();
         let http2 = io.http2_carrier();
+        #[cfg(feature = "transport-xhttp")]
+        let mut io = io;
+        #[cfg(feature = "transport-xhttp")]
+        let xhttp_mode = io.xhttp_mode();
         #[cfg(feature = "transport-ws")]
         let ws_retirement = io.ws_retirement();
         #[cfg(feature = "transport-mkcp")]
@@ -136,6 +143,8 @@ impl ShadowsocksUploadReady {
             admission,
             whole_connection_close,
             http2,
+            #[cfg(feature = "transport-xhttp")]
+            xhttp_mode,
             #[cfg(feature = "transport-ws")]
             ws_retirement,
             #[cfg(feature = "transport-mkcp")]
@@ -260,6 +269,8 @@ pub struct ShadowsocksClientStreamWriter {
     admission: EstablishmentAdmission,
     whole_connection_close: bool,
     http2: Http2Carrier,
+    #[cfg(feature = "transport-xhttp")]
+    xhttp_mode: Option<weneed_xhttp::xhttp_client_request::XhttpClientMode>,
     #[cfg(feature = "transport-ws")]
     ws_retirement: Option<ShadowsocksWsRetirement>,
     #[cfg(feature = "transport-mkcp")]
@@ -334,14 +345,15 @@ impl ShadowsocksClientStreamWriter {
         if self.http2 == Http2Carrier::Legacy {
             return StreamUploadEnd::Http2UploadClosed { at };
         }
-        if self.http2 == Http2Carrier::Grpc {
-            return StreamUploadEnd::GrpcRequestEndStream { at };
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(mode) = self.xhttp_mode {
+            return crate::vless_raw_io::xhttp_upload_end(mode, at);
         }
         if self.whole_connection_close {
             return StreamUploadEnd::WebSocketConnectionClosed { at };
         }
         if matches!(
-            self.facts.snapshot().security,
+            self.facts.inspect_io(|state| state.security),
             Some(crate::VlessRawSecurity::Tls | crate::VlessRawSecurity::Reality)
         ) {
             StreamUploadEnd::TlsCloseNotifyFlushed { at }
@@ -359,23 +371,29 @@ impl ShadowsocksClientStreamWriter {
         }
         match &mut self.state {
             ClientWriterState::Active(writer) => {
-                writer.shutdown().await?;
-                let at = Instant::now();
-                self.facts.update(|s| {
-                    s.write_shutdown_at = Some(at);
-                });
-                let obs = self.end_observation(at);
+                writer.shutdown().await.inspect_err(|error| {
+                    self.facts.fail(
+                        VlessRawFailure::io(VlessRawPhase::Shutdown, error)
+                            .with_protocol_if_unset("shadowsocks"),
+                    );
+                })?;
+                let obs = if self.http2 == Http2Carrier::Grpc {
+                    crate::vless_raw_io::grpc_upload_end(&self.facts)?
+                } else {
+                    let at = Instant::now();
+                    self.facts.update(|s| s.write_shutdown_at = Some(at));
+                    self.end_observation(at)
+                };
                 self.finished_upload = Some(obs);
                 Ok(obs)
             }
-            ClientWriterState::Pending { .. } => {
+            // A prior abort can discard the unopened writer. No terminal
+            // was submitted, so a later observation cannot report success.
+            ClientWriterState::Closed if self.facts.cancellation.is_cancelled() => {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            ClientWriterState::Pending { .. } | ClientWriterState::Closed => {
                 Err(io::Error::from(io::ErrorKind::NotConnected))
-            }
-            ClientWriterState::Closed => {
-                let at = Instant::now();
-                let obs = self.end_observation(at);
-                self.finished_upload = Some(obs);
-                Ok(obs)
             }
         }
     }

@@ -5,6 +5,7 @@
 //! Gates belong to the test connector/server, never to a replacement pool.
 mod network_evolution;
 mod route_scope;
+mod upload_receipts;
 #[cfg(windows)]
 mod tfo;
 #[cfg(feature = "experimental-vless-raw-async")]
