@@ -175,7 +175,7 @@ fn verified_inflight_download_survives_goaway_on_a_trust_extension() {
         Authentication::Mutual,
         async |core, client, dir, next| {
             let downloads = open_downloads(client).await;
-            advance_generation(core, dir, next);
+            advance_generation(core, dir, next).await;
             observe_goaway(&downloads.sender).await;
             finish(downloads).await;
         },

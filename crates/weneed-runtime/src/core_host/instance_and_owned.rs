@@ -67,6 +67,13 @@ impl CoreInstance {
         })
     }
 
+    #[cfg(all(test, feature = "transport-xhttp"))]
+    pub(crate) fn watch_client_auth_generation(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.shared
+            .live_reload()
+            .map(|registry| registry.subscribe_server_client_auth_gen())
+    }
+
     /// Wait without initiating shutdown, then join the supervisor.
     ///
     /// # Errors

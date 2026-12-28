@@ -275,12 +275,26 @@ async fn post_h2(mut io: Tls, parts: &PacketRequestParts) -> StatusCode {
     status
 }
 
-fn advance_generation(core: &CoreInstance, dir: &Path, next: &str) {
-    let before = core
-        .reload_live_resources_now()
+async fn advance_generation(core: &CoreInstance, dir: &Path, next: &str) {
+    // Only the live manager polls the files. Another poll can see a claimed
+    // file hash before the manager has published the replacement verifier.
+    let mut changes = core
+        .watch_client_auth_generation()
         .expect("client auth registry");
+    let control = core.control();
+    let before = control.resource_reload_snapshot();
     publish(dir, next);
-    let after = core.reload_live_resources_now().expect("reload");
+    let published = tokio::time::timeout(
+        WAIT,
+        changes.wait_for(|generation| *generation > before.server_client_auth_gen),
+    )
+    .await
+    .map(|result| result.map(|generation| *generation));
+    let after = control.resource_reload_snapshot();
+    assert!(
+        matches!(published, Ok(Ok(generation)) if generation == after.server_client_auth_gen),
+        "client trust publication {published:?}: {before:?} -> {after:?}"
+    );
     assert!(
         after.server_client_auth_gen > before.server_client_auth_gen,
         "{before:?} -> {after:?}"
@@ -309,7 +323,7 @@ async fn rotate(
     // verified identity in the same generation must preserve the pending upload.
     assert_eq!(client.post(version, &old, 0).await, StatusCode::OK);
     assert_eq!(client.post(version, &old, 1).await, StatusCode::OK);
-    advance_generation(core, dir, next);
+    advance_generation(core, dir, next).await;
     let continuation = client.post(version, &old, 2).await;
     assert_eq!(client.post(version, &fresh, 0).await, StatusCode::OK);
     assert_eq!(client.post(version, &fresh, 1).await, StatusCode::OK);

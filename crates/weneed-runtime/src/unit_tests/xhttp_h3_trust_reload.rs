@@ -138,7 +138,7 @@ async fn exercise(core: &CoreInstance, client: &Client, dir: &Path, retirement: 
     assert_eq!(prefix, b"\x00\x00ready");
     assert_eq!(sender.first_rejected_request(), None);
     if let Retirement::AfterRotation(trust) | Retirement::Deadline(trust) = retirement {
-        advance_generation(core, dir, trust);
+        advance_generation(core, dir, trust).await;
         while sender.first_rejected_request().is_none() {
             assert_eq!(
                 parent.close_reason(),
@@ -170,7 +170,7 @@ async fn exercise(core: &CoreInstance, client: &Client, dir: &Path, retirement: 
         (Duration::from_secs(30), 0x102)
     } else {
         let replacement = pem("CERTIFICATE", issuer("replacement").der());
-        advance_generation(core, dir, &replacement);
+        advance_generation(core, dir, &replacement).await;
         (Duration::from_secs(15), 0x10c)
     };
     let reason = tokio::time::timeout(bound, parent.connection().closed())

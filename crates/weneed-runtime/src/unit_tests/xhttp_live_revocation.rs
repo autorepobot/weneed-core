@@ -56,13 +56,13 @@ async fn revoke(core: &CoreInstance, client: &Client, dir: &Path, warm: Option<&
     }
     let ((), mut h2) = tokio::join!(confirm_h1(&mut h1), confirm_h2(response));
     if let Some(extended) = warm {
-        advance_generation(core, dir, extended);
+        advance_generation(core, dir, extended).await;
         observe_goaway(&sender).await;
         let more = extended.to_owned() + &pem("CERTIFICATE", issuer("still-valid").der());
-        advance_generation(core, dir, &more);
+        advance_generation(core, dir, &more).await;
     }
     let replacement = pem("CERTIFICATE", issuer("replacement").der());
-    advance_generation(core, dir, &replacement);
+    advance_generation(core, dir, &replacement).await;
     // Both responses are known to be active. A trusted rotation would allow
     // the targets to finish during the 30-second drain. They stay open here.
     let mut remaining = Vec::new();
