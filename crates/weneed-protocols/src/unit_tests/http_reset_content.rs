@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::native_socks_transport::NativeSocksWrite;
+use std::future::ready;
 use tokio::net::{TcpListener, TcpStream};
 
 struct Response<'a> {
@@ -12,11 +13,14 @@ struct Response<'a> {
 }
 
 impl NativeSocksRead for Response<'_> {
-    async fn read<'a>(&'a mut self, output: &'a mut [u8]) -> io::Result<usize> {
+    fn read<'a>(
+        &'a mut self,
+        output: &'a mut [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
         let take = output.len().min(self.read_limit);
-        let n = std::io::Read::read(&mut self.remaining, &mut output[..take])?;
-        self.eof_reads += usize::from(n == 0);
-        Ok(n)
+        let result = std::io::Read::read(&mut self.remaining, &mut output[..take]);
+        self.eof_reads += usize::from(matches!(result, Ok(0)));
+        ready(result)
     }
 }
 
@@ -31,13 +35,16 @@ impl NativeSocksWrite for Request {
     fn session_id(&self) -> Option<&str> {
         None
     }
-    async fn write<'a>(&'a mut self, input: &'a [u8]) -> io::Result<usize> {
+    fn write<'a>(
+        &'a mut self,
+        input: &'a [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a {
         self.bytes.extend_from_slice(input);
-        Ok(input.len())
+        ready(Ok(input.len()))
     }
-    async fn close_session(&mut self) -> io::Result<()> {
+    fn close_session(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
         self.closed = true;
-        Ok(())
+        ready(Ok(()))
     }
     fn abort_session(&self) {}
 }
@@ -45,9 +52,9 @@ impl NativeSocksWrite for Request {
 impl NativeStreamingWrite for Request {
     type EndObservation = ();
 
-    async fn finish_upload(&mut self) -> io::Result<()> {
+    fn finish_upload(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
         self.finished = true;
-        Ok(())
+        ready(Ok(()))
     }
 }
 
