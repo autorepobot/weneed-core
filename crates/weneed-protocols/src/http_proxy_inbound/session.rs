@@ -36,7 +36,8 @@ use crate::{
 use super::codec::{
     consume_chunk_trailers, consume_chunk_trailers_from_socks, expect_crlf_from_reader,
     expect_crlf_from_socks, is_bodiless_response, read_chunk_size_line,
-    read_chunk_size_line_from_socks, read_proxy_request, read_upstream_response_head,
+    read_chunk_size_line_from_socks, read_empty_reset_content, read_proxy_request,
+    read_upstream_response_head,
     resolve_proxy_target, serialize_client_response_head, serialize_upstream_request_head,
     verify_proxy_basic_auth, write_connect_200, write_http_error_response,
 };
@@ -1018,7 +1019,7 @@ where
         let _ = writer.finish_upload().await;
 
         let mut up_buf = Vec::new();
-        let resp = loop {
+        let mut resp = loop {
             let head = read_upstream_response_head(
                 reader,
                 &mut up_buf,
@@ -1039,6 +1040,18 @@ where
             break head;
         };
 
+        if resp.status == 205 && !req.is_head {
+            if let Err(error) = read_empty_reset_content(reader, &mut up_buf, resp.framing).await {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) {
+                    write_http_error_response(client, StatusCode::BAD_GATEWAY, &[]).await?;
+                }
+                return Err(error);
+            }
+            resp.framing = HttpBodyFraming::ContentLength(0);
+        }
         let out_head = serialize_client_response_head(&resp);
         client.write_all(out_head.as_bytes()).await?;
         downlink_bytes += out_head.len() as u64;
@@ -1054,9 +1067,7 @@ where
                     forward_chunked_to_client(reader, &mut up_buf, client, policy).await?;
             }
         }
-        // Close-delimited fallback if ContentLength(0)/None wasn't known (RFC 9112 §6.3 #7):
-        // Handled explicitly via `ResponseCloseDelimited` below? See `read_upstream_response_head`:
-        // Close-delimited responses set `client_close = true` and stream until upstream EOF!
+        // A close-delimited response ends at upstream EOF (RFC 9112 section 6.3).
         if resp.client_close
             && resp.framing == HttpBodyFraming::None
             && !is_bodiless_response(req.is_head, resp.status)
@@ -1313,4 +1324,8 @@ pub(super) async fn wait_policy_opt(policy: Option<&Arc<AsyncPolicyMonitor>>) {
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/http_reset_content.rs"]
+mod reset_content;
 

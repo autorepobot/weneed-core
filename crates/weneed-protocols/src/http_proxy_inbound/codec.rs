@@ -711,6 +711,33 @@ pub(super) const fn is_bodiless_response(is_head_req: bool, status: u16) -> bool
     is_head_req || matches!(status, 100..=199 | 204 | 304)
 }
 
+// RFC 9110 section 15.3.6 prohibits content in a 205. Unlike a 204, the
+// response still has ordinary HTTP/1.1 framing (RFC 9112 section 6.3).
+// Consume the empty message before publishing a successful response.
+pub(super) async fn read_empty_reset_content<R: NativeSocksRead>(
+    reader: &mut R,
+    prebuf: &mut Vec<u8>,
+    framing: HttpBodyFraming,
+) -> io::Result<()> {
+    let nonempty = || io::Error::new(io::ErrorKind::InvalidData, "nonempty HTTP 205 response");
+    match framing {
+        HttpBodyFraming::ContentLength(0) => Ok(()),
+        HttpBodyFraming::ContentLength(_) => Err(nonempty()),
+        HttpBodyFraming::Chunked => {
+            if read_chunk_size_line_from_socks(reader, prebuf).await? != 0 {
+                return Err(nonempty());
+            }
+            consume_chunk_trailers_from_socks(reader, prebuf).await
+        }
+        HttpBodyFraming::None => {
+            if !prebuf.is_empty() || reader.read(&mut [0_u8; 1]).await? != 0 {
+                return Err(nonempty());
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn write_connect_200(
     client: &mut InboundClientIo,
     cancellation: &CancellationToken,
