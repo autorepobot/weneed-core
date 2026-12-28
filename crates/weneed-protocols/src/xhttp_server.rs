@@ -35,7 +35,7 @@ use crate::raw_server_async_session::{
 use crate::reality_server_async_cpu::RealityCpuOwner;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, RealityAsyncTargetEndpoint,
-    handshake,
+    handshake_accepted,
 };
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::reality_server_async_session::run_observed_fallback_relay;
@@ -279,6 +279,7 @@ impl Options {
 
 pub struct Server {
     security: Security,
+    listener_tcp_no_delay: bool,
     h1: Option<Arc<XhttpH1PacketApplicationRouter>>,
     h1_policy: H1ServerPolicy,
     allows_h2: bool,
@@ -427,9 +428,10 @@ fn start_reality_cpu(
     Ok(Some(cpu))
 }
 
-fn build_http_server(
+pub(crate) fn build_http_server(
     security: Security,
     options: &Options,
+    listener_tcp_no_delay: bool,
     reality: RealityServerAsyncObserver,
     cpu: Option<crate::reality_server_async_cpu::RealityCpuHandle>,
     unix_error_log: Option<(Arc<crate::LogRuntime>, Box<str>)>,
@@ -479,6 +481,7 @@ fn build_http_server(
     });
     let server = Arc::new(Server {
         security,
+        listener_tcp_no_delay,
         h1,
         h1_policy: options.h1,
         allows_h2: options.allows_h2,
@@ -555,6 +558,7 @@ where
                 let (server, rx) = build_http_server(
                     security,
                     &options,
+                    service.listener_tcp_no_delay(),
                     reality,
                     cpu_handle,
                     unix_error_log,
@@ -734,6 +738,9 @@ struct RealityConfig<'a> {
 
 impl Server {
     pub async fn run(&self, socket: tokio::net::TcpStream, mut context: RawSessionContext) {
+        if !context.configure_accepted_tcp(&socket, self.listener_tcp_no_delay) {
+            return;
+        }
         let conn_local_addr = socket.local_addr().ok().unwrap_or_else(|| {
             SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
         });
@@ -919,7 +926,7 @@ impl Server {
         )
         .with_target_endpoint(reality.target_endpoint.clone())
         .with_proxy_endpoints(proxy_endpoints);
-        let outcome = match handshake(socket, context.accepted_at, authentication).await {
+        let outcome = match handshake_accepted(socket, &[], context.accepted_at, authentication).await {
             Ok(outcome) => outcome,
             Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. })) => {
                 context.observer.handshakes_cancelled();

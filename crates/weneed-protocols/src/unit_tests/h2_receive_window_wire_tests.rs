@@ -420,13 +420,13 @@ mod server_wire_helpers {
     pub(super) async fn verify_inbound_server_first_flight(inbound_json: serde_json::Value) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         verify_first_flight_on(
-            inbound_json, std::future::ready(client), InboundStreamIo::Duplex(server), None,
+            vec![inbound_json], std::future::ready(client), InboundStreamIo::Duplex(server), None,
         ).await;
     }
 
     #[cfg(feature = "transport-grpc")]
     pub(super) async fn verify_tcp_first_flight(
-        inbound_json: serde_json::Value,
+        inbounds: Vec<serde_json::Value>,
         nodelay: bool,
         tls: Option<Arc<rustls::ClientConfig>>,
     ) {
@@ -438,6 +438,7 @@ mod server_wire_helpers {
             listener.accept(),
         );
         let server = accepted.expect("accept peer").0.into_std().expect("detach server");
+        server.set_nodelay(!nodelay).expect("prime accepted socket");
         let probe = server.try_clone().expect("duplicate accepted socket");
         let server = InboundStreamIo::Tcp(TcpStream::from_std(server).expect("register server"));
         let client = client.expect("connect wire peer");
@@ -450,21 +451,21 @@ mod server_wire_helpers {
                 tls.complete_client_handshake().await.expect("TLS before gRPC");
                 tls
             };
-            verify_first_flight_on(inbound_json, handshake, server, observation).await;
+            verify_first_flight_on(inbounds, handshake, server, observation).await;
         } else {
-            verify_first_flight_on(inbound_json, std::future::ready(client), server, observation).await;
+            verify_first_flight_on(inbounds, std::future::ready(client), server, observation).await;
         }
     }
 
     async fn verify_first_flight_on<C: AsyncRead + tokio::io::AsyncWrite + Unpin>(
-        inbound_json: serde_json::Value,
+        inbounds: Vec<serde_json::Value>,
         wire_client: impl Future<Output = C>,
         server_io: InboundStreamIo,
         nodelay_probe: Option<(&std::net::TcpStream, bool)>,
     ) {
         let config_json = serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
-            "inbound": [inbound_json],
+            "inbound": inbounds,
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         });
@@ -472,7 +473,8 @@ mod server_wire_helpers {
             parse_native_config_json(&config_json.to_string())
                 .expect("inbound server wire-test configuration should parse"),
         );
-        let handler = &parsed.inbounds()[0];
+        let physical = &parsed.inbounds()[0];
+        let handler = parsed.inbounds().last().expect("target inbound");
         let (session_policy, host_policy) = session_and_host_policy();
         let clock = Arc::new(NtpClock::new(false));
         let (portal_registry, _) = crate::vless_reverse::PortalRegistry::from_config(&parsed, None)
@@ -517,7 +519,12 @@ mod server_wire_helpers {
         };
 
         let budgets = CoreResourceBudgets::from_limits(parsed.limits());
-        let table = InboundTable::prepare(Arc::clone(&parsed), vec![slot], Vec::new(), &budgets)
+        let slots = if physical.sni_router().is_some() {
+            vec![PreparedInboundSlot::SniRouter, slot]
+        } else {
+            vec![slot]
+        };
+        let table = InboundTable::prepare(Arc::clone(&parsed), slots, Vec::new(), &budgets)
             .expect("inbound table should prepare");
 
         let services = Arc::new(InboundServices {
@@ -550,7 +557,7 @@ mod server_wire_helpers {
         let cancel = CancellationToken::new();
         let stream_budget = StreamBudget::bounded(64);
         let (local_addr, peer_addr) = if let InboundStreamIo::Tcp(socket) = &server_io {
-            apply_accepted_tcp_options(socket, handler.socket_options());
+            apply_accepted_tcp_options(socket, physical.socket_options());
             (socket.local_addr().expect("server address"), socket.peer_addr().expect("peer address"))
         } else {
             (
@@ -558,7 +565,8 @@ mod server_wire_helpers {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
             )
         };
-        let endpoint = InboundEndpointContext::direct_tcp(local_addr, peer_addr);
+        let endpoint = InboundEndpointContext::direct_tcp(local_addr, peer_addr)
+            .with_physical_socket_options(physical.socket_options().clone());
 
         let serve_future = Box::pin(async {
             let inbound_stream = InboundStream {
@@ -923,7 +931,7 @@ async fn trojan_grpc_first_flight_preserves_listener_nodelay_and_receive_windows
         tokio::time::timeout(
             WIRE_TIMEOUT,
             server_wire_helpers::verify_tcp_first_flight(
-                inbound.clone(),
+                vec![inbound.clone()],
                 configured.unwrap_or(true),
                 None,
             ),
@@ -936,6 +944,17 @@ async fn trojan_grpc_first_flight_preserves_listener_nodelay_and_receive_windows
 #[cfg(feature = "transport-grpc")]
 #[tokio::test]
 async fn trojan_tls_grpc_preserves_nodelay_through_the_server_handshake() {
+    verify_trojan_tls_listener_nodelay(false).await;
+}
+
+#[cfg(feature = "transport-grpc")]
+#[tokio::test]
+async fn sni_router_preserves_physical_nodelay_through_trojan_tls_grpc() {
+    verify_trojan_tls_listener_nodelay(true).await;
+}
+
+#[cfg(feature = "transport-grpc")]
+async fn verify_trojan_tls_listener_nodelay(via_sni: bool) {
     use base64ct::{Base64, Encoding};
     use std::sync::Arc;
     let pem = |name: &str, der: &[u8]| {
@@ -968,10 +987,25 @@ async fn trojan_tls_grpc_preserves_nodelay_through_the_server_handshake() {
         if let Some(value) = configured {
             inbound["listen"]["tcpNoDelay"] = serde_json::json!(value);
         }
+        let inbounds = if via_sni {
+            // The target's own listener has the opposite policy.
+            let mut front = serde_json::json!({
+                "tag":"front","protocol":"sniRouter",
+                "listen":{"address":"127.0.0.1","port":18089},
+                "settings":{"rules":[{"sni":["listener.test"],"inbound":"trojan-grpc"}]}
+            });
+            if let Some(value) = configured {
+                front["listen"]["tcpNoDelay"] = serde_json::json!(value);
+            }
+            inbound["listen"]["tcpNoDelay"] = serde_json::json!(!configured.unwrap_or(true));
+            vec![front, inbound]
+        } else {
+            vec![inbound]
+        };
         tokio::time::timeout(
             WIRE_TIMEOUT,
             server_wire_helpers::verify_tcp_first_flight(
-                inbound, configured.unwrap_or(true), Some(Arc::clone(&config)),
+                inbounds, configured.unwrap_or(true), Some(Arc::clone(&config)),
             ),
         )
         .await

@@ -204,6 +204,8 @@ impl From<OutboundError> for PlainVlessTcpServiceError {
 pub struct VlessTcpService<R, D, S> {
     inbound: VlessInboundRuntime,
     identity: InboundIdentity,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    listener_tcp_no_delay: bool,
     route_id_from_uuid: bool,
     router: Option<Router<SharedResolver<R>>>,
     resolver: SharedResolver<R>,
@@ -230,6 +232,13 @@ where
     #[must_use]
     pub fn inbound_tag(&self) -> &str {
         self.identity.tag()
+    }
+
+    // Standalone TCP listeners use the service's inbound plan. The Core
+    // frontend instead owns the physical socket, including SNI handoffs.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) const fn listener_tcp_no_delay(&self) -> bool {
+        self.listener_tcp_no_delay
     }
 
     /// Builds one application handler from validated official plans.
@@ -283,6 +292,8 @@ where
             .vless()
             .ok_or(PlainVlessTcpServiceBuildError::UnsupportedInboundProtocol)?;
         let identity = InboundIdentity::new(inbound.tag(), InboundProtocol::Vless);
+        #[cfg(feature = "experimental-vless-raw-async")]
+        let listener_tcp_no_delay = inbound.socket_options().tcp_no_delay.unwrap_or(true);
         let inbound_policy = inbound.policy().map(Into::into);
         let route_id_from_uuid = vless.route_id_from_uuid();
         let policy_enforcer = network
@@ -325,6 +336,8 @@ where
         Ok(Self {
             inbound,
             identity,
+            #[cfg(feature = "experimental-vless-raw-async")]
+            listener_tcp_no_delay,
             route_id_from_uuid,
             router,
             resolver,

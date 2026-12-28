@@ -37,7 +37,7 @@ use weneed_tls_certs::raw_tls_config::PreparedServerTls;
 use crate::reality_server_async_cpu::RealityCpuHandle;
 use crate::reality_server_async_handshake::{
     RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome, RealityAsyncTargetEndpoint,
-    handshake,
+    handshake_accepted,
 };
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::server_network::ServerNetwork;
@@ -142,6 +142,9 @@ pub async fn run<R, D, S>(
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
+    if !context.configure_accepted_tcp(&socket, service.listener_tcp_no_delay()) {
+        return;
+    }
     let RawSessionContext {
         mut permits,
         accepted_at,
@@ -316,7 +319,7 @@ pub async fn run<R, D, S>(
                         .handshake_failure("legacy HTTP REALITY establishment deadline expired".to_owned());
                     return;
                 }
-                outcome = handshake(socket, accepted_at, hs_context) => outcome,
+                outcome = handshake_accepted(socket, &[], accepted_at, hs_context) => outcome,
             };
             let outcome = match outcome {
                 Ok(outcome) => outcome,

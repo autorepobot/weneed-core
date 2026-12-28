@@ -17,6 +17,9 @@ use weneed_routing_core::{
 
 use super::*;
 
+#[path = "resolver_tcp_options_tests.rs"]
+mod resolver_tcp_options;
+
 static SYSTEM_OVERRIDE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct SystemOverrideGuard;

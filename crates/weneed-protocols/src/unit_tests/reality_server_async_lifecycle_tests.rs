@@ -8,7 +8,7 @@ use crate::reality_server_async_observe::RealityServerAsyncObserver;
 use crate::server_network::ServerNetwork;
 use crate::server_resolution::ServerResolutionBackend;
 
-fn inputs() -> (Arc<weneed_reality_server_runtime::RealityServerRuntime>, Arc<ServerNetwork>) {
+pub(super) fn inputs() -> (Arc<weneed_reality_server_runtime::RealityServerRuntime>, Arc<ServerNetwork>) {
     let plan = parse_native_config_json(&format!(
         r#"{{
             "general":{{"schema":{{"major":1,"minor":0}}}},

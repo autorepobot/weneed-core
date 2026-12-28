@@ -90,21 +90,10 @@ impl Default for DnsDialSocketFlags {
 }
 
 /// TCP-specific boolean options for remote DNS dialing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DnsDialTcpFlags {
-    pub no_delay: bool,
     pub fast_open: bool,
     pub multi_path: bool,
-}
-
-impl Default for DnsDialTcpFlags {
-    fn default() -> Self {
-        Self {
-            no_delay: true,
-            fast_open: false,
-            multi_path: false,
-        }
-    }
 }
 
 /// Complete remote DNS dial configuration parsed from `dns.resolvers[].dial`.
@@ -735,7 +724,7 @@ pub(super) fn parse_remote_dns_dial(
     }
 
     let explicit_tcp_no_delay = dial.get_exact("tcpNoDelay").is_some();
-    let tcp_no_delay = optional_bool(&mut dial, "tcpNoDelay")?.unwrap_or(true);
+    let tcp_no_delay = optional_bool(&mut dial, "tcpNoDelay")?;
     let tcp_keep_alive = parse_tcp_keep_alive_opt(&mut dial, warnings)?;
     let explicit_tcp_fast_open = dial.get_exact("tcpFastOpen").is_some();
     let tcp_fast_open = optional_bool(&mut dial, "tcpFastOpen")?.unwrap_or(false);
@@ -810,6 +799,8 @@ pub(super) fn parse_remote_dns_dial(
     let explicit_routing_mark = dial.get_exact("routingMark").is_some();
     let explicit_protect = dial.get_exact("protectPath").is_some();
     let mut outbound = super::super::parse_outbound_dial_raw(&mut dial, tun_platform, warnings)?;
+    // Only an omitted resolver option inherits the host's TCP_NODELAY.
+    outbound.tcp_no_delay = tcp_no_delay;
     dial.finish()?;
 
     let detour_tag = outbound.detour.clone();
@@ -945,8 +936,12 @@ pub(super) fn parse_remote_dns_dial(
         {
             warnings.push(ConfigWarning {
                 path: base_path.clone(),
-                message: "TCP-specific dial options on pure UDP DNS resolver are ignored"
-                    .into(),
+                message: if kind == "udp" {
+                    "TCP-specific dial options do not affect UDP datagrams but may apply to TCP fallback after a truncated DNS response"
+                } else {
+                    "TCP-specific dial options on pure UDP DNS resolver are ignored"
+                }
+                .into(),
             });
         }
     } else {
@@ -1050,7 +1045,6 @@ pub(super) fn parse_remote_dns_dial(
             },
             connect_timeout_secs,
             tcp: DnsDialTcpFlags {
-                no_delay: tcp_no_delay,
                 fast_open: tcp_fast_open,
                 multi_path: tcp_multi_path,
             },

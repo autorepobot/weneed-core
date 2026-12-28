@@ -239,7 +239,7 @@ impl NativeDnsServer {
 
     #[must_use]
     pub const fn tcp_no_delay(&self) -> bool {
-        self.dial.tcp.no_delay
+        !matches!(self.dial.outbound.tcp_no_delay, Some(false))
     }
 
     #[must_use]

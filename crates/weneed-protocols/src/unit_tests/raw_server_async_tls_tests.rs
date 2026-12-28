@@ -35,7 +35,7 @@ const TLS_SEND_BUFFER_BYTES: usize = 64 * 1024;
 type Peer = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 type ServerStream = RustlsAsyncStream<rustls::ServerConnection, ObservedAsyncIo>;
 
-fn configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+pub(crate) fn configs() -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
     let certificate = rcgen::generate_simple_self_signed(vec!["raw-tls.test".to_owned()]).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();

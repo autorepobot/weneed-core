@@ -40,6 +40,9 @@ const USER_ID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 #[path = "reality_server_async_lifecycle_tests.rs"]
 mod reality;
 
+#[path = "raw_listener_nodelay.rs"]
+mod listener_nodelay;
+
 #[derive(Clone, Copy)]
 enum InjectedAccept {
     Failure,
@@ -150,15 +153,26 @@ fn service(
     cancellation: &CancellationToken,
     observations: &Arc<DialObservations>,
 ) -> (Arc<Service>, mpsc::Receiver<()>) {
+    let (service, entered, _) = service_with_listener(cancellation, observations, None, r#"{"type":"tcp"}"#);
+    (service, entered)
+}
+
+fn service_with_listener(
+    cancellation: &CancellationToken,
+    observations: &Arc<DialObservations>,
+    configured: Option<bool>,
+    transport: &str,
+) -> (Arc<Service>, mpsc::Receiver<()>, weneed_config_adapter::CoreConfigPlan) {
+    let option = configured.map_or_else(String::new, |value| format!(r#","tcpNoDelay":{value}"#));
     let plan = parse_native_config_json(&format!(
         r#"{{
             "general":{{"schema":{{"major":1,"minor":0}}}},
             "inbound":[{{
                 "tag":"server",
                 "protocol":"vless",
-                "listen":{{"address":"127.0.0.1","port":1}},
+                "listen":{{"address":"127.0.0.1","port":1{option}}},
                 "settings":{{"users":[{{"uuid":"{USER_ID}"}}]}},
-                "transport":{{"type":"tcp"}},
+                "transport":{transport},
                 "security":{{"type":"none"}}
             }}],
             "outbound":[{{"tag":"direct","protocol":"direct"}}],
@@ -180,7 +194,7 @@ fn service(
         FirstAddress,
     )
     .unwrap();
-    (Arc::new(service), receive_entered)
+    (Arc::new(service), receive_entered, plan)
 }
 
 #[cfg(feature = "transport-xhttp")]

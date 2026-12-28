@@ -220,6 +220,21 @@ pub struct RawSessionContext {
     pub bridge: RawServerEstablishHandle,
 }
 
+impl RawSessionContext {
+    // A setup error belongs to this accepted session, never to the listener
+    // or the TLS protocol. Dropping the context releases both permits.
+    #[must_use]
+    pub(crate) fn configure_accepted_tcp(&self, socket: &tokio::net::TcpStream, no_delay: bool) -> bool {
+        match socket.set_nodelay(no_delay) {
+            Ok(()) => true,
+            Err(error) => {
+                self.observer.handshake_failure(format!("setting accepted TCP_NODELAY({no_delay}): {error}"));
+                false
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum ApplicationPeer {
     Socket(Option<SocketAddr>),
@@ -441,6 +456,9 @@ pub async fn run_plain_session<R, D, S>(
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
+    if !context.configure_accepted_tcp(&socket, service.listener_tcp_no_delay()) {
+        return;
+    }
     let RawSessionContext {
         mut permits,
         accepted_at,
@@ -1068,6 +1086,9 @@ pub async fn run_tls_session<R, D, S>(
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
+    if !context.configure_accepted_tcp(&socket, service.listener_tcp_no_delay()) {
+        return;
+    }
     let RawSessionContext {
         mut permits,
         accepted_at,

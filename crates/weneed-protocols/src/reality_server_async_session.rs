@@ -25,7 +25,7 @@ use crate::reality_server_async_app::{
 };
 use crate::reality_server_async_handshake::{
     RealityAsyncFallbackPrefix, RealityAsyncHandshakeContext, RealityAsyncHandshakeOutcome,
-    RealityFallbackAsyncHandoff, handshake,
+    RealityFallbackAsyncHandoff, handshake_accepted,
 };
 use crate::reality_server_async_observe::RealityServerAsyncObserver;
 
@@ -40,7 +40,10 @@ pub async fn run_reality_session<R, D, S>(
     D: Dialer<Connection = TcpStream> + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    let outcome = match handshake(socket, context.accepted_at, handshake_context).await {
+    if !context.configure_accepted_tcp(&socket, service.listener_tcp_no_delay()) {
+        return;
+    }
+    let outcome = match handshake_accepted(socket, &[], context.accepted_at, handshake_context).await {
         Ok(outcome) => outcome,
         Err(RuntimeError::Deadline(DeadlineError::Cancelled { .. })) => {
             context.observer.handshakes_cancelled();

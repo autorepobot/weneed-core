@@ -131,9 +131,6 @@ fn apply_native_server_dial_fields(
     if !srv.udp_fragment() {
         cfg.udp_fragment = Some(false);
     }
-    if !srv.tcp_no_delay() {
-        cfg.tcp_no_delay = Some(false);
-    }
     if let Some(ka) = srv.tcp_keep_alive() {
         cfg.tcp_keep_alive = Some(ka);
     }
