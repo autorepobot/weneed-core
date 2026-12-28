@@ -3963,16 +3963,20 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "end-to-end G-09 test verifies DoT pool eviction, GenerationClientSessionStore, and dns.cache flush on CA reload"
+    reason = "end-to-end DoT pool, TLS session, and DNS cache eviction on CA reload"
 )]
 fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::Write as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let tmp_dir = std::env::temp_dir().join(format!("weneed-g09-dot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut suffix = [0_u8; 8];
+    aws_lc_rs::rand::fill(&mut suffix).expect("unique DoT test directory");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "weneed-dot-reload-{:016x}",
+        u64::from_be_bytes(suffix)
+    ));
+    std::fs::create_dir(&tmp_dir).expect("create isolated DoT directory");
 
     let make_ca_and_leaf = |cn: &str, san: &str| {
         let mut ca_params = rcgen::CertificateParams::new(Vec::new()).unwrap();
@@ -3999,8 +4003,9 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         )
     };
 
-    let (ca1_pem, leaf1_der, leaf1_key) = make_ca_and_leaf("DoT-G09-CA1", "dot.g09.test");
-    let (ca2_pem, _leaf2_der, _leaf2_key) = make_ca_and_leaf("DoT-G09-CA2", "dot.g09.test");
+    let (ca1_pem, leaf1_der, leaf1_key) = make_ca_and_leaf("DoT Initial CA", "dot.reload.test");
+    let (ca2_pem, _leaf2_der, _leaf2_key) =
+        make_ca_and_leaf("DoT Replacement CA", "dot.reload.test");
     let ca_file = tmp_dir.join("ca.pem");
     std::fs::write(&ca_file, &ca1_pem).unwrap();
 
@@ -4088,7 +4093,7 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
                     "tag": "dot",
                     "type": "tls",
                     "server": {"address": "127.0.0.1", "port": addr.port()},
-                    "tls": {"serverName": "dot.g09.test"},
+                    "tls": {"serverName": "dot.reload.test"},
                     "settings": {"idleTimeoutSecs": 30}
                 }],
                 "final": "dot"
@@ -4116,7 +4121,7 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         };
         let (auth, platform) = permissive_authority_and_platform();
         let parts = spawn_configured_network_with_platform(&prepared, platform).unwrap();
-        let dom = DomainName::new("cached.g09.test").unwrap();
+        let dom = DomainName::new("cached.reload.test").expect("cached test name");
 
         // Positive 1: 1st query handshakes DoT and populates dns.cache.
         let r1 = parts
@@ -4136,7 +4141,7 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         assert_eq!(handshakes.load(Ordering::Acquire), 1);
 
         // Positive 2: 2nd query for different domain reuses the idle DoT connection (still 1 handshake).
-        let dom2 = DomainName::new("reuse.g09.test").unwrap();
+        let dom2 = DomainName::new("reuse.reload.test").expect("pool reuse test name");
         let _r2 = parts
             .resolver
             .lookup_frontend_with_context(
@@ -4189,7 +4194,7 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         srv.abort();
     });
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::remove_dir_all(&tmp_dir).expect("remove isolated DoT directory");
 }
 
 #[test]
