@@ -288,6 +288,31 @@ async fn get_finish_propagates_connection_close_even_with_no_error() {
 }
 
 #[tokio::test]
+async fn body_reset_after_delivery_stays_an_error_when_read_again() {
+    with_peer(async |mut peer| {
+        let (stream, mut response) = peer.stopped_get(Code::H3_NO_ERROR).await;
+        let mut reader = Reader::h3(finish_get(stream).await.expect("GET end"), TRACE, "download");
+        response.send_response(Response::new(())).await.expect("response");
+        response.send_data(Bytes::from_static(b"first")).await.expect("body prefix");
+        let mut prefix = [0; 5];
+        reader.read_exact(&mut prefix).await.expect("delivered prefix");
+        assert_eq!(&prefix, b"first");
+
+        // Observe the prefix before resetting, so the reset tests the body
+        // state independently of QUIC packet arrival order.
+        response.stop_stream(Code::H3_REQUEST_CANCELLED);
+        let error = reader.read_u8().await.expect_err("response was cancelled");
+        assert!(matches!(
+            error.get_ref().and_then(|cause| cause.downcast_ref::<StreamError>()),
+            Some(StreamError::RemoteTerminate { code: Code::H3_REQUEST_CANCELLED, .. })
+        ), "{error:?}");
+        for _ in 0..2 {
+            assert_eq!(reader.read_u8().await.expect_err("body reset became EOF").kind(), error.kind());
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn stopped_get_keeps_response_reset_and_deadline_observable() {
     with_peer(async |mut peer| {
         let (stream, mut response) = peer.stopped_get(Code::H3_NO_ERROR).await;
