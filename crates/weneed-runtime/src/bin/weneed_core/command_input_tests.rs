@@ -11,6 +11,7 @@ use super::SharedCliHost;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use weneed_runtime::{CoreInstance, CoreStartFailure};
 
 struct FailedInput;
 
@@ -22,14 +23,8 @@ impl io::Read for FailedInput {
 
 fn running() -> Arc<SharedCliHost> {
     let options = CliStartupOptions::default();
-    let source = cli_signal_reload_tests::minimal_native_socks_json(
-        weneed_protocols::test_ports::free_v4_tcp_port(),
-    );
     let dir = std::env::temp_dir();
-    let (plan, lifecycle, _) =
-        prepare_from_json_text(&source, &dir, GrpcResponsePolicy::Strict, None, &options)
-            .map_err(super::super::CliLoadError::into_message)
-            .expect("prepare the local CLI host");
+    let (instance, lifecycle) = start_listener(&options, &dir);
     let shared = SharedCliHost::new(CliState {
         host: None,
         config_path: dir.join("local-input-fixture.json"),
@@ -37,8 +32,49 @@ fn running() -> Arc<SharedCliHost> {
         root: None,
         startup_options: options,
     });
-    shared.install_active(plan.start().expect("start local listener"), lifecycle);
+    shared.install_active(instance, lifecycle);
     shared
+}
+
+fn start_listener(
+    options: &CliStartupOptions,
+    dir: &std::path::Path,
+) -> (CoreInstance, super::NativeLifecyclePlan) {
+    // The CLI requires a nonzero port and binds it itself. Keep the reservation
+    // through preparation and handle a competing bind only after clean rollback.
+    let mut retries = 3;
+    loop {
+        let reservation =
+            weneed_protocols::test_ports::reserve_v4_tcp().expect("reserve CLI listener");
+        let port = reservation
+            .local_addr()
+            .expect("reserved socket address")
+            .port();
+        let source = cli_signal_reload_tests::minimal_native_socks_json(port);
+        let (plan, lifecycle, _) =
+            prepare_from_json_text(&source, dir, GrpcResponsePolicy::Strict, None, options)
+                .map_err(super::super::CliLoadError::into_message)
+                .expect("prepare the local CLI host");
+        drop(reservation);
+        match plan.start() {
+            Ok(instance) => return (instance, lifecycle),
+            Err(error) => {
+                let report = error.report();
+                assert!(
+                    matches!(
+                        error.failure(),
+                        CoreStartFailure::NativeRawSocks { kind: io::ErrorKind::AddrInUse }
+                    ) && retries > 0
+                        && report.runtime_failure().is_none()
+                        && report.cleanup_failures().is_empty()
+                        && !report.cleanup_failures_truncated()
+                        && !report.shutdown_bound_exceeded(),
+                    "CLI listener on {port} failed with {error:?}, {report:?}"
+                );
+                retries -= 1;
+            }
+        }
+    }
 }
 
 fn check_stop_order(already_stopping: bool) -> Option<io::ErrorKind> {
