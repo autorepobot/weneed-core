@@ -24,6 +24,7 @@ use weneed_config_adapter::{
 };
 
 use weneed_platform_net::connection_budget::{ConnectionBudget, ConnectionPermit};
+use weneed_platform_net::platform_network::OutboundSocket;
 use weneed_dns::h2_peer_settings::FirstServerSettingsIo;
 use crate::vless_raw_io::RawIo;
 use crate::vless_raw_native::VlessRawPrepareError;
@@ -659,10 +660,13 @@ impl ParentPool {
         registry: &DriverRegistry,
         dial: &Dial<'_>,
     ) -> Result<ParentSelection, VlessRawFailure> {
+        io.enable_xhttp_h2_peer_eof();
+        // Keep the pool charge with the actual carrier. OutboundSocket drops
+        // the IO before waking another dial, even for an unpolled driver.
+        let io = OutboundSocket::new(io, physical);
         if !self.security.accepts_alpn(io.negotiated_alpn()) {
             return Err(failure(Kind::ProtocolVersion));
         }
-        io.enable_xhttp_h2_peer_eof();
         let path = io.network_lease().cloned();
         let tls_guard = io.effective_tls_session_guard();
         let outer_plaintext =
@@ -751,7 +755,6 @@ impl ParentPool {
         let stop = registry.stop().clone();
         let mut idle_drain = registry.watch_idle_drain();
         registry.launch_h2_driver(async move {
-            let _physical = physical;
             tokio::pin!(driver);
             loop {
                 tokio::select! {

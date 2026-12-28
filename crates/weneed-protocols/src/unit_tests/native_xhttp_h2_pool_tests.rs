@@ -21,6 +21,9 @@ mod split_close;
 #[path = "xhttp_h2_idle_drain.rs"]
 mod idle_drain;
 
+#[path = "xhttp_h2_physical_budget.rs"]
+mod physical_budget;
+
 type Incoming = (
     http::Request<h2::RecvStream>,
     h2::server::SendResponse<Bytes>,
