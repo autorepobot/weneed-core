@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #[cfg(feature = "udp-relay")]
-use std::collections::{HashMap, VecDeque};
+mod sessions;
+
 use std::io;
 #[cfg(feature = "udp-relay")]
 use std::net::SocketAddr;
@@ -96,12 +97,12 @@ pub async fn run_shadowsocks_bare_udp_listener(
         let socket = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
         let method = prepared.runtime.method();
         let nat_plan = prepared.plan.udp_nat();
-        let mut adaptive_sessions: HashMap<BareAdaptiveSessionKey, BareAdaptiveSessionEntry> =
-            HashMap::new();
-        let mut adaptive_order: VecDeque<BareAdaptiveSessionKey> = VecDeque::new();
-        let mut relay_sessions: HashMap<BareRelaySessionKey, BareRelaySessionEntry> =
-            HashMap::new();
-        let mut relay_order: VecDeque<BareRelaySessionKey> = VecDeque::new();
+        let mut adaptive_sessions: sessions::Sessions<
+            BareAdaptiveSessionKey,
+            BareAdaptiveSessionEntry,
+        > = sessions::Sessions::new(nat_plan.max_sessions.is_none().then_some(SS_NAT_CAP));
+        let mut relay_sessions: sessions::Sessions<BareRelaySessionKey, BareRelaySessionEntry> =
+            sessions::Sessions::new(Some(SS_NAT_CAP));
         let mut nat_tasks = JoinSet::new();
         let workers_stop = CancellationToken::new();
         let mut sweep = tokio::time::interval(Duration::from_secs(30));
@@ -200,7 +201,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 account_id: account_id.clone(),
                                 client_session_id,
                             };
-                            if let Some(entry) = adaptive_sessions.get_mut(&sess_key) {
+                            if let Some(entry) = adaptive_sessions.get(&sess_key) {
                                 if !prepared.runtime.is_user_still_active(&entry.account_id) || entry.cancel.is_cancelled() {
                                     entry.cancel.cancel();
                                     adaptive_sessions.remove(&sess_key);
@@ -311,15 +312,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 watcher_stop.clone(),
                             );
                             let (tx, mut rx) = mpsc::channel::<(Destination, Vec<u8>)>(64);
-                            if nat_plan.max_sessions.is_none()
-                                && adaptive_sessions.len() >= SS_NAT_CAP
-                                && let Some(old_k) = adaptive_order.pop_front()
-                                && let Some(old_e) = adaptive_sessions.remove(&old_k)
-                            {
-                                old_e.cancel.cancel();
-                            }
-                            adaptive_order.push_back(sess_key.clone());
-                            adaptive_sessions.insert(
+                            if let Some(displaced) = adaptive_sessions.insert(
                                 sess_key,
                                 BareAdaptiveSessionEntry {
                                     account_id: account_id.clone(),
@@ -327,7 +320,9 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                     pool: Arc::clone(&pool),
                                     cancel: sess_cancel.clone(),
                                 },
-                            );
+                            ) {
+                                displaced.cancel.cancel();
+                            }
 
                             let _ = tx.try_send((target.destination, payload));
                             let sock_c = Arc::clone(&socket);
@@ -413,7 +408,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                 peer,
                                 destination_account_id: destination_account_id.clone(),
                             };
-                            if let Some(entry) = relay_sessions.get_mut(&relay_key) {
+                            if let Some(entry) = relay_sessions.get(&relay_key) {
                                 if !prepared.runtime.is_user_still_active(&entry.account_id) || entry.cancel.is_cancelled() {
                                     entry.cancel.cancel();
                                     relay_sessions.remove(&relay_key);
@@ -507,14 +502,7 @@ pub async fn run_shadowsocks_bare_udp_listener(
                             );
                             let (mut r, mut w) = conn.split();
                             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-                            if relay_sessions.len() >= SS_NAT_CAP
-                                && let Some(old_k) = relay_order.pop_front()
-                                && let Some(old_e) = relay_sessions.remove(&old_k)
-                            {
-                                old_e.cancel.cancel();
-                            }
-                            relay_order.push_back(relay_key.clone());
-                            relay_sessions.insert(
+                            if let Some(displaced) = relay_sessions.insert(
                                 relay_key,
                                 BareRelaySessionEntry {
                                     account_id: destination_account_id.clone(),
@@ -522,7 +510,9 @@ pub async fn run_shadowsocks_bare_udp_listener(
                                     cancel: sess_cancel.clone(),
                                     _permit: relay_permit,
                                 },
-                            );
+                            ) {
+                                displaced.cancel.cancel();
+                            }
 
                             let sock_c = Arc::clone(&socket);
                             let prep_c = Arc::clone(&prepared);
@@ -608,10 +598,10 @@ pub async fn run_shadowsocks_bare_udp_listener(
             }
         };
         workers_stop.cancel();
-        for (_, e) in adaptive_sessions {
+        for e in adaptive_sessions.into_values() {
             e.cancel.cancel();
         }
-        for (_, e) in relay_sessions {
+        for e in relay_sessions.into_values() {
             e.cancel.cancel();
         }
         if tokio::time::timeout(Duration::from_secs(2), async {
