@@ -145,3 +145,36 @@ fn truly_exhausted_tiny_pool_still_returns_servfail() {
         assert_eq!(pool.lookup_ip(ip, t0), FakeIpReverseLookup::Mapped(domain));
     }
 }
+
+#[test]
+fn smallest_ipv6_range_wraps_and_recycles_only_after_lease_expiry() {
+    let mut plan = ipv6_plan(16);
+    let network = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0);
+    plan.ipv6_range = Some(IpPrefix::new(IpAddr::V6(network), 125).expect("small IPv6 pool"));
+    let mut pool = FakeIpPoolState::new(plan);
+    let start = Instant::now();
+    let mut assigned = Vec::new();
+    for host in 2_u16..=7 {
+        let domain = test_domain(&format!("host-{host}.example"));
+        let ttl = if host == 7 { 10 } else { 60 };
+        let (ips, _) = pool.allocate(&domain, ResolveQuery::IPV6, ttl, start).expect("allocate");
+        let expected = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host));
+        assert_eq!(ips, [expected]);
+        assigned.push((domain, expected));
+    }
+    let replacement = test_domain("replacement.example");
+    let expiry = start + Duration::from_secs(10);
+    assert_eq!(
+        pool.allocate(&replacement, ResolveQuery::IPV6, 60, start + Duration::from_secs(9)),
+        Err(LookupFailure::ResponseCode(2))
+    );
+    let (ips, _) = pool.allocate(&replacement, ResolveQuery::IPV6, 60, expiry)
+        .expect("recycle the sole expired assignment");
+    let (_, last) = assigned.pop().expect("last address");
+    assert_eq!(ips, [last]);
+    assert_eq!(pool.lookup_ip(last, expiry), FakeIpReverseLookup::Mapped(replacement));
+    for (domain, ip) in assigned {
+        assert_eq!(pool.lookup_ip(ip, expiry), FakeIpReverseLookup::Mapped(domain));
+    }
+    assert_eq!(pool.entries.len(), 6);
+}
