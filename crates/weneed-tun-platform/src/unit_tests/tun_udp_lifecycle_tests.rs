@@ -11,6 +11,9 @@ use tokio::task::JoinSet;
 use weneed_tun_tcp::test_support::encode_udp_packet;
 use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig, TunUdpPacketConfig, UdpDatagram};
 
+#[path = "tun_udp_resource_tests.rs"]
+mod resource_tests;
+
 #[test]
 fn nat_idle_deadline_disables_zero_and_handles_unrepresentable_intervals() {
     let now = tokio::time::Instant::now();

@@ -699,7 +699,14 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             }
         }
         Writer::Mapped(writer) => {
-            let _ = writer.close().await;
+            // Always release the association's background tasks, preserving
+            // cancellation or a preceding transport failure as the primary end.
+            if let Err(error) = writer.close().await
+                && !stop.is_cancelled()
+                && !matches!(record.end, TunUdpEnd::Failed(_))
+            {
+                record.end = TunUdpEnd::Failed(format!("UDP close: {error:?}"));
+            }
         }
     }
     let a = last_active
