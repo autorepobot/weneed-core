@@ -22,6 +22,8 @@ use weneed_runtime::{
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
+#[path = "foundation_concurrency/rates.rs"]
+mod rates;
 mod runner_compat;
 
 const POLL: Duration = Duration::from_millis(5);
@@ -330,16 +332,10 @@ fn print_round(phase: &str, round: usize, args: Args, result: &RoundResult) {
         .collect::<Vec<_>>();
     connect.sort_unstable();
     total.sort_unstable();
-    let successful_bytes = result
-        .successes
-        .iter()
-        .map(|success| success.bytes)
-        .sum::<usize>();
-    let elapsed_micros = result.elapsed.as_micros().max(1);
-    let sessions_per_second_milli =
-        (result.successes.len() as u128).saturating_mul(1_000_000_000) / elapsed_micros;
-    let application_mib_per_second_milli =
-        (successful_bytes as u128).saturating_mul(2_000_000_000) / elapsed_micros / (1024 * 1024);
+    let (sessions_per_second_milli, application_mib_per_second_milli) = rates::per_second_milli(
+        result.successes.iter().map(|success| success.bytes),
+        result.elapsed.as_micros(),
+    );
     println!(
         "FOUNDATION_CONCURRENCY_ROUND|phase={phase}|round={round}|concurrency={}|success={}|failure={}|elapsed_us={}|sessions_per_second_milli={sessions_per_second_milli}|application_mib_per_second_milli={application_mib_per_second_milli}|connect_p50_us={}|connect_p95_us={}|connect_p99_us={}|total_p50_us={}|total_p95_us={}|total_p99_us={}|failures={}",
         args.concurrency,
