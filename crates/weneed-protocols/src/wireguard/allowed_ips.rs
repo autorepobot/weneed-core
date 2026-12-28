@@ -75,24 +75,16 @@ impl WgCidr {
         }
     }
 
+    /// Compare only the shared prefix, even for directly constructed values.
+    /// A prefix longer than the address width can never match.
     #[must_use]
     pub const fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (Self::V4 { network, prefix }, IpAddr::V4(v4)) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix as u32)
-                };
-                (u32::from_be_bytes(v4.octets()) & mask) == network
+                (v4.to_bits() ^ network).leading_zeros() >= prefix as u32
             }
             (Self::V6 { network, prefix }, IpAddr::V6(v6)) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    !0u128 << (128 - prefix as u32)
-                };
-                (u128::from_be_bytes(v6.octets()) & mask) == network
+                (v6.to_bits() ^ network).leading_zeros() >= prefix as u32
             }
             _ => false,
         }
@@ -448,6 +440,56 @@ mod tests {
 
     fn cidr6(s: &str, prefix: u8) -> WgCidr {
         WgCidr::from_ip_prefix(IpAddr::V6(s.parse().expect("v6")), prefix).expect("valid v6 cidr")
+    }
+
+    #[test]
+    fn direct_cidr_membership_rejects_out_of_range_prefixes() {
+        for prefix in 33..=u8::MAX {
+            let cidr = WgCidr::V4 { network: 0, prefix };
+            assert!(!cidr.contains(Ipv4Addr::UNSPECIFIED.into()), "{cidr:?}");
+        }
+        for prefix in 129..=u8::MAX {
+            let cidr = WgCidr::V6 { network: 0, prefix };
+            assert!(!cidr.contains(Ipv6Addr::UNSPECIFIED.into()), "{cidr:?}");
+        }
+    }
+
+    #[test]
+    fn direct_cidr_membership_compares_only_the_requested_prefix() {
+        let v4 = Ipv4Addr::new(192, 0, 2, 129);
+        let v6 = Ipv6Addr::new(0x2001, 0xdb8, 7, 0, 0, 0, 0, 3);
+        for prefix in 0..=32 {
+            let cidr = WgCidr::V4 {
+                network: v4.to_bits(),
+                prefix,
+            };
+            assert!(cidr.contains(v4.into()), "{cidr:?}");
+            assert!(!cidr.contains(v6.into()));
+            for bit in 0..32 {
+                let other = Ipv4Addr::from_bits(v4.to_bits() ^ (1 << (31 - bit)));
+                assert_eq!(
+                    cidr.contains(other.into()),
+                    bit >= prefix,
+                    "{cidr:?} bit {bit}"
+                );
+            }
+        }
+        for prefix in 0..=128 {
+            let cidr = WgCidr::V6 {
+                network: v6.to_bits(),
+                prefix,
+            };
+            assert!(cidr.contains(v6.into()), "{cidr:?}");
+            assert!(!cidr.contains(v4.into()));
+            for bit in 0..128 {
+                let other = Ipv6Addr::from_bits(v6.to_bits() ^ (1 << (127 - bit)));
+                assert_eq!(
+                    cidr.contains(other.into()),
+                    bit >= prefix,
+                    "{cidr:?} bit {bit}"
+                );
+            }
+        }
     }
 
     #[test]
