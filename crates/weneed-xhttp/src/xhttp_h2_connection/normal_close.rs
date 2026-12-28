@@ -3,7 +3,7 @@
 
 //! One original-policy absolute budget, armed by the library's real close phase.
 use super::{
-    CancellationWaiter, ConnectionLoopFailure, ConnectionRouteRefs, FirstSettingsIo, H2HandshakeIo,
+    CancellationWaiter, ConnectionLoopFailure, ConnectionRouteRefs, ConnectionWatch, FirstSettingsIo, H2HandshakeIo,
     RequestCompletion, XhttpH2ConnectionPolicy, XhttpH2ConnectionReport, abort_request_tasks,
     collect_request_tasks, spawn_request,
 };
@@ -115,6 +115,7 @@ pub(super) async fn join_requests(
     timer: Pin<&mut Sleep>,
     budget: &mut Budget,
     owner: Option<(CancellationWaiter<'_>, XhttpH2ConnectionPolicy)>,
+    auth: Option<&mut ConnectionWatch>,
 ) -> Result<(), ConnectionLoopFailure> {
     if requests.is_empty() {
         return Ok(());
@@ -123,6 +124,17 @@ pub(super) async fn join_requests(
         biased;
         () = budget.wait_for_join_limit(timer, owner) => {}
         () = collect_request_tasks(requests, report) => return Ok(()),
+        // Race only the wait. Once an owner has committed a terminal reason,
+        // a later withdrawal must not interrupt its cleanup or erase the error.
+        _ = async {
+            match auth {
+                Some(watch) if watch.draining() && watch.watching() => watch.next().await,
+                _ => std::future::pending().await,
+            }
+        } => {
+            abort_request_tasks(requests, report).await;
+            return Ok(());
+        }
     }
     if budget.started() {
         return Err(expired(requests, report, budget).await);
@@ -172,7 +184,7 @@ pub(super) async fn drain(
             }
         }
     };
-    terminal.and(join_requests(requests, report, timer.as_mut(), budget, None).await)
+    terminal.and(join_requests(requests, report, timer.as_mut(), budget, None, None).await)
 }
 
 #[cfg(test)]

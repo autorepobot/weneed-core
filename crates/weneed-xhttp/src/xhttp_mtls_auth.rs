@@ -14,6 +14,8 @@ use weneed_tls_certs::tls_client_auth::{
     ClientAuthStatus, ClientCertificateAdmission, ClientPrincipalIdentity, mtls_drain_timeout,
 };
 
+pub(crate) mod watch;
+
 /// Default independent upper bound on retired `sessionId` tombstones.
 /// Does NOT consume `maxPendingSessions`, `maxSessions`, `maxStreams`, or `maxBufferedBytes`.
 pub const DEFAULT_MAX_RETIRED_SESSION_TOMBSTONES: usize = 16_384;

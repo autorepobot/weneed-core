@@ -120,6 +120,7 @@ async fn owner_stop_during_peer_join_keeps_the_original_phase_and_aborts_once() 
             timer.as_mut(),
             &mut budget,
             Some((&mut cancelled, policy)),
+            None,
         ),
     )
     .await
@@ -168,7 +169,7 @@ async fn request_join_reuses_partly_consumed_original_close_deadline() {
     // Fixture watchdog is shorter than a renewed default5s, longer than the
     // original1s remainder. It never causes the product task abortion.
     let result = tokio::time::timeout(Duration::from_secs(3),
-        join_requests(&mut requests, &mut report, timer.as_mut(), &mut budget, None)).await
+        join_requests(&mut requests, &mut report, timer.as_mut(), &mut budget, None, None)).await
         .expect("request join replaced the remaining budget with a fresh timeout");
     match result {
         Err(ConnectionLoopFailure::NormalCloseTimedOut { started: actual_start, deadline }) => {
@@ -186,4 +187,67 @@ async fn request_join_reuses_partly_consumed_original_close_deadline() {
     assert_eq!(report.requests_aborted, 1);
     assert_eq!(report.request_panics, 0);
     assert!(report.last_shutdown_failure().is_some());
+}
+
+#[tokio::test]
+async fn auth_close_retains_a_gone_peer_and_propagates_independent_failure() {
+    let (client, peer) = tokio::io::duplex(64);
+    drop(peer);
+    let Err(closed) = h2::client::handshake(client).await else {
+        panic!("peer was closed before the HTTP/2 preface");
+    };
+    assert_eq!(closed.get_io().expect("peer failure").kind(), io::ErrorKind::BrokenPipe);
+    let mut report = XhttpH2ConnectionReport::default();
+    assert!(report.auth_close_error(closed).is_ok());
+    assert!(report.last_shutdown_failure().is_some());
+    let failure = report.auth_close_error(h2::Reason::INTERNAL_ERROR.into());
+    assert!(matches!(failure, Err(ConnectionLoopFailure::Connection(source))
+        if source.reason() == Some(h2::Reason::INTERNAL_ERROR)));
+}
+
+#[tokio::test]
+async fn a_ready_peer_timeout_is_not_erased_by_a_simultaneous_withdrawal() {
+    use std::sync::atomic::AtomicU64;
+    use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
+
+    for expired in [true, false] {
+        let admission = ClientCertificateAdmission::from_watch_for_test(
+            1, Arc::new(AtomicU64::new(2)), tokio::sync::watch::Sender::new(2),
+            false, None, None, None,
+        );
+        let mut auth = ConnectionWatch::new(Some(&admission));
+        auth.begin_drain(Some(&admission));
+        let mut requests = JoinSet::new();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let guard = RequestDropped(Arc::clone(&dropped));
+        let (start, ready) = tokio::sync::oneshot::channel();
+        requests.spawn(async move {
+            let _guard = guard;
+            start.send(()).expect("waiter");
+            std::future::pending::<RequestCompletion>().await
+        });
+        ready.await.expect("in-flight request");
+        let timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(timer);
+        let mut budget = Budget::default();
+        let limit = if expired { Duration::ZERO } else { Duration::from_secs(600) };
+        budget.observe(Some(Instant::now()), timer.as_mut(), limit);
+        if expired {
+            timer.as_mut().await;
+        }
+        let mut report = XhttpH2ConnectionReport::default();
+        let result = tokio::time::timeout(Duration::from_secs(30), join_requests(
+            &mut requests, &mut report, timer.as_mut(), &mut budget, None, Some(&mut auth),
+        )).await.expect("join decision");
+        if expired {
+            assert!(matches!(result, Err(ConnectionLoopFailure::NormalCloseTimedOut { .. })));
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(report.drain_timeouts(), usize::from(expired));
+        assert_eq!(report.requests_aborted(), 1);
+        assert_eq!(report.request_panics(), 0);
+        assert_eq!(dropped.load(Ordering::Acquire), 1);
+        assert!(requests.is_empty());
+    }
 }

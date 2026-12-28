@@ -51,6 +51,12 @@ pub enum ClientAuthStatus {
     Expired,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchTarget {
+    Invalidation,
+    Revocation,
+}
+
 /// Computes the spec-mandated mTLS bounded drain cap (`minNonZero(connIdleTimeoutSecs, 30s)`).
 /// When `conn_idle_timeout` is `None` or `Duration::ZERO`, returns `30s`.
 #[must_use]
@@ -808,9 +814,21 @@ impl ClientCertificateAdmission {
     ///
     /// Returns immediately if already invalid; pends forever if `!self.needs_monitoring()`.
     pub async fn wait_invalidated(&self) -> ClientAuthStatus {
+        self.wait_for_status(WatchTarget::Invalidation).await
+    }
+
+    /// Wait for an explicit withdrawal while an admitted request is draining.
+    /// The caller owns the original drain deadline. Soft rotations and natural
+    /// expiry cannot rearm it or turn an already stale admission into a busy loop.
+    pub async fn wait_explicit_revocation(&self) {
+        self.wait_for_status(WatchTarget::Revocation).await;
+    }
+
+    async fn wait_for_status(&self, target: WatchTarget) -> ClientAuthStatus {
         if !self.needs_monitoring() {
             return std::future::pending().await;
         }
+        let watch_expiry = target == WatchTarget::Invalidation;
         let mut live_verifier_rx = self
             .live
             .as_ref()
@@ -830,18 +848,22 @@ impl ClientCertificateAdmission {
             if let Some(rx) = auth_gen_rx.as_mut() {
                 let _ = rx.borrow_and_update();
             }
-            let ntp_notified = self.ntp_clock.as_ref().map(|clock| clock.notified());
+            let ntp_notified = self.ntp_clock.as_ref().filter(|_| watch_expiry).map(|clock| clock.notified());
             tokio::pin!(ntp_notified);
             if let Some(fut) = ntp_notified.as_mut().as_pin_mut() {
                 fut.enable();
             }
 
             let st = self.status();
-            if st != ClientAuthStatus::Valid {
+            if (watch_expiry && st != ClientAuthStatus::Valid)
+                || matches!(st, ClientAuthStatus::GenerationRotated { still_verified: false })
+            {
                 return st;
             }
 
-            let sleep_dur = self.expires.map(|exp| {
+            // During a drain only a new verifier or trust generation can
+            // advance this wait. Expiry may already be in the past.
+            let sleep_dur = self.expires.filter(|_| watch_expiry).map(|exp| {
                 let now_ms: u64 = if let Some(clock) = &self.ntp_clock {
                     u64::try_from(clock.now_unix_ms()).unwrap_or(0)
                 } else {

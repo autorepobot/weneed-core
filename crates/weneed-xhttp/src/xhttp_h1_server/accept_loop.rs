@@ -1219,6 +1219,9 @@ fn spawn_mtls_watch(
                 () = forced.cancelled() => {
                     cf.cancel();
                 }
+                () = adm_bg.wait_explicit_revocation() => {
+                    cf.cancel();
+                }
                 () = tokio::time::sleep(drain_cap) => {
                     cf.cancel();
                 }
@@ -1227,3 +1230,7 @@ fn spawn_mtls_watch(
     });
     (child_drain, child_force, Some(AbortOnDrop(handle)))
 }
+
+#[cfg(test)]
+#[path = "mtls_watch_tests.rs"]
+mod mtls_watch_tests;

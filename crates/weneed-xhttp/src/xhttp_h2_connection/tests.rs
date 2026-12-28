@@ -18,6 +18,7 @@ use weneed_config_adapter::{XhttpPlan, parse_native_config_json};
 
 use super::*;
 
+mod auth_close;
 mod receive_window;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);

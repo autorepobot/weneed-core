@@ -22,13 +22,12 @@ use tokio::time::{Instant as TokioInstant, timeout};
 use weneed_config_adapter::XhttpPlan;
 
 use crate::xhttp_mtls_auth::{XhttpMtlsRequestAuth, scope_xhttp_mtls_auth};
+use crate::xhttp_mtls_auth::watch::{ConnectionWatch, Update};
 use crate::{
     XhttpH2ApplicationRoute, XhttpH2ApplicationRouterError, XhttpH2LegacyRequest,
     XhttpH2RequestEnvelope, XhttpH2RequestEnvelopeBuildError,
 };
-use weneed_tls_certs::tls_client_auth::{
-    ClientAuthStatus, ClientCertificateAdmission, mtls_drain_timeout,
-};
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 
 #[path = "xhttp_h2_connection/normal_close.rs"]
 mod normal_close;
@@ -477,6 +476,17 @@ impl XhttpH2ConnectionReport {
 
     fn record_shutdown_failure(&mut self, error: String) {
         self.last_shutdown_failure = Some(bounded_failure(error));
+    }
+
+    fn auth_close_error(&mut self, error: h2::Error) -> Result<(), ConnectionLoopFailure> {
+        // All requests have been reaped and this endpoint has already ended
+        // admission. A peer can leave before the final GOAWAY write completes.
+        if error.get_io().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe) {
+            self.record_shutdown_failure(format!("peer left during H2 client policy close: {error}"));
+            Ok(())
+        } else {
+            Err(ConnectionLoopFailure::Connection(error))
+        }
     }
 }
 
@@ -1032,21 +1042,7 @@ impl XhttpH2ConnectionService {
         // Stack-owned and never polled while the connection remains active.
         let normal_timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(normal_timer);
-        let mtls_monitoring = mtls_admission
-            .as_ref()
-            .is_some_and(ClientCertificateAdmission::needs_monitoring);
-        let mut mtls_draining = false;
-        let mtls_drain_cap = mtls_drain_timeout(None);
-        let mtls_drain_timer = tokio::time::sleep(Duration::ZERO);
-        tokio::pin!(mtls_drain_timer);
-        let mtls_wait_admission = mtls_admission.clone();
-        let mtls_wait = async move {
-            match mtls_wait_admission {
-                Some(adm) if adm.needs_monitoring() => adm.wait_invalidated().await,
-                _ => std::future::pending::<ClientAuthStatus>().await,
-            }
-        };
-        tokio::pin!(mtls_wait);
+        let mut auth = ConnectionWatch::new(mtls_admission.as_ref());
         let terminal = loop {
             tokio::select! {
                 biased;
@@ -1072,44 +1068,25 @@ impl XhttpH2ConnectionService {
                     ).await;
                     return Ok(());
                 }
-                mtls_status = &mut mtls_wait, if mtls_monitoring && !mtls_draining => {
-                    mtls_draining = true;
-                    connection.disable_peer_close_wait_before_start();
-                    report.graceful_shutdowns += 1;
-                    Self::observe_graceful_shutdown(report, requests.len());
-                    connection.graceful_shutdown();
-                    let explicitly_revoked = matches!(
-                        mtls_status,
-                        ClientAuthStatus::GenerationRotated { still_verified: false }
-                    );
-                    if explicitly_revoked {
-                        requests.abort_all();
-                        while let Some(res) = requests.join_next().await {
-                            report.record_join(res);
-                        }
-                        let _ = timeout(
-                            Duration::from_millis(200),
-                            std::future::poll_fn(|cx| connection.poll_closed(cx)),
-                        )
-                        .await;
+                update = auth.next(), if auth.watching() => {
+                    if update == Update::Deadline {
+                        abort_request_tasks(requests, report).await;
                         return Ok(());
+                    }
+                    if !auth.draining() {
+                        // Keep the listener's original reader through the bounded
+                        // policy close. A reciprocal GOAWAY can still be in flight.
+                        report.graceful_shutdowns += 1;
+                        Self::observe_graceful_shutdown(report, requests.len());
+                        connection.graceful_shutdown();
+                    }
+                    if update == Update::Revoked {
+                        abort_request_tasks(requests, report).await;
                     }
                     if requests.is_empty() {
-                        let _ = timeout(
-                            Duration::from_millis(200),
-                            std::future::poll_fn(|cx| connection.poll_closed(cx)),
-                        )
-                        .await;
-                        return Ok(());
+                        return finish_auth_close(connection, cancellation, report).await;
                     }
-                    mtls_drain_timer.as_mut().reset(TokioInstant::now() + mtls_drain_cap);
-                }
-                () = &mut mtls_drain_timer, if mtls_draining => {
-                    requests.abort_all();
-                    while let Some(res) = requests.join_next().await {
-                        report.record_join(res);
-                    }
-                    return Ok(());
+                    auth.begin_drain(mtls_admission.as_ref());
                 }
                 first_settings_result = &mut first_settings, if *awaiting_first_settings => {
                     if first_settings_result.is_err() {
@@ -1125,7 +1102,7 @@ impl XhttpH2ConnectionService {
                 accepted = normal_close.accept(connection, normal_timer.as_mut(), self.policy.shutdown_timeout()) => match accepted {
                     Err(normal_close::Failure::TimedOut) => return Err(normal_close::timeout(requests, report, &normal_close).await),
                     Ok(Some((request, mut respond))) => {
-                        if mtls_draining
+                        if auth.draining()
                             || mtls_admission
                                 .as_ref()
                                 .is_some_and(|adm| !adm.allows_request())
@@ -1138,10 +1115,10 @@ impl XhttpH2ConnectionService {
                                 http::header::CACHE_CONTROL,
                                 http::HeaderValue::from_static("no-store"),
                             );
-                            let _ = respond.send_response(response, true);
-                            if !mtls_draining {
-                                mtls_draining = true;
-                                connection.disable_peer_close_wait_before_start();
+                            if let Err(error) = respond.send_response(response, true) {
+                                report.record_request_failure(format!("H2 client policy response failed: {error}"));
+                            }
+                            if !auth.draining() {
                                 report.graceful_shutdowns += 1;
                                 Self::observe_graceful_shutdown(report, requests.len());
                                 connection.graceful_shutdown();
@@ -1149,19 +1126,13 @@ impl XhttpH2ConnectionService {
                                     .as_ref()
                                     .is_some_and(ClientCertificateAdmission::is_explicitly_revoked)
                                 {
-                                    requests.abort_all();
-                                    while let Some(res) = requests.join_next().await {
-                                        report.record_join(res);
-                                    }
-                                    return Ok(());
+                                    abort_request_tasks(requests, report).await;
+                                    return finish_auth_close(connection, cancellation, report).await;
                                 }
                                 if requests.is_empty() {
-                                    let _ = timeout(Duration::from_millis(200), connection.accept()).await;
-                                    return Ok(());
+                                    return finish_auth_close(connection, cancellation, report).await;
                                 }
-                                mtls_drain_timer
-                                    .as_mut()
-                                    .reset(TokioInstant::now() + mtls_drain_cap);
+                                auth.begin_drain(mtls_admission.as_ref());
                             }
                             continue;
                         }
@@ -1193,13 +1164,8 @@ impl XhttpH2ConnectionService {
                     if let Some(result) = completed {
                         report.record_join(result);
                     }
-                    if mtls_draining && requests.is_empty() {
-                        let _ = timeout(
-                            Duration::from_millis(200),
-                            std::future::poll_fn(|cx| connection.poll_closed(cx)),
-                        )
-                        .await;
-                        return Ok(());
+                    if auth.draining() && requests.is_empty() {
+                        return finish_auth_close(connection, cancellation, report).await;
                     }
                 }
             }
@@ -1212,6 +1178,7 @@ impl XhttpH2ConnectionService {
             normal_timer.as_mut(),
             &mut normal_close,
             Some((cancellation, self.policy)),
+            Some(&mut auth),
         )
         .await;
         terminal.and(joined)
@@ -1589,6 +1556,24 @@ async fn drain_connection(
                 }
             }
         }
+    }
+}
+
+async fn finish_auth_close(
+    connection: &mut h2::server::Connection<FirstSettingsIo<H2HandshakeIo>, Bytes>,
+    stop: CancellationWaiter<'_>,
+    report: &mut XhttpH2ConnectionReport,
+) -> Result<(), ConnectionLoopFailure> {
+    // Retain the existing bounded opportunity to flush GOAWAY and resets.
+    // A completed transport failure is distinct from the end of that opportunity.
+    let close = std::future::poll_fn(|cx| connection.poll_closed(cx));
+    tokio::select! {
+        biased;
+        result = timeout(Duration::from_millis(200), close) => match result {
+            Ok(Err(error)) => report.auth_close_error(error),
+            Ok(Ok(())) | Err(_) => Ok(()),
+        },
+        () = stop => Ok(()),
     }
 }
 

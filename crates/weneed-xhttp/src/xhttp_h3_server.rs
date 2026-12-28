@@ -19,6 +19,7 @@ use std::{
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use weneed_config_adapter::{XhttpMode, XhttpPlan};
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 pub use weneed_h3_transport::{
     endpoint::H3EndpointOwner,
     task_runtime::{LiveCounts, TrackedRuntime},
@@ -38,11 +39,15 @@ use crate::xhttp_application_request::{
     ExtractedMetadata, MetadataExtractionError, PacketPayloadError,
 };
 use crate::xhttp_h2_application_router::XhttpH2ApplicationRouter;
+use crate::xhttp_mtls_auth::watch::{ConnectionWatch, Update};
 use crate::xhttp_packet_application::XhttpPacketApplication;
 use crate::xhttp_session_registry::XhttpSessionRegistryPolicy;
 
 #[path = "xhttp_h3_lifecycle.rs"]
 mod lifecycle;
+
+#[path = "xhttp_h3_auth_control.rs"]
+mod auth_control;
 
 #[cfg(feature = "transport-xhttp-h3")]
 #[path = "xhttp_h3_core_requests.rs"]
@@ -1497,14 +1502,53 @@ async fn terminal_step<F: std::future::Future>(
 type RequestTaskResult = Result<(), Arc<H3RequestFailureObservation>>;
 type RequestTasks = tokio::task::JoinSet<RequestTaskResult>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClientAbort {
+    Revoked,
+    DrainDeadline,
+}
+
 #[derive(Default)]
 struct ConnectionWork {
     failed: bool,
+    client_abort: Option<ClientAbort>,
     join_failed: bool,
     fatal: Option<String>,
 }
 
 impl ConnectionWork {
+    fn revoke(
+        &mut self,
+        requests: &mut RequestTasks,
+        quic: &weneed_h3_transport::quinn::Connection,
+    ) {
+        self.client_abort = Some(ClientAbort::Revoked);
+        requests.abort_all();
+        quic.close(0x10c_u32.into(), b"client certificate revoked");
+        self.failed = true;
+    }
+
+    fn expire_drain(
+        &mut self,
+        requests: &mut RequestTasks,
+        shared: &ServerShared,
+        quic: &weneed_h3_transport::quinn::Connection,
+    ) {
+        self.client_abort = Some(ClientAbort::DrainDeadline);
+        shared.observer.start_stage("mtls_timeout_cleanup", Some(quic.stable_id()));
+        requests.abort_all();
+    }
+
+    fn record_join_error(&mut self, error: &tokio::task::JoinError) {
+        // Only this owner's deliberate abort can explain a cancelled join.
+        // Keep panics, unrelated cancellations and the first endpoint error.
+        if self.client_abort.is_some() && error.is_cancelled() {
+            return;
+        }
+        self.join_failed = true;
+        self.fatal.get_or_insert_with(|| format!("server request task join failed: {error}"));
+    }
+
     fn close_failed_connection(
         &mut self,
         shared: &ServerShared,
@@ -1553,9 +1597,9 @@ impl ConnectionWork {
                 self.close_failed_connection(shared, quic);
             }
             Err(error) => {
-                self.join_failed = true;
-                self.fatal
-                    .get_or_insert_with(|| format!("server request task join failed: {error}"));
+                self.record_join_error(&error);
+                // A deadline still retires and counts the affected connection.
+                // An explicit revocation has already closed its own carrier.
                 self.close_failed_connection(shared, quic);
             }
         }
@@ -1564,7 +1608,7 @@ impl ConnectionWork {
 
 enum H3RecvOutcome<R> {
     Request(R),
-    MtlsInvalidated(weneed_tls_certs::tls_client_auth::ClientAuthStatus),
+    MtlsInvalidated(Update),
     Stop,
 }
 
@@ -1575,7 +1619,8 @@ struct H3ConnectionAdmission<'a> {
     quic: &'a weneed_h3_transport::quinn::Connection,
     requests: &'a mut RequestTasks,
     work: &'a mut ConnectionWork,
-    mtls_admission: Option<&'a weneed_tls_certs::tls_client_auth::ClientCertificateAdmission>,
+    mtls_admission: Option<&'a ClientCertificateAdmission>,
+    auth: &'a mut ConnectionWatch,
     #[cfg(feature = "transport-xhttp-h3")]
     outer_permit: Option<weneed_platform_net::connection_budget::InboundSessionPermit>,
 }
@@ -1593,67 +1638,30 @@ async fn admit_connection_requests(admission: H3ConnectionAdmission<'_>) -> bool
         requests,
         work,
         mtls_admission,
+        auth,
         #[cfg(feature = "transport-xhttp-h3")]
         mut outer_permit,
     } = admission;
     let max_requests = shared.max_requests_per_connection();
-    let mtls_monitoring = mtls_admission
-        .is_some_and(weneed_tls_certs::tls_client_auth::ClientCertificateAdmission::needs_monitoring);
-    let mut mtls_draining = false;
     let mut goaway_sent = false;
-    let mtls_drain_cap = weneed_tls_certs::tls_client_auth::mtls_drain_timeout(None);
-    let mtls_drain_timer = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(mtls_drain_timer);
-    let mtls_wait_adm = mtls_admission.cloned();
-    let mtls_wait = async move {
-        match mtls_wait_adm {
-            Some(adm) if adm.needs_monitoring() => adm.wait_invalidated().await,
-            _ => {
-                std::future::pending::<weneed_tls_certs::tls_client_auth::ClientAuthStatus>().await
-            }
-        }
-    };
-    tokio::pin!(mtls_wait);
     loop {
-        while requests.len() >= max_requests {
+        let outcome = if requests.len() >= max_requests {
             tokio::select! {
                 biased;
                 () = shared.stop.cancelled() => return goaway_sent,
-                () = &mut mtls_drain_timer, if mtls_draining => {
-                    requests.abort_all();
-                    return goaway_sent;
-                }
-                mtls_status = &mut mtls_wait, if mtls_monitoring && !mtls_draining => {
-                    mtls_draining = true;
-                    goaway_sent = true;
-                    let _ = terminal_step("server GOAWAY", &shared.observer, connection.send_goaway()).await;
-                    if matches!(
-                        mtls_status,
-                        weneed_tls_certs::tls_client_auth::ClientAuthStatus::GenerationRotated {
-                            still_verified: false
-                        }
-                    ) {
-                        requests.abort_all();
-                        connection.close_abrupt(0x10c, b"client certificate revoked");
-                        work.failed = true;
-                        return goaway_sent;
-                    }
-                    mtls_drain_timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + mtls_drain_cap);
-                }
+                update = auth.next(), if auth.watching() => H3RecvOutcome::MtlsInvalidated(update),
                 joined = requests.join_next() => {
                     if let Some(result) = joined {
                         work.joined_request(result, shared, quic);
                         if work.failed { return goaway_sent; }
                     }
-                    if mtls_draining && requests.is_empty() {
+                    if auth.draining() && requests.is_empty() {
                         return goaway_sent;
                     }
+                    continue;
                 }
             }
-        }
-        let outcome = {
+        } else {
             let receive = connection.recv_request_observed(&shared.counts, || {
                 shared.observer.request_resolver_started();
             });
@@ -1662,12 +1670,8 @@ async fn admit_connection_requests(admission: H3ConnectionAdmission<'_>) -> bool
                 tokio::select! {
                     biased;
                     () = shared.stop.cancelled() => break H3RecvOutcome::Stop,
-                    () = &mut mtls_drain_timer, if mtls_draining => {
-                        requests.abort_all();
-                        break H3RecvOutcome::Stop;
-                    }
-                    mtls_status = &mut mtls_wait, if mtls_monitoring && !mtls_draining => {
-                        break H3RecvOutcome::MtlsInvalidated(mtls_status);
+                    update = auth.next(), if auth.watching() => {
+                        break H3RecvOutcome::MtlsInvalidated(update);
                     }
                     joined = requests.join_next(), if !requests.is_empty() => {
                         if let Some(result) = joined {
@@ -1676,7 +1680,7 @@ async fn admit_connection_requests(admission: H3ConnectionAdmission<'_>) -> bool
                                 break H3RecvOutcome::Stop;
                             }
                         }
-                        if mtls_draining && requests.is_empty() {
+                        if auth.draining() && requests.is_empty() {
                             break H3RecvOutcome::Stop;
                         }
                         // This resolver may already own a partial request head.
@@ -1685,69 +1689,54 @@ async fn admit_connection_requests(admission: H3ConnectionAdmission<'_>) -> bool
                 }
             }
         };
-        let request = match outcome {
-            H3RecvOutcome::MtlsInvalidated(mtls_status) => {
-                mtls_draining = true;
-                goaway_sent = true;
-                let _ = terminal_step("server GOAWAY", &shared.observer, connection.send_goaway())
-                    .await;
-                if matches!(
-                    mtls_status,
-                    weneed_tls_certs::tls_client_auth::ClientAuthStatus::GenerationRotated {
-                        still_verified: false
-                    }
-                ) {
-                    requests.abort_all();
-                    connection.close_abrupt(0x10c, b"client certificate revoked");
-                    work.failed = true;
-                    return goaway_sent;
-                }
-                if requests.is_empty() {
-                    return goaway_sent;
-                }
-                mtls_drain_timer
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + mtls_drain_cap);
-                continue;
+        let incoming = match outcome {
+            H3RecvOutcome::MtlsInvalidated(Update::Deadline) => {
+                work.expire_drain(requests, shared, quic);
+                return goaway_sent;
             }
-            H3RecvOutcome::Request(Ok(request)) => request,
+            H3RecvOutcome::MtlsInvalidated(Update::Revoked) => {
+                work.revoke(requests, quic);
+                return goaway_sent;
+            }
+            H3RecvOutcome::MtlsInvalidated(Update::Drain) => None,
+            H3RecvOutcome::Request(Ok(request)) => Some(request),
             H3RecvOutcome::Request(Err(H3Error::Timeout(_))) => continue,
             // A resolution outcome owned by the incoming stream alone retires
             // only that stream; the healthy connection keeps admitting.
             H3RecvOutcome::Request(Err(error)) if is_resolving_stream_local_end(&error) => continue,
             H3RecvOutcome::Stop | H3RecvOutcome::Request(Err(_)) => return goaway_sent,
         };
-        if mtls_draining || mtls_admission.is_some_and(|adm| !adm.allows_request()) {
-            // Stream-level 403 Forbidden for late/racing post-invalidation H3 streams without
-            // interrupting already-admitted draining streams on this connection.
-            if let Ok(resp) = http::Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .body(())
-            {
-                let _ = request.respond(resp, Bytes::new()).await;
-            }
-            if !mtls_draining {
-                mtls_draining = true;
-                goaway_sent = true;
-                let _ = terminal_step("server GOAWAY", &shared.observer, connection.send_goaway()).await;
-                if mtls_admission.is_some_and(
-                    weneed_tls_certs::tls_client_auth::ClientCertificateAdmission::is_explicitly_revoked,
-                ) {
-                    requests.abort_all();
-                    connection.close_abrupt(0x10c, b"client certificate revoked");
-                    work.failed = true;
+        let request = match incoming {
+            Some(request)
+                if !auth.draining()
+                    && mtls_admission.is_none_or(ClientCertificateAdmission::allows_request) => request,
+            racing => {
+                if mtls_admission.is_some_and(ClientCertificateAdmission::is_explicitly_revoked) {
+                    work.revoke(requests, quic);
+                    return goaway_sent;
+                }
+                // Arm once, before waiting for any write or FIN acknowledgement.
+                auth.begin_drain(mtls_admission);
+                let mut controls = auth_control::Controls { shared, quic, requests, work, auth };
+                if !goaway_sent {
+                    // GOAWAY excludes the next stream. An already accepted
+                    // racing request still owns its stream-level refusal.
+                    goaway_sent = true;
+                    if !controls.goaway(connection).await {
+                        return goaway_sent;
+                    }
+                }
+                if let Some(request) = racing
+                    && !controls.reject(request).await
+                {
                     return goaway_sent;
                 }
                 if requests.is_empty() {
                     return goaway_sent;
                 }
-                mtls_drain_timer
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + mtls_drain_cap);
+                continue;
             }
-            continue;
-        }
+        };
         #[cfg(feature = "transport-xhttp-h3")]
         if shared.access_control.is_some() || outer_permit.is_some() {
             let eff_ip = shared.core.as_ref().map_or_else(
@@ -1807,12 +1796,30 @@ async fn join_connection_requests(
     work: &mut ConnectionWork,
     shared: &ServerShared,
     quic: &weneed_h3_transport::quinn::Connection,
+    auth: &mut ConnectionWatch,
 ) {
     let connection_id = Some(quic.stable_id());
     shared.observer.start_stage("request_join", connection_id);
     let joined = terminal_step("server request join", &shared.observer, async {
-        while let Some(result) = requests.join_next().await {
-            work.joined_request(result, shared, quic);
+        let mut monitor = auth.draining() && auth.watching();
+        while !requests.is_empty() {
+            tokio::select! {
+                biased;
+                joined = requests.join_next() => {
+                    if let Some(result) = joined {
+                        work.joined_request(result, shared, quic);
+                    }
+                }
+                () = shared.stop.cancelled(), if monitor => monitor = false,
+                update = auth.next(), if monitor && !work.failed => {
+                    monitor = false;
+                    if update == Update::Revoked {
+                        work.revoke(requests, quic);
+                    } else {
+                        work.expire_drain(requests, shared, quic);
+                    }
+                }
+            }
         }
     })
     .await;
@@ -1822,6 +1829,9 @@ async fn join_connection_requests(
         work.close_failed_connection(shared, quic);
         // An actual join timeout stays an endpoint failure after owned cleanup.
         requests.shutdown().await;
+    }
+    if work.client_abort == Some(ClientAbort::DrainDeadline) {
+        shared.observer.finish_stage("mtls_timeout_cleanup", connection_id, !work.join_failed);
     }
     shared
         .observer
@@ -1856,6 +1866,7 @@ async fn run_connection(
     };
     let mut requests = RequestTasks::new();
     let mut work = ConnectionWork::default();
+    let mut auth = ConnectionWatch::new(mtls_admission.as_ref());
     let goaway_already_sent = admit_connection_requests(H3ConnectionAdmission {
         connection: &mut connection,
         shared: &shared,
@@ -1864,6 +1875,7 @@ async fn run_connection(
         requests: &mut requests,
         work: &mut work,
         mtls_admission: mtls_admission.as_ref(),
+        auth: &mut auth,
         #[cfg(feature = "transport-xhttp-h3")]
         outer_permit,
     })
@@ -1878,7 +1890,7 @@ async fn run_connection(
             record_connection_shutdown_failure(&mut work, &shared, &quic, &error);
         }
     }
-    join_connection_requests(&mut requests, &mut work, &shared, &quic).await;
+    join_connection_requests(&mut requests, &mut work, &shared, &quic, &mut auth).await;
     let mut h3_shutdown_error = None;
     if work.failed {
         drop(connection);
