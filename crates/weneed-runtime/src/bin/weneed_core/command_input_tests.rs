@@ -24,7 +24,7 @@ impl io::Read for FailedInput {
 fn running() -> Arc<SharedCliHost> {
     let options = CliStartupOptions::default();
     let dir = std::env::temp_dir();
-    let (instance, lifecycle) = start_listener(&options, &dir);
+    let (instance, lifecycle) = start_listener(&options, &dir, drop);
     let shared = SharedCliHost::new(CliState {
         host: None,
         config_path: dir.join("local-input-fixture.json"),
@@ -39,6 +39,7 @@ fn running() -> Arc<SharedCliHost> {
 fn start_listener(
     options: &CliStartupOptions,
     dir: &std::path::Path,
+    mut handoff: impl FnMut(std::net::TcpListener),
 ) -> (CoreInstance, super::NativeLifecyclePlan) {
     // The CLI requires a nonzero port and binds it itself. Keep the reservation
     // through preparation and handle a competing bind only after clean rollback.
@@ -55,7 +56,7 @@ fn start_listener(
             prepare_from_json_text(&source, dir, GrpcResponsePolicy::Strict, None, options)
                 .map_err(super::super::CliLoadError::into_message)
                 .expect("prepare the local CLI host");
-        drop(reservation);
+        handoff(reservation);
         match plan.start() {
             Ok(instance) => return (instance, lifecycle),
             Err(error) => {
@@ -75,6 +76,29 @@ fn start_listener(
             }
         }
     }
+}
+
+#[test]
+fn a_competing_bind_before_start_selects_a_new_listener_after_rollback() {
+    let mut occupied = None;
+    let (instance, _) = start_listener(
+        &CliStartupOptions::default(),
+        &std::env::temp_dir(),
+        |socket| {
+            if occupied.is_none() {
+                occupied = Some(socket);
+            }
+        },
+    );
+    let reserved = occupied
+        .expect("hold the original address through the first bind")
+        .local_addr()
+        .expect("competing address");
+    let addresses = instance.listener_addrs().to_vec();
+    let report = instance.shutdown().expect("join the replacement listener");
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(addresses.len(), 1);
+    assert_ne!(addresses[0], reserved);
 }
 
 fn check_stop_order(already_stopping: bool) -> Option<io::ErrorKind> {

@@ -3967,7 +3967,6 @@ fn dns_doh_h2_direct_validates_status_content_type_and_encoding() {
 )]
 fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-    use std::io::Write as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut suffix = [0_u8; 8];
@@ -4033,6 +4032,8 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         let addr = listener.local_addr().unwrap();
         let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hs_srv = Arc::clone(&handshakes);
+        let failed_handshake = Arc::new(tokio::sync::Notify::new());
+        let failures = Arc::clone(&failed_handshake);
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
@@ -4040,10 +4041,12 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
                 };
                 let cfg = Arc::clone(&srv_cfg);
                 let hs = Arc::clone(&hs_srv);
+                let failed = Arc::clone(&failures);
                 tokio::spawn(async move {
                     let conn = rustls::ServerConnection::new(cfg).unwrap();
                     let mut tls = crate::tls_stream::DnsTlsStream::new(tcp, conn);
                     if tls.complete_server_handshake().await.is_err() {
+                        failed.notify_one();
                         return;
                     }
                     hs.fetch_add(1, Ordering::AcqRel);
@@ -4164,12 +4167,12 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
         // Negative: hot-reload CA1 -> CA2 (advancing tls_auth_gen).
         // Evict both the DNS cache entry and the idle DoT connection. A repeat query
         // must NOT serve stale cache AND must NOT reuse the old idle DoT socket -> fails TLS!
-        {
-            let mut f = std::fs::File::create(&ca_file).unwrap();
-            f.write_all(ca2_pem.as_bytes()).unwrap();
-            f.sync_all().unwrap();
-        }
+        let generation = reg.snapshot().tls_auth_gen;
+        let next = tmp_dir.join("replacement.pem");
+        std::fs::write(&next, ca2_pem).expect("stage replacement trust root");
+        std::fs::rename(next, &ca_file).expect("publish replacement trust root");
         assert!(reg.poll_once() >= 1);
+        assert!(reg.snapshot().tls_auth_gen > generation);
 
         let err = parts
             .resolver
@@ -4189,6 +4192,10 @@ fn dot_pool_and_dns_cache_evict_on_tls_auth_gen_reload() {
             LookupFailure::Network,
             "after CA revocation, cached domain must miss cache, evict idle DoT socket, and fail TLS"
         );
+        tokio::time::timeout(Duration::from_secs(30), failed_handshake.notified())
+            .await
+            .expect("the server observed a new failed TLS handshake");
+        assert_eq!(handshakes.load(Ordering::Acquire), 1);
 
         parts.owner.finish().unwrap();
         srv.abort();
