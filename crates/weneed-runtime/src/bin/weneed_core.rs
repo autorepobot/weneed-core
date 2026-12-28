@@ -907,13 +907,26 @@ fn dispatch_raw_command_bytes(
 
 fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Error>>) {
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    read_commands_from(&mut stdin.lock(), shared, input_error);
+}
+
+fn read_commands_from(
+    reader: &mut impl BufRead,
+    shared: &Arc<SharedCliHost>,
+    input_error: &Mutex<Option<io::Error>>,
+) {
     let mut raw_line = Vec::new();
     loop {
-        let read = read_bounded_command_line(&mut reader, &mut raw_line);
+        let read = match read_bounded_command_line(reader, &mut raw_line) {
+            Ok(input) => input,
+            Err(cause) => {
+                shared.stop_on_read_error(input_error, cause);
+                return;
+            }
+        };
         // Publish stop intent before taking the state lock held during cutover.
-        if matches!(read, Ok(CliCommandLineRead::Eof) | Err(_))
-            || (matches!(read, Ok(CliCommandLineRead::Line)) && raw_line.iter().all(u8::is_ascii_whitespace))
+        if matches!(read, CliCommandLineRead::Eof)
+            || (matches!(read, CliCommandLineRead::Line) && raw_line.iter().all(u8::is_ascii_whitespace))
         {
             shared.request_stop();
         }
@@ -931,16 +944,15 @@ fn read_commands(shared: &Arc<SharedCliHost>, input_error: &Mutex<Option<io::Err
             return;
         }
         let outcome = match read {
-            Ok(CliCommandLineRead::Eof) => Ok(false),
-            Ok(CliCommandLineRead::Overlong) => {
+            CliCommandLineRead::Eof => Ok(false),
+            CliCommandLineRead::Overlong => {
                 let mut stdout = io::stdout();
                 report_command_input_error(&mut stdout, "command input exceeds 64 KiB")
             }
-            Ok(CliCommandLineRead::Line) => {
+            CliCommandLineRead::Line => {
                 let mut stdout = io::stdout();
                 dispatch_raw_command_bytes(shared, &raw_line, &mut stdout)
             }
-            Err(cause) => Err(cause),
         };
         match outcome {
             Ok(true) => continue,
@@ -1837,7 +1849,7 @@ mod cli_signal_reload_tests {
         assert!(parse_cli_options(&[flag.into(), "0".into(), flag.into(), "1".into()]).is_err());
     }
 
-    fn minimal_native_socks_json(port: u16) -> String {
+    pub(super) fn minimal_native_socks_json(port: u16) -> String {
         serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [{

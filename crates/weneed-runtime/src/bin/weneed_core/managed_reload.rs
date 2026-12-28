@@ -19,6 +19,10 @@ use weneed_runtime::{
 
 use super::{CliLoadError, CliState, load_api_reload_candidate};
 
+#[cfg(test)]
+#[path = "command_input_tests.rs"]
+mod command_input_tests;
+
 struct Job {
     request: ApiReloadInvoke,
     response: oneshot::Sender<Result<ApiReloadOutcome, ApiReloadFailure>>,
@@ -58,6 +62,31 @@ impl SharedCliHost {
 
     pub(super) fn request_stop(&self) {
         self.stopping.cancel();
+        self.stop_queue();
+    }
+
+    pub(super) fn stop_on_read_error(
+        &self,
+        input_error: &Mutex<Option<std::io::Error>>,
+        cause: std::io::Error,
+    ) {
+        // The owner can take the active instance as soon as it sees stop.
+        // Publish the initiating failure in the same transition. A reader
+        // that outlives an independent shutdown must not change its result.
+        let mut slot = input_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unused = self.stopping.cancel_with_before_notify(move |first| {
+            let unused = if first { slot.replace(cause) } else { Some(cause) };
+            drop(slot);
+            unused
+        });
+        self.stop_queue();
+        // A custom error may have its own destructor.
+        drop(unused);
+    }
+
+    fn stop_queue(&self) {
         let mut queue = self
             .queue
             .lock()
