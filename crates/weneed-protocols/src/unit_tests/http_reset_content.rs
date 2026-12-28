@@ -176,10 +176,22 @@ async fn nonempty_or_truncated_responses_fail_before_sending_a_success_status() 
 
 #[tokio::test]
 async fn head_and_regular_data_keep_their_framing() {
-    let head = forward("HTTP/1.1 205 Reset Content\r\n\r\n", 1, true).await;
-    assert!(head.result.expect("HEAD response").keep_alive);
-    assert_eq!(head.eof_reads, 0);
-    assert!(head.wire.starts_with("HTTP/1.1 205 "));
+    for headers in [
+        "",
+        "Content-Length: 0\r\n",
+        "Transfer-Encoding: chunked\r\n",
+    ] {
+        let response = format!("HTTP/1.1 205 Reset Content\r\n{headers}\r\n");
+        let head = forward(&response, 1, true).await;
+        assert!(head.result.expect("HEAD response").keep_alive);
+        assert_eq!(head.eof_reads, 0, "{headers:?}");
+        assert!(head.wire.starts_with("HTTP/1.1 205 "));
+        assert_eq!(
+            head.wire.contains("Content-Length: 0"),
+            headers.starts_with("Content-Length")
+        );
+        assert!(head.wire.ends_with("\r\n\r\n"));
+    }
     let data = forward("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata", 1, false).await;
     assert!(data.result.expect("normal response").keep_alive);
     assert!(data.wire.ends_with("\r\n\r\ndata"));
