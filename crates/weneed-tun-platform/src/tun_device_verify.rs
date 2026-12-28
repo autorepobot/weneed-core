@@ -290,10 +290,8 @@ impl TunDuplicateDeviceTracker {
         dev_ino: Option<(u64, u64)>,
     ) -> io::Result<()> {
         let ns_key = netns.map(str::to_owned);
-        if !self
-            .seen_ifnames
-            .insert((ns_key.clone(), actual_ifname.to_owned()))
-        {
+        let name = (ns_key.clone(), actual_ifname.to_owned());
+        if self.seen_ifnames.contains(&name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!(
@@ -312,6 +310,7 @@ impl TunDuplicateDeviceTracker {
                 ),
             ));
         }
+        self.seen_ifnames.insert(name);
         Ok(())
     }
 }
@@ -520,5 +519,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(dup_dev_ino.kind(), io::ErrorKind::AlreadyExists);
         assert!(dup_dev_ino.to_string().contains("is duplicated across multiple TUN inbounds"));
+        tracker
+            .register("Darwin", None, "utun-alias", Some((10, 1002)))
+            .expect("a rejected duplicate must not reserve an interface name");
     }
 }
