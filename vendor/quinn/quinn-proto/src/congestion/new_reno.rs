@@ -15,11 +15,27 @@ pub struct NewReno {
     /// Slow start threshold in bytes. When the congestion window is below ssthresh, the mode is
     /// slow start and the window grows by the number of bytes acknowledged.
     ssthresh: u64,
-    /// The time when QUIC first detects a loss, causing it to enter recovery. When a packet sent
-    /// after this time is acknowledged, QUIC exits recovery.
-    recovery_start_time: Instant,
+    boundary: FlightBoundary,
     /// Bytes which had been acked by the peer since leaving slow start
     bytes_acked: u64,
+}
+
+/// A replacement controller can inherit feedback for earlier transmissions.
+/// The first send may share the construction timestamp. Only an actual
+/// congestion event makes that timestamp part of the excluded flight.
+#[derive(Debug, Clone, Copy)]
+enum FlightBoundary {
+    Initial(Instant),
+    Recovery(Instant),
+}
+
+impl FlightBoundary {
+    fn excludes(self, sent: Instant) -> bool {
+        match self {
+            Self::Initial(created) => sent < created,
+            Self::Recovery(start) => sent <= start,
+        }
+    }
 }
 
 impl NewReno {
@@ -28,7 +44,7 @@ impl NewReno {
         Self {
             window: config.initial_window,
             ssthresh: u64::MAX,
-            recovery_start_time: now,
+            boundary: FlightBoundary::Initial(now),
             current_mtu: current_mtu as u64,
             config,
             bytes_acked: 0,
@@ -49,7 +65,7 @@ impl Controller for NewReno {
         app_limited: bool,
         _rtt: &RttEstimator,
     ) {
-        if app_limited || sent <= self.recovery_start_time {
+        if app_limited || self.boundary.excludes(sent) {
             return;
         }
 
@@ -89,11 +105,11 @@ impl Controller for NewReno {
         is_persistent_congestion: bool,
         _lost_bytes: u64,
     ) {
-        if sent <= self.recovery_start_time {
+        if self.boundary.excludes(sent) {
             return;
         }
 
-        self.recovery_start_time = now;
+        self.boundary = FlightBoundary::Recovery(now);
         self.window = (self.window as f32 * self.config.loss_reduction_factor) as u64;
         self.window = self.window.max(self.minimum_window());
         self.ssthresh = self.window;
@@ -168,5 +184,48 @@ impl Default for NewRenoConfig {
 impl ControllerFactory for NewRenoConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(NewReno::new(self, now, current_mtu))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Duration;
+
+    #[test]
+    fn first_flight_and_recovery_have_distinct_time_boundaries() {
+        let tick = Duration::from_micros(1);
+        let earlier = Instant::now();
+        let created = earlier + tick;
+        let detected = created + Duration::from_millis(40);
+        for sent in [created, created + tick] {
+            for lost in [0, BASE_DATAGRAM_SIZE] {
+                let mut cc = NewReno::new(Arc::default(), created, 1200);
+                let window = cc.window();
+                cc.on_congestion_event(detected, earlier, false, lost);
+                assert_eq!(cc.window(), window);
+                cc.on_congestion_event(detected, sent, false, lost);
+                assert_eq!(cc.window(), window / 2);
+                cc.on_congestion_event(detected + tick, sent, false, BASE_DATAGRAM_SIZE - lost);
+                cc.on_congestion_event(detected + tick, detected, false, lost);
+                assert_eq!(cc.window(), window / 2);
+                cc.on_congestion_event(detected + tick * 2, detected + tick, false, lost);
+                assert_eq!(cc.window(), window / 4);
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_congestion_can_collapse_the_first_flight() {
+        let created = Instant::now();
+        let mut cc = NewReno::new(Arc::default(), created, 1200);
+        cc.on_congestion_event(
+            created + Duration::from_secs(1),
+            created,
+            true,
+            3 * BASE_DATAGRAM_SIZE,
+        );
+        assert_eq!(cc.window(), 2 * BASE_DATAGRAM_SIZE);
+        assert_eq!(cc.metrics().ssthresh, Some(cc.initial_window() / 2));
     }
 }
