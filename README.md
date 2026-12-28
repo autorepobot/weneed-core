@@ -39,12 +39,29 @@ Safety · Portability · Reliability
 
 ## Supported Platforms / 支持平台
 
+### Desktop / 桌面端
+
 | Platform / 平台 | x64 | x86 | arm64 | riscv64 | ppc64le | arm32 | loong64 | s390x |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Windows | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
 | Linux | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> |
 | FreeBSD | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - |
 | macOS | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
+| Android | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - |
+| iOS / iPadOS / tvOS | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
+
+
+---
+
+
+## System Requirements / 系统要求
+
+| Platform / 平台 | Windows | macOS | Linux | FreeBSD | Android | iOS / iPadOS |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Minimum / 最低版本 | 10 21H2 | 10.15 | Kernel 6.12 | 14.5 | 9.0 | 15 |
+
+Linux kernel baseline follows the older kernel of the latest two major Red Hat Enterprise Linux releases.\
+Linux 内核基线遵循 Red Hat Enterprise Linux 最新两个主要版本中较低的内核版本。
 
 ---
 
