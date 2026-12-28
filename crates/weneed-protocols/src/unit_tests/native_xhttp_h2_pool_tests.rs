@@ -18,6 +18,9 @@ mod revocation;
 #[path = "xhttp_h2_split_close_tests.rs"]
 mod split_close;
 
+#[path = "xhttp_h2_idle_drain.rs"]
+mod idle_drain;
+
 type Incoming = (
     http::Request<h2::RecvStream>,
     h2::server::SendResponse<Bytes>,

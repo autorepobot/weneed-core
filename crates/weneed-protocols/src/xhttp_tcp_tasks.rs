@@ -38,6 +38,7 @@ struct TcpTaskDrain {
 
 pub struct XhttpTcpTasks {
     stop: CancellationToken,
+    h2_idle_drain: tokio::sync::watch::Sender<bool>,
     tasks: Mutex<Option<JoinSet<()>>>,
     shutdown: tokio::sync::Mutex<Option<TcpTaskDrain>>,
     started: AtomicUsize,
@@ -57,6 +58,7 @@ impl XhttpTcpTasks {
     pub fn new() -> Self {
         Self {
             stop: CancellationToken::new(),
+            h2_idle_drain: tokio::sync::watch::Sender::new(false),
             tasks: Mutex::new(Some(JoinSet::new())),
             shutdown: tokio::sync::Mutex::new(None),
             started: AtomicUsize::new(0),
@@ -86,6 +88,29 @@ impl XhttpTcpTasks {
 
     pub const fn stop(&self) -> &CancellationToken {
         &self.stop
+    }
+
+    /// Request idle HTTP/2 retirement while the paths still admit final writes.
+    /// This never cancels an active request or a retained packet writer.
+    #[doc(hidden)]
+    pub fn begin_idle_drain(&self) {
+        self.h2_idle_drain.send_replace(true);
+    }
+
+    /// Each driver holds its own subscription through the final peer close.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn idle_drain_pending(&self) -> bool {
+        self.h2_idle_drain.receiver_count() != 0
+    }
+
+    pub(crate) fn watch_idle_drain(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.h2_idle_drain.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn h2_drained_for_test(&self) {
+        self.h2_idle_drain.closed().await;
     }
 
     /// Spawns a background task owned by this XHTTP TCP task set.

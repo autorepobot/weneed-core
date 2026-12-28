@@ -407,13 +407,11 @@ impl ParentPool {
             } else {
                 PhysicalSlot::Exhausted
             };
-            let parent = if let PhysicalSlot::Admitted(physical) = physical {
+            let selection = if let PhysicalSlot::Admitted(physical) = physical {
                 match connect().await {
                     Ok(io) => match (self.security, io.negotiated_alpn()) {
                         (Security::Reality, _) | (_, Some(b"h2")) => {
-                            let parent = self.start(io, physical, registry, dial).await?;
-                            self.parents().live.push(Arc::downgrade(&parent));
-                            parent
+                            self.start(io, physical, registry, dial).await?
                         }
                         (_, None | Some(b"http/1.1")) => {
                             return Ok(NegotiatedTcp::Http1(Box::new(io)));
@@ -424,12 +422,14 @@ impl ParentPool {
                         if error.kind
                             == Kind::Platform(crate::PlatformNetworkError::OutboundSocketLimit) =>
                     {
-                        reusable.ok_or(error)?
+                        ParentSelection::Reused(reusable.ok_or(error)?)
                     }
                     Err(error) => return Err(error),
                 }
             } else {
-                reusable.ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))?
+                ParentSelection::Reused(
+                    reusable.ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))?,
+                )
             };
             if split {
                 let (upload, download) = self
@@ -438,7 +438,7 @@ impl ParentPool {
                         dial,
                         upload_kind,
                         PairCandidates {
-                            primary: parent,
+                            primary: selection,
                             shared,
                         },
                         connect(),
@@ -449,7 +449,7 @@ impl ParentPool {
                     download: Some(download),
                 })
             } else {
-                let [upload] = parent.reserve([upload_kind])?;
+                let [upload] = selection.parent().reserve([upload_kind])?;
                 Ok(NegotiatedTcp::Http2 {
                     upload,
                     download: None,
@@ -489,10 +489,10 @@ impl ParentPool {
                 Admission::Select(guard) => guard,
             };
             let reusable = self.reusable(dial, &[slot], None);
-            let parent = self
+            let selection = self
                 .select_parent(registry, dial, reusable, wait_for_connection, connect)
                 .await?;
-            let [slot] = parent.reserve([slot])?;
+            let [slot] = selection.parent().reserve([slot])?;
             Ok(slot)
         })
         .await
@@ -524,17 +524,14 @@ impl ParentPool {
             let reusable = shared
                 .clone()
                 .or_else(|| self.reusable(dial, &[upload_slot], None));
-            let parent = self
+            let primary = self
                 .select_parent(registry, dial, reusable, false, connect())
                 .await?;
             self.complete_pair(
                 registry,
                 dial,
                 upload_slot,
-                PairCandidates {
-                    primary: parent,
-                    shared,
-                },
+                PairCandidates { primary, shared },
                 connect(),
             )
             .await
@@ -550,26 +547,25 @@ impl ParentPool {
         candidates: PairCandidates,
         connect: ConnectFuture<'_>,
     ) -> Result<(Reservation, Reservation), VlessRawFailure> {
-        let PairCandidates {
-            primary: parent,
-            shared,
-        } = candidates;
+        let PairCandidates { primary, shared } = candidates;
+        let parent = primary.parent();
         let slots = [upload_slot, SlotKind::Fixed];
         if let Ok([upload, download]) = parent.reserve(slots) {
             return Ok((upload, download));
         }
         if let Some(shared) = shared
-            && !Arc::ptr_eq(&shared, &parent)
+            && !Arc::ptr_eq(&shared, parent)
             && let Ok([upload, download]) = shared.reserve(slots)
         {
             return Ok((upload, download));
         }
         let [upload] = parent.reserve([upload_slot])?;
-        let reusable = self.reusable(dial, &[SlotKind::Fixed], Some(&parent));
+        let reusable = self.reusable(dial, &[SlotKind::Fixed], Some(parent));
+        drop(primary);
         let secondary = self
             .select_parent(registry, dial, reusable, false, connect)
             .await?;
-        let [download] = secondary.reserve([SlotKind::Fixed])?;
+        let [download] = secondary.parent().reserve([SlotKind::Fixed])?;
         Ok((upload, download))
     }
 
@@ -601,7 +597,7 @@ impl ParentPool {
         reusable: Option<Arc<Parent>>,
         wait_for_connection: bool,
         connect: impl Future<Output = Result<RawIo, VlessRawFailure>>,
-    ) -> Result<Arc<Parent>, VlessRawFailure> {
+    ) -> Result<ParentSelection, VlessRawFailure> {
         let prefer_new = reusable
             .as_ref()
             .is_none_or(|parent| !self.below_watermark(parent));
@@ -617,15 +613,15 @@ impl ParentPool {
                     if error.kind
                         == Kind::Platform(crate::PlatformNetworkError::OutboundSocketLimit) =>
                 {
-                    return reusable.ok_or(error);
+                    return reusable.map(ParentSelection::Reused).ok_or(error);
                 }
                 result => result?,
             };
-            let parent = self.start(io, physical, registry, dial).await?;
-            self.parents().live.push(Arc::downgrade(&parent));
-            Ok(parent)
+            self.start(io, physical, registry, dial).await
         } else {
-            reusable.ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))
+            reusable
+                .map(ParentSelection::Reused)
+                .ok_or_else(|| failure(Kind::Io(io::ErrorKind::WouldBlock)))
         }
     }
 
@@ -662,7 +658,7 @@ impl ParentPool {
         physical: Option<ConnectionPermit>,
         registry: &DriverRegistry,
         dial: &Dial<'_>,
-    ) -> Result<Arc<Parent>, VlessRawFailure> {
+    ) -> Result<ParentSelection, VlessRawFailure> {
         if !self.security.accepts_alpn(io.negotiated_alpn()) {
             return Err(failure(Kind::ProtocolVersion));
         }
@@ -753,6 +749,7 @@ impl ParentPool {
         });
         let guard = ParentDriver(Arc::clone(&parent));
         let stop = registry.stop().clone();
+        let mut idle_drain = registry.watch_idle_drain();
         registry.launch_h2_driver(async move {
             let _physical = physical;
             tokio::pin!(driver);
@@ -761,7 +758,7 @@ impl ParentPool {
                     biased;
                     () = stop.cancelled() => return Ok(()),
                     () = wait_for_path(guard.0.path.as_ref()) => return Ok(()),
-                    () = guard.0.wait_idle() => break,
+                    () = guard.0.wait_idle(&mut idle_drain) => break,
                     result = &mut driver => return driver_result(guard.0.path.as_ref(), result),
                     event = std::future::poll_fn(|cx| match keepalive.as_mut() {
                         Some(ka) => ka.poll_event(cx, true),
@@ -784,7 +781,8 @@ impl ParentPool {
                 }
             }
         })?;
-        Ok(parent)
+        self.parents().live.push(Arc::downgrade(&parent));
+        Ok(ParentSelection::First(parent))
     }
 }
 
@@ -832,8 +830,33 @@ impl Limits {
 }
 
 struct PairCandidates {
-    primary: Arc<Parent>,
+    primary: ParentSelection,
     shared: Option<Arc<Parent>>,
+}
+
+// Only the creator can finish the first selection. A concurrent reuse cannot
+// release it. Dropping the selection also covers rejection and pair fallback.
+enum ParentSelection {
+    First(Arc<Parent>),
+    Reused(Arc<Parent>),
+}
+
+impl ParentSelection {
+    fn parent(&self) -> &Arc<Parent> {
+        match self {
+            Self::First(parent) | Self::Reused(parent) => parent,
+        }
+    }
+}
+
+impl Drop for ParentSelection {
+    fn drop(&mut self) {
+        if let Self::First(parent) = self {
+            parent
+                .active
+                .send_modify(|active| active.first_selection_done = true);
+        }
+    }
 }
 
 enum PhysicalSlot {
@@ -845,6 +868,8 @@ enum PhysicalSlot {
 struct Active {
     requests: usize,
     flows: usize,
+    // A new driver can run before its creator reserves the first stream.
+    first_selection_done: bool,
     packet_writers: usize,
     posts: usize,
 }
@@ -981,7 +1006,7 @@ impl Parent {
                 || (active.flows == 0 && !limits.available(1)))
     }
 
-    async fn wait_idle(&self) {
+    async fn wait_idle(&self, drain: &mut watch::Receiver<bool>) {
         let mut active = self.active.subscribe();
         loop {
             let observed = *active.borrow_and_update();
@@ -992,16 +1017,17 @@ impl Parent {
                     return;
                 }
             }
-            if observed.flows == 0 {
+            if observed.flows == 0 && observed.first_selection_done {
                 tokio::select! {
-                    _ = active.changed() => {},
-                    () = tokio::time::sleep(IDLE_GRACE) => {
-                        let _limits = self.limits();
-                        if self.active.borrow().flows == 0 {
-                            self.alive.store(false, Ordering::Release);
-                            return;
-                        }
-                    },
+                    _ = active.changed() => continue,
+                    _ = drain.wait_for(|requested| *requested) => {},
+                    () = tokio::time::sleep(IDLE_GRACE) => {},
+                }
+                // Serialize with reserve(), including a writer between POSTs.
+                let _limits = self.limits();
+                if self.active.borrow().flows == 0 {
+                    self.alive.store(false, Ordering::Release);
+                    return;
                 }
             } else {
                 let _ = active.changed().await;

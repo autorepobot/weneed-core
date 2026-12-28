@@ -61,6 +61,8 @@ impl TransportShutdown {
 /// admit final writes. Active sessions keep their existing drain budget.
 #[derive(Default)]
 pub(crate) struct IdlePools {
+    #[cfg(feature = "transport-xhttp")]
+    xhttp: Option<std::sync::Weak<crate::xhttp_tcp_tasks::XhttpTcpTasks>>,
     #[cfg(feature = "transport-anytls")]
     anytls: crate::anytls_client::IdleDrain,
     mux: Box<[std::sync::Weak<crate::outbound_mux_pool::OutboundMuxPool>]>,
@@ -68,6 +70,10 @@ pub(crate) struct IdlePools {
 
 impl IdlePools {
     pub(crate) fn begin(&self) {
+        #[cfg(feature = "transport-xhttp")]
+        if let Some(tasks) = self.xhttp.as_ref().and_then(std::sync::Weak::upgrade) {
+            tasks.begin_idle_drain();
+        }
         #[cfg(feature = "transport-anytls")]
         self.anytls.begin();
         for pool in self.mux.iter().filter_map(std::sync::Weak::upgrade) {
@@ -76,6 +82,12 @@ impl IdlePools {
     }
 
     pub(crate) fn pending(&self) -> bool {
+        #[cfg(feature = "transport-xhttp")]
+        if self.xhttp.as_ref().and_then(std::sync::Weak::upgrade)
+            .is_some_and(|tasks| tasks.idle_drain_pending())
+        {
+            return true;
+        }
         #[cfg(feature = "transport-anytls")]
         if self.anytls.pending() {
             return true;
@@ -88,6 +100,8 @@ impl IdlePools {
 impl TransportOwner {
     pub(crate) fn idle_pools(&self) -> IdlePools {
         IdlePools {
+            #[cfg(feature = "transport-xhttp")]
+            xhttp: self.xhttp_tasks.as_ref().map(Arc::downgrade),
             #[cfg(feature = "transport-anytls")]
             anytls: self.relays.idle_pools(),
             mux: self.mux_pools.iter().map(Arc::downgrade).collect(),
