@@ -688,7 +688,11 @@ pub(super) fn serialize_client_response_head(resp: &ParsedResponseHead) -> Strin
     }
     match resp.framing {
         HttpBodyFraming::None => {
-            if let Some(len) = resp.content_length_raw {
+            // HEAD and 304 can describe a selected representation. The status
+            // prohibition for 1xx and 204 takes precedence even on HEAD.
+            if !matches!(resp.status, 100..=199 | 204)
+                && let Some(len) = resp.content_length_raw
+            {
                 let _ = write!(out, "Content-Length: {len}\r\n");
             }
         }
@@ -939,3 +943,7 @@ mod chunk_ext_bws_tests;
 #[cfg(test)]
 #[path = "../unit_tests/content_length_list_tests.rs"]
 mod content_length_list_tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/http_response_lengths.rs"]
+mod response_lengths;

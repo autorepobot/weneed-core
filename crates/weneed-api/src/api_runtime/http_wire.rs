@@ -19,6 +19,9 @@ pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1024;
 pub(super) const RELOAD_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
+#[cfg(test)]
+mod response_lengths;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BodyFraming {
     None,
@@ -387,7 +390,13 @@ pub(super) async fn write_http_response<T: AsyncWrite + Unpin>(
     if let Some(ct) = content_type {
         let _ = write!(&mut head, "Content-Type: {ct}\r\n");
     }
-    let _ = write!(&mut head, "Content-Length: {}\r\n", body.len());
+    // A 304 has no selected representation length in this API. A HEAD
+    // response does have the corresponding GET representation in body.
+    let has_content = !status.is_informational()
+        && !matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+    if has_content {
+        write!(&mut head, "Content-Length: {}\r\n", body.len()).map_err(io::Error::other)?;
+    }
     head.push_str(if keep_alive {
         "Connection: keep-alive\r\n"
     } else {
@@ -399,7 +408,7 @@ pub(super) async fn write_http_response<T: AsyncWrite + Unpin>(
     }
     head.push_str("\r\n");
     io.write_all(head.as_bytes()).await?;
-    if !is_head && !body.is_empty() {
+    if has_content && !is_head && !body.is_empty() {
         io.write_all(body).await?;
     }
     io.flush().await
