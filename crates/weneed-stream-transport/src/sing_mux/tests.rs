@@ -9,6 +9,7 @@ mod carrier_progress;
 mod flow_control;
 mod h2_close;
 mod h2_consumption;
+mod h2_siblings;
 mod opening;
 mod padding_io;
 mod smux_credit;
