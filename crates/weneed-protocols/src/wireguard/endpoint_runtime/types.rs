@@ -35,23 +35,6 @@ use crate::udp_hooks::{UdpDispatcher, UdpDispatchError};
 use crate::vless_raw_state::RawCounters;
 use crate::{PlatformNetwork, PolicyEnforcer};
 
-pub(super) fn spawn_linked_flow_cancel(stop: &CancellationToken) -> CancellationToken {
-    let flow_cancel = CancellationToken::new();
-    if stop.is_cancelled() {
-        flow_cancel.cancel();
-        return flow_cancel;
-    }
-    let parent = stop.clone();
-    let child = flow_cancel.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            () = parent.cancelled() => child.cancel(),
-            () = child.cancelled() => {}
-        }
-    });
-    flow_cancel
-}
-
 pub(super) fn format_host(host: &Host) -> String {
     match host {
         Host::Ip(ip) => ip.to_string(),
@@ -345,7 +328,7 @@ pub(super) struct PreparedSockets {
 pub(super) struct RunningState {
     pub(super) device: WgDevice,
     pub(super) stop: CancellationToken,
-    pub(super) tasks: tokio::task::JoinSet<()>,
+    pub(super) tasks: tokio::task::JoinSet<bool>,
     pub(super) shutdown: Option<super::super::shutdown::Shutdown>,
     pub(super) _permits: Vec<ConnectionPermit>,
 }

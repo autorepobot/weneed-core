@@ -18,8 +18,8 @@ use super::super::stack::{
     AcceptedWgIcmpEcho, AcceptedWgTcpFlow, AcceptedWgUdpFlow, WgStackAcceptedReceivers,
 };
 use super::types::{
-    DEFAULT_ICMP_TIMEOUT, MAX_ACTIVE_CANCELS_PER_PEER, WgIcmpRouteRequest, WgIcmpRouteTarget, WireguardEndpointRuntime,
-    WireguardStartServices, spawn_linked_flow_cancel,
+    DEFAULT_ICMP_TIMEOUT, MAX_ACTIVE_CANCELS_PER_PEER, WgIcmpRouteRequest, WgIcmpRouteTarget,
+    WireguardEndpointRuntime, WireguardStartServices,
 };
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
 use crate::hooks::NullMuxObserver;
@@ -114,88 +114,48 @@ impl WireguardEndpointRuntime {
 
     pub(super) fn spawn_inbound_acceptors(
         self: &Arc<Self>,
-        mut accepted: WgStackAcceptedReceivers,
+        accepted: WgStackAcceptedReceivers,
         svc: WireguardStartServices,
-        tasks: &mut tokio::task::JoinSet<()>,
+        tasks: &mut tokio::task::JoinSet<bool>,
         stop: &CancellationToken,
         parent_cancel: &CancellationToken,
     ) {
         let svc = Arc::new(svc);
-        // TCP acceptor
-        {
-            let ep = Arc::clone(self);
-            let svc = Arc::clone(&svc);
-            let s = stop.clone();
-            let p = parent_cancel.clone();
-            tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = p.cancelled() => break,
-                        () = s.cancelled() => break,
-                        maybe = accepted.tcp.recv() => {
-                            let Some(flow) = maybe else { break };
-                            let ep_c = Arc::clone(&ep);
-                            let svc_c = Arc::clone(&svc);
-                            let stop_c = s.clone();
-                            tokio::spawn(async move {
-                                Box::pin(ep_c.handle_inbound_tcp(flow, svc_c, stop_c)).await;
-                            });
-                        }
-                    }
-                }
-            });
-        }
-        // UDP acceptor
-        {
-            let ep = Arc::clone(self);
-            let svc = Arc::clone(&svc);
-            let s = stop.clone();
-            let p = parent_cancel.clone();
-            tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = p.cancelled() => break,
-                        () = s.cancelled() => break,
-                        maybe = accepted.udp.recv() => {
-                            let Some(flow) = maybe else { break };
-                            let ep_c = Arc::clone(&ep);
-                            let svc_c = Arc::clone(&svc);
-                            let stop_c = s.clone();
-                            tokio::spawn(async move {
-                                ep_c.handle_inbound_udp(flow, svc_c, stop_c).await;
-                            });
-                        }
-                    }
-                }
-            });
-        }
-        // ICMP Echo acceptor
-        {
-            let ep = Arc::clone(self);
-            let svc = Arc::clone(&svc);
-            let s = stop.clone();
-            let p = parent_cancel.clone();
-            tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = p.cancelled() => break,
-                        () = s.cancelled() => break,
-                        maybe = accepted.icmp.recv() => {
-                            let Some(echo) = maybe else { break };
-                            let ep_c = Arc::clone(&ep);
-                            let svc_c = Arc::clone(&svc);
-                            let stop_c = s.clone();
-                            tokio::spawn(async move {
-                                ep_c.handle_inbound_icmp(echo, svc_c, stop_c).await;
-                            });
-                        }
-                    }
-                }
-            });
-        }
+        let tcp = Arc::clone(self);
+        let tcp_services = Arc::clone(&svc);
+        tasks.spawn(super::flow_tasks::serve(
+            accepted.tcp,
+            stop.clone(),
+            parent_cancel.clone(),
+            move |flow, cancel| {
+                let ep = Arc::clone(&tcp);
+                let services = Arc::clone(&tcp_services);
+                async move { Box::pin(ep.handle_inbound_tcp(flow, services, cancel)).await }
+            },
+        ));
+        let udp = Arc::clone(self);
+        let udp_services = Arc::clone(&svc);
+        tasks.spawn(super::flow_tasks::serve(
+            accepted.udp,
+            stop.clone(),
+            parent_cancel.clone(),
+            move |flow, cancel| {
+                let ep = Arc::clone(&udp);
+                let services = Arc::clone(&udp_services);
+                async move { ep.handle_inbound_udp(flow, services, cancel).await }
+            },
+        ));
+        let icmp = Arc::clone(self);
+        tasks.spawn(super::flow_tasks::serve(
+            accepted.icmp,
+            stop.clone(),
+            parent_cancel.clone(),
+            move |flow, cancel| {
+                let ep = Arc::clone(&icmp);
+                let services = Arc::clone(&svc);
+                async move { ep.handle_inbound_icmp(flow, services, cancel).await }
+            },
+        ));
     }
 
     pub(super) async fn admit_inbound_peer(
@@ -263,9 +223,8 @@ impl WireguardEndpointRuntime {
         &self,
         flow: AcceptedWgTcpFlow,
         svc: Arc<WireguardStartServices>,
-        stop: CancellationToken,
+        flow_cancel: CancellationToken,
     ) {
-        let flow_cancel = spawn_linked_flow_cancel(&stop);
         let Some((account_id, peer_name, control, admitted)) = self
             .admit_inbound_peer(flow.peer_id, flow.source.ip(), flow_cancel.clone())
             .await
@@ -411,7 +370,7 @@ impl WireguardEndpointRuntime {
         self: &Arc<Self>,
         flow: AcceptedWgUdpFlow,
         svc: Arc<WireguardStartServices>,
-        stop: CancellationToken,
+        flow_cancel: CancellationToken,
     ) {
         type Destinations = crate::udp_hooks::RelaySet<SocketAddr, Vec<u8>, bool>;
         let Some(udp_dispatcher) = svc.udp_dispatcher.clone() else {
@@ -431,7 +390,6 @@ impl WireguardEndpointRuntime {
             },
             None => None,
         };
-        let flow_cancel = spawn_linked_flow_cancel(&stop);
         let peer_id = flow.peer_id;
         let flow_source = flow.source;
         let Some((account_id, peer_name, control, admitted)) = self
@@ -1078,12 +1036,11 @@ impl WireguardEndpointRuntime {
         &self,
         echo: AcceptedWgIcmpEcho,
         svc: Arc<WireguardStartServices>,
-        stop: CancellationToken,
+        flow_cancel: CancellationToken,
     ) {
         if !self.plan.settings.icmp_relay {
             return;
         }
-        let flow_cancel = spawn_linked_flow_cancel(&stop);
         let Some((account_id, peer_name, _control, _admitted)) = self
             .admit_inbound_peer(echo.peer_id, echo.src_ip, flow_cancel.clone())
             .await

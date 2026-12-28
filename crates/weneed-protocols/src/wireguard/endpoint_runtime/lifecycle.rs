@@ -931,14 +931,18 @@ impl WireguardEndpointRuntime {
         let handle = device.handle.clone();
         #[cfg(feature = "udp-relay")]
         if let Some((detour, out_rx, in_tx)) = detour_pump_args {
-            tasks.spawn(run_detour_outer_pump(
+            let pump = run_detour_outer_pump(
                 detour,
                 out_rx,
                 in_tx,
                 handle.clone(),
                 stop.clone(),
                 parent_cancel.clone(),
-            ));
+            );
+            tasks.spawn(async move {
+                pump.await;
+                true
+            });
         }
         // Map runtime peer_id -> account_id.
         let initial_snaps = handle.list_peers().await;
@@ -996,6 +1000,7 @@ impl WireguardEndpointRuntime {
                         }
                     }
                 }
+                true
             });
         }
 

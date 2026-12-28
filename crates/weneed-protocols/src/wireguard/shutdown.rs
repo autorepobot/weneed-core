@@ -58,10 +58,10 @@ impl Shutdown {
     }
 
     #[cfg(feature = "experimental-vless-raw-async")]
-    pub(super) async fn drain(&mut self, tasks: &mut JoinSet<()>) {
+    pub(super) async fn drain(&mut self, tasks: &mut JoinSet<bool>) {
         let result = tokio::time::timeout(self.remaining(), async {
             while let Some(joined) = tasks.join_next().await {
-                self.clean &= joined.is_ok();
+                self.clean &= matches!(joined, Ok(true));
             }
         })
         .await;

@@ -9,6 +9,7 @@
 //! admission & routing without local `settings.address` loopback rewriting, live peer
 //! CRUD + instant Noise/session revocation, and graceful shutdown draining.
 
+mod flow_tasks;
 mod inbound;
 mod lifecycle;
 mod peers_helpers;
