@@ -331,76 +331,83 @@ async fn tuic_static_hopping_ips_preserves_single_seed_semantics() {
     let _ = srv_task.await;
 }
 
+fn single_slot_endpoint(addr: SocketAddr, encoding: &str) -> TuicOutboundEndpoint {
+    let plan = parse_tuic_outbound(&json!({
+        "tag": "tuic-slots",
+        "protocol": "tuic",
+        "server": {"address": "127.0.0.1", "port": addr.port()},
+        "security": {
+            "type": "tls",
+            "settings": {"serverName": "tuic.happy.test", "insecure": true}
+        },
+        "settings": {
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "password": "local-fixture",
+            "udpEncoding": encoding,
+            "quic": {"maxOpenStreams": 1}
+        }
+    }));
+    TuicOutboundEndpoint::prepare(
+        &plan,
+        crate::quic_endpoint::QuicEndpointPrepareContext {
+            dial_options: None,
+            platform: PlatformNetwork::default(),
+            counters: Arc::new(RawCounters::default()),
+            resolution_backend: None,
+            selector: Arc::new(weneed_routing_core::FirstAddress),
+            general_quic: NativeQuicGeneralPlan::default(),
+            quic_limits: GeneralQuicLimits::default(),
+        },
+    )
+    .expect("local endpoint")
+}
+
+async fn accept_authenticated(server: &quinn::Endpoint) -> quinn::Connection {
+    let conn = server
+        .accept()
+        .await
+        .expect("incoming")
+        .await
+        .expect("handshake");
+    let mut auth = conn.accept_uni().await.expect("authentication stream");
+    let message = auth.read_to_end(256).await.expect("authentication and FIN");
+    assert_eq!(message.len(), 50, "complete TUIC authentication frame");
+    assert_eq!(
+        &message[..2],
+        &[
+            crate::tuic::protocol::TUIC_VERSION,
+            crate::tuic::protocol::CMD_AUTHENTICATE
+        ]
+    );
+    conn
+}
+
 #[tokio::test]
-async fn ownership_stream_slot_is_claimed_once_and_released_by_the_last_half() {
+async fn concurrent_grants_expand_the_pool_and_reuse_released_capacity() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let server = local_tuic_listener();
-        let addr = server.local_addr().expect("listener address");
-        let plan = parse_tuic_outbound(&json!({
-            "tag": "tuic-slots",
-            "protocol": "tuic",
-            "server": {"address": "127.0.0.1", "port": addr.port()},
-            "security": {
-                "type": "tls",
-                "settings": {"serverName": "tuic.happy.test", "insecure": true}
-            },
-            "settings": {
-                "uuid": "11111111-2222-3333-4444-555555555555",
-                "password": "local-fixture",
-                "quic": {"maxOpenStreams": 1}
-            }
-        }));
-        let endpoint = TuicOutboundEndpoint::prepare(
-            &plan,
-            crate::quic_endpoint::QuicEndpointPrepareContext {
-                dial_options: None,
-                platform: PlatformNetwork::default(),
-                counters: Arc::new(RawCounters::default()),
-                resolution_backend: None,
-                selector: Arc::new(weneed_routing_core::FirstAddress),
-                general_quic: NativeQuicGeneralPlan::default(),
-                quic_limits: GeneralQuicLimits::default(),
-            },
-        )
-        .expect("local endpoint");
+        let endpoint = single_slot_endpoint(server.local_addr().expect("listener address"), "native");
         let deadline = Instant::now() + Duration::from_secs(45);
         let cancel = CancellationToken::new();
         let acquire = || endpoint.get_or_connect(false, deadline, &cancel, None);
         let accept = async {
-            let mut connections = Vec::new();
-            for _ in 0..2 {
-                let conn = server
-                    .accept()
-                    .await
-                    .expect("incoming")
-                    .await
-                    .expect("handshake");
-                let mut auth = conn.accept_uni().await.expect("authentication stream");
-                let message = auth.read_to_end(256).await.expect("authentication and FIN");
-                assert_eq!(message.len(), 50, "complete TUIC authentication frame");
-                assert_eq!(
-                    &message[..2],
-                    &[
-                        crate::tuic::protocol::TUIC_VERSION,
-                        crate::tuic::protocol::CMD_AUTHENTICATE
-                    ]
-                );
-                connections.push(conn);
-            }
-            connections
+            [
+                accept_authenticated(&server).await,
+                accept_authenticated(&server).await,
+            ]
         };
         let (first, second, connections) = tokio::join!(acquire(), acquire(), accept);
-        let (session, read) = first.expect("first grant");
+        let (session, first_grant) = first.expect("first grant");
         let (other, second_grant) = second.expect("second grant");
         assert!(
             !Arc::ptr_eq(&session, &other),
             "a full parent cannot be reused"
         );
         assert_eq!(endpoint.transport_snapshot().streams, 2);
-        let write = Arc::clone(&read);
-        drop(read);
+        let retained = Arc::clone(&first_grant);
+        drop(first_grant);
         assert_eq!(session.active_ops.load(Ordering::Acquire), 1);
-        drop(write);
+        drop(retained);
         assert_eq!(session.active_ops.load(Ordering::Acquire), 0);
         assert_eq!(endpoint.transport_snapshot().streams, 1);
         let (reused, lease) = acquire().await.expect("reclaimed grant");
@@ -419,4 +426,104 @@ async fn ownership_stream_slot_is_claimed_once_and_released_by_the_last_half() {
     })
     .await
     .expect("local session grants and retirement must converge");
+}
+
+fn check_half_ownership<R, W>(
+    endpoint: &TuicOutboundEndpoint,
+    session: &PooledSession,
+    (reader, writer): (R, W),
+    reader_first: bool,
+) {
+    let assert_slots = |expected| {
+        let snapshot = endpoint.transport_snapshot();
+        assert_eq!(snapshot.streams, expected, "{snapshot:?}");
+        assert_eq!(session.active_ops.load(Ordering::Acquire) as usize, expected);
+        assert_eq!(snapshot.connections_established, 1, "{snapshot:?}");
+    };
+    assert_slots(1);
+    if reader_first {
+        drop(reader);
+        assert_slots(1);
+        drop(writer);
+    } else {
+        drop(writer);
+        assert_slots(1);
+        drop(reader);
+    }
+    assert_slots(0);
+}
+
+async fn exercise_relay_halves(encoding: &str) {
+    let server = local_tuic_listener();
+    let endpoint = single_slot_endpoint(server.local_addr().expect("local address"), encoding);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let cancel = CancellationToken::new();
+    let (initial, peer) = tokio::join!(
+        endpoint.get_or_connect(false, deadline, &cancel, None),
+        accept_authenticated(&server)
+    );
+    let (session, grant) = initial.expect("authenticated session");
+    drop(grant);
+    let host = weneed_routing_core::Host::Ip(std::net::Ipv4Addr::LOCALHOST.into());
+    for reader_first in [true, false] {
+        if encoding == "native" {
+            let stream = endpoint
+                .begin_scoped(
+                    &Destination::new(Network::Tcp, host.clone(), 80),
+                    deadline,
+                    &cancel,
+                    Arc::new(RawSessionFacts::new()),
+                    None,
+                )
+                .await
+                .expect("TCP relay");
+            check_half_ownership(
+                &endpoint,
+                &session,
+                (stream.reader, stream.writer),
+                reader_first,
+            );
+        }
+        #[cfg(feature = "udp-relay")]
+        for multi in [false, true] {
+            let datagrams = endpoint
+                .open_udp_with_mode(
+                    &Destination::new(Network::Udp, host.clone(), 53),
+                    multi,
+                    deadline,
+                    &cancel,
+                    None,
+                )
+                .await
+                .expect("UDP relay");
+            if multi {
+                let pair = datagrams
+                    .try_into_multi_target()
+                    .map_err(|_| encoding)
+                    .expect("missing multi-target support");
+                check_half_ownership(&endpoint, &session, pair, reader_first);
+            } else {
+                check_half_ownership(&endpoint, &session, datagrams.split(), reader_first);
+            }
+        }
+    }
+    drop(session);
+    server.close(0u32.into(), b"complete");
+    drop(peer);
+    endpoint.shutdown().await;
+    server.wait_idle().await;
+    assert!(endpoint.transport_snapshot().clean());
+}
+
+#[tokio::test]
+async fn real_relay_halves_hold_the_only_slot_until_the_last_drop() {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        exercise_relay_halves("native").await;
+        #[cfg(feature = "udp-relay")]
+        for encoding in ["quic", "sing-UoTv1", "sing-UoTv2"] {
+            exercise_relay_halves(encoding).await;
+        }
+    })
+    .await
+    .expect("real TUIC halves and transport cleanup must converge");
 }
