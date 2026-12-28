@@ -465,6 +465,7 @@ impl Connection {
     #[must_use]
     pub fn recv_stream(&mut self, id: StreamId) -> RecvStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() != self.side.side());
+        self.streams.ensure_remote_slot(id);
         RecvStream {
             id,
             state: &mut self.streams,
@@ -490,6 +491,7 @@ impl Connection {
     #[must_use]
     pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_> {
         assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
+        self.streams.ensure_remote_slot(id);
         SendStream {
             id,
             state: &mut self.streams,

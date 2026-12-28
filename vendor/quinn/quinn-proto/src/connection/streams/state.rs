@@ -10,7 +10,7 @@ use tracing::{debug, error, trace};
 
 use super::{
     PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf, ThinRetransmits, should_double_receive_window,
+    StreamHalf, ThinRetransmits, remote::RemoteSlots, should_double_receive_window,
 };
 use crate::{
     Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
@@ -68,7 +68,9 @@ impl StreamRecv {
 #[allow(unreachable_pub)] // fuzzing only
 pub struct StreamsState {
     pub(super) side: Side,
-    // Set of streams that are currently open, or could be immediately opened by the peer
+    // Credit is tracked separately from allocated halves. A missing half
+    // of a claimed stream is closed, even if its other half survives.
+    remote_slots: [RemoteSlots; 2],
     pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
     pub(super) recv: FxHashMap<StreamId, Option<StreamRecv>>,
     pub(super) free_recv: Vec<StreamRecv>,
@@ -97,8 +99,7 @@ pub struct StreamsState {
     pub(super) next_reported_remote: [u64; 2],
     /// Number of outbound streams
     ///
-    /// This differs from `self.send.len()` in that it does not include streams that the peer is
-    /// permitted to open but which have not yet been opened.
+    /// Remote bidirectional streams count here only after acceptance.
     pub(super) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
     pub(super) pending: PendingStreamsQueue,
@@ -163,8 +164,9 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
     ) -> Self {
-        let mut this = Self {
+        Self {
             side,
+            remote_slots: Default::default(),
             send: FxHashMap::default(),
             recv: FxHashMap::default(),
             free_recv: Vec::new(),
@@ -201,15 +203,7 @@ impl StreamsState {
             initial_max_stream_data_bidi_remote: 0u32.into(),
             receive_window_shrink_debt: 0,
             data_blocked_limit: None,
-        };
-
-        for dir in Dir::iter() {
-            for i in 0..this.max_remote[dir as usize] {
-                this.insert(true, StreamId::new(!side, dir, i));
-            }
         }
-
-        this
     }
 
     pub(crate) fn with_max_receive_windows(
@@ -230,25 +224,23 @@ impl StreamsState {
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
         self.received_max_data(params.initial_max_data);
-        for i in 0..self.max_remote[Dir::Bi as usize] {
-            let id = StreamId::new(!self.side, Dir::Bi, i);
-            if let Some(s) = self.send.get_mut(&id).and_then(|s| s.as_mut()) {
-                s.max_data = params.initial_max_stream_data_bidi_local.into();
+        for (id, slot) in &mut self.send {
+            if id.initiator() != self.side && id.dir() == Dir::Bi {
+                if let Some(s) = slot {
+                    s.max_data = params.initial_max_stream_data_bidi_local.into();
+                }
             }
         }
     }
 
-    /// Ensure we have space for at least a full flow control window of remotely-initiated streams
-    /// to be open, and notify the peer if the window has moved
+    /// Grant credit without allocating slots. A stream ID has only 60 index bits.
     fn ensure_remote_streams(&mut self, dir: Dir) {
-        let new_count = self.max_concurrent_remote_count[dir as usize]
-            .saturating_sub(self.allocated_remote_count[dir as usize]);
-        for i in 0..new_count {
-            let id = StreamId::new(!self.side, dir, self.max_remote[dir as usize] + i);
-            self.insert(true, id);
-        }
-        self.allocated_remote_count[dir as usize] += new_count;
-        self.max_remote[dir as usize] += new_count;
+        let dir = dir as usize;
+        let new_count = self.max_concurrent_remote_count[dir]
+            .saturating_sub(self.allocated_remote_count[dir])
+            .min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[dir]));
+        self.allocated_remote_count[dir] += new_count;
+        self.max_remote[dir] += new_count;
     }
 
     pub(crate) fn zero_rtt_rejected(&mut self) {
@@ -400,6 +392,9 @@ impl StreamsState {
     /// Process incoming `STOP_SENDING` frame
     #[allow(unreachable_pub)] // fuzzing only
     pub fn received_stop_sending(&mut self, id: StreamId, error_code: VarInt) {
+        if id.dir() == Dir::Bi {
+            self.ensure_remote_slot(id);
+        }
         let max_send_data = self.max_send_data(id);
         let stream = match self
             .send
@@ -944,6 +939,7 @@ impl StreamsState {
             if id.index() >= limit {
                 return Err(TransportError::STREAM_LIMIT_ERROR(""));
             }
+            self.ensure_remote_slot(id);
         }
         Ok(())
     }
@@ -993,8 +989,14 @@ impl StreamsState {
     }
 
     pub(crate) fn stream_receive_window(&self, id: StreamId) -> Option<VarInt> {
-        if id.initiator() != self.side && id.index() >= self.next_remote[id.dir() as usize] {
-            return None;
+        if id.initiator() != self.side {
+            let dir = id.dir() as usize;
+            if id.index() >= self.next_remote[dir] {
+                return None;
+            }
+            if self.remote_slots[dir].is_implicit(id.index()) {
+                return Some(VarInt::try_from(self.stream_receive_window).unwrap_or(VarInt::MAX));
+            }
         }
         let slot = self.recv.get(&id)?;
         let window = match slot.as_ref().and_then(|s| s.as_open_recv()) {
@@ -1003,6 +1005,18 @@ impl StreamsState {
             None => self.stream_receive_window,
         };
         Some(VarInt::try_from(window).unwrap_or(VarInt::MAX))
+    }
+
+    // A raw handle may probe a permitted stream before its first frame.
+    // Allocating a slot does not announce the stream to the application.
+    pub(in crate::connection) fn ensure_remote_slot(&mut self, id: StreamId) {
+        let dir = id.dir() as usize;
+        if id.initiator() != self.side
+            && id.index() < self.max_remote[dir]
+            && self.remote_slots[dir].claim(id.index())
+        {
+            self.insert(true, id);
+        }
     }
 
     pub(super) fn insert(&mut self, remote: bool, id: StreamId) {
@@ -1152,7 +1166,10 @@ impl StreamsState {
                 self.ensure_remote_streams(id.dir());
             }
         }
-        if half == StreamHalf::Send {
+        if half == StreamHalf::Send
+            && (id.initiator() == self.side
+                || id.index() < self.next_reported_remote[id.dir() as usize])
+        {
             self.send_streams -= 1;
         }
     }
@@ -2277,12 +2294,89 @@ mod tests {
     }
 
     #[test]
+    fn sparse_control_frames_never_reopen_retired_halves() {
+        let mut state = make(Side::Server);
+        let high = 1_u64 << 36;
+        let limit = VarInt::try_from(high + 1).expect("valid stream count");
+        state.set_max_concurrent(Dir::Bi, limit);
+        let id = |n| StreamId::new(Side::Client, Dir::Bi, n);
+        let reset = |n| frame::ResetStream {
+            id: id(n),
+            error_code: 3u32.into(),
+            final_offset: 0u32.into(),
+        };
+        assert!(state.received_reset(reset(high + 1)).is_err());
+        state.received_stop_sending(id(high + 1), 0u32.into());
+        assert_eq!((state.send.capacity(), state.recv.capacity()), (0, 0));
+        assert_eq!(state.received_reset(reset(high)), Ok(ShouldTransmit(false)));
+        assert_eq!((state.send.len(), state.recv.len()), (1, 1));
+        assert_eq!(
+            state.stream_receive_window(id(5)).map(VarInt::into_inner),
+            Some(state.stream_receive_window)
+        );
+        state.received_max_stream_data(id(2), 4096).expect("grant");
+        state.received_stop_sending(id(1), 7u32.into());
+        assert_eq!((state.send.len(), state.recv.len()), (3, 3));
+        let conn_state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        assert_eq!(streams.remote_open_streams(Dir::Bi), high + 1);
+        for n in 0..4 {
+            assert_eq!(streams.accept(Dir::Bi), Some(id(n)));
+        }
+        assert_eq!(streams.send_streams(), 4);
+        assert_eq!((state.send.len(), state.recv.len()), (5, 5));
+        assert_eq!(state.send[&id(2)].as_ref().expect("grant").max_data, 4096);
+        assert_eq!(
+            state.send[&id(1)].as_ref().expect("stop").stop_reason,
+            Some(7u32.into())
+        );
+
+        let mut pending = Retransmits::default();
+        assert_eq!(state.received_reset(reset(0)), Ok(ShouldTransmit(false)));
+        let mut recv = RecvStream {
+            id: id(0),
+            state: &mut state,
+            pending: &mut pending,
+            now: Instant::now(),
+            smoothed_rtt: None,
+        };
+        assert_eq!(recv.received_reset().expect("reset"), Some(3u32.into()));
+        assert_eq!(state.received_reset(reset(0)), Ok(ShouldTransmit(false)));
+        assert_eq!(state.stream_receive_window(id(0)), None);
+        assert_eq!(state.max_remote[Dir::Bi as usize], high + 1);
+        SendStream {
+            id: id(0),
+            state: &mut state,
+            pending: &mut pending,
+            conn_state: &conn_state,
+        }
+        .reset(0u32.into())
+        .expect("reset send half");
+        state.reset_acked(id(0));
+        assert_eq!(state.max_remote[Dir::Bi as usize], high + 2);
+        assert_eq!(state.received_reset(reset(0)), Ok(ShouldTransmit(false)));
+        state
+            .received_max_stream_data(id(0), 8192)
+            .expect("late credit");
+        state.received_stop_sending(id(0), 1u32.into());
+        assert!(!state.recv.contains_key(&id(0)) && !state.send.contains_key(&id(0)));
+        assert_eq!(state.max_remote[Dir::Bi as usize], high + 2);
+        assert_eq!(state.send_streams, 3);
+    }
+
+    #[test]
     fn remote_stream_capacity() {
         let mut client = make(Side::Client);
         for _ in 0..2 {
             client.set_max_concurrent(Dir::Uni, 200u32.into());
             client.set_max_concurrent(Dir::Bi, 201u32.into());
-            assert_eq!(client.recv.len(), 200 + 201);
+            assert_eq!(client.recv.capacity(), 0);
+            assert_eq!(client.send.capacity(), 0);
+            assert_eq!(client.max_concurrent(Dir::Bi), 201);
+            assert_eq!(client.max_concurrent(Dir::Uni), 200);
             assert_eq!(client.max_remote[Dir::Uni as usize], 200);
             assert_eq!(client.max_remote[Dir::Bi as usize], 201);
         }
@@ -2856,14 +2950,11 @@ mod tests {
             assert!(chunks.next(16).unwrap().is_none());
             let _ = chunks.finalize();
         }
-        // Stream 0's `Recv` is reinitialized and immediately recycled into newly allocated
-        // remote stream index 8 (`max_remote == 8`). Verify it starts back at `INIT_STREAM`
-        // with a fresh epoch, and that a coarse full-window read in `3 * rtt` (< 4 * rtt) doubles.
+        // Recycle the receiver only when the new stream uses its credit.
+        // Its initial window and auto-tuning epoch must be fresh.
         let id2 = StreamId::new(Side::Client, Dir::Uni, 8);
-        assert!(matches!(
-            state.recv.get(&id2),
-            Some(Some(StreamRecv::Free(_)))
-        ));
+        assert!(!state.recv.contains_key(&id2));
+        assert!(matches!(state.free_recv.last(), Some(StreamRecv::Free(_))));
         let full = Bytes::from(vec![0x33; INIT_STREAM as usize]);
         assert_eq!(
             state
@@ -3343,7 +3434,7 @@ mod tests {
         .with_max_receive_windows(VarInt::from_u32(MAX_CONN), VarInt::from_u32(MAX_STREAM));
         let t0 = Instant::now();
 
-        // Pre-allocated but unopened remote streams MUST return None, as must out-of-limit ones.
+        // Unopened remote streams MUST return None, as must out-of-limit ones.
         let s_implicit = StreamId::new(Side::Client, Dir::Uni, 0);
         let s_active = StreamId::new(Side::Client, Dir::Uni, 2);
         let s_unopened_50 = StreamId::new(Side::Client, Dir::Uni, 50);

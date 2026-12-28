@@ -959,6 +959,85 @@ fn alpn_mismatch() {
 }
 
 #[test]
+fn sparse_streams_return_one_exhausted_credit_after_both_halves_close() {
+    for dir in Dir::iter() {
+        let mut server = server_config();
+        server.transport = Arc::new(TransportConfig {
+            max_concurrent_uni_streams: 8u32.into(),
+            max_concurrent_bidi_streams: 8u32.into(),
+            ..TransportConfig::default()
+        });
+        let mut pair = Pair::new(Default::default(), server);
+        let (client, server) = pair.connect();
+        let ids: Vec<_> = (0..8)
+            .map(|_| {
+                pair.client_streams(client)
+                    .open(dir)
+                    .expect("initial credit")
+            })
+            .collect();
+        assert_eq!(pair.client_streams(client).open(dir), None);
+        let last = ids[7];
+        pair.client_send(client, last)
+            .finish()
+            .expect("finish last");
+        pair.drive();
+        assert_eq!(pair.server_streams(server).remote_open_streams(dir), 8);
+        for id in ids {
+            assert_eq!(pair.server_streams(server).accept(dir), Some(id));
+        }
+        assert_eq!(pair.server_streams(server).accept(dir), None);
+        {
+            let mut stream = pair.server_recv(server, last);
+            let mut read = stream.read(true).expect("read final offset");
+            assert_eq!(read.next(1), Ok(None));
+            assert_eq!(read.finalize().should_transmit(), dir == Dir::Uni);
+        }
+        if dir == Dir::Bi {
+            pair.drive();
+            assert_eq!(pair.client_streams(client).open(dir), None);
+            pair.server_send(server, last).finish().expect("reply FIN");
+            assert_eq!(pair.client_streams(client).open(dir), None);
+        }
+        pair.drive();
+        assert_eq!(pair.server_streams(server).remote_open_streams(dir), 7);
+        assert_eq!(
+            pair.client_streams(client).open(dir),
+            Some(StreamId::new(Side::Client, dir, 8))
+        );
+        assert_eq!(pair.client_streams(client).open(dir), None);
+    }
+}
+
+#[test]
+fn raw_access_to_implicit_streams_before_accept_preserves_closed_halves() {
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect();
+    let first = pair.client_streams(client).open(Dir::Bi).expect("first");
+    let next = pair.client_streams(client).open(Dir::Bi).expect("next");
+    pair.client_send(client, next)
+        .finish()
+        .expect("notify peer");
+    pair.drive();
+    {
+        let mut stream = pair.server_recv(server, first);
+        let mut read = stream.read(true).expect("implicit receive half");
+        assert_matches!(read.next(1), Err(ReadError::Blocked));
+        assert!(!read.finalize().should_transmit());
+    }
+    pair.server_send(server, first)
+        .finish()
+        .expect("implicit send half");
+    pair.drive();
+    assert_eq!(pair.server_streams(server).send_streams(), 0);
+    assert_eq!(pair.server_streams(server).accept(Dir::Bi), Some(first));
+    assert_eq!(pair.server_streams(server).send_streams(), 0);
+    assert!(pair.server_send(server, first).finish().is_err());
+    assert_eq!(pair.server_streams(server).accept(Dir::Bi), Some(next));
+    assert_eq!(pair.server_streams(server).send_streams(), 1);
+}
+
+#[test]
 fn stream_id_limit() {
     let _guard = subscribe();
     let server = ServerConfig {

@@ -18,6 +18,7 @@ mod recv;
 use recv::Recv;
 pub use recv::{Chunks, ReadError, ReadableError};
 
+mod remote;
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray};
 use send::{BytesSource, Send, SendState};
@@ -71,11 +72,13 @@ impl<'a> Streams<'a> {
 
         let x = self.state.next_reported_remote[dir as usize];
         self.state.next_reported_remote[dir as usize] = x + 1;
-        if dir == Dir::Bi {
+        let id = StreamId::new(!self.state.side, dir, x);
+        self.state.ensure_remote_slot(id);
+        // A protocol user can finish a known implicit stream before accepting it.
+        if dir == Dir::Bi && self.state.send.contains_key(&id) {
             self.state.send_streams += 1;
         }
-
-        Some(StreamId::new(!self.state.side, dir, x))
+        Some(id)
     }
 
     #[cfg(fuzzing)]
