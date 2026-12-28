@@ -116,6 +116,10 @@ fn test_policy() -> CoreHostPolicy {
 }
 
 fn start_core(cfg_json: &str) -> CoreInstance {
+    start_core_with_policy(cfg_json, test_policy())
+}
+
+fn start_core_with_policy(cfg_json: &str, policy: CoreHostPolicy) -> CoreInstance {
     struct NoDns;
     impl weneed_routing_core::Resolver for NoDns {
         fn lookup(
@@ -133,7 +137,6 @@ fn start_core(cfg_json: &str) -> CoreInstance {
         Arc::new(AllowAllSocketPolicy),
         PlatformNetworkCoverage::all(),
     );
-    let policy = test_policy();
     let client_cfg = CoreVlessClientConfig::standard(None).expect("client cfg");
     let prepared = if plan.dns().is_some() {
         ConfiguredCoreInstanceBuilder::new(plan, FirstAddress, platform, policy)
@@ -2383,6 +2386,10 @@ fn wg_merged_tuic_v5_bidirectional_detour_tcp_and_udp() {
 }
 
 #[cfg(feature = "transport-tuic")]
+#[path = "mixed_selector_accounting.rs"]
+mod mixed_selector_accounting;
+
+#[cfg(feature = "transport-tuic")]
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -2567,7 +2574,7 @@ fn wg_merged_mixed_group_api_coexistence_and_hot_reload() {
     let tuic_in_port = free_v4_udp_port();
     let wg_listen_port = free_v4_udp_port();
 
-    let node = start_core(&build_unified_cfg(
+    let config = build_unified_cfg(
         api_port,
         s_sel,
         s_url,
@@ -2576,15 +2583,25 @@ fn wg_merged_mixed_group_api_coexistence_and_hot_reload() {
         tuic_in_port,
         wg_listen_port,
         None,
-    ));
+    );
+    let policy = test_policy()
+        .with_session_record_capacity(CoreHostPolicy::MAX_SESSION_RECORD_CAPACITY)
+        .expect("retain selector session reports");
+    let node = start_core_with_policy(&config, policy);
     let actual_api_port = node.api_listener_addrs()[0].port();
 
-    // Verify default selector member (wg-ep), then switch live to ss-out and tuic-out.
-    socks5_echo_with_retry(s_sel, "127.0.0.1", tcp_echo.port, b"mixed-sel-wg-ok");
-    assert_eq!(node.control().select_outbound_group("grp-sel", "ss-out"), Ok(true));
-    socks5_echo_with_retry(s_sel, "127.0.0.1", tcp_echo.port, b"mixed-sel-ss-ok");
-    assert_eq!(node.control().select_outbound_group("grp-sel", "tuic-out"), Ok(true));
-    socks5_echo_with_retry(s_sel, "127.0.0.1", tcp_echo.port, b"mixed-sel-tuic-ok");
+    // Finish and account for each selector echo before the next route can contribute.
+    let control = node.control();
+    for (member, payload) in [
+        ("wg-ep", b"mixed-sel-wg-ok".as_slice()),
+        ("ss-out", b"mixed-sel-ss-ok"),
+        ("tuic-out", b"mixed-sel-tuic-ok"),
+    ] {
+        if member != "wg-ep" {
+            assert_eq!(control.select_outbound_group("grp-sel", member), Ok(true));
+        }
+        mixed_selector_accounting::check_echo(&control, s_sel, tcp_echo.port, member, payload);
+    }
 
     // Verify urlTest & fallback across the mixed [wg-ep, ss-out, tuic-out] set.
     socks5_echo_with_retry(s_url, "127.0.0.1", tcp_echo.port, b"mixed-urltest-ok");
