@@ -11,6 +11,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_INBOUND_FRAME: usize = 64 * 1024;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const OP_TEXT: u8 = 0x1;
 pub(super) const OP_CLOSE: u8 = 0x8;
 pub(super) const OP_PING: u8 = 0x9;
@@ -84,62 +87,73 @@ pub(super) async fn read_client_frame<T: AsyncRead + Unpin>(
     io: &mut T,
     prebuf: &mut Vec<u8>,
 ) -> io::Result<WsClientFrame> {
-    let mut two = [0u8; 2];
-    if !read_exact_prebuf(io, prebuf, &mut two).await? {
+    // Event delivery can cancel this future at any await. Leave every wire
+    // byte in the connection buffer until an entire frame can be consumed.
+    if prebuf.is_empty() && (&mut *io).take(2).read_buf(prebuf).await? == 0 {
         return Ok(WsClientFrame::Eof);
     }
-    let fin = (two[0] & 0x80) != 0;
-    let opcode = two[0] & 0x0f;
-    let masked = (two[1] & 0x80) != 0;
+    let [first, second] = read_field(io, prebuf, 0).await?;
+    let fin = (first & 0x80) != 0;
+    let opcode = first & 0x0f;
+    let masked = (second & 0x80) != 0;
     if !masked {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "client WebSocket frames must be masked",
         ));
     }
-    let len_code = two[1] & 0x7f;
-    let payload_len = match len_code {
-        126 => {
-            let mut b = [0u8; 2];
-            if !read_exact_prebuf(io, prebuf, &mut b).await? {
-                return Ok(WsClientFrame::Eof);
-            }
-            usize::from(u16::from_be_bytes(b))
-        }
+    let length_code = second & 0x7f;
+    if opcode & 0x08 != 0 && (!fin || length_code > 125) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket control frames must be final and at most 125 bytes",
+        ));
+    }
+    let (mask_start, payload_len) = match length_code {
+        126 => (
+            4,
+            usize::from(u16::from_be_bytes(read_field(io, prebuf, 2).await?)),
+        ),
         127 => {
-            let mut b = [0u8; 8];
-            if !read_exact_prebuf(io, prebuf, &mut b).await? {
-                return Ok(WsClientFrame::Eof);
-            }
-            let len64 = u64::from_be_bytes(b);
-            usize::try_from(len64).map_err(|_| {
+            let len64 = u64::from_be_bytes(read_field(io, prebuf, 2).await?);
+            let len = usize::try_from(len64).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame exceeds usize")
-            })?
+            })?;
+            (10, len)
         }
-        n => usize::from(n),
+        n => (2, usize::from(n)),
     };
+    if (length_code == 126 && payload_len < 126)
+        || (length_code == 127 && u16::try_from(payload_len).is_ok())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nonminimal WebSocket payload length",
+        ));
+    }
     if payload_len > MAX_WS_INBOUND_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "client WebSocket frame exceeds size bound",
         ));
     }
-    let mut mask = [0u8; 4];
-    if !read_exact_prebuf(io, prebuf, &mut mask).await? {
-        return Ok(WsClientFrame::Eof);
-    }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 && !read_exact_prebuf(io, prebuf, &mut payload).await? {
-        return Ok(WsClientFrame::Eof);
-    }
-    for (b, m) in payload.iter_mut().zip(mask.iter().copied().cycle()) {
-        *b ^= m;
-    }
-    if !fin && matches!(opcode, OP_PING | OP_PONG | OP_CLOSE) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "control frame must not be fragmented",
-        ));
+    let mask: [u8; 4] = read_field(io, prebuf, mask_start).await?;
+    let payload_start = mask_start + mask.len();
+    let end = payload_start + payload_len;
+    buffer_through(io, prebuf, end).await?;
+    let mut payload = if payload_len > 125 {
+        // Transfer the large allocation to this frame. An exact read leaves
+        // an empty buffer, while an upgrade prefix can include later frames.
+        let remaining = prebuf.split_off(end);
+        let mut frame = std::mem::replace(prebuf, remaining);
+        frame.drain(..payload_start);
+        frame
+    } else {
+        // Keep the connection buffer across ordinary Ping/Pong exchanges.
+        prebuf.drain(..end).skip(payload_start).collect()
+    };
+    for (byte, key) in payload.iter_mut().zip(mask.into_iter().cycle()) {
+        *byte ^= key;
     }
     Ok(match opcode {
         OP_CLOSE => WsClientFrame::Close,
@@ -150,30 +164,36 @@ pub(super) async fn read_client_frame<T: AsyncRead + Unpin>(
     })
 }
 
-async fn read_exact_prebuf<T: AsyncRead + Unpin>(
+async fn read_field<T: AsyncRead + Unpin, const N: usize>(
     io: &mut T,
     prebuf: &mut Vec<u8>,
-    dst: &mut [u8],
-) -> io::Result<bool> {
-    if dst.is_empty() {
-        return Ok(true);
+    offset: usize,
+) -> io::Result<[u8; N]> {
+    let end = offset + N;
+    buffer_through(io, prebuf, end).await?;
+    prebuf
+        .get(offset..end)
+        .and_then(|field| field.try_into().ok())
+        .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+async fn buffer_through<T: AsyncRead + Unpin>(
+    io: &mut T,
+    prebuf: &mut Vec<u8>,
+    end: usize,
+) -> io::Result<()> {
+    let missing = end.saturating_sub(prebuf.len());
+    if missing == 0 {
+        return Ok(());
     }
-    let from_pre = prebuf.len().min(dst.len());
-    if from_pre > 0 {
-        if let (Some(dst_head), Some(pre_head)) = (dst.get_mut(..from_pre), prebuf.get(..from_pre)) {
-            dst_head.copy_from_slice(pre_head);
+    let mut part = io.take(u64::try_from(missing).map_err(io::Error::other)?);
+    prebuf
+        .try_reserve_exact(missing)
+        .map_err(io::Error::other)?;
+    while prebuf.len() < end {
+        if part.read_buf(prebuf).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        prebuf.drain(..from_pre);
     }
-    if let Some(rem) = dst.get_mut(from_pre..)
-        && !rem.is_empty()
-    {
-        match io.read_exact(rem).await {
-            Ok(_) => Ok(true),
-            Err(e) if from_pre == 0 && e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(e) => Err(e),
-        }
-    } else {
-        Ok(true)
-    }
+    Ok(())
 }

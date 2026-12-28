@@ -19,6 +19,9 @@ use super::*;
 #[path = "api_stream_lifetime_tests.rs"]
 mod streaming;
 
+#[path = "event_websocket_read.rs"]
+mod event_websocket_read;
+
 #[test]
 fn failed_later_api_bind_releases_earlier_listener_and_generation() {
     use std::io::{Read as _, Write as _};
