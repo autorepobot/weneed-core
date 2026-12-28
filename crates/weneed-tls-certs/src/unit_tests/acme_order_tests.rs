@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
-use authority::{LocalCa, Reply, issue_from_request};
+use authority::{LocalCa, Nonce, Reply, issue_from_request};
 use serde_json::json;
 
 #[path = "acme_test_authority.rs"]
@@ -62,7 +62,7 @@ async fn a_missing_response_nonce_requires_a_fresh_nonce() {
                 "/nonce" => Reply::json(204, &json!({})),
                 "/new" => {
                     let mut response = Reply::order("ready");
-                    response.supply_nonce = false;
+                    response.nonce = Nonce::Missing;
                     response
                 }
                 "/finalize" => Reply::order("invalid"),
@@ -73,6 +73,91 @@ async fn a_missing_response_nonce_requires_a_fresh_nonce() {
     assert!(result.is_err());
     assert_eq!(nonces.len(), 2);
     assert_ne!(nonces[0], nonces[1], "a consumed nonce was reused");
+}
+
+#[test]
+fn replay_nonce_requires_one_unambiguous_unpadded_value() {
+    let response = |values: &[&str]| CertHttpResponse {
+        status: 200,
+        headers: [(
+            "replay-nonce".to_owned(),
+            values.iter().map(|s| (*s).to_owned()).collect(),
+        )]
+        .into(),
+        body: Vec::new(),
+    };
+    for value in ["-w", "_w", "AAE", "AQID", "c29tZS12YWx1ZQ"] {
+        assert_eq!(replay_nonce(&response(&[value])), Some(value));
+    }
+    for values in [&["AQ", "Ag"], &["AQ", "AQ"], &["", "Ag"]] {
+        assert_eq!(replay_nonce(&response(values)), None);
+    }
+}
+
+#[tokio::test]
+async fn invalid_nonce_on_success_requires_a_new_head_before_the_next_post() {
+    let ca = LocalCa::new().await;
+    let mut paths = Vec::new();
+    let mut used = Vec::new();
+    let result = ca
+        .order(|req| {
+            paths.push(req.path.clone());
+            if req.path != "/nonce" {
+                used.push(req.nonce.clone());
+            }
+            match req.path.as_str() {
+                "/nonce" => Reply::json(204, &json!({})),
+                "/new" => {
+                    let mut response = Reply::order("ready");
+                    response.nonce = Nonce::Supplied("invalid+nonce");
+                    response
+                }
+                "/finalize" => Reply::order("invalid"),
+                _ => Reply::problem(400, "unexpected"),
+            }
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(paths, ["/nonce", "/new", "/nonce", "/finalize"]);
+    assert_eq!(used, ["mock0001", "mock0003"]);
+}
+
+#[tokio::test]
+async fn invalid_nonce_on_bad_nonce_refreshes_within_the_retry_budget() {
+    let ca = LocalCa::new().await;
+    let mut used = Vec::new();
+    let result = ca
+        .order(|req| {
+            if req.path == "/nonce" {
+                return Reply::json(204, &json!({}));
+            }
+            assert_eq!(req.path, "/new");
+            used.push(req.nonce.clone());
+            let mut response = Reply::problem(400, "badNonce");
+            response.nonce = Nonce::Supplied("not/base64url");
+            response
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.contains("400")));
+    assert_eq!(used, ["mock0001", "mock0003", "mock0005"]);
+}
+
+#[tokio::test]
+async fn invalid_nonce_from_new_nonce_cannot_reach_a_signed_post() {
+    for invalid in ["", "bad+nonce", "QQ==", "A", "AB"] {
+        let ca = LocalCa::new().await;
+        let mut requests = Vec::new();
+        let result = ca
+            .order(|req| {
+                requests.push(req.path.clone());
+                let mut reply = Reply::json(204, &json!({}));
+                reply.nonce = Nonce::Supplied(invalid);
+                reply
+            })
+            .await;
+        assert_eq!(requests, ["/nonce"], "{invalid:?}");
+        assert!(matches!(result, Err(error) if error.contains("Replay-Nonce")));
+    }
 }
 
 #[tokio::test]

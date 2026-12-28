@@ -1342,7 +1342,7 @@ fn acme_http01_tls_alpn01_ip_sni_router_ari_and_already_replaced() {
                             return;
                         };
                         let mut g = st.lock().unwrap();
-                        let nonce = format!("n-{}", g.nonce_seq);
+                        let nonce = Base64UrlUnpadded::encode_string(&g.nonce_seq.to_be_bytes());
                         g.nonce_seq += 1;
                         let base = format!("http://127.0.0.1:{acme_port}");
                         let mut extra_hdr = format!("Replay-Nonce: {nonce}\r\n");
@@ -2101,7 +2101,7 @@ fn acme_dns01_cloudflare_alidns_acmedns_and_txt_precheck() {
                         };
                         let n = sq.fetch_add(1, Ordering::AcqRel);
                         let base = format!("http://127.0.0.1:{acme_port}");
-                        let mut extra_hdr = format!("Replay-Nonce: dn-{n}\r\n");
+                        let mut extra_hdr = format!("Replay-Nonce: {n:016x}\r\n");
                         let (code, ct, resp_body) = if method == "POST" && target == "/update" {
                             let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                             let t = v["txt"].as_str().unwrap().to_owned();

@@ -99,11 +99,17 @@ impl Request {
     }
 }
 
+pub(super) enum Nonce {
+    Generated,
+    Missing,
+    Supplied(&'static str),
+}
+
 pub(super) struct Reply {
     pub status: u16,
     pub body: String,
     pub retry: Option<String>,
-    pub supply_nonce: bool,
+    pub nonce: Nonce,
 }
 
 impl Reply {
@@ -112,7 +118,7 @@ impl Reply {
             status,
             body: value.to_string(),
             retry: None,
-            supply_nonce: true,
+            nonce: Nonce::Generated,
         }
     }
     pub fn delay(mut self, seconds: u64) -> Self {
@@ -168,9 +174,12 @@ impl Reply {
         if path == "/certificate" {
             headers.push_str("Content-Type: application/pem-certificate-chain\r\n");
         }
-        if self.supply_nonce {
-            write!(headers, "Replay-Nonce: mock{index:04}\r\n")
-                .expect("format mock response header");
+        match self.nonce {
+            Nonce::Generated => write!(headers, "Replay-Nonce: mock{index:04}\r\n")
+                .expect("format mock response header"),
+            Nonce::Missing => {}
+            Nonce::Supplied(value) => write!(headers, "Replay-Nonce: {value}\r\n")
+                .expect("format supplied nonce"),
         }
         if let Some(seconds) = self.retry {
             write!(headers, "Retry-After: {seconds}\r\n").expect("format mock response header");
@@ -231,7 +240,7 @@ pub(super) fn issue_from_request(payload: &[u8]) -> Reply {
         status: 200,
         body: pem_encode("CERTIFICATE", leaf.der()),
         retry: None,
-        supply_nonce: true,
+        nonce: Nonce::Generated,
     }
 }
 

@@ -649,11 +649,11 @@ fn ari_409_shared_datadir_cutoff_and_poll_backoff() {
                         ),
                     )
                 } else if path == "/nonce" {
-                    ("204 No Content", format!("Replay-Nonce: n-{nonce}\r\n"), String::new())
+                    ("204 No Content", format!("Replay-Nonce: {nonce:016x}\r\n"), String::new())
                 } else if path == "/acc" {
                     (
                         "201 Created",
-                        format!("Location: {base}/acct/1\r\nReplay-Nonce: n-{nonce}\r\n"),
+                        format!("Location: {base}/acct/1\r\nReplay-Nonce: {nonce:016x}\r\n"),
                         r#"{"status":"valid"}"#.to_owned(),
                     )
                 } else if path.starts_with("/ari/") {
@@ -664,7 +664,7 @@ fn ari_409_shared_datadir_cutoff_and_poll_backoff() {
                     persist_issued_cert(&data_dir_srv, &cert2_pem, &key2_pem, &meta2).unwrap();
                     (
                         "409 Conflict",
-                        format!("Replay-Nonce: n-{nonce}\r\n"),
+                        format!("Replay-Nonce: {nonce:016x}\r\n"),
                         r#"{"type":"urn:ietf:params:acme:error:alreadyReplaced"}"#.to_owned(),
                     )
                 } else {
@@ -1295,7 +1295,7 @@ fn acme_account_reuse_verifies_key_thumbprint_and_rebuilds_on_mismatch() {
                     let count = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     let body = r#"{"status":"valid"}"#;
                     let resp = format!(
-                        "HTTP/1.1 201 Created\r\nReplay-Nonce: test-nonce-{count}\r\nLocation: http://{addr}/acct/{count}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 201 Created\r\nReplay-Nonce: {count:016x}\r\nLocation: http://{addr}/acct/{count}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -1439,12 +1439,12 @@ fn acme_directory_external_account_required_local_preflight() {
                 let count = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let req = String::from_utf8_lossy(&buf[..n]);
                 if req.starts_with("HEAD /new-nonce") {
-                    let resp = "HTTP/1.1 200 OK\r\nReplay-Nonce: preflight-nonce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp = "HTTP/1.1 200 OK\r\nReplay-Nonce: preflight-nonceA\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 } else if req.starts_with("POST /new-acct") {
                     let body = r#"{"status":"valid"}"#;
                     let resp = format!(
-                        "HTTP/1.1 201 Created\r\nReplay-Nonce: preflight-nonce-{count}\r\nLocation: http://{addr}/acct/{count}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 201 Created\r\nReplay-Nonce: {count:016x}\r\nLocation: http://{addr}/acct/{count}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;

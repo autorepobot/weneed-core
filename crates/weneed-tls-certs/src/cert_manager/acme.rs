@@ -39,6 +39,15 @@ mod order;
 
 // ---------- ACME + ARI Worker ----------
 
+// RFC 8555 section 6.5.1 defines a single, nonempty base64url value.
+// Validate the encoding but retain the exact field value for the next request.
+fn replay_nonce(response: &CertHttpResponse) -> Option<&str> {
+    let [value] = response.headers.get("replay-nonce")?.as_slice() else {
+        return None;
+    };
+    (!value.is_empty() && Base64UrlUnpadded::decode_vec(value).is_ok()).then_some(value.as_str())
+}
+
 struct AcmeSession<'a> {
     http: &'a CertHttpClient,
     dir: weneed_config_adapter::AcmeDirectoryWire,
@@ -64,11 +73,9 @@ impl AcmeSession<'_> {
         if !(200..300).contains(&resp.status) {
             return Err(format!("ACME newNonce returned HTTP {}", resp.status));
         }
-        let nonce = resp
-            .header_first("replay-nonce")
-            .ok_or_else(|| "ACME newNonce response missing Replay-Nonce header".to_owned())?
-            .to_owned();
-        Ok(nonce)
+        replay_nonce(&resp)
+            .map(str::to_owned)
+            .ok_or_else(|| "ACME newNonce response missing a valid Replay-Nonce header".to_owned())
     }
 
     async fn get_nonce(&mut self) -> Result<String, String> {
@@ -123,9 +130,7 @@ impl AcmeSession<'_> {
                     self.stop,
                 )
                 .await?;
-            if let Some(next_nonce) = resp.header_first("replay-nonce") {
-                self.nonce = Some(next_nonce.to_owned());
-            }
+            self.nonce = replay_nonce(&resp).map(str::to_owned);
             if resp.status == 400
                 && attempt < 2
                 && order::is_problem(&resp, "urn:ietf:params:acme:error:badNonce")
