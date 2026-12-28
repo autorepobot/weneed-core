@@ -18,6 +18,8 @@ use windows_sys::core::GUID;
 
 use crate::AdapterGuid;
 
+mod condition_sets;
+
 const RPC_C_AUTHN_WINNT: u32 = 10;
 const FWPM_SESSION_FLAG_DYNAMIC: u32 = 1;
 const FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT: u32 = 8;
@@ -639,7 +641,8 @@ impl WfpSession {
         }
 
         let mut tx = TxGuard {
-            api: &api,
+            abort: &api.txn_abort,
+            close: &api.engine_close,
             engine,
             in_txn: false,
             committed: false,
@@ -1676,6 +1679,20 @@ impl FilterWriter<'_> {
         weight: u8,
         conditions: &[FwpmFilterCondition0],
     ) -> io::Result<()> {
+        condition_sets::visit(conditions, |set| {
+            self.add_single(layer_key, name, flags, action_type, weight, set)
+        })
+    }
+
+    fn add_single(
+        &mut self,
+        layer_key: &GUID,
+        name: &str,
+        flags: u32,
+        action_type: u32,
+        weight: u8,
+        conditions: &[FwpmFilterCondition0],
+    ) -> io::Result<()> {
         let name_wide = wide_nul(name);
         let filter = FwpmFilter0 {
             filter_key: GUID::from_u128(0),
@@ -1774,7 +1791,9 @@ fn check_fwp(op: &str, status: u32) -> io::Result<()> {
 }
 
 struct TxGuard<'a> {
-    api: &'a WfpApi,
+    // Borrow both operations from the live API so the DLL outlives cleanup.
+    abort: &'a FwpmTransactionAbort0Fn,
+    close: &'a FwpmEngineClose0Fn,
     engine: *mut c_void,
     in_txn: bool,
     committed: bool,
@@ -1783,15 +1802,15 @@ struct TxGuard<'a> {
 impl Drop for TxGuard<'_> {
     fn drop(&mut self) {
         if self.in_txn && !self.committed {
-            // SAFETY: `self.engine` has an uncommitted BFE transaction and `self.api` is live.
+            // SAFETY: The engine has an open transaction and both callbacks are live.
             unsafe {
-                (self.api.txn_abort)(self.engine);
+                (self.abort)(self.engine);
             }
         }
         if !self.committed && !self.engine.is_null() {
             // SAFETY: `self.engine` was not transferred to `WfpSession` and is closed once.
             unsafe {
-                (self.api.engine_close)(self.engine);
+                (self.close)(self.engine);
             }
             self.engine = null_mut();
         }
