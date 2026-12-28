@@ -1558,6 +1558,9 @@ fn parse_auto_redirect(
 }
 
 #[cfg(test)]
+mod routing_tests;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
