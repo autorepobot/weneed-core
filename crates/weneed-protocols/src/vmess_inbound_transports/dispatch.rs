@@ -38,6 +38,10 @@ feature = "transport-quic"
 ))]
 use crate::{TcpDispatchError, socks_session::SocksSessionError};
 use crate::inbound::transport::InboundTransport;
+
+#[cfg(all(test, feature = "transport-xhttp"))]
+#[path = "../unit_tests/vmess_xhttp_direct_tls.rs"]
+mod direct_xhttp_tls;
 #[cfg(any(
 feature = "transport-legacy-http",
 feature = "transport-grpc",
@@ -111,6 +115,8 @@ impl<'a> VmessDynCarrierContext<'a> {
 }
 
 /// Dispatches an outer Plain / TLS / REALITY TCP stream through the configured `VMess` transport framing.
+/// For XHTTP, only server-only TLS can enter here after a caller-owned handshake.
+/// Client-certificate policies require the admission held by the native TLS listener.
 pub fn dispatch_transport_carrier<'a, IO, D, O>(
     carrier: IO,
     negotiated_alpn: Option<&'a [u8]>,
@@ -393,6 +399,22 @@ async fn dispatch_transport_carrier_dyn(
         #[cfg(feature = "transport-xhttp")]
         InboundTransport::Xhttp(xhttp) => {
             drop(handshake_guard);
+            if let crate::inbound::InboundSecurity::Tls { tls, .. } = &ctx.prepared.security {
+                // The generic adapter has no peer chain. Even an optional
+                // policy needs the original native handshake admission.
+                let missing = || handshake_read_err(std::io::ErrorKind::PermissionDenied);
+                if tls.client_auth.is_some() {
+                    return Err(missing());
+                }
+                let admission = tls.client_admission(None).map_err(|_| missing())?;
+                return Box::pin(xhttp.serve_tls(
+                    carrier,
+                    negotiated_alpn_owned.as_deref(),
+                    ctx.endpoint,
+                    ctx.cancellation,
+                    admission,
+                )).await;
+            }
             Box::pin(crate::inbound::transport::serve_xhttp_tcp(
                 carrier,
                 xhttp,

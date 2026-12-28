@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use weneed_platform_net::prefixed_io::PrefixedIo;
 use weneed_reality_server_flight::CancellationToken;
+use weneed_tls_certs::tls_client_auth::ClientCertificateAdmission;
 use weneed_xhttp::xhttp_h1_server::H1ServerConnectionEnd;
 
 impl super::InboundTransport {
@@ -57,6 +58,7 @@ async fn serve_h1(
     endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     cancellation: &CancellationToken,
     mode: XhttpTcpMode,
+    mtls_admission: Option<ClientCertificateAdmission>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let verified_peer = endpoint.verified_client();
     let effective_max_plaintext =
@@ -73,7 +75,7 @@ async fn serve_h1(
             weneed_xhttp::xhttp_h1_server::H1EndpointPeerContext {
                 peer: verified_peer,
                 endpoint: Some(endpoint),
-                mtls_admission: None,
+                mtls_admission,
                 effective_max_plaintext,
             },
             (mode == XhttpTcpMode::Tls).then_some(&mut streaming),
@@ -143,6 +145,7 @@ async fn serve_h2(
     live: &XhttpLive,
     endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
     cancellation: &CancellationToken,
+    mtls_admission: Option<ClientCertificateAdmission>,
 ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
     let effective_max_plaintext =
         weneed_platform_net::RecordPlaintextBudget::effective_max_plaintext(&io);
@@ -160,7 +163,7 @@ async fn serve_h2(
                 live.h2.policy().cancellation_poll_interval(),
             ),
             Some(endpoint),
-            None,
+            mtls_admission,
             effective_max_plaintext,
         )
         .await;
@@ -198,10 +201,11 @@ pub(crate) async fn serve_xhttp_tcp(
                 endpoint,
                 cancellation,
                 xhttp.tcp_mode,
+                None,
             ))
             .await
         }
-        XhttpTcpMode::PlainH2 => serve_h2(carrier, live, endpoint, cancellation).await,
+        XhttpTcpMode::PlainH2 => serve_h2(carrier, live, endpoint, cancellation, None).await,
         XhttpTcpMode::PlainBoth | XhttpTcpMode::Reality => {
             let preface = async {
                 if xhttp.tcp_mode == XhttpTcpMode::Reality {
@@ -231,7 +235,7 @@ pub(crate) async fn serve_xhttp_tcp(
                 prefix,
             });
             if is_h2 {
-                serve_h2(io, live, endpoint, cancellation).await
+                serve_h2(io, live, endpoint, cancellation, None).await
             } else if let Some(router) = live.h1.as_ref() {
                 Box::pin(serve_h1(
                     io,
@@ -240,15 +244,40 @@ pub(crate) async fn serve_xhttp_tcp(
                     endpoint,
                     cancellation,
                     xhttp.tcp_mode,
+                    None,
                 ))
                 .await
             } else {
                 Err(handshake_read_err(io::ErrorKind::InvalidData))
             }
         }
-        XhttpTcpMode::Tls => match (negotiated_alpn, live.h1.as_ref()) {
-            (Some(b"h2"), _) if xhttp.options.allows_h2 => {
-                serve_h2(carrier, live, endpoint, cancellation).await
+        // TLS must enter through serve_tls with its handshake admission.
+        XhttpTcpMode::Tls | XhttpTcpMode::H3Only => {
+            Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into())
+        }
+    }
+}
+
+impl XhttpInbound {
+    // Admission is mandatory even for server-only TLS. Only configured
+    // client policies need per-request monitoring and session ownership.
+    pub(crate) async fn serve_tls(
+        &self,
+        carrier: Box<dyn crate::hooks::BoxedAsyncIo>,
+        negotiated_alpn: Option<&[u8]>,
+        endpoint: weneed_stream_transport::proxy_protocol::InboundEndpointContext,
+        cancellation: &CancellationToken,
+        admission: ClientCertificateAdmission,
+    ) -> Result<AsyncRawSocksSessionTermination, AsyncSocksSessionError> {
+        let mtls_admission = admission.has_client_auth_policy().then_some(admission);
+        let live = self
+            .live
+            .get()
+            .filter(|_| self.tcp_mode == XhttpTcpMode::Tls)
+            .ok_or(SocksSessionError::Dispatch(TcpDispatchError::Internal))?;
+        match (negotiated_alpn, live.h1.as_ref()) {
+            (Some(b"h2"), _) if self.options.allows_h2 => {
+                serve_h2(carrier, live, endpoint, cancellation, mtls_admission).await
             }
             (Some(b"http/1.1") | None, Some(router)) => {
                 Box::pin(serve_h1(
@@ -257,13 +286,13 @@ pub(crate) async fn serve_xhttp_tcp(
                     live,
                     endpoint,
                     cancellation,
-                    xhttp.tcp_mode,
+                    self.tcp_mode,
+                    mtls_admission,
                 ))
                 .await
             }
             _ => Err(handshake_read_err(io::ErrorKind::InvalidData)),
-        },
-        XhttpTcpMode::H3Only => Err(SocksSessionError::Dispatch(TcpDispatchError::Internal).into()),
+        }
     }
 }
 

@@ -488,6 +488,9 @@ pub(crate) use weneed_protocols::xhttp_h1_packet_outbound;
 pub(crate) use weneed_protocols::xhttp_h3_outbound;
 #[cfg(feature = "transport-xhttp")]
 pub(crate) use weneed_protocols::xhttp_h2_outbound;
+#[cfg(all(test, feature = "transport-xhttp"))]
+#[path = "unit_tests/xhttp_client_auth_reload.rs"]
+mod xhttp_client_auth_reload;
 #[cfg(all(test, feature = "transport-xhttp-h3"))]
 #[path = "unit_tests/xhttp_mixed_listener_tests.rs"]
 mod xhttp_mixed_listener_tests;

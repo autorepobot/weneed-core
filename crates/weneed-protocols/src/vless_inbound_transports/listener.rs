@@ -333,8 +333,6 @@ pub(crate) async fn serve_vless_direct_listener(
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
-            let (mtls_cancel, _mtls_guard) =
-                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let outer_is_tls13 =
                 tls_stream.negotiated_protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
             let reality_direct = if outer_is_tls13
@@ -366,11 +364,24 @@ pub(crate) async fn serve_vless_direct_listener(
                 .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
             #[cfg(feature = "transport-xhttp")]
             let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
+            let carrier = super::observation::ServerTlsIo {
+                stream: tls_stream,
+                observer: prepared.state.raw.clone(),
+            };
+            #[cfg(feature = "transport-xhttp")]
+            if let InboundTransport::Xhttp(xhttp) = &prepared.transport {
+                drop(handshake_guard);
+                let io = crate::raw_server_async_observe::ObservedAsyncIo::client(
+                    carrier, &prepared.state.raw,
+                );
+                return Box::pin(xhttp.serve_tls(
+                    Box::new(io), alpn.as_deref(), endpoint, cancellation, mtls_admission,
+                )).await;
+            }
+            let (mtls_cancel, _mtls_guard) =
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             dispatch_vless_carrier(
-                super::observation::ServerTlsIo {
-                    stream: tls_stream,
-                    observer: prepared.state.raw.clone(),
-                },
+                carrier,
                 alpn.as_deref(),
                 VlessCarrierMeta {
                     outer_is_tls13_or_reality: outer_is_tls13,

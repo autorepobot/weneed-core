@@ -209,6 +209,20 @@ pub(crate) async fn serve_shadowsocks_direct_listener(
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::PermissionDenied));
             }
+            #[cfg(feature = "transport-xhttp")]
+            let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
+            #[cfg(feature = "transport-xhttp")]
+            if let InboundTransport::Xhttp(xhttp) = &prepared.transport {
+                drop(handshake_guard);
+                let alpn = tls_stream.negotiated_server_alpn().map(<[u8]>::to_vec);
+                let outcome = Box::pin(xhttp.serve_tls(
+                    Box::new(tls_stream), alpn.as_deref(), endpoint, cancellation, mtls_admission,
+                )).await;
+                if matches!(outcome, Ok(AsyncRawSocksSessionTermination::Cancelled)) {
+                    return Ok(observe_cancel(report, observer, admitted_at));
+                }
+                return outcome;
+            }
             let (mtls_cancel, _mtls_guard) =
                 weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             let conn_sni = tls_stream
@@ -218,8 +232,6 @@ pub(crate) async fn serve_shadowsocks_direct_listener(
             let conn_alpn = tls_stream
                 .negotiated_server_alpn()
                 .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned());
-            #[cfg(feature = "transport-xhttp")]
-            let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
             Box::pin(serve_shadowsocks_carrier_stream(
                 tls_stream,
                 conn_sni,

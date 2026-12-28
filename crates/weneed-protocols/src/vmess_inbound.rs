@@ -407,10 +407,17 @@ pub(crate) async fn serve_vmess_direct_listener(
                 drop(handshake_guard);
                 return Err(handshake_read_err(io::ErrorKind::InvalidData));
             }
-            let (mtls_cancel, _mtls_guard) =
-                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             #[cfg(feature = "transport-xhttp")]
             let tls_stream = prepared.transport.prepare_server_writes(tls_stream);
+            #[cfg(feature = "transport-xhttp")]
+            if let InboundTransport::Xhttp(xhttp) = &prepared.transport {
+                drop(handshake_guard);
+                return Box::pin(xhttp.serve_tls(
+                    Box::new(tls_stream), alpn.as_deref(), endpoint, cancellation, mtls_admission,
+                )).await;
+            }
+            let (mtls_cancel, _mtls_guard) =
+                weneed_tls_certs::tls_client_auth::bind_mtls_cancellation(cancellation, &mtls_admission);
             dispatch_transport_carrier(
                 tls_stream,
                 alpn.as_deref(),
