@@ -814,3 +814,7 @@ async fn run_certificate_manager_loop(
 #[cfg(test)]
 #[path = "../unit_tests/inline/cert_manager_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/certificate_fixtures.rs"]
+mod fixtures;

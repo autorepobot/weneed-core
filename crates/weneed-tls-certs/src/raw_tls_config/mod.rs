@@ -24,6 +24,7 @@ pub use material::{
     CERTIFICATE_FILE_LIMIT, PRIVATE_KEY_FILE_LIMIT, certificates, load_client_identity,
     pem_sections, read_ca_certificates, read_material, static_material,
 };
+pub(crate) use server::certified_key_from_pem;
 pub use server::{
     AcceptSyncServerTlsOutcome, CertMatchRank, PreparedClientAuth, PreparedServerTls,
     ScopedAddrCertResolver, ServerConfigExtras, ServerEchKeyEntryConfig, ServerEchKeySet,

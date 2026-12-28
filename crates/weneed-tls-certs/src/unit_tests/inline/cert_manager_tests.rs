@@ -3,7 +3,7 @@
 
 use super::*;
 use aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY;
-use weneed_config_adapter::{NativeTrustPlan, RemoteOrigin, load_core_config_json_at};
+use weneed_config_adapter::{RemoteOrigin, load_core_config_json_at};
 use crate::cert_crypto::{DerReader, der_integer_unsigned, der_seq_vecs, der_tlv};
 
 fn build_ca_cert_with_gen_times(
@@ -87,7 +87,7 @@ fn temp_test_dir(tag: &str) -> std::path::PathBuf {
 }
 
 fn test_live_reload() -> Arc<LiveReloadRegistry> {
-    LiveReloadRegistry::new(&NativeTrustPlan::default()).unwrap()
+    super::fixtures::registry()
 }
 
 #[test]
@@ -1856,7 +1856,7 @@ fn ocsp_workers_wake_on_static_reload_and_clear_expired_staples() {
         else {
             panic!("expected static certificate provider");
         };
-        let live_reload = LiveReloadRegistry::new(core_plan.trust()).unwrap();
+        let live_reload = test_live_reload();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let resolver = live_reload
             .server_cert_resolver(material, &provider)

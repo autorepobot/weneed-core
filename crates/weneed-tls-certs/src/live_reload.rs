@@ -36,9 +36,12 @@ use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{DnsResolverId, DomainName};
 
 use crate::raw_tls_config::{
-    CERTIFICATE_FILE_LIMIT, RawTlsConfigError, certificates, load_certified_key, read_material,
+    CERTIFICATE_FILE_LIMIT, RawTlsConfigError, certificates, read_material,
 };
 use crate::tls_client_auth::ClientCertificateVerifier;
+
+mod key_pair;
+use key_pair::{ReloadableKeyPair, Role};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -275,7 +278,7 @@ impl LiveReloadRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bus);
     }
 
-    fn emit_cert_reload(&self, target: &str, generation: u64) {
+    pub(crate) fn emit_cert_reload(&self, target: &str, generation: u64) {
         let bus = self
             .event_bus
             .lock()
@@ -425,8 +428,12 @@ impl LiveReloadRegistry {
         entry
     }
 
+    pub(crate) fn advance_server_cert_generation(&self) -> u64 {
+        self.server_cert_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn notify_server_cert_rotated(&self, target: &str) {
-        let next = self.server_cert_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let next = self.advance_server_cert_generation();
         self.emit_cert_reload(target, next);
     }
 
@@ -910,94 +917,6 @@ impl ServerCertVerifier for DynamicServerCertVerifier {
     }
 }
 
-struct ReloadableKeyPair {
-    material: Arc<StaticTlsMaterial>,
-    provider: Arc<CryptoProvider>,
-    pkcs8_only: bool,
-    key: RwLock<Arc<CertifiedKey>>,
-    ocsp: RwLock<Option<Vec<u8>>>,
-    generation: Arc<AtomicU64>,
-    cert_reload_gen: AtomicU64,
-    cert_reloaded: Arc<tokio::sync::Notify>,
-    last_hash: Mutex<[u8; 32]>,
-}
-
-impl ReloadableKeyPair {
-    fn new(
-        material: Arc<StaticTlsMaterial>,
-        provider: Arc<CryptoProvider>,
-        pkcs8_only: bool,
-    ) -> Result<Self, RawTlsConfigError> {
-        let hash = hash_tls_material(&material);
-        let certified = Arc::new(load_certified_key(&material, pkcs8_only, &provider)?);
-        Ok(Self {
-            material,
-            provider,
-            pkcs8_only,
-            key: RwLock::new(certified),
-            ocsp: RwLock::new(None),
-            generation: Arc::new(AtomicU64::new(1)),
-            cert_reload_gen: AtomicU64::new(1),
-            cert_reloaded: Arc::new(tokio::sync::Notify::new()),
-            last_hash: Mutex::new(hash),
-        })
-    }
-
-    fn current(&self) -> Arc<CertifiedKey> {
-        self.key
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set_ocsp(&self, ocsp_der: Option<Vec<u8>>) {
-        self.ocsp
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_from(&ocsp_der);
-        let mut key_guard = self
-            .key
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let updated = CertifiedKey {
-            cert: key_guard.cert.clone(),
-            key: Arc::clone(&key_guard.key),
-            ocsp: ocsp_der,
-        };
-        *key_guard = Arc::new(updated);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn poll(&self) -> Option<bool> {
-        let next_hash = hash_tls_material(&self.material);
-        let mut hash_guard = self
-            .last_hash
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *hash_guard == next_hash {
-            return None;
-        }
-        *hash_guard = next_hash;
-        drop(hash_guard);
-
-        match load_certified_key(&self.material, self.pkcs8_only, &self.provider) {
-            Ok(certified) => {
-                *self
-                    .ocsp
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                *self.key.write().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Arc::new(certified);
-                self.generation.fetch_add(1, Ordering::AcqRel);
-                self.cert_reload_gen.fetch_add(1, Ordering::AcqRel);
-                self.cert_reloaded.notify_waiters();
-                Some(true)
-            }
-            Err(_) => Some(false),
-        }
-    }
-}
-
 /// Live-reloading server certificate/key resolver shared across inbounds referencing a provider.
 pub struct LiveServerCertResolver(ReloadableKeyPair);
 
@@ -1005,7 +924,7 @@ impl fmt::Debug for LiveServerCertResolver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LiveServerCertResolver")
-            .field("generation", &self.0.generation.load(Ordering::Acquire))
+            .field("generation", &self.0.generation().load(Ordering::Acquire))
             .finish()
     }
 }
@@ -1015,7 +934,7 @@ impl LiveServerCertResolver {
         material: Arc<StaticTlsMaterial>,
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, RawTlsConfigError> {
-        Ok(Self(ReloadableKeyPair::new(material, provider, false)?))
+        Ok(Self(ReloadableKeyPair::new(material, provider)?))
     }
 
     /// Creates a standalone server certificate resolver without registering it in a registry.
@@ -1031,7 +950,7 @@ impl LiveServerCertResolver {
     }
 
     pub fn generation_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.0.generation)
+        Arc::clone(self.0.generation())
     }
 
     pub fn current_certified_key(&self) -> Arc<CertifiedKey> {
@@ -1046,22 +965,33 @@ impl LiveServerCertResolver {
         self.0.current().cert.first().cloned()
     }
 
+    /// Synchronous update of the current key. Asynchronous refresh workers
+    /// must use the snapshot-checked path below instead.
     pub fn bump_ocsp(&self, registry: Option<&LiveReloadRegistry>, ocsp_der: Option<Vec<u8>>) {
-        self.0.set_ocsp(ocsp_der);
-        if let Some(reg) = registry {
-            reg.notify_server_cert_rotated("ocsp");
-        }
+        self.0.set_ocsp(None, registry, ocsp_der);
+    }
+
+    /// Publish or clear a staple only for the exact key snapshot observed
+    /// before starting the refresh. Returns false if it has been superseded.
+    #[must_use]
+    pub(crate) fn set_ocsp_if_current(
+        &self,
+        expected: &Arc<CertifiedKey>,
+        registry: Option<&LiveReloadRegistry>,
+        ocsp_der: Option<Vec<u8>>,
+    ) -> bool {
+        self.0.set_ocsp(Some(expected), registry, ocsp_der)
     }
 
     /// Monotonic counter bumped only when the underlying static certificate reloads from disk
     /// (excludes OCSP-only updates so OCSP workers can detect certificate rotation cleanly).
     pub fn cert_reload_generation(&self) -> u64 {
-        self.0.cert_reload_gen.load(Ordering::Acquire)
+        self.0.cert_generation()
     }
 
     /// Notifier signaled immediately when the underlying static certificate reloads from disk.
     pub fn cert_reload_notify(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.0.cert_reloaded)
+        self.0.reloaded()
     }
 }
 
@@ -1073,12 +1003,7 @@ impl ResolvesServerCert for LiveServerCertResolver {
 
 impl WatchedResource for LiveServerCertResolver {
     fn poll_reload(&self, registry: &LiveReloadRegistry) -> Option<bool> {
-        let result = self.0.poll();
-        if result == Some(true) {
-            let next_gen = registry.server_cert_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            registry.emit_cert_reload("serverCert", next_gen);
-        }
-        result
+        self.0.poll(registry, Role::Server)
     }
 }
 
@@ -1089,7 +1014,7 @@ impl fmt::Debug for LiveClientCertResolver {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("LiveClientCertResolver")
-            .field("generation", &self.0.generation.load(Ordering::Acquire))
+            .field("generation", &self.0.generation().load(Ordering::Acquire))
             .finish()
     }
 }
@@ -1099,11 +1024,11 @@ impl LiveClientCertResolver {
         material: Arc<StaticTlsMaterial>,
         provider: Arc<CryptoProvider>,
     ) -> Result<Self, RawTlsConfigError> {
-        Ok(Self(ReloadableKeyPair::new(material, provider, false)?))
+        Ok(Self(ReloadableKeyPair::new(material, provider)?))
     }
 
     pub fn generation_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.0.generation)
+        Arc::clone(self.0.generation())
     }
 
     pub fn current_leaf_der(&self) -> Option<CertificateDer<'static>> {
@@ -1127,13 +1052,7 @@ impl ResolvesClientCert for LiveClientCertResolver {
 
 impl WatchedResource for LiveClientCertResolver {
     fn poll_reload(&self, registry: &LiveReloadRegistry) -> Option<bool> {
-        let result = self.0.poll();
-        if result == Some(true) {
-            registry.tls_auth_gen.fetch_add(1, Ordering::AcqRel);
-            let next_gen = self.0.generation.load(Ordering::Acquire);
-            registry.emit_cert_reload("clientCert", next_gen);
-        }
-        result
+        self.0.poll(registry, Role::Client)
     }
 }
 
@@ -1168,13 +1087,14 @@ impl GenerationSessionStorage {
     }
 
     fn current_store(&self) -> Arc<ServerSessionMemoryCache> {
+        // A delayed caller must not replace a newer store with a stale epoch.
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let epoch = (
             self.cert_gen.as_ref().map_or(0, |a| a.load(Ordering::Acquire)),
             self.client_auth_gen
                 .as_ref()
                 .map_or(0, |a| a.load(Ordering::Acquire)),
         );
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.0 != epoch {
             guard.0 = epoch;
             guard.1 = ServerSessionMemoryCache::new(SESSION_CACHE_CAPACITY);
@@ -1265,6 +1185,11 @@ impl GenerationTicketer {
     }
 
     fn current_ticketer(&self) -> Arc<dyn ProducesTickets> {
+        // A delayed caller must not replace a newer store with a stale epoch.
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let epoch = (
             self.cert_gen
                 .as_ref()
@@ -1273,10 +1198,6 @@ impl GenerationTicketer {
                 .as_ref()
                 .map_or(0, |a| a.load(Ordering::Acquire)),
         );
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.0 != epoch {
             guard.0 = epoch;
             guard.1 = rustls::crypto::aws_lc_rs::Ticketer::new()
@@ -1340,13 +1261,14 @@ impl GenerationClientSessionStore {
     }
 
     fn current_store(&self) -> Arc<ClientSessionMemoryCache> {
+        // A delayed caller must not replace a newer store with a stale epoch.
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let epoch = (
             self.tls_auth_gen.load(Ordering::Acquire),
             self.client_cert_gen
                 .as_ref()
                 .map_or(0, |a| a.load(Ordering::Acquire)),
         );
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.0 != epoch {
             guard.0 = epoch;
             guard.1 = Arc::new(ClientSessionMemoryCache::new(SESSION_CACHE_CAPACITY));
@@ -2480,26 +2402,6 @@ fn finish_sha256(ctx: Context) -> [u8; 32] {
         *dst = src;
     }
     out
-}
-
-fn hash_tls_material(material: &StaticTlsMaterial) -> [u8; 32] {
-    let mut ctx = Context::new(&SHA256);
-    hash_material_source(&mut ctx, material.certificate());
-    ctx.update(b"\x00");
-    hash_material_source(&mut ctx, material.key());
-    finish_sha256(ctx)
-}
-
-fn hash_material_source(ctx: &mut Context, material: &TlsMaterial) {
-    match material {
-        TlsMaterial::File(path) => {
-            ctx.update(b"F");
-            hash_file_contents(ctx, Path::new(path.as_ref()));
-        }
-        TlsMaterial::Inline(_) => {
-            ctx.update(b"I");
-        }
-    }
 }
 
 fn hash_files_and_dirs(files: &[PathBuf], dirs: &[PathBuf]) -> [u8; 32] {

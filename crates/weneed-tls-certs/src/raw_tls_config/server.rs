@@ -1233,22 +1233,52 @@ pub fn load_certified_key(
     provider: &rustls::crypto::CryptoProvider,
 ) -> Result<rustls::sign::CertifiedKey, RawTlsConfigError> {
     let certificate_pem = static_material(material.certificate(), CERTIFICATE_FILE_LIMIT)?;
-    let chain = certificates(&certificate_pem, CHAIN_LIMIT)?;
+    let chain = validated_chain(&certificate_pem)?;
+    let key_pem = static_material(material.key(), PRIVATE_KEY_FILE_LIMIT)?;
+    certified_key_for_chain(chain, &key_pem, pkcs8_only, provider)
+}
+
+pub(crate) fn certified_key_from_pem(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    pkcs8_only: bool,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<rustls::sign::CertifiedKey, RawTlsConfigError> {
+    certified_key_for_chain(
+        validated_chain(certificate_pem)?,
+        key_pem,
+        pkcs8_only,
+        provider,
+    )
+}
+
+fn validated_chain(
+    certificate_pem: &[u8],
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, RawTlsConfigError> {
+    let chain = certificates(certificate_pem, CHAIN_LIMIT)?;
     for certificate in &chain {
         rustls::server::ParsedCertificate::try_from(certificate)
             .map_err(|_| RawTlsConfigError::InvalidCertificate)?;
     }
-    let key_pem = static_material(material.key(), PRIVATE_KEY_FILE_LIMIT)?;
+    Ok(chain)
+}
+
+fn certified_key_for_chain(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key_pem: &[u8],
+    pkcs8_only: bool,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<rustls::sign::CertifiedKey, RawTlsConfigError> {
     let key = if pkcs8_only {
-        if pem_sections(&key_pem, "PRIVATE KEY", 1)? != 1 {
+        if pem_sections(key_pem, "PRIVATE KEY", 1)? != 1 {
             return Err(RawTlsConfigError::InvalidPrivateKey);
         }
         PrivateKeyDer::Pkcs8(
-            PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+            PrivatePkcs8KeyDer::from_pem_slice(key_pem)
                 .map_err(|_| RawTlsConfigError::InvalidPrivateKey)?,
         )
     } else {
-        let mut iter = PrivateKeyDer::pem_slice_iter(&key_pem);
+        let mut iter = PrivateKeyDer::pem_slice_iter(key_pem);
         let first = match iter.next() {
             Some(Ok(key)) => key,
             Some(Err(_)) => return Err(RawTlsConfigError::MalformedPem),

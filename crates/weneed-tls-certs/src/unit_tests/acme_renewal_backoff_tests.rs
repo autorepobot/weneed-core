@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use weneed_config_adapter::AcmeDirectoryWire;
-use weneed_config_adapter::{NativeTrustPlan, RemoteOrigin, TlsMaterial};
+use weneed_config_adapter::{RemoteOrigin, TlsMaterial};
 
 use super::super::challenges::{Http01ChallengeRegistry, TlsAlpn01Coordinator};
 use super::super::store::DynamicCertSlot;
@@ -258,7 +258,7 @@ fn run_backoff_case(reply: DirectoryReply) {
                 key1.to_rustls_signing_key().expect("rustls key"),
             ),
             meta,
-            &LiveReloadRegistry::new(&NativeTrustPlan::default()).expect("live reload"),
+            &super::super::fixtures::registry(),
         );
 
         let srv_stop = CancellationToken::new();
@@ -269,7 +269,7 @@ fn run_backoff_case(reply: DirectoryReply) {
             srv_stop.clone(),
         ));
 
-        let live = LiveReloadRegistry::new(&NativeTrustPlan::default()).expect("live registry");
+        let live = super::super::fixtures::registry();
         let reg = Arc::new(CertificateProviderRegistry {
             providers: HashMap::new(),
             http01: Arc::new(Http01ChallengeRegistry::default()),

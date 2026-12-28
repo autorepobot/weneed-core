@@ -145,7 +145,6 @@ pub(super) fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
 pub struct DynamicCertSlot {
     pub(super) tag: Box<str>,
     pub(super) key: RwLock<Option<Arc<CertifiedKey>>>,
-    ocsp: RwLock<Option<Vec<u8>>>,
     pub(super) meta: RwLock<Option<PersistedCertMetadataWire>>,
     pub(super) ocsp_stapling: bool,
     pub(super) notify_update: Arc<tokio::sync::Notify>,
@@ -156,7 +155,6 @@ impl DynamicCertSlot {
         Self {
             tag,
             key: RwLock::new(None),
-            ocsp: RwLock::new(None),
             meta: RwLock::new(None),
             ocsp_stapling,
             notify_update: Arc::new(tokio::sync::Notify::new()),
@@ -177,40 +175,46 @@ impl DynamicCertSlot {
         live_reload: &LiveReloadRegistry,
     ) {
         ck.ocsp = None;
-        *self
-            .ocsp
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
+        let mut key = self
             .key
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ck));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *key = Some(Arc::new(ck));
         *self
             .meta
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta);
-        live_reload.notify_server_cert_rotated(&self.tag);
+        let generation = live_reload.advance_server_cert_generation();
+        drop(key);
+        live_reload.emit_cert_reload(&self.tag, generation);
         self.notify_update.notify_waiters();
     }
 
-    pub(super) fn set_ocsp(&self, ocsp_der: Option<Vec<u8>>, live_reload: &LiveReloadRegistry) {
-        self.ocsp
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone_from(&ocsp_der);
-        let mut key_guard = self
+    #[must_use]
+    pub(super) fn set_ocsp_if_current(
+        &self,
+        expected: &Arc<CertifiedKey>,
+        ocsp: Option<Vec<u8>>,
+        live_reload: &LiveReloadRegistry,
+    ) -> bool {
+        let mut key = self
             .key
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cur) = key_guard.as_ref() {
-            let next = CertifiedKey {
-                cert: cur.cert.clone(),
-                key: Arc::clone(&cur.key),
-                ocsp: ocsp_der,
-            };
-            *key_guard = Some(Arc::new(next));
-            live_reload.notify_server_cert_rotated(&self.tag);
+        let Some(current) = key.as_mut() else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, expected) {
+            return false;
         }
+        if current.ocsp == ocsp {
+            return true;
+        }
+        Arc::make_mut(current).ocsp = ocsp;
+        let generation = live_reload.advance_server_cert_generation();
+        drop(key);
+        live_reload.emit_cert_reload(&self.tag, generation);
+        true
     }
 }
 
@@ -284,3 +288,7 @@ pub(super) fn persist_issued_cert(
     atomic_write_bytes(&data_dir.join("cert.meta.json"), meta_json.as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../unit_tests/ocsp_publication_tests.rs"]
+mod ocsp_publication_tests;

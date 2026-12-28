@@ -273,82 +273,7 @@ pub(super) async fn run_static_ocsp_worker(
     log: Option<Arc<LogRuntime>>,
     stop: CancellationToken,
 ) {
-    let reload_notify = resolver.cert_reload_notify();
-    let mut backoff = Duration::from_secs(10);
-    let mut active_next_update: Option<u64> = None;
-    let mut last_cert_gen = resolver.cert_reload_generation();
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        let cert_gen = resolver.cert_reload_generation();
-        if cert_gen != last_cert_gen {
-            last_cert_gen = cert_gen;
-            backoff = Duration::from_secs(10);
-            active_next_update = None;
-        }
-        let chain = resolver.current_chain();
-        let next_wait = if let Some(leaf) = chain.first()
-            && extract_ocsp_responder_url(leaf.as_ref()).is_some()
-        {
-            match fetch_and_verify_ocsp(&chain, &http, &stop).await {
-                Ok(fetched) => {
-                    if resolver.cert_reload_generation() != cert_gen {
-                        continue;
-                    }
-                    backoff = Duration::from_secs(10);
-                    active_next_update = fetched.next_update_unix;
-                    resolver.bump_ocsp(Some(&live_reload), Some(fetched.der));
-                    Duration::from_secs(fetched.refresh_secs)
-                }
-                Err(err) => {
-                    let now = live_reload.ntp_clock().now_unix_secs();
-                    if active_next_update.is_some_and(|nu| now >= nu) {
-                        resolver.bump_ocsp(Some(&live_reload), None);
-                        active_next_update = None;
-                        emit_cert_log(
-                            log.as_ref(),
-                            NativeLogLevel::Warn,
-                            &format!(
-                                "OCSP stapling refresh failed past nextUpdate; cleared expired staple: {err}"
-                            ),
-                        );
-                    } else {
-                        emit_cert_log(
-                            log.as_ref(),
-                            NativeLogLevel::Warn,
-                            &format!("OCSP stapling refresh failed: {err}"),
-                        );
-                    }
-                    let w = clamp_retry_before_expiry(backoff, now, active_next_update);
-                    backoff = (backoff * 2).min(Duration::from_mins(30));
-                    w
-                }
-            }
-        } else {
-            if active_next_update.take().is_some() || resolver.current_certified_key().ocsp.is_some()
-            {
-                resolver.bump_ocsp(Some(&live_reload), None);
-            }
-            Duration::from_secs(60)
-        };
-
-        let reload_fut = reload_notify.notified();
-        tokio::pin!(reload_fut);
-        let _ = reload_fut.as_mut().enable();
-        if resolver.cert_reload_generation() != cert_gen {
-            continue;
-        }
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            () = &mut reload_fut => {
-                backoff = Duration::from_secs(10);
-                active_next_update = None;
-            }
-            () = tokio::time::sleep(next_wait) => {}
-        }
-    }
+    run_ocsp_worker(OcspTarget::Static(resolver), http, live_reload, log, stop).await;
 }
 
 pub(super) async fn run_dynamic_ocsp_worker(
@@ -358,89 +283,148 @@ pub(super) async fn run_dynamic_ocsp_worker(
     log: Option<Arc<LogRuntime>>,
     stop: CancellationToken,
 ) {
-    let mut backoff = Duration::from_secs(10);
-    let mut active_next_update: Option<u64> = None;
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        let cur = slot.current();
-        let next_wait = if let Some(ck) = cur.as_ref()
-            && let Some(leaf) = ck.cert.first()
-            && extract_ocsp_responder_url(leaf.as_ref()).is_some()
-        {
-            match fetch_and_verify_ocsp(&ck.cert, &http, &stop).await {
-                Ok(fetched) => {
-                    let still_same_cert = slot
-                        .current()
-                        .is_some_and(|latest| latest.cert == ck.cert);
-                    if !still_same_cert {
-                        backoff = Duration::from_secs(10);
-                        active_next_update = None;
-                        continue;
-                    }
-                    backoff = Duration::from_secs(10);
-                    active_next_update = fetched.next_update_unix;
-                    slot.set_ocsp(Some(fetched.der), &live_reload);
-                    Duration::from_secs(fetched.refresh_secs)
-                }
-                Err(err) => {
-                    let now = live_reload.ntp_clock().now_unix_secs();
-                    if active_next_update.is_some_and(|nu| now >= nu) {
-                        slot.set_ocsp(None, &live_reload);
-                        active_next_update = None;
-                        emit_cert_log(
-                            log.as_ref(),
-                            NativeLogLevel::Warn,
-                            &format!(
-                                "OCSP stapling refresh failed for '{}' past nextUpdate; cleared expired staple: {err}",
-                                slot.tag
-                            ),
-                        );
-                    } else {
-                        emit_cert_log(
-                            log.as_ref(),
-                            NativeLogLevel::Warn,
-                            &format!("OCSP stapling refresh failed for '{}': {err}", slot.tag),
-                        );
-                    }
-                    let w = clamp_retry_before_expiry(backoff, now, active_next_update);
-                    backoff = (backoff * 2).min(Duration::from_mins(30));
-                    w
-                }
-            }
-        } else {
-            if active_next_update.take().is_some()
-                || slot
-                    .current()
-                    .is_some_and(|latest| latest.ocsp.is_some())
-            {
-                slot.set_ocsp(None, &live_reload);
-            }
-            Duration::from_secs(60)
-        };
+    run_ocsp_worker(OcspTarget::Dynamic(slot), http, live_reload, log, stop).await;
+}
 
-        let update_fut = slot.notify_update.notified();
-        tokio::pin!(update_fut);
-        let _ = update_fut.as_mut().enable();
-        let cert_changed = match (cur.as_ref(), slot.current().as_ref()) {
-            (Some(prev), Some(latest)) => prev.cert != latest.cert,
-            (None, None) => false,
-            _ => true,
+enum OcspTarget {
+    Static(Arc<LiveServerCertResolver>),
+    Dynamic(Arc<DynamicCertSlot>),
+}
+
+impl OcspTarget {
+    fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        match self {
+            Self::Static(resolver) => resolver.cert_reload_notify(),
+            Self::Dynamic(slot) => Arc::clone(&slot.notify_update),
+        }
+    }
+
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        match self {
+            Self::Static(resolver) => Some(resolver.current_certified_key()),
+            Self::Dynamic(slot) => slot.current(),
+        }
+    }
+
+    fn publish(
+        &self,
+        expected: &Arc<CertifiedKey>,
+        der: Option<Vec<u8>>,
+        live: &LiveReloadRegistry,
+    ) -> bool {
+        match self {
+            Self::Static(resolver) => resolver.set_ocsp_if_current(expected, Some(live), der),
+            Self::Dynamic(slot) => slot.set_ocsp_if_current(expected, der, live),
+        }
+    }
+}
+
+struct RefreshSchedule {
+    backoff: Duration,
+    expires: Option<u64>,
+}
+
+impl RefreshSchedule {
+    const INITIAL: Self = Self {
+        backoff: Duration::from_secs(10),
+        expires: None,
+    };
+
+    async fn refresh(
+        &mut self,
+        target: &OcspTarget,
+        http: &CertHttpClient,
+        live: &LiveReloadRegistry,
+        log: Option<&Arc<LogRuntime>>,
+        stop: &CancellationToken,
+    ) -> Option<Duration> {
+        let Some(key) = target.current() else {
+            return Some(Duration::from_secs(60));
         };
-        if cert_changed {
-            backoff = Duration::from_secs(10);
-            active_next_update = None;
+        if key
+            .cert
+            .first()
+            .and_then(|leaf| extract_ocsp_responder_url(leaf.as_ref()))
+            .is_none()
+        {
+            self.expires = None;
+            return target
+                .publish(&key, None, live)
+                .then_some(Duration::from_secs(60));
+        }
+        match fetch_and_verify_ocsp(&key.cert, http, stop).await {
+            Ok(fetched) => {
+                if !target.publish(&key, Some(fetched.der), live) {
+                    return None;
+                }
+                self.backoff = Self::INITIAL.backoff;
+                self.expires = fetched.next_update_unix;
+                Some(Duration::from_secs(fetched.refresh_secs))
+            }
+            Err(error) => {
+                let now = live.ntp_clock().now_unix_secs();
+                let expired = self.expires.is_some_and(|expiry| now >= expiry);
+                if expired {
+                    if !target.publish(&key, None, live) {
+                        return None;
+                    }
+                    self.expires = None;
+                }
+                let label = match target {
+                    OcspTarget::Static(_) => "static certificate",
+                    OcspTarget::Dynamic(slot) => slot.tag.as_ref(),
+                };
+                let detail = if expired {
+                    " past nextUpdate; cleared expired staple"
+                } else {
+                    ""
+                };
+                emit_cert_log(
+                    log,
+                    NativeLogLevel::Warn,
+                    &format!("OCSP stapling refresh failed for '{label}'{detail}: {error}"),
+                );
+                let wait = clamp_retry_before_expiry(self.backoff, now, self.expires);
+                self.backoff = (self.backoff * 2).min(Duration::from_mins(30));
+                Some(wait)
+            }
+        }
+    }
+}
+
+async fn run_ocsp_worker(
+    target: OcspTarget,
+    http: CertHttpClient,
+    live: Arc<LiveReloadRegistry>,
+    log: Option<Arc<LogRuntime>>,
+    stop: CancellationToken,
+) {
+    let notifier = target.notifier();
+    'generation: while !stop.is_cancelled() {
+        // Arm before taking any snapshot and stay registered across both
+        // HTTP requests and retries. A new identity starts its own schedule.
+        let changed = notifier.notified();
+        tokio::pin!(changed);
+        if changed.as_mut().enable() {
             continue;
         }
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            () = &mut update_fut => {
-                backoff = Duration::from_secs(10);
-                active_next_update = None;
+        let mut schedule = RefreshSchedule::INITIAL;
+        loop {
+            let wait = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = &mut changed => continue 'generation,
+                wait = schedule.refresh(&target, &http, &live, log.as_ref(), &stop) => wait,
+            };
+            let Some(wait) = wait else {
+                continue 'generation;
+            };
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = &mut changed => continue 'generation,
+                () = tokio::time::sleep(wait) => {}
             }
-            () = tokio::time::sleep(next_wait) => {}
         }
     }
 }
