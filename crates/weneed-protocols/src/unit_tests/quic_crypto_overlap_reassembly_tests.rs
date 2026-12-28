@@ -66,6 +66,29 @@ fn matched_expected_domain(outcome: &SniffOutcome) -> bool {
 }
 
 #[test]
+fn reordered_crypto_retransmissions_share_the_capture_budget() {
+    let body = vec![0x5a; MAX_QUIC_CRYPTO_BYTES];
+    let mut capture = QuicCryptoAssembler::default();
+    for start in [4096, 2048, 1024, 512, 256] {
+        assert!(capture.insert(start, &body[start..]));
+    }
+    let retained = capture.storage.payload_capacity();
+    assert!(retained <= MAX_QUIC_CRYPTO_BYTES, "retained {retained} bytes");
+    assert!(capture.insert(0, &body[..256]));
+    assert_eq!(capture.storage.prefix(), body);
+}
+
+#[test]
+fn handshake_size_includes_the_header_in_the_capture_limit() {
+    let mut exact = QuicCryptoAssembler::default();
+    assert!(exact.insert(0, &[1, 0, 0x3f, 0xfc]));
+    assert!(matches!(exact.try_parse_client_hello(), SniffOutcome::NeedMoreData));
+    let mut too_large = QuicCryptoAssembler::default();
+    assert!(too_large.insert(0, &[1, 0, 0x3f, 0xfd]));
+    assert!(matches!(too_large.try_parse_client_hello(), SniffOutcome::NotMatched));
+}
+
+#[test]
 fn same_offset_extended_crypto_retransmission_reassembles_sni() {
     let hs = sample_handshake();
     let mut assembler = QuicCryptoAssembler::default();

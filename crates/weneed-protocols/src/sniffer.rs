@@ -16,7 +16,6 @@
 //!   `465`/`993`/`995`).
 //! - `excludeRuleSets` filtering and high-trust original domain protection.
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -34,6 +33,8 @@ use weneed_routing_core::{
 
 use weneed_platform_net::prefixed_io::PrefixedIo;
 use crate::shadowsocks_crypto::AesEcbBlockCipher;
+
+mod quic_capture;
 
 const MAX_TCP_SNIFF_BYTES: usize = 8192;
 const MAX_QUIC_CRYPTO_BYTES: usize = 16 * 1024;
@@ -131,79 +132,36 @@ fn read_quic_varint(input: &[u8], cursor: &mut usize) -> Option<u64> {
 /// one or more QUIC Initial packets (possibly coalesced or reordered).
 #[derive(Clone, Debug, Default)]
 pub struct QuicCryptoAssembler {
-    chunks: BTreeMap<usize, Vec<u8>>,
-    contiguous: Vec<u8>,
+    storage: quic_capture::Capture,
     client_hello_seen_non_ch: bool,
 }
 
 impl QuicCryptoAssembler {
     fn insert(&mut self, offset: usize, data: &[u8]) -> bool {
-        if data.is_empty() {
-            return true;
-        }
-        let Some(end) = offset.checked_add(data.len()) else {
-            return false;
-        };
-        if end > MAX_QUIC_CRYPTO_BYTES {
-            return false;
-        }
-        if end <= self.contiguous.len() {
-            return true;
-        }
-        if offset <= self.contiguous.len() {
-            let skip = self.contiguous.len() - offset;
-            if let Some(tail) = data.get(skip..) {
-                self.contiguous.extend_from_slice(tail);
-            }
-            self.drain_queued();
-            return true;
-        }
-        let queued = self.chunks.entry(offset).or_default();
-        if let Some(tail) = data.get(queued.len()..) {
-            queued.extend_from_slice(tail);
-        }
-        true
-    }
-
-    fn drain_queued(&mut self) {
-        loop {
-            let cur_len = self.contiguous.len();
-            let Some(&next_off) = self.chunks.keys().next() else {
-                break;
-            };
-            if next_off > cur_len {
-                break;
-            }
-            let chunk = self.chunks.remove(&next_off).unwrap_or_default();
-            if next_off + chunk.len() > cur_len {
-                let skip = cur_len - next_off;
-                if let Some(tail) = chunk.get(skip..) {
-                    self.contiguous.extend_from_slice(tail);
-                }
-            }
-        }
+        self.storage.insert(offset, data)
     }
 
     fn try_parse_client_hello(&mut self) -> SniffOutcome {
         if self.client_hello_seen_non_ch {
             return SniffOutcome::NotMatched;
         }
-        let Some(&first) = self.contiguous.first() else {
+        let contiguous = self.storage.prefix();
+        let Some(&first) = contiguous.first() else {
             return SniffOutcome::NeedMoreData;
         };
         if first != 0x01 {
             self.client_hello_seen_non_ch = true;
             return SniffOutcome::NotMatched;
         }
-        let Some(&[_, b1, b2, b3]) = self.contiguous.first_chunk::<4>() else {
+        let Some(&[_, b1, b2, b3]) = contiguous.first_chunk::<4>() else {
             return SniffOutcome::NeedMoreData;
         };
         let msg_len = (usize::from(b1) << 16) | (usize::from(b2) << 8) | usize::from(b3);
-        if !(38..=MAX_QUIC_CRYPTO_BYTES).contains(&msg_len) {
+        if !(38..=MAX_QUIC_CRYPTO_BYTES - 4).contains(&msg_len) {
             self.client_hello_seen_non_ch = true;
             return SniffOutcome::NotMatched;
         }
-        let Some(body) = self.contiguous.get(4..4 + msg_len) else {
+        let Some(body) = contiguous.get(4..4 + msg_len) else {
             return SniffOutcome::NeedMoreData;
         };
         if let Some(domain) = parse_client_hello_sni(body) {
