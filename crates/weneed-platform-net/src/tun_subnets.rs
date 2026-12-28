@@ -67,6 +67,14 @@ pub struct ActiveTunSubnets {
     devices: Arc<RwLock<Vec<ActiveTunSubnet>>>,
 }
 
+/// A set of resolved devices pending successful packet stack startup.
+/// Discarding it leaves the shared registry untouched.
+#[must_use]
+pub struct RuntimeSubnetUpdate<'a> {
+    registry: &'a ActiveTunSubnets,
+    resolved: Vec<ActiveTunSubnet>,
+}
+
 impl ActiveTunSubnets {
     #[must_use]
     pub fn from_config(config: &CoreConfigPlan) -> Self {
@@ -94,23 +102,16 @@ impl ActiveTunSubnets {
         ipv4: &[(Ipv4Addr, u8)],
         ipv6: &[(Ipv6Addr, u8)],
     ) {
-        let resolved = ActiveTunSubnet {
-            tag: tag.into(),
-            netns: netns.map(Box::from),
-            ipv4: ipv4.into(),
-            ipv6: ipv6.into(),
-        };
-        let mut devices = self
-            .devices
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(device) = devices
-            .iter_mut()
-            .find(|device| device.tag.as_ref() == tag && device.netns.as_deref() == netns)
-        {
-            *device = resolved;
-        } else {
-            devices.push(resolved);
+        let mut update = self.begin_runtime_update();
+        update.stage(tag, netns, ipv4, ipv6);
+        update.commit();
+    }
+
+    /// Prepare a batch without holding a registry lock during device startup.
+    pub fn begin_runtime_update(&self) -> RuntimeSubnetUpdate<'_> {
+        RuntimeSubnetUpdate {
+            registry: self,
+            resolved: Vec::new(),
         }
     }
 
@@ -126,9 +127,75 @@ impl ActiveTunSubnets {
     }
 }
 
+impl RuntimeSubnetUpdate<'_> {
+    pub fn stage(
+        &mut self,
+        tag: &str,
+        netns: Option<&str>,
+        ipv4: &[(Ipv4Addr, u8)],
+        ipv6: &[(Ipv6Addr, u8)],
+    ) {
+        self.resolved.push(ActiveTunSubnet {
+            tag: tag.into(),
+            netns: netns.map(Box::from),
+            ipv4: ipv4.into(),
+            ipv6: ipv6.into(),
+        });
+    }
+
+    /// Publish both address families for every staged device in one write.
+    pub fn commit(self) {
+        if self.resolved.is_empty() {
+            return;
+        }
+        let mut devices = self.registry
+            .devices
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for resolved in self.resolved {
+            if let Some(device) = devices
+                .iter_mut()
+                .find(|device| device.tag == resolved.tag && device.netns == resolved.netns)
+            {
+                *device = resolved;
+            } else {
+                devices.push(resolved);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subnet_batch_is_private_until_commit_and_keeps_other_namespaces() {
+        let registry = ActiveTunSubnets::default();
+        let reader = registry.clone();
+        let old = [(Ipv4Addr::new(192, 0, 2, 1), 24)];
+        let new = [(Ipv4Addr::new(203, 0, 113, 1), 24)];
+        let v6 = [("2001:db8::1".parse().expect("IPv6 address"), 64)];
+        let old_neighbor = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let new_neighbor = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let v6_neighbor = "2001:db8::9".parse().expect("IPv6 neighbor");
+        registry.set_runtime("first", None, &old, &[]);
+        for commit in [false, true] {
+            let mut update = registry.begin_runtime_update();
+            update.stage("first", None, &new, &[]);
+            update.stage("second", None, &[], &v6);
+            registry.set_runtime("first", Some("other"), &old, &[]);
+            assert!(reader.is_self_loop(None, old_neighbor));
+            assert!(!reader.is_self_loop(None, new_neighbor));
+            assert!(!reader.is_self_loop(None, v6_neighbor));
+            if commit { update.commit(); } else { drop(update); }
+            assert_eq!(reader.is_self_loop(None, old_neighbor), !commit);
+            assert_eq!(reader.is_self_loop(None, new_neighbor), commit);
+            assert_eq!(reader.is_self_loop(None, v6_neighbor), commit);
+            assert!(reader.is_self_loop(Some("other"), old_neighbor));
+            assert!(!reader.is_self_loop(Some("other"), new_neighbor));
+        }
+    }
 
     #[test]
     fn own_address_exception_is_scoped_to_one_tun() {

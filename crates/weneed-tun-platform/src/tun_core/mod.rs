@@ -473,6 +473,7 @@ pub async fn spawn_tun_stacks(
     let mut udp_channels: Vec<ActiveUdpChannel> = Vec::new();
     let mut icmp_channels: Vec<ActiveIcmpChannel> = Vec::new();
     let mut active_devices: Vec<ActiveTunDevice> = Vec::with_capacity(devices.len());
+    let mut runtime_subnets = active_tun_subnets.begin_runtime_update();
 
     for (dev_idx, mut dev) in devices.into_iter().enumerate() {
         if per_device_memory_budget > 0 {
@@ -527,40 +528,43 @@ pub async fn spawn_tun_stacks(
                 dev.dns_config.sibling_tun_ips.push((v4, v6));
             }
             if has_dev_runtime_addrs || runtime_override.is_some() {
-                active_tun_subnets.set_runtime(tun.tag(), tun.netns(), ipv4_addrs, ipv6_addrs);
+                runtime_subnets.stage(tun.tag(), tun.netns(), ipv4_addrs, ipv6_addrs);
             }
         }
         let dev_dns = if let Some(resolver) = dns_resolver {
             match dev.tun.as_ref() {
-                None => Some(TunDns::new(
+                None => TunDns::new(
                     resolver.clone(),
                     authority.clone(),
                     dev.dns_config,
-                )?),
+                ).map(Some),
                 Some(tun)
                     if matches!(tun.dns(), weneed_config_adapter::NativeTunDnsPlan::Disabled)
                         && !routed_dns =>
                 {
-                    None
+                    Ok(None)
                 }
-                Some(tun) => Some(
-                    TunDns::with_interception(
-                        resolver.clone(),
-                        authority.clone(),
-                        dev.dns_config,
-                        tun.dns().clone(),
-                        // Native DNS enriches routing with a domain while preserving the real IP.
-                        // Only FakeIP uses target restoration in the TUN frontend.
-                        false,
-                        inbound.clone().unwrap_or_else(|| {
-                            Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun))
-                        }),
-                    )?
-                    .with_capture_domain(tun.netns().map(|ns| Box::from(format!("netns:{ns}")))),
-                ),
+                Some(tun) => TunDns::with_interception(
+                    resolver.clone(),
+                    authority.clone(),
+                    dev.dns_config,
+                    tun.dns().clone(),
+                    // Native DNS enriches routing with a domain while preserving the real IP.
+                    // Only FakeIP uses target restoration in the TUN frontend.
+                    false,
+                    inbound.clone().unwrap_or_else(|| {
+                        Arc::new(InboundIdentity::new(tun.tag(), InboundProtocol::Tun))
+                    }),
+                ).map(|dns| {
+                    Some(dns.with_capture_domain(tun.netns().map(|ns| Box::from(format!("netns:{ns}")))))
+                }),
             }
         } else {
-            None
+            Ok(None)
+        };
+        let dev_dns = match dev_dns {
+            Ok(frontend) => frontend,
+            Err(error) => return Err(stack_shutdown::rollback_started(stacks, error).await),
         };
 
         let spawn_res = if let Some((tun, ref ipv4_addrs, ref ipv6_addrs)) = multi_addrs {
@@ -599,12 +603,7 @@ pub async fn spawn_tun_stacks(
 
         let mut stack = match spawn_res {
             Ok(stack) => stack,
-            Err(err) => {
-                for prev in stacks {
-                    let _ = prev.stop().await;
-                }
-                return Err(err);
-            }
+            Err(error) => return Err(stack_shutdown::rollback_started(stacks, error).await),
         };
         if let Some(tun) = dev.tun.as_ref()
             && tun.icmp().forwarding
@@ -645,6 +644,7 @@ pub async fn spawn_tun_stacks(
         });
     }
 
+    runtime_subnets.commit();
     Ok(SpawnedTunStacks {
         stacks,
         tcp_receivers,
@@ -698,6 +698,9 @@ pub fn upload_identity(mut ready: &RawUploadReady) -> (Option<u64>, Option<Strin
 }
 
 mod owner_and_flow;
+
+#[cfg(test)]
+mod dns_startup_tests;
 
 #[cfg(test)]
 mod tun_send_parts_tests {
@@ -780,6 +783,64 @@ mod tun_send_parts_tests {
 mod tun_runtime_subnet_tests {
     use super::*;
     use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
+
+    #[tokio::test]
+    async fn failed_sibling_stack_keeps_the_previous_runtime_subnets() {
+        let inbound = |tag: &str, address: &str| serde_json::json!({
+            "tag": tag, "protocol": "tun",
+            "settings": {
+                "address": [address], "mtu": 1500, "stack": "weneed",
+                "dns": {"mode": "disabled"}, "route": {"autoRoute": false}
+            }
+        });
+        let config = serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [inbound("first", "192.0.2.1/24"), inbound("second", "198.51.100.1/24")],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let plan = parse_native_config_json_for_platform(
+            &config.to_string(), None, TunHostPlatform::Linux,
+        ).expect("two in-memory TUN devices");
+        let authority = NetworkAuthority::default();
+        let subnets = ActiveTunSubnets::from_config(&plan);
+        let shared = subnets.clone();
+        let mut devices = Vec::new();
+        let mut peers = Vec::new();
+        for (index, tun) in plan.tuns().iter().enumerate() {
+            let (device, peer) = weneed_tun_tcp::MemoryPacketIo::pair(1500, 8).expect("packet pair");
+            peers.push(peer);
+            let addresses = if index == 0 {
+                vec![("203.0.113.1".parse().expect("replacement address"), 24)]
+            } else {
+                Vec::new()
+            };
+            devices.push(PreparedDeviceInput {
+                io: CorePacketIo {
+                    inner: OwnedPacketIo::new(Box::new(device) as Box<dyn PacketIo>),
+                    stop: CoreStop::new(authority.clone()),
+                },
+                runtime_ipv4_addresses: Some(addresses),
+                runtime_ipv6_addresses: Some(Vec::new()),
+                runtime_mtu: Some(1500),
+                tun: Some(tun.clone()),
+                tcp_config: TunTcpConfig::default(),
+                udp_config: TunUdpConfig::default(),
+                dns_config: TunDnsConfig::default(),
+            });
+        }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            spawn_tun_stacks(devices, &authority, None, 0, None, false, &subnets),
+        ).await.expect("bounded sibling rollback");
+        let Err(error) = result else { panic!("empty runtime addresses must fail"); };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("between 1 and 8"), "{error}");
+        let visible = ["192.0.2.9", "198.51.100.9", "203.0.113.9"]
+            .map(|addr| shared.is_self_loop(None, addr.parse().expect("neighbor")));
+        assert_eq!(visible, [true, true, false], "partial activation changed the registry");
+        drop(peers);
+    }
 
     #[tokio::test]
     async fn runtime_aliases_remain_in_one_tun_subnet_entry() {

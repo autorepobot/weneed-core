@@ -3,7 +3,29 @@
 
 //! Stack reports are ordered by device, independent of actor completion order.
 use std::io;
-use weneed_tun_tcp::TunTcpReport;
+use weneed_tun_tcp::{TunTcpHandle, TunTcpReport};
+
+/// Keep the original setup error while joining every earlier packet owner.
+pub(super) async fn rollback_started(stacks: Vec<TunTcpHandle>, cause: io::Error) -> io::Error {
+    if stacks.is_empty() {
+        return cause;
+    }
+    let mut reports = Vec::with_capacity(stacks.len());
+    for stack in stacks {
+        reports.push(stack.stop().await);
+    }
+    let status = StackShutdown::summarize(reports);
+    if !status.drained || status.packet_error.is_some() {
+        weneed_platform_net::log_runtime::emit_global_runtime_warn(
+            "tun",
+            &format!(
+                "packet stack rollback after startup failure: drained={}, packet_error={:?}",
+                status.drained, status.packet_error,
+            ),
+        );
+    }
+    cause
+}
 
 pub(super) struct StackShutdown {
     pub primary: Option<TunTcpReport>,
