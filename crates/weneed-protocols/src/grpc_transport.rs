@@ -39,40 +39,18 @@ const fn protobuf_varint_len(mut value: usize) -> usize {
 #[must_use]
 pub fn max_grpc_payload_for_h2_frame(mode: GrpcMode, h2_max_frame: usize) -> Option<usize> {
     const GRPC_HEADER_BYTES: usize = 5;
-    if h2_max_frame <= GRPC_HEADER_BYTES + 2 {
-        return None;
-    }
-    let mut best = 0_usize;
-    // Search downwards from `h2_max_frame` over the tiny overhead window (<= 24 bytes).
-    let start = h2_max_frame.saturating_sub(GRPC_HEADER_BYTES);
-    let end = start.saturating_sub(24);
-    let mut candidate = start;
-    while candidate > end {
-        let encoded_len = match mode {
-            GrpcMode::Tun => GRPC_HEADER_BYTES + 1 + protobuf_varint_len(candidate) + candidate,
-            GrpcMode::TunMulti => {
-                if candidate > 1 {
-                    let left = candidate.div_ceil(2);
-                    let right = candidate - left;
-                    GRPC_HEADER_BYTES
-                        + 1
-                        + protobuf_varint_len(left)
-                        + left
-                        + 1
-                        + protobuf_varint_len(right)
-                        + right
-                } else {
-                    GRPC_HEADER_BYTES + 1 + protobuf_varint_len(candidate) + candidate
-                }
-            }
+    let body = h2_max_frame.checked_sub(GRPC_HEADER_BYTES)?;
+    // Compare only the field headers with the remaining space. Adding them
+    // to an unchecked caller-provided payload can overflow a machine word.
+    // Two tags plus two length varints take at most 22 bytes on 64-bit hosts.
+    (1..=body).rev().find(|&size| {
+        let headers = if mode == GrpcMode::TunMulti && size > 1 {
+            2 + protobuf_varint_len(size.div_ceil(2)) + protobuf_varint_len(size / 2)
+        } else {
+            1 + protobuf_varint_len(size)
         };
-        if encoded_len <= h2_max_frame {
-            best = candidate;
-            break;
-        }
-        candidate = candidate.saturating_sub(1);
-    }
-    (best > 0).then_some(best)
+        headers <= body - size
+    })
 }
 #[cfg(test)]
 mod tests;

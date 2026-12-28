@@ -22,6 +22,7 @@ const SMALL_WINDOW: u32 = 1_024;
 const LOCAL_WAIT: Duration = Duration::from_millis(100);
 
 mod establishment;
+mod payload_budget;
 mod request_terminal;
 
 fn past_deadline() -> Instant {
