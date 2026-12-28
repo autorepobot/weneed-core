@@ -99,11 +99,7 @@ async fn serve_mini_tuic_connection(incoming: quinn::Incoming, stop_conn: Cancel
     uni_task.abort();
 }
 
-fn spawn_mini_tuic_echo_server() -> (
-    SocketAddr,
-    CancellationToken,
-    tokio::task::JoinHandle<()>,
-) {
+fn local_tuic_listener() -> quinn::Endpoint {
     use quinn::crypto::rustls::QuicServerConfig;
     use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -123,8 +119,12 @@ fn spawn_mini_tuic_echo_server() -> (
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(srv_tls).expect("quinn server crypto"),
     ));
-    let endpoint = quinn::Endpoint::server(srv_cfg, (std::net::Ipv4Addr::LOCALHOST, 0).into())
-        .expect("bind mini tuic server");
+    quinn::Endpoint::server(srv_cfg, (std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind mini tuic server")
+}
+
+fn spawn_mini_tuic_echo_server() -> (SocketAddr, CancellationToken, tokio::task::JoinHandle<()>) {
+    let endpoint = local_tuic_listener();
     let addr = endpoint.local_addr().expect("tuic server local addr");
     let stop = CancellationToken::new();
     let stop_c = stop.clone();
@@ -329,4 +329,94 @@ async fn tuic_static_hopping_ips_preserves_single_seed_semantics() {
 
     srv_stop.cancel();
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn ownership_stream_slot_is_claimed_once_and_released_by_the_last_half() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let server = local_tuic_listener();
+        let addr = server.local_addr().expect("listener address");
+        let plan = parse_tuic_outbound(&json!({
+            "tag": "tuic-slots",
+            "protocol": "tuic",
+            "server": {"address": "127.0.0.1", "port": addr.port()},
+            "security": {
+                "type": "tls",
+                "settings": {"serverName": "tuic.happy.test", "insecure": true}
+            },
+            "settings": {
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "password": "local-fixture",
+                "quic": {"maxOpenStreams": 1}
+            }
+        }));
+        let endpoint = TuicOutboundEndpoint::prepare(
+            &plan,
+            crate::quic_endpoint::QuicEndpointPrepareContext {
+                dial_options: None,
+                platform: PlatformNetwork::default(),
+                counters: Arc::new(RawCounters::default()),
+                resolution_backend: None,
+                selector: Arc::new(weneed_routing_core::FirstAddress),
+                general_quic: NativeQuicGeneralPlan::default(),
+                quic_limits: GeneralQuicLimits::default(),
+            },
+        )
+        .expect("local endpoint");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let cancel = CancellationToken::new();
+        let acquire = || endpoint.get_or_connect(false, deadline, &cancel, None);
+        let accept = async {
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let conn = server
+                    .accept()
+                    .await
+                    .expect("incoming")
+                    .await
+                    .expect("handshake");
+                let mut auth = conn.accept_uni().await.expect("authentication stream");
+                let message = auth.read_to_end(256).await.expect("authentication and FIN");
+                assert_eq!(message.len(), 50, "complete TUIC authentication frame");
+                assert_eq!(
+                    &message[..2],
+                    &[
+                        crate::tuic::protocol::TUIC_VERSION,
+                        crate::tuic::protocol::CMD_AUTHENTICATE
+                    ]
+                );
+                connections.push(conn);
+            }
+            connections
+        };
+        let (first, second, connections) = tokio::join!(acquire(), acquire(), accept);
+        let (session, read) = first.expect("first grant");
+        let (other, second_grant) = second.expect("second grant");
+        assert!(
+            !Arc::ptr_eq(&session, &other),
+            "a full parent cannot be reused"
+        );
+        assert_eq!(endpoint.transport_snapshot().streams, 2);
+        let write = Arc::clone(&read);
+        drop(read);
+        assert_eq!(session.active_ops.load(Ordering::Acquire), 1);
+        drop(write);
+        assert_eq!(session.active_ops.load(Ordering::Acquire), 0);
+        assert_eq!(endpoint.transport_snapshot().streams, 1);
+        let (reused, lease) = acquire().await.expect("reclaimed grant");
+        assert!(Arc::ptr_eq(&session, &reused));
+        assert_eq!(session.active_ops.load(Ordering::Acquire), 1);
+        cancel.cancel();
+        assert!(acquire().await.is_err());
+        assert_eq!(endpoint.transport_snapshot().streams, 2);
+        drop((lease, second_grant, session, reused, other));
+        assert_eq!(endpoint.transport_snapshot().streams, 0);
+        server.close(0u32.into(), b"complete");
+        drop(connections);
+        endpoint.shutdown().await;
+        server.wait_idle().await;
+        assert!(endpoint.transport_snapshot().clean());
+    })
+    .await
+    .expect("local session grants and retirement must converge");
 }
