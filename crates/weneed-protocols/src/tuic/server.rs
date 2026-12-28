@@ -54,10 +54,9 @@ use super::protocol::{
 };
 use super::uot::{classify_tuic_magic_domain, is_forbidden_sing_mux_domain};
 #[cfg(feature = "udp-relay")]
-use super::uot::{
-    MAX_UOT_UDP_FRAME, QuicBiIo, UotMagicKind, decode_socks5_addr_async, encode_addr_parser_dest,
-    read_uot_length_packet, read_uot_multi_packet,
-};
+mod uot_input;
+#[cfg(feature = "udp-relay")]
+use super::uot::{MAX_UOT_UDP_FRAME, QuicBiIo, UotMagicKind, decode_socks5_addr_async};
 use crate::connection_policy::AdmittedPolicySession;
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
 use weneed_platform_net::ntp_clock::NtpClock;
@@ -1578,10 +1577,9 @@ async fn serve_tuic_uot_stream(
             return;
         };
         let _permit = open.stream;
-        let (mut udp_rd, mut udp_wr) = udp_conn.split();
+        let (udp_rd, mut udp_wr) = udp_conn.split();
         let (mut rd_half, mut wr_half) = tokio::io::split(io);
         let mut up_bytes = 0u64;
-        let mut down_bytes = 0u64;
         let idle = ctx.explicit_udp_idle.unwrap_or_else(|| {
             udp_dispatcher
                 .effective_udp_idle_timeout(
@@ -1591,50 +1589,26 @@ async fn serve_tuic_uot_stream(
                 )
                 .unwrap_or(ctx.udp_idle_base)
         });
-        let mut last_active = tokio::time::Instant::now();
-
-        loop {
-            let idle_deadline = idle.map(|d| last_active + d);
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = sub_cancel.cancelled() => break,
-                () = crate::connection_policy::sleep_until_optional(idle_deadline) => break,
-                up = read_uot_length_packet(&mut rd_half) => {
-                    let Ok(pkt) = up else { break };
-                    if pkt.len() > MAX_UOT_UDP_FRAME {
-                        break;
-                    }
-                    if let Some(limiter) = rate_limiter.as_ref()
-                        && limiter.try_consume_udp_upload(pkt.len()).is_err()
-                    {
-                        continue;
-                    }
-                    if udp_wr.send(&pkt).await.is_err() {
-                        break;
-                    }
-                    last_active = tokio::time::Instant::now();
-                    up_bytes += pkt.len() as u64;
-                }
-                dn = udp_rd.recv() => {
-                    let Ok(pkt) = dn else { break };
-                    let Ok(plen) = u16::try_from(pkt.len()) else { continue };
-                    if let Some(limiter) = rate_limiter.as_ref()
-                        && limiter.try_consume_udp_download(pkt.len()).is_err()
-                    {
-                        continue;
-                    }
-                    let mut out = Vec::with_capacity(2 + pkt.len());
-                    out.extend_from_slice(&plen.to_be_bytes());
-                    out.extend_from_slice(&pkt);
-                    if wr_half.write_all(&out).await.is_err() || wr_half.flush().await.is_err() {
-                        break;
-                    }
-                    last_active = tokio::time::Instant::now();
-                    down_bytes += pkt.len() as u64;
-                }
+        let mut replies = uot_input::Connected::new(udp_rd, rate_limiter.as_deref(), idle);
+        while let Ok(Some(pkt)) = replies
+            .request(&mut rd_half, &mut wr_half, &cancel, &sub_cancel)
+            .await
+        {
+            if pkt.len() > MAX_UOT_UDP_FRAME {
+                break;
             }
+            if let Some(limiter) = rate_limiter.as_ref()
+                && limiter.try_consume_udp_upload(pkt.len()).is_err()
+            {
+                continue;
+            }
+            if udp_wr.send(&pkt).await.is_err() {
+                break;
+            }
+            replies.sent();
+            up_bytes += pkt.len() as u64;
         }
+        let down_bytes = replies.downloaded();
         let _ = udp_wr.close().await;
         let _ = wr_half.shutdown().await;
         let outbound_tag = ctx
@@ -1669,7 +1643,7 @@ async fn serve_tuic_uot_stream(
 
     let (mut rd_half, mut wr_half) = tokio::io::split(io);
     let dns_hijack = udp_dispatcher.dns_hijack();
-    let (pool, mut reply_rx) = crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
+    let (pool, reply_rx) = crate::adaptive_udp_nat_pool::AdaptiveUdpNatPool::new(
         crate::adaptive_udp_nat_pool::AdaptiveUdpNatConfig::new(
             udp_dispatcher,
             Some(Arc::clone(&ctx.services.resource_budgets)),
@@ -1695,51 +1669,24 @@ async fn serve_tuic_uot_stream(
         .with_udp_idle_policy(ctx.udp_idle_base, ctx.explicit_udp_idle),
     );
     let mut up_totals: HashMap<usize, u64> = HashMap::new();
-    let mut down_totals: HashMap<usize, u64> = HashMap::new();
-    let mut frame_buf = Vec::with_capacity(2048);
-
-    loop {
-        let idle_deadline = pool.next_policy_idle_deadline();
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            () = sub_cancel.cancelled() => break,
-            () = crate::connection_policy::sleep_until_optional(idle_deadline) => {
-                pool.evict_idle_by_policy().await;
-                if pool.is_session_idle_expired() {
-                    break;
-                }
-            }
-            pkt = reply_rx.recv() => {
-                let Some(reply) = pkt else { break };
-                let Ok(dlen) = u16::try_from(reply.payload.len()) else { continue };
-                frame_buf.clear();
-                if encode_addr_parser_dest(&mut frame_buf, &reply.source).is_err() {
-                    continue;
-                }
-                frame_buf.extend_from_slice(&dlen.to_be_bytes());
-                frame_buf.extend_from_slice(&reply.payload);
-                if wr_half.write_all(&frame_buf).await.is_err() || wr_half.flush().await.is_err() {
-                    break;
-                }
-                *down_totals.entry(reply.outbound_index).or_insert(0) += reply.payload.len() as u64;
-            }
-            rec = read_uot_multi_packet(&mut rd_half) => {
-                let Ok((dst, data)) = rec else { break };
-                if data.len() > MAX_UOT_UDP_FRAME {
-                    continue;
-                }
-                let plen = data.len() as u64;
-                if let Ok(outcome) = pool.send_to(dst, data).await
-                    && !outcome.blocked
-                {
-                    *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
-                }
-            }
+    let mut replies = uot_input::Routed::new(&pool, reply_rx);
+    while let Ok(Some((dst, data))) = replies
+        .request(&mut rd_half, &mut wr_half, &cancel, &sub_cancel)
+        .await
+    {
+        if data.len() > MAX_UOT_UDP_FRAME {
+            continue;
+        }
+        let plen = data.len() as u64;
+        if let Ok(outcome) = pool.send_to(dst, data).await
+            && !outcome.blocked
+        {
+            *up_totals.entry(outcome.outbound_index).or_insert(0) += plen;
         }
     }
     pool.close().await;
     let _ = wr_half.shutdown().await;
+    let mut down_totals = replies.into_totals();
     for (idx, up_b) in up_totals {
         let down_b = down_totals.remove(&idx).unwrap_or(0);
         let outbound_tag = ctx.services.outbound_tags.get(idx).map(Box::as_ref);
@@ -2180,6 +2127,8 @@ async fn relay_server_udp_assoc(args: TuicUdpAssocRelayArgs) {
     }
 }
 
+#[cfg(test)]
+mod ownership_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
