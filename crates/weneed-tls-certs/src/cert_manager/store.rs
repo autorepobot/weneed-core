@@ -70,74 +70,95 @@ fn atomic_write_bytes_inner(
     content: &[u8],
     restricted_mode: bool,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory: {e}"))?;
-    }
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cert");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
-    {
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            if restricted_mode {
-                opts.mode(0o600);
-            }
-            opts.open(&tmp_path)
-                .map_err(|e| format!("failed creating temp file: {e}"))?
-        };
-        #[cfg(not(unix))]
-        let mut f = {
-            let _ = restricted_mode;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("failed creating temp file: {e}"))?
-        };
-        std::io::Write::write_all(&mut f, content)
-            .map_err(|e| format!("failed writing temp file: {e}"))?;
-        let _ = f.sync_all();
-    }
+    let parent = path.parent().ok_or("certificate path has no parent")?;
+    let (tmp_path, file) = create_temporary(parent, restricted_mode)?;
+    finish_atomic_write(path, &tmp_path, file, content, restricted_mode)
+}
+
+fn create_temporary(
+    directory: &Path,
+    private: bool,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|e| format!("failed creating certificate directory: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    if restricted_mode {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed setting 0600 permissions on private key temp file: {e}"))?;
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    match std::fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                if std::fs::rename(&tmp_path, path).is_ok() {
-                    return Ok(());
-                }
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("failed atomic rename: {first_err}"))
+    let kind = if private { "key" } else { "data" };
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let id = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".weneed-{kind}-{pid}-{id}.tmp"));
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("failed creating certificate temporary file: {e}")),
         }
     }
+    Err("could not allocate a unique certificate temporary file".to_owned())
+}
+
+fn finish_atomic_write(
+    path: &Path,
+    tmp_path: &Path,
+    mut file: std::fs::File,
+    content: &[u8],
+    private: bool,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let kind = if private {
+        "private key"
+    } else {
+        "certificate data"
+    };
+    let prepared = (|| {
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed restricting temporary key permissions: {e}"))?;
+        }
+        file.write_all(content)
+            .map_err(|e| format!("failed writing temporary {kind}: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("failed syncing temporary {kind}: {e}"))
+    })();
+    drop(file);
+
+    // A failed rename must never be retried by removing the live file.
+    let result = prepared.and_then(|()| {
+        std::fs::rename(tmp_path, path).map_err(|e| format!("failed atomic rename: {e}"))
+    });
+    if let Err(error) = &result
+        && let Err(cleanup) = std::fs::remove_file(tmp_path)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("{error}; temporary file cleanup failed: {cleanup}"));
+    }
+    result
 }
 
 pub(super) fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create certificate dataDir: {e}"))?;
-    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"ok")
-        .map_err(|e| format!("certificate dataDir is not writable: {e}"))?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
+    use std::io::Write;
+
+    let (probe, mut file) = create_temporary(dir, false)?;
+    // This disposable probe tests write access, not crash durability.
+    let result = file.write_all(b"ok");
+    drop(file);
+    if let Err(e) = std::fs::remove_file(probe)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        weneed_platform_net::log_runtime::emit_global_runtime_warn(
+            "certificates",
+            "Could not remove the certificate directory write probe",
+        );
+    }
+    result.map_err(|e| format!("certificate dataDir is not writable: {e}"))
 }
 
 // ---------- Dynamic Issued Provider Slot (Cloudflare Origin CA / ACME) ----------
@@ -282,9 +303,9 @@ pub(super) fn persist_issued_cert(
     key_pem: &str,
     meta: &PersistedCertMetadataWire,
 ) -> Result<(), String> {
+    let meta_json = serialize_persisted_cert_metadata_json(meta)?;
     atomic_write_private_key(&data_dir.join("cert.key"), key_pem.as_bytes())?;
     atomic_write_bytes(&data_dir.join("cert.pem"), chain_pem.as_bytes())?;
-    let meta_json = serialize_persisted_cert_metadata_json(meta)?;
     atomic_write_bytes(&data_dir.join("cert.meta.json"), meta_json.as_bytes())?;
     Ok(())
 }
@@ -292,3 +313,7 @@ pub(super) fn persist_issued_cert(
 #[cfg(test)]
 #[path = "../unit_tests/ocsp_publication_tests.rs"]
 mod ocsp_publication_tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/certificate_file_tests.rs"]
+mod certificate_file_tests;
