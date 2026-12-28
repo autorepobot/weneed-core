@@ -316,6 +316,10 @@ impl StreamsState {
             return Ok(ShouldTransmit(false));
         }
 
+        // A handle can be stopped before its first frame. Account for the peer's
+        // stream and all lower IDs before returning credit, without a read event.
+        self.on_stream_frame(false, id);
+
         // Stopped streams become closed instantly on FIN, so check whether we need to clean up
         if closed {
             let rs = self.recv.remove(&id).flatten().unwrap();
@@ -1608,6 +1612,88 @@ mod tests {
         );
         assert_eq!(client.local_max_data - initial_max, 48);
         assert!(!client.recv.contains_key(&id));
+    }
+
+    #[test]
+    fn first_fin_on_a_stopped_stream_returns_credit_once() {
+        check_stopped_before_first_frame(Dir::Uni, 0, true);
+    }
+
+    #[test]
+    fn stopped_streams_still_open_lower_stream_ids() {
+        for dir in Dir::iter() {
+            check_stopped_before_first_frame(dir, 3, false);
+            check_stopped_before_first_frame(dir, 3, true);
+        }
+    }
+
+    fn check_stopped_before_first_frame(dir: Dir, index: u64, fin_first: bool) {
+        let mut state = make(Side::Client);
+        let id = StreamId::new(Side::Server, dir, index);
+        let now = Instant::now();
+        let mut pending = Retransmits::default();
+        let initial_limit = state.max_remote[dir as usize];
+        let count = |state: &mut StreamsState| {
+            Streams {
+                state,
+                conn_state: &ConnState::Established,
+            }
+            .remote_open_streams(dir)
+        };
+        state.ensure_remote_slot(id);
+        RecvStream {
+            id,
+            state: &mut state,
+            pending: &mut pending,
+            now,
+            smoothed_rtt: None,
+        }
+        .stop(0u32.into())
+        .expect("stop permitted stream before any peer frame");
+        assert_eq!(count(&mut state), 0);
+        assert_eq!(state.poll(), None);
+
+        let frame = |fin| frame::Stream {
+            id,
+            offset: 0,
+            fin,
+            data: Bytes::from_static(b"x"),
+        };
+        state
+            .received(frame(fin_first), 1, now)
+            .expect("first frame");
+        let open_after_fin = index + u64::from(dir == Dir::Bi);
+        let opened = if fin_first { open_after_fin } else { index + 1 };
+        assert_eq!(count(&mut state), opened);
+        assert_eq!(state.poll(), Some(StreamEvent::Opened { dir }));
+        assert_eq!(state.poll(), None, "stopped streams are never readable");
+        for _ in 0..2 {
+            state
+                .received(frame(true), 1, now)
+                .expect("final frame or replay");
+            assert_eq!(count(&mut state), open_after_fin);
+            assert_eq!(
+                state.max_remote[dir as usize],
+                initial_limit + u64::from(dir == Dir::Uni)
+            );
+            assert_eq!(state.poll(), None);
+        }
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &ConnState::Established,
+        };
+        for expected in 0..=index {
+            assert_eq!(
+                streams.accept(dir),
+                Some(StreamId::new(Side::Server, dir, expected))
+            );
+        }
+        assert_eq!(streams.accept(dir), None);
+        assert_eq!(streams.remote_open_streams(dir), open_after_fin);
+        assert!(
+            !state.recv.contains_key(&id),
+            "accept must not recreate the receive half"
+        );
     }
 
     #[test]
