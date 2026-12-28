@@ -15,7 +15,7 @@
     )
 )]
 
-//! Candidate C ABI for an embedded Windows IPv4 loopback Core.
+//! Candidate C ABI for embedded Windows x64 socket and host packet frontends.
 
 mod instance;
 mod packet;
@@ -318,8 +318,10 @@ unsafe fn native_document(
     weneed_config_adapter::parse_native_config_json(text).map_err(|_| INVALID_ARGUMENT)
 }
 
-/// Prepares native socket inbounds from a UTF-8 document. The document may
-/// supply one SOCKS inbound, DNS listeners, or both. Recording is disabled.
+/// Prepares native socket inbounds from a UTF-8 document. Supported inbound
+/// types are SOCKS (at most one), `nowhere` and `nowhereEgress`. DNS listeners
+/// may coexist or run alone. TUN configurations use the packet constructor.
+/// Recording is disabled.
 ///
 /// # Safety
 /// The caller provides `length` readable bytes at `json`, stable through
@@ -370,8 +372,8 @@ pub unsafe extern "C" fn weneed_core_create_json_with_session_capacity(
     }
 }
 
-/// Prepares a native IPv4 TUN over the ABI's host packet channel, with optional
-/// DNS socket listeners in the same instance.
+/// Prepares one native TUN with IPv4 or IPv6 prefixes over the host packet
+/// channel. DNS listeners may coexist. Ordinary socket inbounds are excluded.
 ///
 /// # Safety
 /// The document and callback arguments follow [`weneed_core_create_json`].

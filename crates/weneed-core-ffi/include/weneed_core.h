@@ -106,9 +106,11 @@ typedef int32_t (__cdecl *weneed_socket_policy)(
 typedef int32_t (__cdecl weneed_create_fn)(uint16_t socks_port, weneed_socket_policy callback,
                                            void *context, weneed_handle *out);
 /* UTF-8 native JSON, 1..1048576 bytes. The document is borrowed through return
- * and may be reused afterward. The document supplies one SOCKS inbound, DNS
- * listeners, or both. socks_port is zero for a DNS-only instance. The callback
- * and handle lifetime follow weneed_core_create. */
+ * and may be reused afterward. Socket inbounds may include at most one SOCKS
+ * inbound as well as nowhere and nowhereEgress. DNS listeners are optional
+ * and can run alone. This constructor does not accept a TUN. socks_port is
+ * zero without a SOCKS TCP listener. The callback and handle lifetime follow
+ * weneed_core_create. */
 typedef int32_t (__cdecl weneed_create_json_fn)(const uint8_t *json, size_t length,
     weneed_socket_policy callback, void *context, weneed_handle *out);
 /* Both create functions above disable per-session records. To retain the
@@ -158,7 +160,7 @@ extern weneed_wait_stopped_fn weneed_core_wait_stopped;
 extern weneed_take_session_fn weneed_core_take_session;
 extern weneed_release_fn weneed_core_release;
 
-/* IPv4 PacketChannel. The built-in config routes 127.0.0.1/32 over the
+/* PacketChannel. The built-in IPv4 config routes 127.0.0.1/32 over the
  * loopback path and blocks other destinations. This mode has no SOCKS listener
  * or session records: socks_port and the live SOCKS active_sessions are zero,
  * and take_session returns BAD_STATE. Stop receipt task counts cover TCP and
@@ -226,12 +228,12 @@ typedef int32_t (__cdecl weneed_get_packet_status_fn)(weneed_handle, uint64_t ge
 
 /* Count/capacity is 1..MAX_BATCH. Slot arrays and the count output are disjoint.
  * Initialize every input slot (including its unused tail) and keep it stable
- * through the call. Each slot holds a complete IPv4 packet. An invalid length
- * or IPv4 envelope rejects the whole batch. Core separately validates and
- * processes the packet. OK copies all input; BACKPRESSURE copies only the first
- * *accepted slots, possibly zero. Retry only the remaining suffix. Any other
- * result sets *accepted to zero (given valid count storage). Reuse all original
- * storage as soon as the call returns. */
+ * through the call. Each slot holds one complete IPv4 or IPv6 packet.
+ * An invalid length or IP envelope rejects the whole batch. Core separately
+ * validates and processes the packet. OK copies all input. BACKPRESSURE
+ * copies only the first *accepted slots, possibly zero. Retry only the
+ * remaining suffix. Any other result sets *accepted to zero (given valid
+ * count storage). Reuse all original storage as soon as the call returns. */
 typedef int32_t (__cdecl weneed_submit_packets_fn)(weneed_handle, uint64_t generation,
     const weneed_packet *packets, uint32_t count, uint32_t *accepted);
 
@@ -261,8 +263,10 @@ typedef int32_t (__cdecl weneed_take_packet_trace_fn)(weneed_handle, uint64_t ge
     weneed_packet_trace *out);
 
 extern weneed_create_packet_fn weneed_core_create_packet;
-/* Native JSON supplies one user-space IPv4 TUN at WENEED_PACKET_MTU.
- * The caller owns packet delivery and system interface configuration. */
+/* Native JSON supplies one user-space TUN at WENEED_PACKET_MTU with one
+ * to eight IPv4 or IPv6 prefixes in total. DNS listeners may coexist, but
+ * ordinary socket inbounds cannot share this instance. The caller owns
+ * packet delivery and system interface configuration. */
 typedef int32_t (__cdecl weneed_create_packet_json_fn)(const uint8_t *json, size_t length,
     uint32_t queue_capacity, uint32_t trace_capacity, weneed_socket_policy callback,
     void *context, weneed_handle *out);
