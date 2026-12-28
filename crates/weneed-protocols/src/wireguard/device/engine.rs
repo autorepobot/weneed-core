@@ -52,6 +52,10 @@ pub(super) struct PeerRuntimeEntry {
     pub(super) next_noise_reset: Option<Duration>,
 }
 
+mod peer_update;
+#[cfg(test)]
+mod update_tests;
+
 pub(super) struct DeviceEngine {
     pub(super) local_static: WgSecretKey,
     pub(super) local_public: [u8; 32],
@@ -1109,49 +1113,11 @@ impl DeviceEngine {
                 let _ = reply.send(snap);
             }
             DeviceCmd::UpdatePeerSpec { spec, revoke } => {
-                let slot_opt = self.peers.iter().position(|o| {
-                    o.as_ref()
-                        .is_some_and(|e| e.spec.account_id.as_ref() == spec.account_id.as_ref())
-                });
-                let Some(slot) = slot_opt else {
-                    return;
-                };
-                if let Some(entry) = self.peers.get_mut(slot).and_then(Option::as_mut) {
-                    let peer_id = entry.peer_id;
-                    self.allowed_ips.remove_peer(peer_id);
-                    let _ = self.allowed_ips.insert_peer_cidrs(peer_id, &spec.allowed_ips);
-                    let _ = entry.proto.update_static_keys(
-                        &self.local_static,
-                        spec.preshared_key,
-                        spec.reserved,
+                if self.update_peer_inner(spec, revoke).await.is_err() {
+                    weneed_platform_net::log_runtime::emit_global_runtime_warn(
+                        "wireguard",
+                        "WireGuard device rejected a peer update",
                     );
-                    let mut spec = spec;
-                    spec.endpoint = spec.endpoint.map(canonicalize_socket_addr);
-                    if revoke || !spec.enabled {
-                        let idxs = entry.proto.revoke_sessions();
-                        for idx in idxs {
-                            self.local_index_to_slot.remove(&idx);
-                        }
-                        entry.staged_packets.clear();
-                        entry.next_handshake_deadline = None;
-                        entry.handshake_attempts = 0;
-                        entry.last_recv_auth_pkt = None;
-                        self.stack.revoke_peer(peer_id).await;
-                    }
-                    let endpoint_changed = entry.spec.endpoint != spec.endpoint;
-                    entry.endpoint_failover.reset_static(spec.endpoint);
-                    entry.spec = spec;
-                    if endpoint_changed {
-                        entry.sticky_socket_idx = None;
-                    }
-                    let ka_secs = if entry.spec.enabled {
-                        entry.spec.persistent_keepalive.sample()
-                    } else {
-                        0
-                    };
-                    entry.keepalive_interval = Duration::from_secs(ka_secs);
-                    entry.next_keepalive_deadline =
-                        (ka_secs > 0).then(|| Instant::now() + entry.keepalive_interval);
                 }
             }
         }

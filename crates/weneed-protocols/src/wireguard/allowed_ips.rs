@@ -8,7 +8,6 @@
 //! overlapping parent/child CIDRs while rejecting exact normalized CIDR
 //! collisions between distinct peers on the same endpoint.
 
-use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Compact canonical CIDR value (`network & mask`, `prefix_len`).
@@ -56,6 +55,26 @@ impl WgCidr {
         }
     }
 
+    // Callers may also construct the public enum directly. Validate lengths
+    // and mask host bits before comparing ownership or allocating nodes.
+    fn canonical(self) -> Result<Self, String> {
+        match self {
+            Self::V4 { network, prefix } => {
+                Self::from_ip_prefix(IpAddr::V4(Ipv4Addr::from(network.to_be_bytes())), prefix)
+            }
+            Self::V6 { network, prefix } => {
+                Self::from_ip_prefix(IpAddr::V6(Ipv6Addr::from(network.to_be_bytes())), prefix)
+            }
+        }
+    }
+
+    fn radix_key(self) -> (u128, u32) {
+        match self {
+            Self::V4 { network, prefix } => (u128::from(network) << 96, u32::from(prefix)),
+            Self::V6 { network, prefix } => (network, u32::from(prefix)),
+        }
+    }
+
     #[must_use]
     pub const fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
@@ -96,14 +115,14 @@ impl WgCidr {
 #[derive(Clone, Debug)]
 struct RadixNode {
     bits: u128,
-    prefix: u8,
+    prefix: u32,
     peer_id: Option<u32>,
     left: Option<Box<RadixNode>>,
     right: Option<Box<RadixNode>>,
 }
 
 impl RadixNode {
-    const fn leaf(bits: u128, prefix: u8, peer_id: Option<u32>) -> Self {
+    const fn leaf(bits: u128, prefix: u32, peer_id: Option<u32>) -> Self {
         Self {
             bits,
             prefix,
@@ -143,47 +162,106 @@ impl AllowedIpsTable {
         Self::default()
     }
 
-    /// Inserts one normalized CIDR for `peer_id`, rejecting exact normalized
-    /// collisions owned by any different peer.
+    /// Inserts one CIDR after checking its length, masking host bits and
+    /// rejecting an exact prefix already owned by a different peer.
     ///
     /// # Errors
-    /// Returns an error if a different peer already claims the exact normalized CIDR.
+    /// Returns an error for an invalid length or conflicting owner.
     pub fn insert_cidr(&mut self, cidr: WgCidr, peer_id: u32) -> Result<(), String> {
-        match cidr {
-            WgCidr::V4 { network, prefix } => insert_patricia(
-                &mut self.v4_root,
-                u128::from(network) << 96,
-                prefix,
-                peer_id,
-                &cidr,
-            ),
-            WgCidr::V6 { network, prefix } => {
-                insert_patricia(&mut self.v6_root, network, prefix, peer_id, &cidr)
-            }
-        }
+        let checked = self.checked_prefix(cidr, peer_id)?;
+        PreparedRoute::new(checked, peer_id).install(self);
+        Ok(())
     }
 
-    /// Inserts all CIDRs for a peer, normalizing and deduplicating within that peer.
+    /// Adds a batch without removing any previously installed routes.
     ///
     /// # Errors
-    /// Returns an error on cross-peer exact CIDR collision (rolling back this peer's partial inserts).
+    /// An invalid prefix or a conflicting owner rejects the entire batch.
     pub fn insert_peer_cidrs(
         &mut self,
         peer_id: u32,
         cidrs: &[WgCidr],
     ) -> Result<Vec<WgCidr>, String> {
-        let mut unique = BTreeSet::new();
-        for &cidr in cidrs {
-            unique.insert(cidr);
-        }
-        let ordered: Vec<WgCidr> = unique.into_iter().collect();
+        let ordered = self.checked_batch(peer_id, cidrs)?;
         for &cidr in &ordered {
-            if let Err(err) = self.insert_cidr(cidr, peer_id) {
-                self.remove_peer(peer_id);
-                return Err(err);
-            }
+            PreparedRoute::new(cidr, peer_id).install(self);
         }
         Ok(ordered)
+    }
+
+    /// Exclusively borrow this table until the actor either abandons the
+    /// proposed change or commits it after all other checks have succeeded.
+    pub(super) fn prepare_replacement(
+        &mut self,
+        peer_id: u32,
+        cidrs: &[WgCidr],
+    ) -> Result<PeerReplacement<'_>, String> {
+        if cidrs.is_empty() {
+            return Err("WireGuard peer allowedIps cannot be empty".to_owned());
+        }
+        let checked = self.checked_batch(peer_id, cidrs)?;
+        let mut routes = Vec::new();
+        routes
+            .try_reserve_exact(checked.len())
+            .map_err(|_| "WireGuard route preparation failed".to_owned())?;
+        routes.extend(
+            checked
+                .into_iter()
+                .map(|cidr| PreparedRoute::new(cidr, peer_id)),
+        );
+        Ok(PeerReplacement {
+            table: self,
+            peer_id,
+            routes,
+        })
+    }
+
+    fn checked_batch(&self, peer_id: u32, cidrs: &[WgCidr]) -> Result<Vec<WgCidr>, String> {
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(cidrs.len())
+            .map_err(|_| "WireGuard route preparation failed".to_owned())?;
+        for &cidr in cidrs {
+            ordered.push(self.checked_prefix(cidr, peer_id)?);
+        }
+        ordered.sort_unstable();
+        ordered.dedup();
+        Ok(ordered)
+    }
+
+    fn checked_prefix(&self, cidr: WgCidr, peer_id: u32) -> Result<WgCidr, String> {
+        let canonical = cidr.canonical()?;
+        if self
+            .exact_owner(canonical)
+            .is_some_and(|owner| owner != peer_id)
+        {
+            return Err(format!(
+                "duplicate allowedIps CIDR {} across distinct WireGuard peers",
+                canonical.display_string()
+            ));
+        }
+        Ok(canonical)
+    }
+
+    // A covering route or a more specific child can belong to another peer.
+    // Only a node with the same prefix length participates in this check.
+    fn exact_owner(&self, cidr: WgCidr) -> Option<u32> {
+        let mut cursor = if cidr.is_ipv6() {
+            self.v6_root.as_deref()
+        } else {
+            self.v4_root.as_deref()
+        };
+        let (bits, prefix) = cidr.radix_key();
+        while let Some(node) = cursor {
+            if node.prefix > prefix || (node.bits ^ bits).leading_zeros() < node.prefix {
+                return None;
+            }
+            if node.prefix == prefix {
+                return node.peer_id;
+            }
+            cursor = node.child(bit_is_one_at_msb(bits, node.prefix));
+        }
+        None
     }
 
     /// Looks up the peer owning the longest matching prefix for `ip`.
@@ -215,105 +293,101 @@ impl AllowedIpsTable {
 }
 
 #[inline]
-const fn mask_top_u128(bits: u128, prefix: u8) -> u128 {
+const fn mask_top_u128(bits: u128, prefix: u32) -> u128 {
     if prefix == 0 {
         0
     } else if prefix >= 128 {
         bits
     } else {
-        bits & (!0u128 << (128 - prefix as u32))
+        bits & (!0u128 << (128 - prefix))
     }
 }
 
 #[inline]
-const fn bit_is_one_at_msb(bits: u128, pos: u8) -> bool {
+const fn bit_is_one_at_msb(bits: u128, pos: u32) -> bool {
     pos < 128 && ((bits >> (127 - pos)) & 1) != 0
 }
 
-fn insert_patricia(
-    slot: &mut Option<Box<RadixNode>>,
-    bits: u128,
-    prefix: u8,
+/// The exclusive borrow prevents changes to any prefix owner after validation.
+/// Dropping this value leaves the live table untouched.
+#[must_use = "commit the replacement or explicitly abandon it"]
+pub(super) struct PeerReplacement<'a> {
+    table: &'a mut AllowedIpsTable,
     peer_id: u32,
-    cidr: &WgCidr,
-) -> Result<(), String> {
-    enum Step {
-        InsertEmpty,
-        SameNode,
-        Descend(bool),
-        PrependParent,
-        SplitAt(u8),
+    routes: Vec<PreparedRoute>,
+}
+
+impl PeerReplacement<'_> {
+    pub(super) fn commit(self) {
+        self.table.remove_peer(self.peer_id);
+        for route in self.routes {
+            route.install(self.table);
+        }
+    }
+}
+
+// A Patricia insertion needs at most one route node and one branching
+// node. Reserve both before replacing any part of the device's live table.
+struct PreparedRoute {
+    ipv6: bool,
+    leaf: Box<RadixNode>,
+    branch: Box<RadixNode>,
+}
+
+impl PreparedRoute {
+    fn new(cidr: WgCidr, peer_id: u32) -> Self {
+        let (bits, prefix) = cidr.radix_key();
+        Self {
+            ipv6: cidr.is_ipv6(),
+            leaf: Box::new(RadixNode::leaf(bits, prefix, Some(peer_id))),
+            branch: Box::new(RadixNode::leaf(0, 0, None)),
+        }
     }
 
-    let mut cursor = slot;
-    loop {
-        let action = match cursor.as_deref() {
-            None => Step::InsertEmpty,
-            Some(existing) => {
-                let common = u8::try_from((existing.bits ^ bits).leading_zeros()).unwrap_or(128);
-                let lcp = common.min(existing.prefix).min(prefix);
-                if lcp == existing.prefix && lcp == prefix {
-                    if let Some(owner) = existing.peer_id
-                        && owner != peer_id
-                    {
-                        return Err(format!(
-                            "duplicate allowedIps CIDR {} across distinct WireGuard peers",
-                            cidr.display_string()
-                        ));
-                    }
-                    Step::SameNode
-                } else if lcp == existing.prefix {
-                    Step::Descend(bit_is_one_at_msb(bits, existing.prefix))
-                } else if lcp == prefix {
-                    Step::PrependParent
-                } else {
-                    Step::SplitAt(lcp)
-                }
-            }
+    // The caller has checked exact ownership. Each preceding insertion
+    // belongs to this same peer, so it cannot invalidate that check.
+    fn install(self, table: &mut AllowedIpsTable) {
+        let Self {
+            ipv6,
+            leaf,
+            mut branch,
+        } = self;
+        let mut cursor = if ipv6 {
+            &mut table.v6_root
+        } else {
+            &mut table.v4_root
         };
-
-        match action {
-            Step::InsertEmpty => {
-                *cursor = Some(Box::new(RadixNode::leaf(bits, prefix, Some(peer_id))));
-                return Ok(());
+        loop {
+            let Some(node) = cursor else {
+                *cursor = Some(leaf);
+                return;
+            };
+            let common = (node.bits ^ leaf.bits)
+                .leading_zeros()
+                .min(node.prefix)
+                .min(leaf.prefix);
+            if common == node.prefix {
+                if common == leaf.prefix {
+                    node.peer_id = leaf.peer_id;
+                    return;
+                }
+                let right = bit_is_one_at_msb(leaf.bits, common);
+                cursor = node.child_mut(right);
+                continue;
             }
-            Step::SameNode => {
-                let Some(node) = cursor.as_mut() else {
-                    return Err("radix node unexpectedly absent".to_owned());
-                };
-                node.peer_id = Some(peer_id);
-                return Ok(());
-            }
-            Step::Descend(branch) => {
-                let Some(node) = cursor.as_mut() else {
-                    return Err("radix node unexpectedly absent".to_owned());
-                };
-                cursor = node.child_mut(branch);
-            }
-            Step::PrependParent => {
-                let Some(old) = cursor.take() else {
-                    return Err("radix node unexpectedly absent".to_owned());
-                };
-                let branch = bit_is_one_at_msb(old.bits, prefix);
-                let mut new_parent = Box::new(RadixNode::leaf(bits, prefix, Some(peer_id)));
-                *new_parent.child_mut(branch) = Some(old);
-                *cursor = Some(new_parent);
-                return Ok(());
-            }
-            Step::SplitAt(lcp) => {
-                let Some(old) = cursor.take() else {
-                    return Err("radix node unexpectedly absent".to_owned());
-                };
-                let old_branch = bit_is_one_at_msb(old.bits, lcp);
-                let new_branch = bit_is_one_at_msb(bits, lcp);
-                debug_assert_ne!(old_branch, new_branch);
-                let mut split = Box::new(RadixNode::leaf(mask_top_u128(bits, lcp), lcp, None));
-                *split.child_mut(old_branch) = Some(old);
-                *split.child_mut(new_branch) =
-                    Some(Box::new(RadixNode::leaf(bits, prefix, Some(peer_id))));
-                *cursor = Some(split);
-                return Ok(());
-            }
+            let old_side = bit_is_one_at_msb(node.bits, common);
+            let parent = if common == leaf.prefix {
+                leaf
+            } else {
+                // The first differing bit is exactly the branch point.
+                branch.prefix = common;
+                branch.bits = mask_top_u128(leaf.bits, common);
+                *branch.child_mut(!old_side) = Some(leaf);
+                branch
+            };
+            let previous = std::mem::replace(node, parent);
+            *node.child_mut(old_side) = Some(previous);
+            return;
         }
     }
 }
@@ -321,7 +395,7 @@ fn insert_patricia(
 fn lookup_patricia(mut node: Option<&RadixNode>, ip_bits: u128) -> Option<u32> {
     let mut best = None;
     while let Some(cur) = node {
-        let common = u8::try_from((cur.bits ^ ip_bits).leading_zeros()).unwrap_or(128);
+        let common = (cur.bits ^ ip_bits).leading_zeros();
         if common < cur.prefix {
             break;
         }
@@ -359,6 +433,10 @@ fn remove_peer_patricia(slot: &mut Option<Box<RadixNode>>, peer_id: u32) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "allowed_ips/sequence_tests.rs"]
+mod sequence_tests;
 
 #[cfg(test)]
 mod tests {
@@ -430,5 +508,44 @@ mod tests {
         );
         assert!(!table.allows_source(10, "fd00:2::55".parse().expect("ip")));
         assert!(table.insert_cidr(cidr6("fd00:2::1", 64), 30).is_err());
+    }
+
+    #[test]
+    fn a_conflicting_bulk_insert_preserves_preexisting_routes() {
+        let prefix = |ip: &str, length| {
+            WgCidr::from_ip_prefix(ip.parse().expect("fixture address"), length)
+                .expect("valid prefix")
+        };
+        let mut table = AllowedIpsTable::new();
+        let original = prefix("10.10.0.0", 16);
+        let added = prefix("10.20.0.0", 16);
+        let conflict = prefix("2001:db8::", 64);
+        table.insert_cidr(original, 1).expect("initial peer");
+        table.insert_cidr(conflict, 2).expect("other peer");
+        assert!(table.insert_peer_cidrs(1, &[added, conflict]).is_err());
+        assert_eq!(
+            table.lookup("10.10.1.2".parse().expect("original")),
+            Some(1)
+        );
+        assert_eq!(table.lookup("10.20.1.2".parse().expect("new")), None);
+        assert_eq!(table.lookup("2001:db8::2".parse().expect("other")), Some(2));
+    }
+
+    #[test]
+    fn bulk_routes_allow_parent_and_child_owners_and_deduplicate_same_owner() {
+        let mut table = AllowedIpsTable::new();
+        let parent = cidr4(10, 0, 0, 0, 8);
+        let middle = cidr4(10, 1, 0, 0, 16);
+        let child = cidr4(10, 1, 0, 9, 32);
+        table
+            .insert_peer_cidrs(1, &[parent, child])
+            .expect("outer routes");
+        let inserted = table
+            .insert_peer_cidrs(2, &[middle, middle])
+            .expect("intermediate route");
+        assert_eq!(inserted, vec![middle]);
+        table.insert_peer_cidrs(2, &[middle]).expect("same owner");
+        assert_eq!(table.lookup("10.1.0.1".parse().expect("middle")), Some(2));
+        assert_eq!(table.lookup("10.1.0.9".parse().expect("child")), Some(1));
     }
 }
