@@ -82,3 +82,55 @@ async fn shutdown_reports_a_lost_or_saturated_wire() {
         io::ErrorKind::BrokenPipe
     );
 }
+
+#[tokio::test]
+async fn ownership_pending_write_waits_for_capacity_or_cancellation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    #[derive(Default)]
+    struct Signals(AtomicUsize);
+    impl Wake for Signals {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    for cancel_wait in [false, true] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let mut output = MuxNatWriteAdapter::new(19, tx, cancel.clone(), EndQueue::default());
+        output.write_all(b"first").await.expect("fill one slot");
+        let signals = Arc::new(Signals::default());
+        let waker = Waker::from(Arc::clone(&signals));
+        let mut cx = Context::from_waker(&waker);
+        assert!(
+            Pin::new(&mut output)
+                .poll_write(&mut cx, b"second")
+                .is_pending()
+        );
+        assert_eq!(signals.0.load(Ordering::Relaxed), 0, "no self wake");
+        if cancel_wait {
+            cancel.cancel();
+        } else {
+            drop(rx.try_recv().expect("release capacity"));
+        }
+        assert!(
+            signals.0.load(Ordering::Relaxed) > 0,
+            "missing notification"
+        );
+        let Poll::Ready(result) = Pin::new(&mut output).poll_write(&mut cx, b"second") else {
+            panic!("writer did not resume after notification");
+        };
+        if cancel_wait {
+            assert_eq!(
+                result.expect_err("cancelled").kind(),
+                io::ErrorKind::Interrupted
+            );
+        } else {
+            assert_eq!(result.expect("slot reserved"), 6);
+        }
+        assert_eq!(rx.len(), 1, "exactly one queued frame");
+    }
+}
