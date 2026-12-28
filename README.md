@@ -48,7 +48,7 @@ Safety · Portability · Reliability
 | FreeBSD | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - |
 | macOS | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
 | Android | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - |
-| iOS / iPadOS / tvOS | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
+| iOS / iPadOS | - | - | <img width="17" height="17" alt="ture" src="https://github.com/user-attachments/assets/5cac70e0-11f6-48ec-9b18-c649480a0b99" /> | - | - | - | - | - |
 
 
 ---
