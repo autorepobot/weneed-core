@@ -1365,7 +1365,7 @@ fn acme_account_reuse_verifies_key_thumbprint_and_rebuilds_on_mismatch() {
 
         // 1. First registration with key_a -> hits /new-acct once, writes key_thumbprint(key_a).
         let meta_a = make_meta(key_a.clone());
-        let (_, url1) = ensure_acme_account(&meta_a, &http, &http, &dir, &stop)
+        let (_, url1) = ensure_acme_account(&meta_a, &http, &http, &dir, None, &stop)
             .await
             .unwrap();
         assert_eq!(url1, format!("http://{addr}/acct/1"));
@@ -1377,7 +1377,7 @@ fn acme_account_reuse_verifies_key_thumbprint_and_rebuilds_on_mismatch() {
         assert_eq!(persisted_a.key_thumbprint.as_deref(), Some(tp_a.as_str()));
 
         // 2. Second call with same key_a -> reuses account.json without hitting /new-acct!
-        let (_, url2) = ensure_acme_account(&meta_a, &http, &http, &dir, &stop)
+        let (_, url2) = ensure_acme_account(&meta_a, &http, &http, &dir, None, &stop)
             .await
             .unwrap();
         assert_eq!(url2, url1);
@@ -1385,7 +1385,7 @@ fn acme_account_reuse_verifies_key_thumbprint_and_rebuilds_on_mismatch() {
 
         // 3. Switch to key_b -> detects accountKey thumbprint mismatch, re-registers, updates account.json!
         let meta_b = make_meta(key_b.clone());
-        let (_, url3) = ensure_acme_account(&meta_b, &http, &http, &dir, &stop)
+        let (_, url3) = ensure_acme_account(&meta_b, &http, &http, &dir, None, &stop)
             .await
             .unwrap();
         assert_eq!(url3, format!("http://{addr}/acct/2"));
@@ -1523,7 +1523,7 @@ fn acme_directory_external_account_required_local_preflight() {
         //    -> must fail locally BEFORE hitting /new-nonce or /new-acct.
         let tmp_fail = temp_test_dir("acme-eab-fail");
         let meta_fail = make_meta(tmp_fail.clone(), None, None);
-        let err = ensure_acme_account(&meta_fail, &http, &http, &make_dir(Some(true)), &stop)
+        let err = ensure_acme_account(&meta_fail, &http, &http, &make_dir(Some(true)), None, &stop)
             .await
             .unwrap_err();
         assert!(
@@ -1544,7 +1544,7 @@ fn acme_directory_external_account_required_local_preflight() {
         };
         let meta_eab = make_meta(tmp_eab.clone(), Some(eab), None);
         let (_, acct_url) =
-            ensure_acme_account(&meta_eab, &http, &http, &make_dir(Some(true)), &stop)
+            ensure_acme_account(&meta_eab, &http, &http, &make_dir(Some(true)), None, &stop)
                 .await
                 .unwrap();
         assert!(acct_url.starts_with(&format!("http://{addr}/acct/")));
@@ -1555,7 +1555,7 @@ fn acme_directory_external_account_required_local_preflight() {
         let imported_key = ManagedSigningKey::generate(CertKeyType::P256).unwrap();
         let meta_imported = make_meta(tmp_imported.clone(), None, Some(imported_key));
         let (_, imported_url) =
-            ensure_acme_account(&meta_imported, &http, &http, &make_dir(Some(true)), &stop)
+            ensure_acme_account(&meta_imported, &http, &http, &make_dir(Some(true)), None, &stop)
                 .await
                 .unwrap();
         assert!(imported_url.starts_with(&format!("http://{addr}/acct/")));
@@ -1564,7 +1564,7 @@ fn acme_directory_external_account_required_local_preflight() {
         let tmp_opt = temp_test_dir("acme-eab-false");
         let meta_opt = make_meta(tmp_opt.clone(), None, None);
         let (_, opt_url) =
-            ensure_acme_account(&meta_opt, &http, &http, &make_dir(Some(false)), &stop)
+            ensure_acme_account(&meta_opt, &http, &http, &make_dir(Some(false)), None, &stop)
                 .await
                 .unwrap();
         assert!(opt_url.starts_with(&format!("http://{addr}/acct/")));

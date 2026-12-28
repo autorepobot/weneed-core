@@ -743,3 +743,101 @@ async fn processing_rejects_unrepresentable_hints_before_another_order_request()
         assert!(load_warm_cert(&ca.dir.0, "fixture", None).is_none());
     }
 }
+
+#[tokio::test]
+async fn unreadable_account_key_is_not_replaced() {
+    let ca = LocalCa::new().await;
+    let path = ca.dir.0.join("account.key");
+    for original in [&[0xff, 0xfe, 0xf1][..], b"invalid PEM material", b""] {
+        std::fs::write(&path, original).expect("existing account fixture");
+        let result = ca.register().await;
+        assert!(
+            result.is_err(),
+            "an unreadable existing account must stop registration"
+        );
+        let after = std::fs::read(&path).expect("prior account file");
+        assert!(after == original, "an existing account key changed");
+        assert!(
+            !ca.dir
+                .0
+                .join("account.json")
+                .try_exists()
+                .expect("check account record")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_account_link_is_not_a_missing_account() {
+    let ca = LocalCa::new().await;
+    let path = ca.dir.0.join("account.key");
+    std::os::unix::fs::symlink("missing-key", &path).expect("dangling account fixture");
+    assert!(ca.register().await.is_err());
+    assert_eq!(
+        std::fs::read_link(&path).expect("retained account link"),
+        std::path::Path::new("missing-key")
+    );
+}
+
+#[tokio::test]
+async fn account_record_failure_warns_and_allows_issuance() {
+    let ca = LocalCa::new().await;
+    let blocked = ca.dir.0.join("account.json");
+    std::fs::create_dir(&blocked).expect("block account metadata replacement");
+    let warnings = ca.dir.0.join("warnings.log");
+    let log = crate::cert_manager::fixtures::warning_log(&warnings);
+    let mut chain = None;
+    let mut visited = Vec::new();
+    let result = ca
+        .first_order(&log, |req| {
+            visited.push(req.path.clone());
+            match req.path.as_str() {
+                "/nonce" => Reply::json(200, &json!({})),
+                "/account" => Reply::json(201, &json!({"status":"valid"})),
+                "/new" => Reply::order("ready"),
+                "/finalize" => {
+                    chain = Some(issue_from_request(&req.payload));
+                    Reply::issued()
+                }
+                "/certificate" => chain.take().expect("download once"),
+                _ => panic!("unexpected local endpoint"),
+            }
+        })
+        .await;
+    assert!(matches!(result, Ok(AcmeOrderOutcome::Issued(_))));
+    assert_eq!(
+        visited,
+        [
+            "/nonce",
+            "/account",
+            "/nonce",
+            "/new",
+            "/finalize",
+            "/certificate"
+        ]
+    );
+    assert!(blocked.is_dir());
+    assert!(load_warm_cert(&ca.dir.0, "fixture", None).is_some());
+    drop(log);
+    let line = std::fs::read_to_string(warnings).expect("registration warning");
+    assert!(
+        line.trim()
+            == "WARN [certificates] ACME account metadata could not be saved; continuing with the registered account",
+        "expected only a fixed, non-sensitive account warning"
+    );
+}
+
+#[test]
+fn concurrent_registration_keeps_the_key_published_during_generation() {
+    use crate::cert_manager::fixtures::TestDirectory;
+
+    let dir = TestDirectory::new("concurrent-registration");
+    let path = dir.0.join("account.key");
+    let late = ManagedSigningKey::generate(CertKeyType::P256).expect("late candidate");
+    let first = automatic_account_key(&path).expect("first registration");
+    let selected = publish_account_key(&path, late).expect("concurrent registration");
+    let disk = automatic_account_key(&path).expect("published account key");
+    assert_eq!(first.jwk_thumbprint_b64url(), selected.jwk_thumbprint_b64url());
+    assert_eq!(first.jwk_thumbprint_b64url(), disk.jwk_thumbprint_b64url());
+}

@@ -270,12 +270,7 @@ pub(super) async fn run_acme_provider_worker(
                             m.ari_window_end_unix = Some(we);
                             m.ari_selected_renew_unix = Some(chosen);
                             m.ari_next_check_unix = Some(now.saturating_add(retry_secs));
-                            if let Ok(txt) = serialize_persisted_cert_metadata_json(&m) {
-                                let _ = atomic_write_bytes(
-                                    &acme.plan.data_dir.join("cert.meta.json"),
-                                    txt.as_bytes(),
-                                );
-                            }
+                            save_renewal_state(&acme.plan.data_dir, &m, log.as_ref());
                             *acme
                                 .slot
                                 .meta
@@ -292,12 +287,7 @@ pub(super) async fn run_acme_provider_worker(
                         // Preserve any existing valid ARI schedule (`ari_selected_renew_unix`)
                         m.ari_next_check_unix = Some(now.saturating_add(ari_backoff_secs));
                         ari_backoff_secs = (ari_backoff_secs * 2).min(3600);
-                        if let Ok(txt) = serialize_persisted_cert_metadata_json(&m) {
-                            let _ = atomic_write_bytes(
-                                &acme.plan.data_dir.join("cert.meta.json"),
-                                txt.as_bytes(),
-                            );
-                        }
+                        save_renewal_state(&acme.plan.data_dir, &m, log.as_ref());
                         *acme
                             .slot
                             .meta
@@ -395,12 +385,9 @@ pub(super) async fn run_acme_provider_worker(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(ref mut m) = *mguard {
                         m.ari_last_replaced_cert_id = Some(replaced_cid);
-                        if let Ok(txt) = serialize_persisted_cert_metadata_json(m) {
-                            let _ = atomic_write_bytes(
-                                &acme.plan.data_dir.join("cert.meta.json"),
-                                txt.as_bytes(),
-                            );
-                        }
+                        let updated = m.clone();
+                        drop(mguard);
+                        save_renewal_state(&acme.plan.data_dir, &updated, log.as_ref());
                     }
                 }
                 tokio::select! {
@@ -506,7 +493,7 @@ async fn run_single_acme_order(
     let (account_key, kid) = if let Some((k, u)) = cached_acc {
         (k.clone(), u.clone())
     } else {
-        let (k, u) = ensure_acme_account(acme, http, ext_http, &dir, stop).await?;
+        let (k, u) = ensure_acme_account(acme, http, ext_http, &dir, ctx.log, stop).await?;
         *cached_acc = Some((k.clone(), u.clone()));
         (k, u)
     };
@@ -710,11 +697,72 @@ async fn resolve_acme_eab_credentials(
     Ok(eab_opt)
 }
 
+fn save_renewal_state(
+    dir: &std::path::Path,
+    meta: &PersistedCertMetadataWire,
+    log: Option<&Arc<LogRuntime>>,
+) {
+    if serialize_persisted_cert_metadata_json(meta)
+        .and_then(|json| atomic_write_bytes(&dir.join("cert.meta.json"), json.as_bytes()))
+        .is_err()
+    {
+        emit_cert_log(
+            log,
+            NativeLogLevel::Warn,
+            "ACME renewal metadata could not be saved; keeping the in-memory schedule",
+        );
+    }
+}
+
+fn read_account_key(path: &std::path::Path) -> Result<Option<ManagedSigningKey>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => ManagedSigningKey::from_pem_str(&zeroize::Zeroizing::new(text))
+            .map(Some)
+            .map_err(|_| "invalid stored ACME account key".to_owned()),
+        // A dangling link is still an existing entry. Never replace one
+        // just because opening its target returned NotFound.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("cannot read stored ACME account key".to_owned()),
+    }
+}
+
+fn automatic_account_key(path: &std::path::Path) -> Result<ManagedSigningKey, String> {
+    if let Some(key) = read_account_key(path)? {
+        return Ok(key);
+    }
+    publish_account_key(path, ManagedSigningKey::generate(CertKeyType::P256)?)
+}
+
+fn publish_account_key(
+    path: &std::path::Path,
+    generated: ManagedSigningKey,
+) -> Result<ManagedSigningKey, String> {
+    // First issuance may overlap a configuration reload in this process.
+    // Recheck after generation and serialize just the initial publication.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = PUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(key) = read_account_key(path)? {
+        return Ok(key);
+    }
+    atomic_write_private_key(path, generated.pem_str().as_bytes())
+        .map_err(|_| "cannot save generated ACME account key".to_owned())?;
+    drop(guard);
+    Ok(generated)
+}
+
 pub(super) async fn ensure_acme_account(
     acme: &PreparedAcmeMeta,
     http: &CertHttpClient,
     ext_http: &CertHttpClient,
     dir: &weneed_config_adapter::AcmeDirectoryWire,
+    log: Option<&Arc<LogRuntime>>,
     stop: &CancellationToken,
 ) -> Result<(ManagedSigningKey, String), String> {
     let acc_key_path = acme.plan.data_dir.join("account.key");
@@ -722,12 +770,8 @@ pub(super) async fn ensure_acme_account(
 
     let key = if let Some(explicit) = &acme.initial_account_key {
         explicit.clone()
-    } else if let Ok(existing_pem) = std::fs::read_to_string(&acc_key_path) {
-        ManagedSigningKey::from_pem_str(&existing_pem)?
     } else {
-        let generated = ManagedSigningKey::generate(CertKeyType::P256)?;
-        atomic_write_private_key(&acc_key_path, generated.pem_str().as_bytes())?;
-        generated
+        automatic_account_key(&acc_key_path)?
     };
 
     let key_thumbprint = key.jwk_thumbprint_b64url();
@@ -786,8 +830,15 @@ pub(super) async fn ensure_acme_account(
         key_type: format!("{:?}", key.key_type()),
         key_thumbprint: Some(key_thumbprint),
     };
-    if let Ok(json) = serialize_persisted_acme_account_json(&meta) {
-        let _ = atomic_write_bytes(&acc_meta_path, json.as_bytes());
+    if serialize_persisted_acme_account_json(&meta)
+        .and_then(|json| atomic_write_bytes(&acc_meta_path, json.as_bytes()))
+        .is_err()
+    {
+        emit_cert_log(
+            log,
+            NativeLogLevel::Warn,
+            "ACME account metadata could not be saved; continuing with the registered account",
+        );
     }
     Ok((key, account_url))
 }

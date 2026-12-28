@@ -159,15 +159,20 @@ async fn directory_server(
 
 #[test]
 fn missing_renewal_info_does_not_leave_overdue_next_check() {
-    run_backoff_case(DirectoryReply::NoRenewalInfo);
+    run_backoff_case(DirectoryReply::NoRenewalInfo, false);
 }
 
 #[test]
 fn unavailable_directory_backs_off_without_caching_a_directory() {
-    run_backoff_case(DirectoryReply::Unavailable);
+    run_backoff_case(DirectoryReply::Unavailable, false);
 }
 
-fn run_backoff_case(reply: DirectoryReply) {
+#[test]
+fn renewal_record_failure_warns_and_keeps_the_memory_schedule() {
+    run_backoff_case(DirectoryReply::NoRenewalInfo, true);
+}
+
+fn run_backoff_case(reply: DirectoryReply, block_metadata: bool) {
     let mut id = [0; 16];
     SystemRandom::new().fill(&mut id).expect("fixture id");
     let data_root =
@@ -175,6 +180,11 @@ fn run_backoff_case(reply: DirectoryReply) {
     std::fs::create_dir(&data_root).expect("create isolated ARI directory");
     let data_dir = data_root.join("acme");
     std::fs::create_dir(&data_dir).expect("create ACME directory");
+    let warnings = data_root.join("warnings.log");
+    let log = block_metadata.then(|| {
+        std::fs::create_dir(data_dir.join("cert.meta.json")).expect("block renewal metadata");
+        super::super::fixtures::warning_log(&warnings)
+    });
 
     let ca_key = ManagedSigningKey::generate(CertKeyType::P256).expect("generate CA key");
     let (_, ca_pem) = build_test_ca("ARI No RI CA", &ca_key);
@@ -305,7 +315,7 @@ fn run_backoff_case(reply: DirectoryReply) {
                 client.clone(),
                 Arc::clone(&reg),
                 Arc::clone(&live),
-                None,
+                log,
                 w_stop.clone(),
             ),
         ));
@@ -346,6 +356,13 @@ fn run_backoff_case(reply: DirectoryReply) {
         let meta = meta.as_ref().expect("published metadata");
         assert_eq!(meta.ari_next_check_unix, Some(poll_time + 60));
         assert_eq!(meta.ari_selected_renew_unix, Some(now + 20_000));
+        if block_metadata {
+            let diagnostic = std::fs::read_to_string(warnings).expect("renewal warning");
+            assert!(
+                diagnostic.trim() == "WARN [certificates] ACME renewal metadata could not be saved; keeping the in-memory schedule",
+                "expected only a fixed, non-sensitive renewal warning"
+            );
+        }
     });
     std::fs::remove_dir_all(&data_root).expect("remove isolated ACME fixture");
 }

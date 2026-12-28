@@ -91,3 +91,35 @@ pub(super) fn identity(name: &str) -> Identity {
         meta,
     }
 }
+
+pub(super) fn warning_log(
+    path: &std::path::Path,
+) -> Arc<weneed_platform_net::log_runtime::LogRuntime> {
+    use weneed_config_adapter::{
+        NativeLogFormat, NativeLogLevel, NativeLogOutputPlan, NativeLogOutputTarget, NativeLogPlan,
+        NativeRuntimeLogPlan,
+    };
+    use weneed_platform_net::log_runtime::LogRuntime;
+
+    let output = NativeLogOutputPlan {
+        target: NativeLogOutputTarget::File {
+            path: path.to_owned(),
+            canonical_key: path.to_string_lossy().into_owned(),
+            rotation: None,
+        },
+        format: NativeLogFormat::Text,
+        timestamp: false,
+    };
+    let plan = NativeLogPlan {
+        runtime: NativeRuntimeLogPlan {
+            level: NativeLogLevel::Warn,
+            outputs: Box::new([output]),
+            ..NativeRuntimeLogPlan::default()
+        },
+        ..NativeLogPlan::default()
+    };
+    let log = LogRuntime::new_prepared(&plan);
+    log.activate().expect("open isolated certificate log");
+    log.commit_activated();
+    log
+}

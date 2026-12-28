@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use weneed_config_adapter::{AcmeDirectoryWire, RemoteOrigin};
+use weneed_platform_net::log_runtime::LogRuntime;
 use weneed_reality_server_flight::CancellationToken;
 use x509_parser::prelude::FromDer;
 
@@ -234,6 +235,12 @@ pub(super) fn issue_from_request(payload: &[u8]) -> Reply {
     }
 }
 
+enum RequestMode<'a> {
+    Registered,
+    RegisterOnly,
+    FirstOrder(&'a Arc<LogRuntime>),
+}
+
 pub(super) struct LocalCa {
     listener: TcpListener,
     origin: String,
@@ -300,13 +307,13 @@ impl LocalCa {
         &self,
         respond: impl FnMut(&Request) -> Reply,
     ) -> Result<AcmeOrderOutcome, String> {
-        self.exchange(false, respond)
+        self.exchange(RequestMode::Registered, respond)
             .await?
             .ok_or_else(|| "missing test order outcome".to_owned())
     }
 
     pub async fn register(&self) -> Result<(), String> {
-        self.exchange(true, |req| match req.path.as_str() {
+        self.exchange(RequestMode::RegisterOnly, |req| match req.path.as_str() {
             "/nonce" => Reply::json(204, &json!({})),
             "/account" => Reply::json(201, &json!({"status":"valid"})),
             _ => panic!("unexpected registration endpoint"),
@@ -315,9 +322,19 @@ impl LocalCa {
         .map(|_| ())
     }
 
+    pub async fn first_order(
+        &self,
+        log: &Arc<LogRuntime>,
+        respond: impl FnMut(&Request) -> Reply,
+    ) -> Result<AcmeOrderOutcome, String> {
+        self.exchange(RequestMode::FirstOrder(log), respond)
+            .await?
+            .ok_or_else(|| "missing first order outcome".to_owned())
+    }
+
     async fn exchange(
         &self,
-        register: bool,
+        mode: RequestMode<'_>,
         mut respond: impl FnMut(&Request) -> Reply,
     ) -> Result<Option<AcmeOrderOutcome>, String> {
         let http = CertHttpClient {
@@ -344,10 +361,12 @@ impl LocalCa {
             renewal_info: Some(endpoint("/ari")),
             meta: None,
         });
-        let mut account = Some((
-            ManagedSigningKey::generate(CertKeyType::P256).expect("account key"),
-            endpoint("/account/1"),
-        ));
+        let mut account = matches!(mode, RequestMode::Registered).then(|| {
+            (
+                ManagedSigningKey::generate(CertKeyType::P256).expect("account key"),
+                endpoint("/account/1"),
+            )
+        });
         let ctx = AcmeOrderContext {
             acme: &acme,
             http: &http,
@@ -355,7 +374,10 @@ impl LocalCa {
             registry: &self.registry,
             fp: "fixture",
             replaces_cert_id: Some("previous"),
-            log: None,
+            log: match mode {
+                RequestMode::FirstOrder(log) => Some(log),
+                _ => None,
+            },
             stop: &self.stop,
         };
         let serve = async {
@@ -381,8 +403,8 @@ impl LocalCa {
                 biased;
                 ()=serve=>panic!("mock CA exited"),
                 result=async {
-                    if register {
-                        super::super::ensure_acme_account(&acme,&http,&http,directory.as_ref().expect("directory"),&self.stop).await?;
+                    if matches!(mode, RequestMode::RegisterOnly) {
+                        super::super::ensure_acme_account(&acme,&http,&http,directory.as_ref().expect("directory"),None,&self.stop).await?;
                         return Ok(None);
                     }
                     run_single_acme_order(&ctx,&mut directory,&mut account).await.map(Some)
