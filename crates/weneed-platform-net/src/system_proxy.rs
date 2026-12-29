@@ -1486,8 +1486,8 @@ impl MacOsNetworkSetupBackend {
         if stage == expected {
             return Ok(());
         }
-        let state = if expected.starts_with("1\n") { "on" } else { "off" };
-        self.proxy_command(&[state_flag, svc, state]).map(|_| ()).map_err(|err| (err, stage, expected))
+        let toggle = if expected.starts_with("1\n") { "on" } else { "off" };
+        self.proxy_command(&[state_flag, svc, toggle]).map(|_| ()).map_err(|err| (err, stage, expected))
     }
 
     fn write_proxy_triplet(
