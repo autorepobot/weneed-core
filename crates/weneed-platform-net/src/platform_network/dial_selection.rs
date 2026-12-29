@@ -612,6 +612,31 @@ impl PlatformNetwork {
         override_plan: Option<&weneed_routing_core::NetworkSelectionPlan>,
         target_ip: IpAddr,
     ) -> NetworkSelectionCandidates {
+        self.resolve_network_selection_interfaces_cached(override_plan, target_ip, &mut None)
+    }
+
+    /// Resolves each target independently against one lazily acquired routing snapshot.
+    #[must_use]
+    pub fn resolve_network_selection_interfaces_for_targets(
+        &self,
+        override_plan: Option<&weneed_routing_core::NetworkSelectionPlan>,
+        target_ips: impl IntoIterator<Item = IpAddr>,
+    ) -> Vec<NetworkSelectionCandidates> {
+        let mut snapshot = None;
+        target_ips
+            .into_iter()
+            .map(|ip| {
+                self.resolve_network_selection_interfaces_cached(override_plan, ip, &mut snapshot)
+            })
+            .collect()
+    }
+
+    fn resolve_network_selection_interfaces_cached(
+        &self,
+        override_plan: Option<&weneed_routing_core::NetworkSelectionPlan>,
+        target_ip: IpAddr,
+        snapshot: &mut Option<io::Result<HostRoutingSnapshot>>,
+    ) -> NetworkSelectionCandidates {
         if self.tcp_detour_dialer().is_some() {
             return NetworkSelectionCandidates::NoneNeeded;
         }
@@ -633,7 +658,7 @@ impl PlatformNetwork {
         if canon.is_loopback() || canon.is_multicast() || canon.is_unspecified() {
             return NetworkSelectionCandidates::NoneNeeded;
         }
-        let Ok(snapshot) = self.query_routing_snapshot() else {
+        let Ok(snapshot) = snapshot.get_or_insert_with(|| self.query_routing_snapshot()) else {
             self.emit_dial_warning_once(
                 "networkSelection: host interface enumeration failed; falling back to default routing",
             );
@@ -651,7 +676,7 @@ impl PlatformNetwork {
             .as_ref()
             .and_then(|c| c.fallback_until_ms.as_deref());
         resolve_network_selection_from_snapshot(
-            &snapshot,
+            snapshot,
             Some(canon),
             canon.is_ipv6(),
             plan,

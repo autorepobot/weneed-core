@@ -94,6 +94,8 @@ pub(crate) struct HappyEyeballsAttempt {
     pub(crate) target: DirectSocketTarget,
     pub(crate) platform: PlatformNetwork,
     pub(crate) is_fallback: bool,
+    /// Delay before Fallback may race, measured once per connection.
+    fallback_after_ms: Option<u64>,
     pub(crate) stagger_before_ms: u64,
 }
 
@@ -115,126 +117,75 @@ pub(crate) struct PlatformHappyEyeballsWin {
     pub(crate) is_fallback: bool,
 }
 
-/// Expands direct targets with `networkSelection` candidate interfaces.
+/// Expands each direct target with its own `networkSelection` candidate interfaces.
 pub(crate) fn build_direct_attempts(
     base_platform: &PlatformNetwork,
     targets: &[DirectSocketTarget],
     route_network_selection: Option<&NetworkSelectionPlan>,
     delay_ms: u64,
 ) -> Result<Vec<HappyEyeballsAttempt>, TcpDispatchError> {
-    let Some(first_target) = targets
-        .iter()
-        .find(|target| target_supports_source_family(base_platform, target))
-        .or_else(|| targets.first())
-    else {
+    if targets.is_empty() {
         return Err(TcpDispatchError::DnsNoAddress);
-    };
-    let selection = base_platform
-        .resolve_network_selection_interfaces(route_network_selection, first_target.address.ip());
-    match selection {
-        NetworkSelectionCandidates::NoMatchingInterface => {
-            Err(TcpDispatchError::RouteRejected)
-        }
-        NetworkSelectionCandidates::NoneNeeded => Ok(targets
-            .iter()
-            .enumerate()
-            .map(|(idx, &target)| HappyEyeballsAttempt {
-                target,
-                platform: base_platform.clone(),
-                is_fallback: false,
-                stagger_before_ms: if idx == 0 { 0 } else { delay_ms },
-            })
-            .collect()),
-        NetworkSelectionCandidates::Ordered {
-            primary,
-            fallback,
-            strategy,
-            fallback_delay_ms,
-        } => {
-            let mut attempts = Vec::new();
-            match strategy {
-                NetworkSelectionStrategy::Default => {
-                    let chosen = primary.first().or_else(|| fallback.first());
-                    let platform = chosen.map_or_else(
-                        || base_platform.clone(),
-                        |iface| base_platform.with_interface_override(iface),
-                    );
-                    for (idx, &target) in targets.iter().enumerate() {
-                        attempts.push(HappyEyeballsAttempt {
-                            target,
-                            platform: platform.clone(),
-                            is_fallback: false,
-                            stagger_before_ms: if idx == 0 { 0 } else { delay_ms },
-                        });
-                    }
-                }
-                NetworkSelectionStrategy::Hybrid => {
-                    let mut nics: Vec<(Box<str>, bool)> =
-                        primary.into_iter().map(|n| (n, false)).collect();
-                    nics.extend(fallback.into_iter().map(|n| (n, true)));
-                    for &target in targets {
-                        for (iface, is_fb) in &nics {
-                            let idx = attempts.len();
-                            attempts.push(HappyEyeballsAttempt {
-                                target,
-                                platform: base_platform.with_interface_override(iface),
-                                is_fallback: *is_fb,
-                                stagger_before_ms: if idx == 0 { 0 } else { delay_ms },
-                            });
-                        }
-                    }
-                }
-                NetworkSelectionStrategy::Fallback => push_fallback_attempts(
-                    &mut attempts,
-                    base_platform,
-                    targets,
-                    &primary,
-                    &fallback,
-                    delay_ms,
-                    fallback_delay_ms,
-                ),
-            }
-            if attempts.is_empty() {
-                return Err(TcpDispatchError::RouteRejected);
-            }
-            Ok(attempts)
-        }
     }
+    let selections = base_platform.resolve_network_selection_interfaces_for_targets(
+        route_network_selection,
+        targets.iter().map(|target| target.address.ip()),
+    );
+    build_selected_attempts(
+        base_platform,
+        targets.iter().copied().zip(selections),
+        delay_ms,
+    )
 }
 
-fn push_fallback_attempts(
-    attempts: &mut Vec<HappyEyeballsAttempt>,
+fn build_selected_attempts(
     base_platform: &PlatformNetwork,
-    targets: &[DirectSocketTarget],
-    primary: &[Box<str>],
-    fallback: &[Box<str>],
+    candidates: impl IntoIterator<Item = (DirectSocketTarget, NetworkSelectionCandidates)>,
     delay_ms: u64,
-    fallback_delay_ms: u64,
-) {
-    for (t_idx, &target) in targets.iter().enumerate() {
-        for iface in primary {
-            let idx = attempts.len();
+) -> Result<Vec<HappyEyeballsAttempt>, TcpDispatchError> {
+    let mut attempts = Vec::new();
+    for (target, selection) in candidates {
+        let mut push = |platform, is_fallback, fallback_after_ms| {
+            let stagger_before_ms = if attempts.is_empty() { 0 } else { delay_ms };
             attempts.push(HappyEyeballsAttempt {
                 target,
-                platform: base_platform.with_interface_override(iface),
-                is_fallback: false,
-                stagger_before_ms: if idx == 0 { 0 } else { delay_ms },
-            });
-        }
-        for (fb_idx, iface) in fallback.iter().enumerate() {
-            let stagger_before_ms = if t_idx == 0 && fb_idx == 0 {
-                fallback_delay_ms
-            } else {
-                delay_ms
-            };
-            attempts.push(HappyEyeballsAttempt {
-                target,
-                platform: base_platform.with_interface_override(iface),
-                is_fallback: true,
+                platform,
+                is_fallback,
+                fallback_after_ms,
                 stagger_before_ms,
             });
+        };
+        match selection {
+            NetworkSelectionCandidates::NoMatchingInterface => {}
+            NetworkSelectionCandidates::NoneNeeded => push(base_platform.clone(), false, None),
+            NetworkSelectionCandidates::Ordered {
+                primary,
+                fallback,
+                strategy,
+                fallback_delay_ms,
+            } => match strategy {
+                NetworkSelectionStrategy::Default => {
+                    if let Some(iface) = primary.first().or_else(|| fallback.first()) {
+                        push(base_platform.with_interface_override(iface), false, None);
+                    }
+                }
+                NetworkSelectionStrategy::Hybrid | NetworkSelectionStrategy::Fallback => {
+                    for iface in primary {
+                        push(base_platform.with_interface_override(&iface), false, None);
+                    }
+                    let gate = matches!(strategy, NetworkSelectionStrategy::Fallback)
+                        .then_some(fallback_delay_ms);
+                    for iface in fallback {
+                        push(base_platform.with_interface_override(&iface), true, gate);
+                    }
+                }
+            },
         }
     }
+    if attempts.is_empty() {
+        return Err(TcpDispatchError::RouteRejected);
+    }
+    Ok(attempts)
 }
 
 async fn attempt_connect(
@@ -348,12 +299,19 @@ fn record_best_error(best: &mut Option<TcpDispatchError>, candidate: TcpDispatch
 }
 
 async fn race_sequential(
-    filtered: Vec<HappyEyeballsAttempt>,
+    mut filtered: Vec<HappyEyeballsAttempt>,
     purpose: PlatformNetworkPurpose,
     deadline: Instant,
     cancel: &CancellationToken,
     resolver_scope: Option<ResolverScope>,
 ) -> Result<HappyEyeballsWin, TcpDispatchError> {
+    // Sequential dialing fails over only after all preferred attempts have failed.
+    if filtered
+        .iter()
+        .any(|attempt| attempt.fallback_after_ms.is_some())
+    {
+        filtered.sort_by_key(|attempt| attempt.fallback_after_ms.is_some());
+    }
     let count = filtered.len();
     let mut best_err: Option<TcpDispatchError> = None;
     for (idx, attempt) in filtered.into_iter().enumerate() {
@@ -546,6 +504,64 @@ where
     })
 }
 
+/// Starts a preferred attempt immediately, with a single absolute fallback gate.
+fn first_attempt(
+    pending: &VecDeque<HappyEyeballsAttempt>,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> (usize, Option<tokio::time::Instant>) {
+    let primary = pending.iter().position(|a| a.fallback_after_ms.is_none());
+    let gate = primary
+        .and_then(|_| pending.iter().find_map(|a| a.fallback_after_ms))
+        .map(|ms| {
+            now.checked_add(Duration::from_millis(ms))
+                .unwrap_or(deadline)
+                .min(deadline)
+        });
+    (primary.unwrap_or(0), gate)
+}
+
+/// Selects the next eligible attempt without changing the ordinary HE queue order.
+/// A failed attempt clears last_launch, accelerating the next ordinary attempt.
+fn next_attempt(
+    pending: &VecDeque<HappyEyeballsAttempt>,
+    fallback_at: Option<tokio::time::Instant>,
+    active: usize,
+    max_concurrent: usize,
+    now: tokio::time::Instant,
+    last_launch: Option<tokio::time::Instant>,
+    deadline: tokio::time::Instant,
+) -> Option<(usize, tokio::time::Instant)> {
+    let ordinary_at = |attempt: &HappyEyeballsAttempt| {
+        last_launch.map_or(now, |started| {
+            started
+                .checked_add(Duration::from_millis(attempt.stagger_before_ms.max(1)))
+                .unwrap_or(deadline)
+                .min(deadline)
+        })
+    };
+    let first = pending.front()?;
+    if let Some(gate) = fallback_at
+        && let Some(fallback_index) = pending.iter().position(|a| a.fallback_after_ms.is_some())
+    {
+        let primary_index = pending.iter().position(|a| a.fallback_after_ms.is_none());
+        if now >= gate || (active == 0 && primary_index.is_none()) {
+            return Some((fallback_index, now));
+        }
+        // Keep a slot free for the first fallback.
+        if let Some(index) = primary_index
+            && active < max_concurrent - 1
+        {
+            let at = ordinary_at(&pending[index]);
+            if at < gate {
+                return Some((index, at));
+            }
+        }
+        return Some((fallback_index, gate));
+    }
+    Some((0, ordinary_at(first)))
+}
+
 async fn race_happy_eyeballs_filtered(
     filtered: Vec<HappyEyeballsAttempt>,
     purpose: PlatformNetworkPurpose,
@@ -555,11 +571,11 @@ async fn race_happy_eyeballs_filtered(
     cancel: &CancellationToken,
     resolver_scope: Option<ResolverScope>,
 ) -> Result<HappyEyeballsWin, TcpDispatchError> {
-    if !enabled || filtered.len() == 1 {
+    let max_concurrent = max_concurrent_try.max(1);
+    if !enabled || filtered.len() == 1 || max_concurrent == 1 {
         return race_sequential(filtered, purpose, deadline, cancel, resolver_scope).await;
     }
 
-    let max_concurrent = max_concurrent_try.max(1);
     let inbound_ctx = current_inbound_source_context().unwrap_or_default();
     let mut pending: VecDeque<HappyEyeballsAttempt> = filtered.into();
     let mut join_set: JoinSet<(usize, Result<HappyEyeballsWin, TcpDispatchError>)> = JoinSet::new();
@@ -567,10 +583,11 @@ async fn race_happy_eyeballs_filtered(
     let mut next_id = 0_usize;
     let mut best_err: Option<TcpDispatchError> = None;
 
-    let spawn_next = |queue: &mut VecDeque<HappyEyeballsAttempt>,
+    let spawn_next = |index: usize,
+                      queue: &mut VecDeque<HappyEyeballsAttempt>,
                       set: &mut JoinSet<(usize, Result<HappyEyeballsWin, TcpDispatchError>)>,
                       id_counter: &mut usize| {
-        if let Some(attempt) = queue.pop_front() {
+        if let Some(attempt) = queue.remove(index) {
             let id = *id_counter;
             *id_counter += 1;
             let token = attempt_cancel.clone();
@@ -581,20 +598,31 @@ async fn race_happy_eyeballs_filtered(
         }
     };
 
-    spawn_next(&mut pending, &mut join_set, &mut next_id);
+    let deadline_at = tokio::time::Instant::from_std(deadline);
+    let started = tokio::time::Instant::now();
+    let (first_index, mut fallback_at) = first_attempt(&pending, started, deadline_at);
+    spawn_next(first_index, &mut pending, &mut join_set, &mut next_id);
 
-    let next_delay = |queue: &VecDeque<HappyEyeballsAttempt>| {
-        queue
-            .front()
-            .map_or(Duration::from_millis(300), |a| Duration::from_millis(a.stagger_before_ms.max(1)))
-    };
-    let stagger = tokio::time::sleep(next_delay(&pending));
+    let mut last_launch = Some(started);
+    let stagger = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(stagger);
-    let global_deadline = tokio::time::sleep_until(deadline.into());
+    let global_deadline = tokio::time::sleep_until(deadline_at);
     tokio::pin!(global_deadline);
 
     while !join_set.is_empty() || !pending.is_empty() {
-        let can_launch = !pending.is_empty() && join_set.len() < max_concurrent;
+        let now = tokio::time::Instant::now();
+        let next = next_attempt(
+            &pending,
+            fallback_at,
+            join_set.len(),
+            max_concurrent,
+            now,
+            last_launch,
+            deadline_at,
+        );
+        let can_launch = next.is_some() && join_set.len() < max_concurrent;
+        let (index, launch_at) = next.unwrap_or((0, deadline_at));
+        stagger.as_mut().reset(launch_at);
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -623,24 +651,25 @@ async fn race_happy_eyeballs_filtered(
                     }
                     Some(Ok((_id, Err(err)))) => {
                         record_best_error(&mut best_err, err);
-                        if !pending.is_empty() && join_set.len() < max_concurrent {
-                            spawn_next(&mut pending, &mut join_set, &mut next_id);
-                            stagger.as_mut().reset(tokio::time::Instant::now() + next_delay(&pending));
-                        }
+                        last_launch = None;
                     }
                     Some(Err(_join_err)) => {
                         record_best_error(&mut best_err, TcpDispatchError::Internal);
-                        if !pending.is_empty() && join_set.len() < max_concurrent {
-                            spawn_next(&mut pending, &mut join_set, &mut next_id);
-                            stagger.as_mut().reset(tokio::time::Instant::now() + next_delay(&pending));
-                        }
+                        last_launch = None;
                     }
                     None => {}
                 }
             }
-            () = &mut stagger, if can_launch => {
-                spawn_next(&mut pending, &mut join_set, &mut next_id);
-                stagger.as_mut().reset(tokio::time::Instant::now() + next_delay(&pending));
+            () = async {
+                if launch_at > now {
+                    stagger.as_mut().await;
+                }
+            }, if can_launch => {
+                if pending[index].fallback_after_ms.is_some() {
+                    fallback_at = None;
+                }
+                spawn_next(index, &mut pending, &mut join_set, &mut next_id);
+                last_launch = Some(tokio::time::Instant::now());
             }
         }
     }
@@ -661,6 +690,187 @@ mod tests {
 
     fn v6(last: u16, port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last)), port)
+    }
+
+    fn selection_target(address: SocketAddr) -> DirectSocketTarget {
+        DirectSocketTarget {
+            address,
+            source: None,
+            verify_connected_peer: false,
+        }
+    }
+
+    fn ordered_selection(
+        strategy: NetworkSelectionStrategy,
+        primary: &[&str],
+        fallback: &[&str],
+    ) -> NetworkSelectionCandidates {
+        NetworkSelectionCandidates::Ordered {
+            primary: primary.iter().copied().map(Box::from).collect(),
+            fallback: fallback.iter().copied().map(Box::from).collect(),
+            strategy,
+            fallback_delay_ms: 700,
+        }
+    }
+
+    fn attempt_bind_interface(attempt: &HappyEyeballsAttempt) -> Option<&str> {
+        attempt
+            .platform
+            .outbound_dial()
+            .and_then(|dial| dial.bind_interface.as_deref())
+    }
+
+    #[test]
+    fn direct_attempts_skip_rejected_address_in_either_family() {
+        use weneed_network_source::HostInterfaceKind;
+        use weneed_network_source::host_routes::{
+            HostInterfaceRouteInfo, HostPrefixAddress, HostRoutingSnapshot, RouteSelectionPolicy,
+        };
+        use weneed_platform_net::platform_network::resolve_network_selection_from_snapshot;
+        use weneed_routing_core::HostNetworkType;
+
+        let platform = PlatformNetwork::default();
+        let iface = |name: &str, index, kind, addresses| HostInterfaceRouteInfo {
+            index,
+            ipv6_index: index,
+            name: name.to_owned(),
+            friendly_name: None,
+            is_up: true,
+            is_loopback: false,
+            is_tunnel: false,
+            kind,
+            ipv4_metric: index,
+            ipv6_metric: index,
+            addresses,
+        };
+        let prefix = |addr: IpAddr| HostPrefixAddress {
+            addr,
+            prefix_len: if addr.is_ipv4() { 24 } else { 64 },
+        };
+        let plan = NetworkSelectionPlan {
+            strategy: NetworkSelectionStrategy::Default,
+            types: Some(Box::new([HostNetworkType::Wifi])),
+            fallback_types: None,
+            fallback_delay_ms: 700,
+        };
+        for (rejected, accepted) in [(v6(1, 443), v4(1, 443)), (v4(1, 443), v6(1, 443))] {
+            let wifi_source = if accepted.is_ipv4() {
+                v4(201, 0).ip()
+            } else {
+                v6(201, 0).ip()
+            };
+            let snapshot = HostRoutingSnapshot {
+                routes_define_on_link: [false; 2],
+                interfaces: vec![
+                    iface(
+                        "ethernet",
+                        1,
+                        HostInterfaceKind::Ethernet,
+                        vec![prefix(v4(200, 0).ip()), prefix(v6(200, 0).ip())],
+                    ),
+                    iface(
+                        "wifi",
+                        2,
+                        HostInterfaceKind::Wifi,
+                        vec![prefix(wifi_source)],
+                    ),
+                ],
+                routes: Vec::new(),
+            };
+            let candidates = [rejected, accepted].map(|address| {
+                (
+                    selection_target(address),
+                    resolve_network_selection_from_snapshot(
+                        &snapshot,
+                        Some(address.ip()),
+                        address.is_ipv6(),
+                        &plan,
+                        &RouteSelectionPolicy::default(),
+                        None,
+                    ),
+                )
+            });
+            assert_eq!(
+                candidates[0].1,
+                NetworkSelectionCandidates::NoMatchingInterface
+            );
+            let attempts = build_selected_attempts(&platform, candidates, 300).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].target.address, accepted);
+            assert_eq!(attempt_bind_interface(&attempts[0]), Some("wifi"));
+            assert_eq!(attempts[0].stagger_before_ms, 0);
+        }
+    }
+
+    #[test]
+    fn direct_attempts_keep_each_selection_and_rejection_local() {
+        let platform = PlatformNetwork::default();
+        let addresses = [v4(1, 443), v4(2, 443), v6(1, 443)];
+        for strategy in [
+            NetworkSelectionStrategy::Default,
+            NetworkSelectionStrategy::Hybrid,
+            NetworkSelectionStrategy::Fallback,
+        ] {
+            let attempts = build_selected_attempts(
+                &platform,
+                [
+                    (
+                        selection_target(addresses[0]),
+                        NetworkSelectionCandidates::NoneNeeded,
+                    ),
+                    (
+                        selection_target(addresses[1]),
+                        ordered_selection(strategy, &["wifi"], &[]),
+                    ),
+                    (
+                        selection_target(addresses[2]),
+                        ordered_selection(strategy, &["ethernet"], &["cellular"]),
+                    ),
+                ],
+                300,
+            )
+            .unwrap();
+            assert_eq!(attempt_bind_interface(&attempts[0]), None);
+            assert_eq!(attempt_bind_interface(&attempts[1]), Some("wifi"));
+            assert_eq!(attempt_bind_interface(&attempts[2]), Some("ethernet"));
+            assert_eq!(attempts[0].stagger_before_ms, 0);
+            assert_eq!(attempts[1].stagger_before_ms, 300);
+            if strategy == NetworkSelectionStrategy::Default {
+                assert_eq!(attempts.len(), 3);
+            } else {
+                assert_eq!(attempts.len(), 4);
+                assert_eq!(attempt_bind_interface(&attempts[3]), Some("cellular"));
+                assert_eq!(
+                    attempts[3].fallback_after_ms,
+                    (strategy == NetworkSelectionStrategy::Fallback).then_some(700)
+                );
+            }
+        }
+        assert_eq!(
+            build_selected_attempts(
+                &platform,
+                addresses.map(|addr| (
+                    selection_target(addr),
+                    NetworkSelectionCandidates::NoMatchingInterface,
+                )),
+                300,
+            )
+            .err(),
+            Some(TcpDispatchError::RouteRejected)
+        );
+        let targets = addresses.map(selection_target);
+        let unselected = build_direct_attempts(&platform, &targets, None, 300).unwrap();
+        assert_eq!(
+            unselected
+                .iter()
+                .map(|a| a.target.address)
+                .collect::<Vec<_>>(),
+            addresses,
+        );
+        assert_eq!(
+            build_direct_attempts(&platform, &[], None, 300).err(),
+            Some(TcpDispatchError::DnsNoAddress)
+        );
     }
 
     #[test]
@@ -739,6 +949,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 0,
             },
             HappyEyeballsAttempt {
@@ -749,6 +960,7 @@ mod tests {
                 },
                 platform,
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 15,
             },
         ];
@@ -814,6 +1026,7 @@ mod tests {
             },
             platform,
             is_fallback: false,
+            fallback_after_ms: None,
             stagger_before_ms: 0,
         }];
         let cancel = CancellationToken::new();
@@ -870,6 +1083,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 0,
             },
             HappyEyeballsAttempt {
@@ -880,6 +1094,7 @@ mod tests {
                 },
                 platform,
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 15,
             },
         ];
@@ -912,6 +1127,7 @@ mod tests {
     enum MockDetourBehavior {
         ImmediateError(PlatformNetworkError),
         DelayedError(Duration, PlatformNetworkError),
+        Deadline,
         Hang,
     }
 
@@ -919,6 +1135,7 @@ mod tests {
     struct MockDetourHub {
         v4: MockDetourBehavior,
         v6: MockDetourBehavior,
+        started: Option<tokio::sync::mpsc::UnboundedSender<(SocketAddr, tokio::time::Instant)>>,
     }
 
     impl weneed_platform_net::PlatformDetourHub for MockDetourHub {
@@ -936,7 +1153,7 @@ mod tests {
             &'a self,
             _outbound_index: usize,
             target: SocketAddr,
-            _deadline: Instant,
+            deadline: Instant,
             _cancel: CancellationToken,
         ) -> std::pin::Pin<
             Box<
@@ -947,12 +1164,19 @@ mod tests {
             >,
         > {
             let behavior = if target.is_ipv4() { self.v4 } else { self.v6 };
+            if let Some(started) = &self.started {
+                let _ = started.send((target, tokio::time::Instant::now()));
+            }
             Box::pin(async move {
                 match behavior {
                     MockDetourBehavior::ImmediateError(err) => Err(err),
                     MockDetourBehavior::DelayedError(delay, err) => {
                         tokio::time::sleep(delay).await;
                         Err(err)
+                    }
+                    MockDetourBehavior::Deadline => {
+                        tokio::time::sleep_until(deadline.into()).await;
+                        Err(PlatformNetworkError::DeadlineExceeded)
                     }
                     MockDetourBehavior::Hang => std::future::pending().await,
                 }
@@ -987,7 +1211,11 @@ mod tests {
 
     fn detour_platform(v4: MockDetourBehavior, v6: MockDetourBehavior) -> PlatformNetwork {
         PlatformNetwork::default()
-            .with_platform_detour_hub(Some(std::sync::Arc::new(MockDetourHub { v4, v6 })))
+            .with_platform_detour_hub(Some(std::sync::Arc::new(MockDetourHub {
+                v4,
+                v6,
+                started: None,
+            })))
             .with_detour_index(Some(0))
     }
 
@@ -1004,8 +1232,198 @@ mod tests {
             },
             platform,
             is_fallback: false,
+            fallback_after_ms: None,
             stagger_before_ms,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_fallback_keeps_delay_and_reserves_concurrent_slot() {
+        for cap in [2, 3] {
+            let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+            let platform = PlatformNetwork::default()
+                .with_platform_detour_hub(Some(std::sync::Arc::new(MockDetourHub {
+                    v4: if cap == 2 {
+                        MockDetourBehavior::Hang
+                    } else {
+                        MockDetourBehavior::ImmediateError(PlatformNetworkError::Connect {
+                            kind: PlatformIoErrorKind::ConnectionRefused,
+                        })
+                    },
+                    v6: MockDetourBehavior::Hang,
+                    started: Some(started),
+                })))
+                .with_detour_index(Some(0));
+            let fallback = v4(2, 443);
+            let primary = v6(1, 443);
+            let other = v4(1, 443);
+            let strategy = NetworkSelectionStrategy::Fallback;
+            // Even if the first DNS candidate is fallback-only, prefer Wi-Fi first.
+            let attempts = build_selected_attempts(
+                &platform,
+                [
+                    (
+                        selection_target(fallback),
+                        ordered_selection(strategy, &[], &["cellular"]),
+                    ),
+                    (
+                        selection_target(primary),
+                        ordered_selection(strategy, &["wifi"], &[]),
+                    ),
+                    (
+                        selection_target(other),
+                        ordered_selection(strategy, &["wifi"], &[]),
+                    ),
+                ],
+                300,
+            )
+            .unwrap();
+            let cancel = CancellationToken::new();
+            let race_cancel = cancel.clone();
+            let task = tokio::spawn(async move {
+                race_happy_eyeballs(
+                    attempts,
+                    &HappyEyeballsRaceOptions {
+                        purpose: PlatformNetworkPurpose::FreedomTcp,
+                        enabled: true,
+                        max_concurrent_try: cap,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        cancel: &race_cancel,
+                        resolver_scope: None,
+                    },
+                    |_| Ok(()),
+                )
+                .await
+            });
+            let first = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.0, primary);
+            if cap == 3 {
+                let second = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+                    .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(second.0, other);
+                assert!(second.1.duration_since(first.1) >= Duration::from_millis(300));
+            }
+            let backup = tokio::time::timeout(Duration::from_secs(2), observed.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(backup.0, fallback);
+            assert!(backup.1.duration_since(first.1) >= Duration::from_millis(700));
+            assert!(backup.1.duration_since(first.1) < Duration::from_millis(1_000));
+            if cap == 2 {
+                // The hanging primary and fallback occupy both slots.
+                assert!(tokio::time::timeout(Duration::from_millis(500), observed.recv())
+                    .await
+                    .is_err());
+            }
+            cancel.cancel();
+            assert_eq!(task.await.unwrap().err(), Some(TcpDispatchError::Cancelled));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_fallback_single_slot_leaves_time_for_backup() {
+        let (started, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let refused = PlatformNetworkError::Connect {
+            kind: PlatformIoErrorKind::ConnectionRefused,
+        };
+        let platform = PlatformNetwork::default()
+            .with_platform_detour_hub(Some(std::sync::Arc::new(MockDetourHub {
+                v4: MockDetourBehavior::ImmediateError(refused),
+                v6: MockDetourBehavior::Deadline,
+                started: Some(started),
+            })))
+            .with_detour_index(Some(0));
+        let primary = v6(1, 443);
+        let fallback = v4(1, 443);
+        let strategy = NetworkSelectionStrategy::Fallback;
+        let attempts = build_selected_attempts(
+            &platform,
+            [
+                (
+                    selection_target(fallback),
+                    ordered_selection(strategy, &[], &["cellular"]),
+                ),
+                (
+                    selection_target(primary),
+                    ordered_selection(strategy, &["wifi"], &[]),
+                ),
+            ],
+            300,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let result = race_happy_eyeballs(
+            attempts,
+            &HappyEyeballsRaceOptions {
+                purpose: PlatformNetworkPurpose::FreedomTcp,
+                enabled: true,
+                max_concurrent_try: 1,
+                deadline: Instant::now() + Duration::from_secs(4),
+                cancel: &cancel,
+                resolver_scope: None,
+            },
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(result.err(), Some(TcpDispatchError::Platform(refused)));
+        let first = observed.try_recv().unwrap();
+        let second = observed.try_recv().unwrap();
+        assert_eq!(first.0, primary);
+        assert_eq!(second.0, fallback);
+        assert!(second.1.duration_since(first.1) < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn fallback_eligibility_reserves_slot_and_allows_early_exhaustion() {
+        let platform = PlatformNetwork::default();
+        let strategy = NetworkSelectionStrategy::Fallback;
+        let mut pending = VecDeque::from(
+            build_selected_attempts(
+                &platform,
+                [
+                    (
+                        selection_target(v6(1, 443)),
+                        ordered_selection(strategy, &["wifi"], &[]),
+                    ),
+                    (
+                        selection_target(v4(1, 443)),
+                        ordered_selection(strategy, &[], &["cellular"]),
+                    ),
+                ],
+                300,
+            )
+            .unwrap(),
+        );
+        let now = tokio::time::Instant::now();
+        let gate = now + Duration::from_millis(700);
+        let deadline = now + Duration::from_secs(5);
+        // After the first launch, all ordinary queued candidates have the HE stagger.
+        pending[0].stagger_before_ms = 300;
+        assert_eq!(first_attempt(&pending, now, deadline), (0, Some(gate)));
+        assert_eq!(
+            next_attempt(&pending, Some(gate), 1, 3, now, Some(now), deadline),
+            Some((0, now + Duration::from_millis(300)))
+        );
+        assert_eq!(
+            next_attempt(&pending, Some(gate), 1, 2, now, Some(now), deadline),
+            Some((1, gate))
+        );
+        assert!(pending.pop_front().is_some());
+        assert_eq!(
+            next_attempt(&pending, Some(gate), 1, 2, now, None, deadline),
+            Some((0, gate))
+        );
+        assert_eq!(
+            next_attempt(&pending, Some(gate), 0, 2, now, None, deadline),
+            Some((0, now))
+        );
+        assert_eq!(first_attempt(&pending, now, deadline), (0, None));
     }
 
     #[test]
@@ -1056,6 +1474,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 0,
             },
             HappyEyeballsAttempt {
@@ -1066,6 +1485,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 300,
             },
             HappyEyeballsAttempt {
@@ -1076,6 +1496,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 300,
             },
         ]);
@@ -1096,6 +1517,7 @@ mod tests {
                 },
                 platform: unconstrained.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 0,
             },
             HappyEyeballsAttempt {
@@ -1106,6 +1528,7 @@ mod tests {
                 },
                 platform: unconstrained,
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 250,
             },
         ]);
@@ -1122,6 +1545,7 @@ mod tests {
             },
             platform,
             is_fallback: false,
+            fallback_after_ms: None,
             stagger_before_ms: 0,
         }]);
         assert_eq!(all_v6.len(), 1);
@@ -1144,6 +1568,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 0,
             },
             HappyEyeballsAttempt {
@@ -1154,6 +1579,7 @@ mod tests {
                 },
                 platform: platform.clone(),
                 is_fallback: false,
+                fallback_after_ms: None,
                 stagger_before_ms: 5_000,
             },
         ];
@@ -1192,6 +1618,7 @@ mod tests {
             },
             platform,
             is_fallback: false,
+            fallback_after_ms: None,
             stagger_before_ms: 0,
         }];
 
@@ -1240,6 +1667,7 @@ mod tests {
                     },
                     platform: platform.clone(),
                     is_fallback: false,
+                    fallback_after_ms: None,
                     stagger_before_ms: 0,
                 },
                 HappyEyeballsAttempt {
@@ -1250,6 +1678,7 @@ mod tests {
                     },
                     platform,
                     is_fallback: false,
+                    fallback_after_ms: None,
                     stagger_before_ms: 5,
                 },
             ];
