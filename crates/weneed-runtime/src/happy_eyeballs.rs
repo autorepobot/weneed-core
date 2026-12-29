@@ -522,7 +522,7 @@ fn first_attempt(
 }
 
 /// Selects the next eligible attempt without changing the ordinary HE queue order.
-/// A failed attempt clears last_launch, accelerating the next ordinary attempt.
+/// A failed attempt clears `last_launch`, accelerating the next ordinary attempt.
 fn next_attempt(
     pending: &VecDeque<HappyEyeballsAttempt>,
     fallback_at: Option<tokio::time::Instant>,
