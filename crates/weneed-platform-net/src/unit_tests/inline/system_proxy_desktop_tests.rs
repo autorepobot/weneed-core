@@ -301,30 +301,43 @@ impl CommandRunner for MockLinuxRunner {
 
 #[test]
 fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
+    gnome_and_kde_backends_apply_bypass_empty_and_restore(TunHostPlatform::Linux);
+}
+
+#[test]
+fn freebsd_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
+    gnome_and_kde_backends_apply_bypass_empty_and_restore(TunHostPlatform::FreeBsd);
+}
+
+fn gnome_and_kde_backends_apply_bypass_empty_and_restore(platform: TunHostPlatform) {
     let socks_cfg = r#"{
         "general": {"schema": {"major": 1, "minor": 0}, "systemProxy": {"enabled": true, "inbound": "s", "bypass": []}},
         "inbound": [{"tag": "s", "protocol": "socks", "listen": {"address": "127.0.0.1", "port": 10808}, "settings": {"versions": ["5"], "udpRelay": false}}],
         "outbound": [{"tag": "d", "protocol": "direct"}],
         "route": {"final": "d"}
     }"#;
-    let plan_socks = parse_native_config_json_for_platform(socks_cfg, None, TunHostPlatform::Linux).unwrap();
+    let plan_socks = parse_native_config_json_for_platform(socks_cfg, None, platform).unwrap();
     let sp_socks = plan_socks.system_proxy().unwrap();
 
     // GNOME SOCKS + explicit empty bypass []
     let gnome_runner = Arc::new(MockLinuxRunner::gnome());
-    let gnome = LinuxDesktopProxyBackend::discover(gnome_runner.clone()).unwrap();
-    let mut g_guard = SystemProxyGuard::apply_with_kv_backend(sp_socks, Arc::new(gnome), None).unwrap();
+    let mut g_guard =
+        SystemProxyGuard::apply_gnome_kde_with_runner(sp_socks, gnome_runner.clone(), None).unwrap();
+    assert!(g_guard.handoff_handle().is_some());
     {
         let map = gnome_runner.gsettings.lock().unwrap();
         assert_eq!(map.get(&("org.gnome.system.proxy".into(), "mode".into())).unwrap(), "manual");
         assert_eq!(map.get(&("org.gnome.system.proxy".into(), "ignore-hosts".into())).unwrap(), "[]");
         assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "port".into())).unwrap(), "10808");
+        assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "host".into())).unwrap(), "127.0.0.1");
     }
     g_guard.restore();
     {
         let map = gnome_runner.gsettings.lock().unwrap();
         assert_eq!(map.get(&("org.gnome.system.proxy".into(), "mode".into())).unwrap(), "none");
         assert_eq!(map.get(&("org.gnome.system.proxy".into(), "ignore-hosts".into())).unwrap(), "['localhost']");
+        assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "port".into())).unwrap(), "0");
+        assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "host".into())).unwrap(), "");
     }
 
     // KDE HTTP + omitted bypass (LAN defaults) + D-Bus reload + restore
@@ -334,15 +347,17 @@ fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
         "outbound": [{"tag": "d", "protocol": "direct"}],
         "route": {"final": "d"}
     }"#;
-    let plan_http = parse_native_config_json_for_platform(http_cfg, None, TunHostPlatform::Linux).unwrap();
+    let plan_http = parse_native_config_json_for_platform(http_cfg, None, platform).unwrap();
     let sp_http = plan_http.system_proxy().unwrap();
     let kde_runner = Arc::new(MockLinuxRunner::kde());
-    let kde = LinuxDesktopProxyBackend::discover(kde_runner.clone()).unwrap();
-    let mut k_guard = SystemProxyGuard::apply_with_kv_backend(sp_http, Arc::new(kde), None).unwrap();
+    let mut k_guard =
+        SystemProxyGuard::apply_gnome_kde_with_runner(sp_http, kde_runner.clone(), None).unwrap();
+    assert!(k_guard.handoff_handle().is_some());
     {
         let kmap = kde_runner.kde.lock().unwrap();
         assert_eq!(kmap.get("ProxyType").unwrap(), "1");
         assert_eq!(kmap.get("httpProxy").unwrap(), "http://[::1]:18088");
+        assert_eq!(kmap.get("httpsProxy").unwrap(), "http://[::1]:18088");
         assert!(kmap.get("NoProxyFor").unwrap().contains("192.168.0.0/16"));
     }
     assert_eq!(*kde_runner.dbus_calls.lock().unwrap(), 1);
@@ -351,6 +366,8 @@ fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
         let kmap = kde_runner.kde.lock().unwrap();
         assert_eq!(kmap.get("ProxyType").unwrap(), "0");
         assert!(!kmap.contains_key("httpProxy"));
+        assert!(!kmap.contains_key("httpsProxy"));
+        assert!(!kmap.contains_key("NoProxyFor"));
     }
     assert_eq!(*kde_runner.dbus_calls.lock().unwrap(), 2);
 }

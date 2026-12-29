@@ -668,23 +668,16 @@ impl SystemProxyGuard {
                 Ok(Self { slot: None })
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
-            let runner = Arc::new(SystemCommandRunner);
-            if let Some(backend) = LinuxDesktopProxyBackend::discover(runner) {
-                Self::apply_with_kv_backend(plan, Arc::new(backend), log)
-            } else {
-                if let Some(log) = log {
-                    log.emit_runtime(
-                        NativeLogLevel::Warn,
-                        "core.systemProxy",
-                        "no active GNOME/KDE desktop proxy session detected on Linux; skipping general.systemProxy without modifying system proxy",
-                    );
-                }
-                Ok(Self { slot: None })
-            }
+            Self::apply_gnome_kde_with_runner(plan, Arc::new(SystemCommandRunner), log)
         }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
         {
             let _ = plan;
             if let Some(log) = log {
@@ -692,6 +685,26 @@ impl SystemProxyGuard {
                     NativeLogLevel::Warn,
                     "core.systemProxy",
                     "general.systemProxy is not supported on this host OS; skipping without modifying system proxy",
+                );
+            }
+            Ok(Self { slot: None })
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux", target_os = "freebsd"))]
+    fn apply_gnome_kde_with_runner(
+        plan: &NativeSystemProxyPlan,
+        runner: Arc<dyn CommandRunner>,
+        log: Option<Arc<LogRuntime>>,
+    ) -> io::Result<Self> {
+        if let Some(backend) = LinuxDesktopProxyBackend::discover(runner) {
+            Self::apply_with_kv_backend(plan, Arc::new(backend), log)
+        } else {
+            if let Some(log) = log {
+                log.emit_runtime(
+                    NativeLogLevel::Warn,
+                    "core.systemProxy",
+                    "no active GNOME/KDE desktop proxy session detected; skipping general.systemProxy without modifying system proxy",
                 );
             }
             Ok(Self { slot: None })
@@ -1302,10 +1315,10 @@ pub trait CommandRunner: Send + Sync {
     fn env_var(&self, name: &str) -> Option<String>;
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 struct SystemCommandRunner;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
         let mut cmd = Command::new(program);
@@ -1612,7 +1625,7 @@ enum LinuxDesktopFlavor {
     },
 }
 
-/// Linux desktop backend supporting GNOME (`gsettings`) and KDE (`kreadconfig`/`kwriteconfig`).
+/// Shared Linux/FreeBSD desktop backend supporting GNOME (`gsettings`) and KDE (`kreadconfig`/`kwriteconfig`).
 pub struct LinuxDesktopProxyBackend {
     runner: Arc<dyn CommandRunner>,
     flavor: LinuxDesktopFlavor,
