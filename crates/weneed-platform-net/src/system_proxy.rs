@@ -855,89 +855,58 @@ impl SystemProxyGuard {
         log: Option<Arc<LogRuntime>>,
     ) -> io::Result<Self> {
         let target = backend.target_entries(plan);
-        let handoff_prev = current_handoff_prev();
-        let current = backend.read_entries(&target)?;
-
-        let (active_prev, mut baseline, prev_written) = if let Some(prev_arc) = handoff_prev {
-            let prev = prev_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !prev.restored
-                && !prev.adopted
-                && let HandoffSlotKind::Desktop {
-                    backend: prev_backend,
-                    baseline: prev_base,
-                    written: prev_written,
-                } = &prev.kind
-                && prev_backend.backend_tag() == backend.backend_tag()
-            {
-                let mut merged = prev_base.clone();
-                for (k, v) in &current {
-                    merged.entry(k.clone()).or_insert_with(|| v.clone());
+        let (active_prev, prev_baseline, prev_written) = current_handoff_prev()
+            .and_then(|prev_arc| {
+                let prev = prev_arc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let HandoffSlotKind::Desktop { backend: prev_backend, baseline, written } = &prev.kind else {
+                    return None;
+                };
+                if prev.restored || prev.adopted || prev_backend.backend_tag() != backend.backend_tag() {
+                    return None;
                 }
-                let prev_w = prev_written.clone();
-                drop(prev);
-                (Some(prev_arc), merged, Some(prev_w))
-            } else {
-                drop(prev);
-                (None, current.clone(), None)
-            }
-        } else {
-            (None, current.clone(), None)
-        };
+                Some((Some(Arc::clone(&prev_arc)), baseline.clone(), written.clone()))
+            }).unwrap_or_default();
 
-        let mut applied: Vec<DesktopWrite> = Vec::new();
-        let write_result: io::Result<()> = (|| {
-            // If Gen N wrote a key omitted by Gen N+1 (e.g. HTTP -> SOCKS reload), restore it if untouched.
-            if let Some(prev_w) = &prev_written {
-                for (k, old_written_val) in prev_w {
-                    if target.contains_key(k) {
-                        continue;
-                    }
-                    let cur_val = current.get(k).cloned().flatten();
-                    if cur_val.as_deref() == old_written_val.as_deref() {
-                        let base_val = baseline.get(k).cloned().flatten();
-                        backend.write_entry(k, base_val.as_deref())?;
-                        applied.push(DesktopWrite {
-                            key: k.clone(),
-                            written: base_val,
-                            previous: old_written_val.clone(),
-                        });
-                        baseline.remove(k);
-                    } else if let Some(log) = &log {
-                        log.emit_runtime(
-                            NativeLogLevel::Warn,
-                            "core.systemProxy",
-                            &format!(
-                                "systemProxy attribute {k} was modified externally; preserving external value instead of overwriting"
-                            ),
-                        );
-                    }
-                }
-            }
-            for (k, target_val) in &target {
-                let rollback_val = prev_written
-                    .as_ref()
-                    .and_then(|pw| pw.get(k).cloned().flatten())
-                    .or_else(|| current.get(k).cloned().flatten());
-                backend.write_entry(k, target_val.as_deref())?;
-                applied.push(DesktopWrite {
-                    key: k.clone(),
-                    written: target_val.clone(),
-                    previous: rollback_val,
-                });
-            }
-            Ok(())
-        })();
+        // Read both generations' keys before changing any of them.
+        let mut keys = prev_written.clone();
+        keys.extend(target.clone());
+        let current = backend.read_entries(&keys)?;
+        if keys.keys().any(|key| !current.contains_key(key)) {
+            return Err(io::Error::other("incomplete desktop system proxy snapshot"));
+        }
+        let mut baseline = current.clone();
+        baseline.extend(prev_baseline.into_iter().filter(|(key, _)| {
+            prev_written.get(key).is_some_and(|written| current.get(key) == Some(written))
+        }));
 
-        if let Err(err) = write_result {
-            for write in applied.into_iter().rev() {
-                let _ = backend.write_entry(&write.key, write.previous.as_deref());
+        // Release predecessor-only keys first, preserving external edits.
+        let release = prev_written.iter().filter_map(|(key, written)| {
+            if target.contains_key(key) {
+                return None;
             }
-            backend.finish_mutation();
-            return Err(err);
+            if current.get(key) != Some(written) {
+                emit_system_proxy_warning(log.as_deref(), &format!(
+                    "systemProxy attribute {key} was modified externally; preserving external value instead of overwriting"
+                ));
+                return None;
+            }
+            Some((key, baseline.get(key).and_then(Option::as_deref)))
+        });
+        let mut applied = Vec::new();
+        for (key, desired) in release.chain(target.iter().map(|(key, value)| (key, value.as_deref()))) {
+            if let Err(err) = apply_desktop_write(
+                backend.as_ref(), key, current.get(key).and_then(Option::as_deref), desired, &mut applied,
+            ) {
+                revert_desktop_takeover(backend.as_ref(), &applied, log.as_deref());
+                return Err(err);
+            }
         }
         backend.finish_mutation();
+
+        // A released key must be snapshotted again if a later generation reclaims it.
+        baseline.retain(|key, _| target.contains_key(key));
+        let written = applied.iter().filter(|write| target.contains_key(&write.key))
+            .map(|write| (write.key.clone(), write.written.clone())).collect();
 
         // The predecessor keeps restore ownership until the reload commits.
         let takeover = active_prev.map(|predecessor| PendingTakeover {
@@ -949,7 +918,7 @@ impl SystemProxyGuard {
             kind: HandoffSlotKind::Desktop {
                 backend,
                 baseline,
-                written: target,
+                written,
             },
             log,
             adopted: false,
@@ -1115,25 +1084,54 @@ fn restore_wininet_slot(
     }
 }
 
+fn read_desktop_entry(
+    backend: &dyn DesktopKvBackend,
+    key: &str,
+    written: Option<&str>,
+) -> io::Result<Option<String>> {
+    backend.read_entries(&BTreeMap::from([(key.to_owned(), written.map(str::to_owned))]))?
+        .remove(key)
+        .ok_or_else(|| io::Error::other(format!("missing desktop system proxy snapshot for {key}")))
+}
+
+// Never claim an arbitrary readback as our write. If verification itself fails,
+// keep only the predictable receipt for a compare-before-restore rollback.
+fn apply_desktop_write(
+    backend: &dyn DesktopKvBackend,
+    key: &str,
+    previous: Option<&str>,
+    desired: Option<&str>,
+    applied: &mut Vec<DesktopWrite>,
+) -> io::Result<()> {
+    let expected = backend.expected_after_write(key, previous, desired);
+    backend.write_entry(key, desired)?;
+    let observed = read_desktop_entry(backend, key, expected.as_deref());
+    if observed.as_ref().is_ok_and(|value| value != &expected && value.as_deref() != desired) {
+        return Err(io::Error::other(format!("systemProxy attribute {key} changed during write")));
+    }
+    applied.push(DesktopWrite {
+        key: key.to_owned(),
+        written: observed.as_ref().unwrap_or(&expected).clone(),
+        previous: previous.map(str::to_owned),
+    });
+    observed.map(|_| ())
+}
+
 fn restore_desktop_slot(
     backend: &dyn DesktopKvBackend,
     baseline: &BTreeMap<String, Option<String>>,
     written: &BTreeMap<String, Option<String>>,
     log: Option<&LogRuntime>,
 ) {
-    let Ok(current) = backend.read_entries(written) else {
-        if let Some(log) = log {
-            log.emit_runtime(
-                NativeLogLevel::Warn,
-                "core.systemProxy",
-                "failed to query desktop system proxy state during shutdown restore",
-            );
-        }
-        return;
-    };
     for (k, written_val) in written {
-        let cur_val = current.get(k).cloned().flatten();
-        if cur_val.as_deref() == written_val.as_deref() {
+        let current = match read_desktop_entry(backend, k, written_val.as_deref()) {
+            Ok(value) => value,
+            Err(err) => {
+                emit_system_proxy_warning(log, &format!("failed to read systemProxy attribute {k}: {err}"));
+                continue;
+            }
+        };
+        if &current == written_val {
             let base_val = baseline.get(k).cloned().flatten();
             if let Err(err) = backend.write_entry(k, base_val.as_deref())
                 && let Some(log) = log
@@ -1208,20 +1206,16 @@ fn revert_desktop_takeover(
     writes: &[DesktopWrite],
     log: Option<&LogRuntime>,
 ) {
-    let keys = writes
-        .iter()
-        .map(|write| (write.key.clone(), write.written.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let Ok(current) = backend.read_entries(&keys) else {
-        emit_system_proxy_warning(
-            log,
-            "failed to query desktop system proxy state during candidate rollback",
-        );
-        return;
-    };
     let mut mutated = false;
     for write in writes.iter().rev() {
-        if current.get(&write.key).cloned().flatten() != write.written {
+        let current = match read_desktop_entry(backend, &write.key, write.written.as_deref()) {
+            Ok(value) => value,
+            Err(err) => {
+                emit_system_proxy_warning(log, &format!("failed to read systemProxy attribute {}: {err}", write.key));
+                continue;
+            }
+        };
+        if current != write.written {
             emit_system_proxy_warning(
                 log,
                 &format!(
@@ -1340,6 +1334,7 @@ pub trait DesktopKvBackend: Send + Sync {
     fn backend_tag(&self) -> &'static str;
     fn target_entries(&self, plan: &NativeSystemProxyPlan) -> BTreeMap<String, Option<String>>;
     /// Reads current desktop proxy entries corresponding to `keys_of_interest`.
+    /// Return every requested key, using `None` only for an absent value.
     ///
     /// # Errors
     /// Returns an `io::Error` if invoking the desktop configuration backend fails.
@@ -1352,6 +1347,12 @@ pub trait DesktopKvBackend: Send + Sync {
     /// # Errors
     /// Returns an `io::Error` if updating the desktop configuration backend fails.
     fn write_entry(&self, key: &str, value: Option<&str>) -> io::Result<()>;
+    /// Predict a backend-specific representation of the requested write.
+    fn expected_after_write(
+        &self, _key: &str, _previous: Option<&str>, desired: Option<&str>,
+    ) -> Option<String> {
+        desired.map(str::to_owned)
+    }
     fn finish_mutation(&self) {}
 }
 
@@ -1422,83 +1423,104 @@ impl MacOsNetworkSetupBackend {
         Ok(Some(Self { runner, services }))
     }
 
-    fn key(svc_idx: usize, attr: &str) -> String {
-        format!("svc:{svc_idx}:{attr}")
+    fn key(service: &str, attr: &str) -> String {
+        format!("svc:{service}:{attr}")
     }
 
-    fn parse_key(key: &str) -> Option<(usize, &str)> {
-        let rest = key.strip_prefix("svc:")?;
-        let (idx_s, attr) = rest.split_once(':')?;
-        let idx = idx_s.parse::<usize>().ok()?;
-        Some((idx, attr))
+    fn parse_key(key: &str) -> Option<(&str, &str)> {
+        key.strip_prefix("svc:")?.rsplit_once(':')
     }
 
-    fn read_proxy_triplet(&self, svc: &str, get_flag: &str) -> io::Result<Option<String>> {
-        let out = self.runner.run("networksetup", &[get_flag, svc])?;
+    fn read_proxy_triplet(&self, svc: &str, get_flag: &str) -> io::Result<String> {
+        let stdout = self.proxy_command(&[get_flag, svc])?;
+        let invalid = || io::Error::other("incomplete networksetup proxy response");
+        let field = |prefix: &str| stdout.lines().rev()
+            .find_map(|line| line.trim().strip_prefix(prefix).map(str::trim)).ok_or_else(invalid);
+        let enabled = field("Enabled:")?;
+        if !enabled.eq_ignore_ascii_case("yes") && !enabled.eq_ignore_ascii_case("no") {
+            return Err(invalid());
+        }
+        let port = field("Port:")?.parse::<u16>().map_err(|_| invalid())?;
+        Ok(format!("{}\n{}\n{port}", u8::from(enabled.eq_ignore_ascii_case("yes")), field("Server:")?))
+    }
+
+    fn endpoint(triplet: &str) -> &str {
+        triplet.split_once('\n').map_or("\n0", |(_, endpoint)| endpoint)
+    }
+
+    fn expected_triplet(previous: &str, desired: &str) -> String {
+        let (server, port) = Self::endpoint(desired).split_once('\n').unwrap_or(("", "0"));
+        if desired.starts_with("0\n") && (server.is_empty() || port == "0") {
+            // Disabling a proxy without a usable endpoint leaves its previous endpoint dormant.
+            return format!("0\n{}", Self::endpoint(previous));
+        }
+        desired.to_owned()
+    }
+
+    fn proxy_command(&self, args: &[&str]) -> io::Result<String> {
+        let out = self.runner.run("networksetup", args)?;
         if !out.success {
             return Err(io::Error::other(format!(
-                "networksetup {get_flag} {svc} failed: {}",
-                out.stderr.trim()
+                "networksetup {} {} failed: {}", args[0], args[1], out.stderr.trim()
             )));
         }
-        let mut enabled = false;
-        let mut server = String::new();
-        let mut port = 0u16;
-        for line in out.stdout.lines() {
-            if let Some(v) = line.trim().strip_prefix("Enabled:") {
-                enabled = v.trim().eq_ignore_ascii_case("yes");
-            } else if let Some(v) = line.trim().strip_prefix("Server:") {
-                v.trim().clone_into(&mut server);
-            } else if let Some(v) = line.trim().strip_prefix("Port:") {
-                port = v.trim().parse::<u16>().unwrap_or(0);
-            }
+        Ok(out.stdout)
+    }
+
+    // Each failed command returns the states immediately before and after that
+    // command, not arbitrary values observed after an error.
+    fn write_triplet_commands(
+        &self, svc: &str, set_flag: &str, state_flag: &str, before: &str, desired: &str,
+    ) -> Result<(), (io::Error, String, String)> {
+        let expected = Self::expected_triplet(before, desired);
+        let endpoint = Self::endpoint(&expected);
+        let mut stage = before.to_owned();
+        if endpoint != Self::endpoint(before) {
+            let (server, port) = endpoint.split_once('\n').unwrap_or(("", "0"));
+            // networksetup's endpoint setters also enable the corresponding proxy.
+            let next = format!("1\n{endpoint}");
+            self.proxy_command(&[set_flag, svc, server, port])
+                .map(|_| ()).map_err(|err| (err, stage, next.clone()))?;
+            stage = next;
         }
-        Ok(Some(format!("{}\n{server}\n{port}", u8::from(enabled))))
+        if stage == expected {
+            return Ok(());
+        }
+        let state = if expected.starts_with("1\n") { "on" } else { "off" };
+        self.proxy_command(&[state_flag, svc, state]).map(|_| ()).map_err(|err| (err, stage, expected))
     }
 
     fn write_proxy_triplet(
-        &self,
-        svc: &str,
-        set_flag: &str,
-        state_flag: &str,
-        encoded: Option<&str>,
+        &self, svc: &str, get_flag: &str, set_flag: &str, state_flag: &str, encoded: Option<&str>,
     ) -> io::Result<()> {
-        let Some(raw) = encoded else {
-            let out = self.runner.run("networksetup", &[state_flag, svc, "off"])?;
-            if !out.success {
-                return Err(io::Error::other(format!(
-                    "networksetup {state_flag} {svc} off failed: {}",
-                    out.stderr.trim()
-                )));
-            }
+        let before = self.read_proxy_triplet(svc, get_flag)?;
+        let desired = encoded.unwrap_or("0\n\n0");
+        let Err((err, prior, attempted)) =
+            self.write_triplet_commands(svc, set_flag, state_flag, &before, desired)
+        else {
             return Ok(());
         };
-        let mut parts = raw.splitn(3, '\n');
-        let enabled = parts.next().unwrap_or("0") == "1";
-        let server = parts.next().unwrap_or("");
-        let port = parts.next().unwrap_or("0");
-        if enabled || (!server.is_empty() && port != "0") {
-            let out = self
-                .runner
-                .run("networksetup", &[set_flag, svc, server, port])?;
-            if !out.success {
-                return Err(io::Error::other(format!(
-                    "networksetup {set_flag} {svc} failed: {}",
-                    out.stderr.trim()
-                )));
+
+        let compensate = || -> io::Result<()> {
+            let observed = self.read_proxy_triplet(svc, get_flag)?;
+            if observed == before {
+                return Ok(());
             }
-        }
-        let state_str = if enabled { "on" } else { "off" };
-        let st_out = self
-            .runner
-            .run("networksetup", &[state_flag, svc, state_str])?;
-        if !st_out.success {
-            return Err(io::Error::other(format!(
-                "networksetup {state_flag} {svc} {state_str} failed: {}",
-                st_out.stderr.trim()
-            )));
-        }
-        Ok(())
+            if observed != prior && observed != attempted {
+                return Err(io::Error::other("proxy changed externally; skipping local compensation"));
+            }
+            self.write_triplet_commands(svc, set_flag, state_flag, &observed, &before)
+                .map_err(|(err, _, _)| err)?;
+            let restored = self.read_proxy_triplet(svc, get_flag)?;
+            if restored != before && restored != Self::expected_triplet(&observed, &before) {
+                return Err(io::Error::other("networksetup compensation verification mismatch"));
+            }
+            Ok(())
+        };
+        Err(match compensate() {
+            Ok(()) => err,
+            Err(rollback) => io::Error::other(format!("{err}; local compensation failed: {rollback}")),
+        })
     }
 }
 
@@ -1513,17 +1535,17 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
         let port = plan.endpoint().port();
         let val = format!("1\n{host}\n{port}");
         let bypass = resolved_bypass_list(plan, DEFAULT_MACOS_BYPASS_DOMAINS).join("\n");
-        for i in 0..self.services.len() {
+        for service in &self.services {
             match plan.target_kind() {
                 NativeSystemProxyTargetKind::Http => {
-                    map.insert(Self::key(i, "web"), Some(val.clone()));
-                    map.insert(Self::key(i, "secureweb"), Some(val.clone()));
+                    map.insert(Self::key(service, "web"), Some(val.clone()));
+                    map.insert(Self::key(service, "secureweb"), Some(val.clone()));
                 }
                 NativeSystemProxyTargetKind::Socks => {
-                    map.insert(Self::key(i, "socks"), Some(val.clone()));
+                    map.insert(Self::key(service, "socks"), Some(val.clone()));
                 }
             }
-            map.insert(Self::key(i, "bypass"), Some(bypass.clone()));
+            map.insert(Self::key(service, "bypass"), Some(bypass.clone()));
         }
         map
     }
@@ -1534,16 +1556,13 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
     ) -> io::Result<BTreeMap<String, Option<String>>> {
         let mut out = BTreeMap::new();
         for key in keys_of_interest.keys() {
-            let Some((idx, attr)) = Self::parse_key(key) else {
-                continue;
-            };
-            let Some(svc) = self.services.get(idx) else {
+            let Some((svc, attr)) = Self::parse_key(key) else {
                 continue;
             };
             let val = match attr {
-                "web" => self.read_proxy_triplet(svc, "-getwebproxy")?,
-                "secureweb" => self.read_proxy_triplet(svc, "-getsecurewebproxy")?,
-                "socks" => self.read_proxy_triplet(svc, "-getsocksfirewallproxy")?,
+                "web" => Some(self.read_proxy_triplet(svc, "-getwebproxy")?),
+                "secureweb" => Some(self.read_proxy_triplet(svc, "-getsecurewebproxy")?),
+                "socks" => Some(self.read_proxy_triplet(svc, "-getsocksfirewallproxy")?),
                 "bypass" => {
                     let res = self
                         .runner
@@ -1569,23 +1588,33 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
         Ok(out)
     }
 
+    fn expected_after_write(
+        &self, key: &str, previous: Option<&str>, desired: Option<&str>,
+    ) -> Option<String> {
+        if Self::parse_key(key).is_some_and(|(_, attr)| matches!(attr, "web" | "secureweb" | "socks"))
+            && let Some(previous) = previous
+        {
+            return Some(Self::expected_triplet(previous, desired.unwrap_or("0\n\n0")));
+        }
+        desired.map(str::to_owned)
+    }
+
     fn write_entry(&self, key: &str, value: Option<&str>) -> io::Result<()> {
-        let Some((idx, attr)) = Self::parse_key(key) else {
-            return Ok(());
-        };
-        let Some(svc) = self.services.get(idx) else {
+        let Some((svc, attr)) = Self::parse_key(key) else {
             return Ok(());
         };
         match attr {
-            "web" => self.write_proxy_triplet(svc, "-setwebproxy", "-setwebproxystate", value),
+            "web" => self.write_proxy_triplet(svc, "-getwebproxy", "-setwebproxy", "-setwebproxystate", value),
             "secureweb" => self.write_proxy_triplet(
                 svc,
+                "-getsecurewebproxy",
                 "-setsecurewebproxy",
                 "-setsecurewebproxystate",
                 value,
             ),
             "socks" => self.write_proxy_triplet(
                 svc,
+                "-getsocksfirewallproxy",
                 "-setsocksfirewallproxy",
                 "-setsocksfirewallproxystate",
                 value,
@@ -1810,35 +1839,39 @@ impl DesktopKvBackend for LinuxDesktopProxyBackend {
                     };
                     let res = self.runner.run("gsettings", &["get", schema, key])?;
                     if !res.success {
-                        // Some GNOME versions omit optional keys (e.g. .http enabled or old schemas).
-                        out.insert(full_key.clone(), None);
-                        continue;
+                        return Err(io::Error::other(format!(
+                            "gsettings get {schema}.{key} failed: {}", res.stderr.trim()
+                        )));
                     }
-                    out.insert(
-                        full_key.clone(),
-                        Self::canonicalize_gnome_val(schema, key, &res.stdout),
-                    );
+                    let value = Self::canonicalize_gnome_val(schema, key, &res.stdout)
+                        .ok_or_else(|| io::Error::other(format!("empty gsettings response for {schema}.{key}")))?;
+                    out.insert(full_key.clone(), Some(value));
                 }
             }
             LinuxDesktopFlavor::Kde { read_bin, .. } => {
                 for key in keys_of_interest.keys() {
-                    let res = self.runner.run(
-                        read_bin,
-                        &[
-                            "--file",
-                            "kioslaverc",
-                            "--group",
-                            "Proxy Settings",
-                            "--key",
-                            key,
-                        ],
-                    )?;
-                    let trimmed = res.stdout.trim();
-                    if !res.success || trimmed.is_empty() {
-                        out.insert(key.clone(), None);
+                    // A present empty string differs from a missing KDE key.
+                    const MISSING: &str = "__weneed_missing_proxy_value__";
+                    const OTHER: &str = "__weneed_missing_proxy_value_second__";
+                    let read = |default| -> io::Result<String> {
+                        let res = self.runner.run(
+                            read_bin,
+                            &["--file", "kioslaverc", "--group", "Proxy Settings",
+                                "--key", key, "--default", default],
+                        )?;
+                        if !res.success {
+                            return Err(io::Error::other(format!("{read_bin} read {key} failed: {}", res.stderr.trim())));
+                        }
+                        Ok(res.stdout.strip_suffix('\n').unwrap_or(&res.stdout).to_owned())
+                    };
+                    let value = read(MISSING)?;
+                    let value = if value == MISSING {
+                        let value = read(OTHER)?;
+                        (value != OTHER).then_some(value)
                     } else {
-                        out.insert(key.clone(), Some(trimmed.to_owned()));
-                    }
+                        Some(value)
+                    };
+                    out.insert(key.clone(), value);
                 }
             }
         }
