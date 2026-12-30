@@ -1,0 +1,134 @@
+name: 功能请求 / Feature Request
+description: 提交经过充分评估的功能请求 / Submit a thoroughly evaluated feature request.
+title: "[Feature]: "
+labels: ["Feature"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 提交前须知<br><sub>Before submitting</sub>
+
+        - Weneed 对新增功能及现有功能的变更持非常保守的态度，随意提交、重复提交或提交未经充分评估的功能请求的用户将被封禁。<br>Weneed takes a highly conservative approach to new features and changes to existing functionality. Users submitting arbitrary, duplicate, or inadequately evaluated feature requests will be blocked.
+        - 功能请求必须具有明确的实际需求，并经过充分论证与可行性评估。<br>Feature requests must address clearly defined practical needs and undergo thorough justification and feasibility assessment.
+
+        ---
+
+  - type: textarea
+    id: related-problem
+    attributes:
+      label: 相关问题
+      description: 清楚而简洁地描述问题是什么 / Clearly and concisely describe the problem.
+      placeholder: 当我想要……时，软件不能…… / When I want to..., the software cannot...
+    validations:
+      required: true
+
+  - type: input
+    id: way-to-solve
+    attributes:
+      label: 描述你希望的解决方案
+      description: 你希望发生什么 / What would you like to happen?
+    validations:
+      required: true
+
+  - type: input
+    id: instead
+    attributes:
+      label: 描述你所考虑的替代方案
+      description: Describe the alternatives you have considered.
+    validations:
+      required: false
+
+  - type: textarea
+    id: benefits
+    attributes:
+      label: 对 Weneed 的好处
+      description: 说明该功能能够为 Weneed 带来的实际收益 / Describe the practical benefits this feature would bring to Weneed.
+    validations:
+      required: true
+
+  - type: textarea
+    id: license-compatibility
+    attributes:
+      label: BSD 许可证兼容性
+      description: 说明新增功能、实现方案及相关依赖与 BSD-3-Clause 许可证的兼容性 / Explain the compatibility of the proposed feature, implementation, and dependencies with the BSD-3-Clause license.
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+        ### 各平台的具体实现方式<br><sub>Platform-specific implementations</sub>
+
+        请详细说明该功能在各平台上的具体实现方式。<br>Describe in detail how the proposed feature would be implemented on each platform.
+
+  - type: textarea
+    id: freebsd
+    attributes:
+      label: FreeBSD 实现方式
+      description: Proposed implementation on FreeBSD
+    validations:
+      required: true
+
+  - type: textarea
+    id: windows
+    attributes:
+      label: Windows 实现方式
+      description: Proposed implementation on Windows
+    validations:
+      required: true
+
+  - type: textarea
+    id: macos
+    attributes:
+      label: macOS 实现方式
+      description: Proposed implementation on macOS
+    validations:
+      required: true
+
+  - type: textarea
+    id: linux
+    attributes:
+      label: Linux 实现方式
+      description: Proposed implementation on Linux
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+  - type: textarea
+    id: clean-room
+    attributes:
+      label: Clean-room 功能说明书
+      description: 若采用 Clean-room 实现，请提供独立的功能说明书 / If a clean-room implementation is proposed, provide an independent functional specification.
+      placeholder: Functional specification or N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: contingency-plan
+    attributes:
+      label: 应急方案
+      description: 说明功能实现失败、引发回归或出现兼容性问题时的应急处理及回退方案 / Describe the contingency and rollback plan in case of implementation failure, regressions, or compatibility issues.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirmation
+    attributes:
+      label: 提交确认
+      description: Submission checklist
+      options:
+        - label: 已查询历史 Issue 并确认不存在重复请求 / Searched existing issues and confirmed no duplicate requests
+          required: true
+        - label: 已确认实现方案及相关依赖符合 BSD-3-Clause 许可证的兼容性要求 / Confirmed that the proposed implementation and dependencies meet BSD-3-Clause license compatibility requirements
+          required: true
+        - label: 已确认实现方案兼容 Weneed 官方支持的所有操作系统及 CPU 架构 / Confirmed that the proposed implementation is compatible with all operating systems and CPU architectures officially supported by Weneed
+          required: true
+        - label: 已评估潜在风险并制定应急及回退方案 / Evaluated potential risks and established a contingency and rollback plan
+          required: true
