@@ -142,10 +142,10 @@ async fn wire_case(
             None, &CancellationToken::new(), &[],
         ).await
     };
-    let (outcome, downlink) = tokio::time::timeout(
+    let (outcome, downlink) = Box::pin(tokio::time::timeout(
         HTTP_UPLOAD_STOP_GRACE * 2 + Duration::from_secs(2),
         async { tokio::join!(work, play(&mut client, &mut origin, &head, steps)) },
-    ).await.expect("exchange must make progress");
+    )).await.expect("exchange must make progress");
     let state = (aborted.is_cancelled(), writer.closed);
     let outcome = outcome.map_err(|error| error.kind());
     let Ok((keep_alive, payload)) = expected else {
