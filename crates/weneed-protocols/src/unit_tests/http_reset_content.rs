@@ -89,6 +89,8 @@ async fn forward(response: &str, read_limit: usize, head: bool) -> Exchange {
                 head_bytes: request.as_bytes(),
                 host_port_label: "test.invalid",
                 is_head: head,
+                client_http11: true,
+                expect_continue: false,
                 framing: HttpBodyFraming::None,
             },
             true,
@@ -136,7 +138,10 @@ async fn empty_responses_consume_their_own_framing_before_publication() {
             let exchange = forward(&response, limit, false).await;
             let outcome = exchange.result.expect("valid empty response");
             let wire = exchange.wire;
-            assert!(wire.starts_with("HTTP/1.1 205 Reset Content\r\n"), "{wire}");
+            assert!(
+                wire.starts_with("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 205 Reset Content\r\n"),
+                "{wire}"
+            );
             assert!(wire.contains("x-result: ok\r\n"));
             assert!(wire.ends_with("Content-Length: 0\r\n\r\n"), "{wire}");
             assert!(!wire.contains("Transfer-Encoding:"));
@@ -199,7 +204,15 @@ async fn head_and_regular_data_keep_their_framing() {
         );
         assert!(head.wire.ends_with("\r\n\r\n"));
     }
-    let data = forward("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata", 1, false).await;
-    assert!(data.result.expect("normal response").keep_alive);
-    assert!(data.wire.ends_with("\r\n\r\ndata"));
+    for (headers, body, keep_alive) in [
+        ("Content-Length: 4\r\n", "data", true),
+        ("Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n", true),
+        ("Connection: close\r\n", "data", false),
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+        let exchange = forward(&response, 1, false).await;
+        assert_eq!(exchange.result.expect("regular response").keep_alive, keep_alive);
+        let expected = format!("\r\n\r\n{body}");
+        assert!(exchange.wire.ends_with(expected.as_str()));
+    }
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64ct::{Base64, Encoding};
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use weneed_reality_server_flight::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -174,6 +174,7 @@ pub(super) async fn read_proxy_request(
         proxy_auth_headers,
         framing,
         keep_alive,
+        is_http11,
     }))
 }
 
@@ -672,11 +673,11 @@ pub(super) fn serialize_client_response_head(resp: &ParsedResponseHead) -> Strin
     } else {
         let _ = write!(out, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
     }
-    out.push_str(if resp.client_close {
-        "Connection: close\r\n"
-    } else {
-        "Connection: keep-alive\r\n"
-    });
+    match (resp.status, resp.client_close) {
+        (100..=199, _) => {}
+        (_, true) => out.push_str("Connection: close\r\n"),
+        _ => out.push_str("Connection: keep-alive\r\n"),
+    }
     for (name, val) in &resp.headers {
         let lower = name.as_str();
         if lower == "content-length" || is_hop_by_hop_header(lower, &resp.connection_tokens) {
@@ -755,7 +756,7 @@ pub(super) async fn write_connect_200(
 }
 
 pub(super) async fn write_http_error_response(
-    client: &mut InboundClientIo,
+    client: &mut (impl AsyncWrite + Unpin + Send),
     status: StatusCode,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<()> {
@@ -773,31 +774,6 @@ pub(super) async fn write_http_error_response(
     client.flush().await?;
     let _ = client.shutdown().await;
     Ok(())
-}
-
-pub(super) async fn read_crlf_line_from_client(
-    client: &mut InboundClientIo,
-    prebuf: &mut Vec<u8>,
-) -> io::Result<Vec<u8>> {
-    loop {
-        if let Some(pos) = prebuf.windows(2).position(|w| w == b"\r\n") {
-            let line = prebuf.get(..pos).unwrap_or(&[]).to_vec();
-            prebuf.drain(..pos + 2);
-            return Ok(line);
-        }
-        if prebuf.len() >= MAX_CHUNK_LINE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk line too long"));
-        }
-        let mut buf = [0u8; 1024];
-        let n = client.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        let Some(slice) = buf.get(..n) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk read length"));
-        };
-        prebuf.extend_from_slice(slice);
-    }
 }
 
 pub(super) async fn read_crlf_line_from_socks<R: NativeSocksRead>(
@@ -840,47 +816,12 @@ pub(super) fn parse_chunk_size_bytes(line: &[u8]) -> io::Result<u64> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))
 }
 
-pub(super) async fn read_chunk_size_line(
-    client: &mut InboundClientIo,
-    prebuf: &mut Vec<u8>,
-    max_chunk: u64,
-) -> io::Result<u64> {
-    let line = read_crlf_line_from_client(client, prebuf).await?;
-    let size = parse_chunk_size_bytes(&line)?;
-    if size > max_chunk {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large"));
-    }
-    Ok(size)
-}
-
 pub(super) async fn read_chunk_size_line_from_socks<R: NativeSocksRead>(
     reader: &mut R,
     prebuf: &mut Vec<u8>,
 ) -> io::Result<u64> {
     let line = read_crlf_line_from_socks(reader, prebuf).await?;
     parse_chunk_size_bytes(&line)
-}
-
-pub(super) async fn expect_crlf_from_reader(
-    client: &mut InboundClientIo,
-    prebuf: &mut Vec<u8>,
-) -> io::Result<()> {
-    while prebuf.len() < 2 {
-        let mut b = [0u8; 64];
-        let n = client.read(&mut b).await?;
-        if n == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        let Some(slice) = b.get(..n) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid CRLF read length"));
-        };
-        prebuf.extend_from_slice(slice);
-    }
-    if prebuf.get(..2) != Some(b"\r\n".as_slice()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing chunk CRLF"));
-    }
-    prebuf.drain(..2);
-    Ok(())
 }
 
 pub(super) async fn expect_crlf_from_socks<R: NativeSocksRead>(
@@ -903,23 +844,6 @@ pub(super) async fn expect_crlf_from_socks<R: NativeSocksRead>(
     }
     prebuf.drain(..2);
     Ok(())
-}
-
-pub(super) async fn consume_chunk_trailers(
-    client: &mut InboundClientIo,
-    prebuf: &mut Vec<u8>,
-) -> io::Result<()> {
-    let mut lines = 0usize;
-    loop {
-        let line = read_crlf_line_from_client(client, prebuf).await?;
-        if line.is_empty() {
-            return Ok(());
-        }
-        lines += 1;
-        if lines > MAX_HTTP_HEADERS {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many chunk trailers"));
-        }
-    }
 }
 
 pub(super) async fn consume_chunk_trailers_from_socks<R: NativeSocksRead>(
