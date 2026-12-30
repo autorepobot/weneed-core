@@ -9,8 +9,9 @@ body:
       value: |
         ### 提交前须知<br><sub>Before submitting</sub>
 
-        - Weneed 对新增功能及现有功能的变更持非常保守的态度，随意提交、重复提交或提交未经充分评估的功能请求的用户将被封禁。<br>Weneed takes a highly conservative approach to new features and changes to existing functionality. Users submitting arbitrary, duplicate, or inadequately evaluated feature requests will be blocked.
+        - Weneed 对新增功能及现有功能的变更持非常保守的态度。<br>Weneed takes a highly conservative approach to new features and changes to existing functionality.
         - 功能请求必须具有明确的实际需求，并经过充分论证与可行性评估。<br>Feature requests must address clearly defined practical needs and undergo thorough justification and feasibility assessment.
+        - 随意提交、重复提交或提交未经充分评估的功能请求的用户将被封禁。<br>Users submitting arbitrary, duplicate, or inadequately evaluated feature requests will be blocked.
 
         ---
 
@@ -44,14 +45,6 @@ body:
     attributes:
       label: 对 Weneed 的好处
       description: 说明该功能能够为 Weneed 带来的实际收益 / Describe the practical benefits this feature would bring to Weneed.
-    validations:
-      required: true
-
-  - type: textarea
-    id: license-compatibility
-    attributes:
-      label: BSD 许可证兼容性
-      description: 说明新增功能、实现方案及相关依赖与 BSD-3-Clause 许可证的兼容性 / Explain the compatibility of the proposed feature, implementation, and dependencies with the BSD-3-Clause license.
     validations:
       required: true
 
@@ -102,11 +95,28 @@ body:
         ---
 
   - type: textarea
+    id: license-compatibility
+    attributes:
+      label: BSD 许可证兼容性
+      description: 说明新增功能、实现方案及相关依赖与 BSD-3-Clause 许可证的兼容性 / Explain the compatibility of the proposed feature, implementation, and dependencies with the BSD-3-Clause license.
+    validations:
+      required: true
+
+  - type: textarea
     id: clean-room
     attributes:
       label: Clean-room 功能说明书
       description: 若采用 Clean-room 实现，请提供独立的功能说明书 / If a clean-room implementation is proposed, provide an independent functional specification.
       placeholder: Functional specification or N/A
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考来源
+      description: 请提供支持该功能请求及实现方案的参考来源，包括技术文档、协议规范、RFC、操作系统官方文档、相关项目或研究文献 / Provide references supporting the feature request and proposed implementation, including technical documentation, protocol specifications, RFCs, official operating system documentation, related projects, or research publications.
+      placeholder: URLs, document titles, RFC numbers, or N/A
     validations:
       required: true
 
