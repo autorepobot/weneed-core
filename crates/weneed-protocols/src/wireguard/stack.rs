@@ -240,18 +240,16 @@ pub struct WgUdpDatagram {
     pub payload: Vec<u8>,
 }
 
-struct WgUdpPortGuard {
-    port: u16,
-    cmd_tx: mpsc::Sender<StackCmd>,
-    notify: Arc<Notify>,
+// Each allocated port can enqueue exactly one release before it can be reused.
+// A full data command queue must never prevent the last owner from closing it.
+pub(super) struct WgUdpPortGuard {
+    pub(super) port: u16,
+    pub(super) released: mpsc::UnboundedSender<u16>,
 }
 
 impl Drop for WgUdpPortGuard {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(StackCmd::CloseOutboundUdp {
-            local_port: self.port,
-        });
-        self.notify.notify_one();
+        let _ = self.released.send(self.port);
     }
 }
 
@@ -276,43 +274,33 @@ pub struct WgUdpWriter {
     local_v6: Option<Ipv6Addr>,
     cmd_tx: mpsc::Sender<StackCmd>,
     notify: Arc<Notify>,
-    _guard: Arc<WgUdpPortGuard>,
+    guard: Arc<WgUdpPortGuard>,
 }
 
 impl WgUdpWriter {
     /// Sends a UDP payload into the WireGuard tunnel to `dst`.
     pub async fn send_to(&self, payload: Vec<u8>, dst: SocketAddr) -> io::Result<()> {
-        let src = match dst {
-            SocketAddr::V4(_) => SocketAddr::V4(std::net::SocketAddrV4::new(
-                self.local_v4.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "WireGuard endpoint has no IPv4 tunnel address",
-                    )
-                })?,
-                self.port,
-            )),
-            SocketAddr::V6(_) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                self.local_v6.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "WireGuard endpoint has no IPv6 tunnel address",
-                    )
-                })?,
-                self.port,
-                0,
-                0,
-            )),
+        let (ip, missing) = match dst {
+            SocketAddr::V4(_) => (
+                self.local_v4.map(IpAddr::V4),
+                "WireGuard endpoint has no IPv4 tunnel address",
+            ),
+            SocketAddr::V6(_) => (
+                self.local_v6.map(IpAddr::V6),
+                "WireGuard endpoint has no IPv6 tunnel address",
+            ),
         };
+        let ip = ip.ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, missing))?;
+        let src = SocketAddr::new(ip, self.port);
         self.cmd_tx
             .send(StackCmd::SendOutboundUdp {
-                local_port: self.port,
+                guard: Arc::clone(&self.guard),
                 src,
                 dst,
                 payload,
             })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard stack stopped"))?;
+            .map_err(|_| stack_stopped())?;
         self.notify.notify_one();
         Ok(())
     }
@@ -320,13 +308,8 @@ impl WgUdpWriter {
 
 /// Outbound UDP socket inside the virtual WireGuard stack.
 pub struct WgUdpSocket {
-    port: u16,
-    local_v4: Option<Ipv4Addr>,
-    local_v6: Option<Ipv6Addr>,
-    cmd_tx: mpsc::Sender<StackCmd>,
-    notify: Arc<Notify>,
     rx: mpsc::Receiver<WgUdpDatagram>,
-    guard: Arc<WgUdpPortGuard>,
+    writer: WgUdpWriter,
 }
 
 impl WgUdpSocket {
@@ -335,69 +318,29 @@ impl WgUdpSocket {
     pub fn into_split(self) -> (WgUdpReader, WgUdpWriter) {
         let reader = WgUdpReader {
             rx: self.rx,
-            _guard: Arc::clone(&self.guard),
+            _guard: Arc::clone(&self.writer.guard),
         };
-        let writer = WgUdpWriter {
-            port: self.port,
-            local_v4: self.local_v4,
-            local_v6: self.local_v6,
-            cmd_tx: self.cmd_tx,
-            notify: self.notify,
-            _guard: self.guard,
-        };
-        (reader, writer)
+        (reader, self.writer)
     }
 
     #[must_use]
     pub const fn port(&self) -> u16 {
-        self.port
+        self.writer.port
     }
 
     #[must_use]
     pub const fn local_v4(&self) -> Option<Ipv4Addr> {
-        self.local_v4
+        self.writer.local_v4
     }
 
     #[must_use]
     pub const fn local_v6(&self) -> Option<Ipv6Addr> {
-        self.local_v6
+        self.writer.local_v6
     }
 
     /// Sends a UDP payload into the WireGuard tunnel to `dst`.
     pub async fn send_to(&self, payload: Vec<u8>, dst: SocketAddr) -> io::Result<()> {
-        let src = match dst {
-            SocketAddr::V4(_) => SocketAddr::V4(std::net::SocketAddrV4::new(
-                self.local_v4.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "WireGuard endpoint has no IPv4 tunnel address",
-                    )
-                })?,
-                self.port,
-            )),
-            SocketAddr::V6(_) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                self.local_v6.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "WireGuard endpoint has no IPv6 tunnel address",
-                    )
-                })?,
-                self.port,
-                0,
-                0,
-            )),
-        };
-        self.cmd_tx
-            .send(StackCmd::SendOutboundUdp {
-                local_port: self.port,
-                src,
-                dst,
-                payload,
-            })
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard stack stopped"))?;
-        self.notify.notify_one();
-        Ok(())
+        self.writer.send_to(payload, dst).await
     }
 
     /// Receives the next return datagram from the tunnel.
@@ -836,25 +779,18 @@ impl WgVirtualStackHandle {
         self.cmd_tx
             .send(StackCmd::OpenOutboundUdp { reply_tx })
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard stack stopped"))?;
+            .map_err(|_| stack_stopped())?;
         self.cmd_notify.notify_one();
-        let (port, local_v4, local_v6, rx) = reply_rx
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard stack stopped"))??;
-        let guard = Arc::new(WgUdpPortGuard {
-            port,
-            cmd_tx: self.cmd_tx.clone(),
-            notify: Arc::clone(&self.cmd_notify),
-        });
-        Ok(WgUdpSocket {
-            port,
+        let (guard, local_v4, local_v6, rx) = reply_rx.await.map_err(|_| stack_stopped())??;
+        let writer = WgUdpWriter {
+            port: guard.port,
             local_v4,
             local_v6,
             cmd_tx: self.cmd_tx.clone(),
             notify: Arc::clone(&self.cmd_notify),
-            rx,
-            guard,
-        })
+            guard: Arc::new(guard),
+        };
+        Ok(WgUdpSocket { rx, writer })
     }
 
     /// Sends one ICMPv4 or ICMPv6 Echo Request through the tunnel and awaits Echo Reply RTT.
@@ -952,7 +888,7 @@ pub(super) enum StackCmd {
     OpenOutboundUdp {
         reply_tx: oneshot::Sender<
             io::Result<(
-                u16,
+                WgUdpPortGuard,
                 Option<Ipv4Addr>,
                 Option<Ipv6Addr>,
                 mpsc::Receiver<WgUdpDatagram>,
@@ -960,13 +896,11 @@ pub(super) enum StackCmd {
         >,
     },
     SendOutboundUdp {
-        local_port: u16,
+        // The separate release channel must not overtake an already queued send.
+        guard: Arc<WgUdpPortGuard>,
         src: SocketAddr,
         dst: SocketAddr,
         payload: Vec<u8>,
-    },
-    CloseOutboundUdp {
-        local_port: u16,
     },
     SendIcmpEcho {
         dst: IpAddr,
@@ -987,6 +921,22 @@ pub(super) enum StackCmd {
     RevokePeer {
         peer_id: u32,
     },
+}
+
+impl StackCmd {
+    // Consume pending releases before either kind of port allocation.
+    pub(super) fn reclaim_udp_port(
+        &self,
+        closed_ports: &mut mpsc::UnboundedReceiver<u16>,
+        outbound_udp: &mut HashMap<u16, mpsc::Sender<WgUdpDatagram>>,
+    ) -> Option<u16> {
+        if !matches!(self, Self::DialTcp { .. } | Self::OpenOutboundUdp { .. }) {
+            return None;
+        }
+        let port = closed_ports.try_recv().ok()?;
+        outbound_udp.remove(&port);
+        Some(port)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -1382,7 +1332,13 @@ impl StackEngine {
         );
     }
 
-    fn handle_cmd(&mut self, cmd: StackCmd) {
+    fn handle_cmd(
+        &mut self,
+        cmd: StackCmd,
+        released: &mpsc::UnboundedSender<u16>,
+        closed_ports: &mut mpsc::UnboundedReceiver<u16>,
+    ) {
+        while cmd.reclaim_udp_port(closed_ports, &mut self.outbound_udp).is_some() {}
         match cmd {
             StackCmd::DialTcp {
                 dst,
@@ -1393,24 +1349,22 @@ impl StackEngine {
                 let res = self.alloc_ephemeral_port().map(|port| {
                     let (tx, rx) = mpsc::channel(256);
                     self.outbound_udp.insert(port, tx);
-                    (port, self.local_v4, self.local_v6, rx)
+                    let guard = WgUdpPortGuard { port, released: released.clone() };
+                    (guard, self.local_v4, self.local_v6, rx)
                 });
                 let _ = reply_tx.send(res);
             }
             StackCmd::SendOutboundUdp {
-                local_port,
+                guard,
                 src,
                 dst,
                 payload,
             } => {
-                if self.outbound_udp.contains_key(&local_port)
+                if self.outbound_udp.contains_key(&guard.port)
                     && let Ok(pkt) = build_udp_ip_packet(src, dst, &payload, self.cfg.mtu)
                 {
                     let _ = self.outbound_l3.try_send(pkt);
                 }
-            }
-            StackCmd::CloseOutboundUdp { local_port } => {
-                self.outbound_udp.remove(&local_port);
             }
             StackCmd::SendIcmpEcho {
                 dst,
@@ -1928,6 +1882,7 @@ async fn run_stack_actor(
     mut stop_rx: watch::Receiver<bool>,
     notify: Arc<Notify>,
 ) {
+    let (released, mut closed_ports) = mpsc::unbounded_channel::<u16>();
     let (inbound_udp_reply_tx, mut inbound_udp_reply_rx) = mpsc::channel::<InboundUdpReply>(512);
     let mut engine = StackEngine::new(
         cfg,
@@ -1944,9 +1899,14 @@ async fn run_stack_actor(
         if *stop_rx.borrow() {
             break;
         }
+        // Busy ingress can skip the select below for many consecutive steps.
+        for _ in 0..64 {
+            let Ok(port) = closed_ports.try_recv() else { break };
+            engine.outbound_udp.remove(&port);
+        }
         for _ in 0..64 {
             match cmd_rx.try_recv() {
-                Ok(cmd) => engine.handle_cmd(cmd),
+                Ok(cmd) => engine.handle_cmd(cmd, &released, &mut closed_ports),
                 Err(_) => break,
             }
         }
@@ -2005,8 +1965,11 @@ async fn run_stack_actor(
             _ = stop_rx.changed() => break,
             () = notify.notified() => {}
             () = tokio::time::sleep_until(wake) => {}
+            Some(port) = closed_ports.recv() => {
+                engine.outbound_udp.remove(&port);
+            }
             Some(cmd) = cmd_rx.recv() => {
-                engine.handle_cmd(cmd);
+                engine.handle_cmd(cmd, &released, &mut closed_ports);
             }
             Some((peer_id, pkt)) = ingress_rx.recv() => {
                 engine.handle_inbound_packet(peer_id, pkt);
@@ -2580,9 +2543,8 @@ mod dial_deadline_tests {
         }
     }
 
-    #[tokio::test]
-    async fn smoltcp_rechecks_closed_cancelled_and_expired_pending_flows() {
-        let mut engine = StackEngine::new(
+    fn smoltcp_engine() -> StackEngine {
+        StackEngine::new(
             Arc::new(config(NativeTunStack::Smoltcp)),
             mpsc::channel(1).0,
             mpsc::channel(1).0,
@@ -2590,7 +2552,38 @@ mod dial_deadline_tests {
             mpsc::channel(1).0,
             mpsc::channel(1).0,
             Arc::new(Notify::new()),
-        );
+        )
+    }
+
+    #[test]
+    fn abandoned_udp_reply_releases_its_port() {
+        let mut engine = smoltcp_engine();
+        let (released, mut ports) = mpsc::unbounded_channel();
+        for early in [true, false] {
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            if early {
+                reply_rx.close();
+            }
+            engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &released, &mut ports);
+            drop(reply_rx);
+            let port = ports.try_recv().unwrap();
+            assert!(engine.outbound_udp.remove(&port).is_some());
+            assert!(ports.try_recv().is_err());
+        }
+
+        let (tx, _rx) = mpsc::channel(1);
+        engine.outbound_udp.extend((49152..=u16::MAX).map(|port| (port, tx.clone())));
+        drop(WgUdpPortGuard { port: 49152, released: released.clone() });
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &released, &mut ports);
+        let (guard, ..) = reply_rx.try_recv().unwrap().unwrap();
+        assert_eq!(guard.port, 49152);
+        assert!(ports.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn smoltcp_rechecks_closed_cancelled_and_expired_pending_flows() {
+        let mut engine = smoltcp_engine();
         let mut cx = Context::from_waker(Waker::noop());
         let (expired, response) = oneshot::channel();
         engine.dial_tcp(dst(), DialInstant::now(), expired);

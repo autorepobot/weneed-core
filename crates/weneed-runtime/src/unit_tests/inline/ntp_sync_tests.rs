@@ -403,11 +403,21 @@ fn proxy_udp_detour_domain_skips_local_dns() {
                 "local DNS must not be called for proxy detour without domainResolver",
             ))
         }
+
+        fn lookup_named(
+            &self,
+            _: DnsResolverId,
+            _: &DomainName,
+            _: ResolveQuery,
+        ) -> Result<Vec<IpAddr>, weneed_routing_core::ResolveError> {
+            Ok(vec![Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()])
+        }
     }
 
     struct MockNtpDetourBackend {
         platform: PlatformNetwork,
         server_addr: SocketAddr,
+        stalled: Mutex<Vec<(Instant, CancellationToken)>>,
         seen: Mutex<Vec<(usize, weneed_routing_core::Destination)>>,
     }
 
@@ -446,6 +456,12 @@ fn proxy_udp_detour_domain_skips_local_dns() {
             >,
         > {
             Box::pin(async move {
+                if matches!(target.host(), Host::Ip(_)) {
+                    assert!(!cancel.is_cancelled());
+                    self.stalled.lock().unwrap().push((deadline, cancel));
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return Err(crate::PlatformNetworkError::DeadlineExceeded);
+                }
                 self.seen
                     .lock()
                     .unwrap()
@@ -491,6 +507,7 @@ fn proxy_udp_detour_domain_skips_local_dns() {
         let backend = Arc::new(MockNtpDetourBackend {
             platform: PlatformNetwork::default(),
             server_addr: srv_addr,
+            stalled: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
         });
         let backend_trait: Arc<dyn crate::dial_detour::DetourBackend> = backend.clone();
@@ -501,7 +518,7 @@ fn proxy_udp_detour_domain_skips_local_dns() {
         });
         let platform = PlatformNetwork::default().with_detour_hub(Some(hub));
         let clock = Arc::new(NtpClock::new(true));
-        let prepared = PreparedNtpSync {
+        let mut prepared = PreparedNtpSync {
             plan: NativeNtpPlan {
                 enabled: true,
                 server: "ntp.example.test".into(),
@@ -543,5 +560,18 @@ fn proxy_udp_detour_domain_skips_local_dns() {
             );
         }
         srv_task.await.unwrap();
+
+        tokio::time::pause();
+        prepared.plan.domain_resolver = Some(DnsResolverId::from_index(0));
+        let start = tokio::time::Instant::now().into_std();
+        let err = sync_once(&prepared, &cancel).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let stalled = backend.stalled.lock().unwrap();
+        assert_eq!(stalled.len(), 2);
+        assert!(!stalled[0].1.same_authority(&stalled[1].1));
+        assert_eq!(stalled[0].0, start + Duration::from_secs(1));
+        assert_eq!(stalled[1].0, start + Duration::from_secs(2));
+        assert!(stalled.iter().all(|(_, token)| token.is_cancelled()));
+        assert!(!cancel.is_cancelled());
     });
 }

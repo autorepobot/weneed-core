@@ -42,9 +42,9 @@ use weneed_netstack_tokio::{
 use super::stack::{
     AcceptedWgIcmpEcho, AcceptedWgTcpFlow, AcceptedWgUdpFlow, FlowKey, InboundUdpReply,
     InboundUdpSession, PingKey, StackCmd, WgStackAcceptedReceivers, WgStackConfig, WgTcpStream,
-    WgUdpDatagram, WgUdpNatMode, WgUdpNatSessionKey, WgVirtualStack, WgVirtualStackHandle,
-    CONNECT_FALLBACK_POLL_INTERVAL, accepted_wg_udp_flow, confirmation_limit, connect_timed_out,
-    stack_stopped,
+    WgUdpDatagram, WgUdpNatMode, WgUdpNatSessionKey, WgUdpPortGuard, WgVirtualStack,
+    WgVirtualStackHandle, CONNECT_FALLBACK_POLL_INTERVAL, accepted_wg_udp_flow, confirmation_limit,
+    connect_timed_out, stack_stopped,
 };
 
 const MAX_RECV_BATCH_PER_POLL: usize = 64;
@@ -1533,6 +1533,7 @@ impl SupervisorState {
     async fn handle_cmd(
         &mut self,
         cmd: StackCmd,
+        released: &mpsc::UnboundedSender<u16>,
         udp_netstack: Option<&NetstackUdpChannel>,
     ) -> bool {
         match cmd {
@@ -1595,17 +1596,18 @@ impl SupervisorState {
                 let res = self.shared.alloc_udp_port().map(|port| {
                     let (tx, rx) = mpsc::channel(256);
                     self.outbound_udp.insert(port, tx);
-                    (port, self.local_v4, self.local_v6, rx)
+                    let guard = WgUdpPortGuard { port, released: released.clone() };
+                    (guard, self.local_v4, self.local_v6, rx)
                 });
                 let _ = reply_tx.send(res);
             }
             StackCmd::SendOutboundUdp {
-                local_port,
+                guard,
                 src,
                 dst,
                 payload,
             } => {
-                if self.outbound_udp.contains_key(&local_port)
+                if self.outbound_udp.contains_key(&guard.port)
                     && let Some(udp_chan) = udp_netstack
                     && let Err(err) = udp_chan.send_from(
                         sock_to_netstack(src),
@@ -1616,10 +1618,6 @@ impl SupervisorState {
                 {
                     return false;
                 }
-            }
-            StackCmd::CloseOutboundUdp { local_port } => {
-                self.outbound_udp.remove(&local_port);
-                self.shared.release_udp_port(local_port);
             }
             StackCmd::SendIcmpEcho {
                 dst,
@@ -2116,6 +2114,7 @@ async fn wait_tcp_terminal<F: Future<Output = io::Result<Option<NsTcpState>>>>(
 }
 
 async fn run_weneed_wg_supervisor(mut args: SupervisorArgs) {
+    let (released, mut closed_ports) = mpsc::unbounded_channel::<u16>();
     let (inbound_udp_reply_tx, mut inbound_udp_reply_rx) = mpsc::channel::<InboundUdpReply>(512);
     let backend_closed_notify = Arc::clone(&args.shared.backend_closed_notify);
     let flood_yield_notify = Arc::clone(&args.shared.flood_yield_notify);
@@ -2173,9 +2172,16 @@ async fn run_weneed_wg_supervisor(mut args: SupervisorArgs) {
                 }
             }
             Some(_) = state.connect_tasks.join_next(), if !state.connect_tasks.is_empty() => {}
+            Some(port) = closed_ports.recv() => {
+                state.outbound_udp.remove(&port);
+                state.shared.release_udp_port(port);
+            }
             cmd = args.cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if !state.handle_cmd(cmd, args.udp_netstack.as_ref()).await {
+                while let Some(port) = cmd.reclaim_udp_port(&mut closed_ports, &mut state.outbound_udp) {
+                    state.shared.release_udp_port(port);
+                }
+                if !state.handle_cmd(cmd, &released, args.udp_netstack.as_ref()).await {
                     break;
                 }
             }
@@ -2251,6 +2257,24 @@ async fn run_weneed_wg_supervisor(mut args: SupervisorArgs) {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn pending_udp_release_is_reclaimed_before_allocation() {
+        let shared = WeneedWgShared::new(1);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut outbound_udp = HashMap::from([(49152, tx)]);
+        shared.ports.lock().unwrap().used_udp_ports.extend(49152..=u16::MAX);
+        let (released, mut ports) = mpsc::unbounded_channel();
+        drop(WgUdpPortGuard { port: 49152, released });
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = StackCmd::OpenOutboundUdp { reply_tx };
+        while let Some(port) = cmd.reclaim_udp_port(&mut ports, &mut outbound_udp) {
+            shared.release_udp_port(port);
+        }
+        assert!(outbound_udp.is_empty());
+        assert_eq!(shared.alloc_udp_port().unwrap(), 49152);
+        assert!(ports.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn unpolled_connect_releases_its_reserved_port_and_notification() {

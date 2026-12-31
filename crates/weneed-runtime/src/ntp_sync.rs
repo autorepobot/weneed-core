@@ -16,11 +16,13 @@ use weneed_config_adapter::{
     SendThroughAddressPlan,
 };
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{DnsResolverId, DomainName, Host, IngressContext, Network, ResolveQuery, Resolver};
+use weneed_routing_core::{
+    Destination, DnsResolverId, DomainName, Host, IngressContext, Network, ResolveQuery, Resolver,
+};
 
 use crate::LogRuntime;
 #[cfg(feature = "udp-relay")]
-use crate::dial_detour::PlatformNetworkDetourExt as _;
+use crate::dial_detour::{DetourDialer, PlatformNetworkDetourExt as _};
 use crate::outbound_group::OutboundGroupRegistry;
 use crate::{PlatformNetwork, PlatformNetworkPurpose};
 
@@ -436,7 +438,15 @@ async fn run_ntp_loop(
 enum ResolvedDetourTarget {
     Direct(Box<NtpDirectTarget>),
     #[cfg(feature = "udp-relay")]
-    Proxy { outbound_index: usize },
+    Proxy(DetourDialer),
+}
+
+fn ntp_destination(plan: &NativeNtpPlan) -> io::Result<Destination> {
+    let host = match plan.server.parse::<IpAddr>() {
+        Ok(ip) => Host::Ip(ip.to_canonical()),
+        Err(_) => Host::Domain(DomainName::from_hostname(&plan.server).map_err(io::Error::other)?),
+    };
+    Ok(Destination::new(Network::Udp, host, plan.port))
 }
 
 fn resolve_detour_target(prepared: &PreparedNtpSync) -> io::Result<ResolvedDetourTarget> {
@@ -450,14 +460,7 @@ fn resolve_detour_target(prepared: &PreparedNtpSync) -> io::Result<ResolvedDetou
         })));
     };
     let leaf_idx = if let Some(groups) = &prepared.groups {
-        let host = match prepared.plan.server.parse::<IpAddr>() {
-            Ok(ip) => Host::Ip(ip.to_canonical()),
-            Err(_) => Host::Domain(
-                DomainName::from_hostname(prepared.plan.server.as_ref())
-                    .map_err(io::Error::other)?,
-            ),
-        };
-        let dest = weneed_routing_core::Destination::new(Network::Udp, host, prepared.plan.port);
+        let dest = ntp_destination(&prepared.plan)?;
         let (resolved, _) = groups
             .resolve_outbound(detour_idx, &dest, &IngressContext::default())
             .map_err(|_| io::Error::other("NTP detour outbound group resolution failed"))?;
@@ -466,71 +469,19 @@ fn resolve_detour_target(prepared: &PreparedNtpSync) -> io::Result<ResolvedDetou
         detour_idx
     };
     match prepared.leaves.get(leaf_idx) {
-        Some(NtpDetourLeaf::Direct(direct)) => {
-            Ok(ResolvedDetourTarget::Direct(Box::new(NtpDirectTarget {
-                platform: direct.platform.clone(),
-                source: direct.source,
-                dial_sources: direct.dial_sources,
-                domain_resolver: prepared.plan.domain_resolver.or(direct.domain_resolver),
-                egress_filter: direct.egress_filter.clone(),
-            })))
-        }
+        Some(NtpDetourLeaf::Direct(direct)) => Ok(ResolvedDetourTarget::Direct(direct.clone())),
         #[cfg(feature = "udp-relay")]
-        Some(NtpDetourLeaf::Proxy { outbound_index }) => Ok(ResolvedDetourTarget::Proxy {
-            outbound_index: *outbound_index,
-        }),
+        Some(NtpDetourLeaf::Proxy { outbound_index }) => prepared
+            .platform
+            .clone()
+            .with_detour_index(Some(*outbound_index))
+            .detour_dialer()
+            .map(ResolvedDetourTarget::Proxy)
+            .ok_or_else(|| io::Error::other("NTP proxy detour missing DetourHub")),
         _ => Err(io::Error::other(
             "NTP proxy UDP detour outbound does not support UDP relay",
         )),
     }
-}
-
-async fn sync_once_direct(
-    prepared: &PreparedNtpSync,
-    direct: &NtpDirectTarget,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> io::Result<(i64, u64)> {
-    let mut addrs = resolve_ntp_addrs(
-        prepared,
-        prepared.plan.server.as_ref(),
-        prepared.plan.port,
-        direct.domain_resolver,
-        deadline,
-        cancel,
-    )
-    .await?;
-    if let Some(filter) = direct.egress_filter.as_ref() {
-        addrs.retain(|remote| filter.allows(Network::Udp, *remote));
-        if addrs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "NTP target blocked by direct egress filter",
-            ));
-        }
-    }
-
-    let mut last_err = io::Error::other("no NTP addresses resolved");
-    for remote in addrs {
-        if Instant::now() >= deadline || cancel.is_cancelled() {
-            break;
-        }
-        match exchange_sntp_udp(
-            prepared,
-            &direct.platform,
-            remote,
-            direct.source,
-            direct.dial_sources,
-            deadline,
-            cancel,
-        )
-        .await
-        {
-            Ok(sample) => return Ok(sample),
-            Err(err) => last_err = err,
-        }
-    }
-    Err(last_err)
 }
 
 async fn sync_once(
@@ -538,79 +489,90 @@ async fn sync_once(
     cancel: &CancellationToken,
 ) -> io::Result<(i64, u64)> {
     let timeout = Duration::from_secs(prepared.plan.timeout_secs.max(1));
-    let deadline = Instant::now() + timeout;
-
-    match resolve_detour_target(prepared)? {
-        ResolvedDetourTarget::Direct(direct) => {
-            sync_once_direct(prepared, &direct, deadline, cancel).await
+    let deadline = tokio::time::Instant::now().into_std() + timeout;
+    let target = resolve_detour_target(prepared)?;
+    let configured = prepared.plan.domain_resolver;
+    let (resolver, filter) = match &target {
+        ResolvedDetourTarget::Direct(direct) => (
+            configured.or(direct.domain_resolver),
+            direct.egress_filter.as_deref(),
+        ),
+        #[cfg(feature = "udp-relay")]
+        ResolvedDetourTarget::Proxy(dialer) if configured.is_none() => {
+            // Leave the domain intact for remote resolution.
+            let dest = ntp_destination(&prepared.plan)?;
+            return exchange_sntp_detour_udp(prepared, dialer, dest, deadline, cancel).await;
         }
         #[cfg(feature = "udp-relay")]
-        ResolvedDetourTarget::Proxy { outbound_index } => {
-            let dialer = prepared
-                .platform
-                .clone()
-                .with_detour_index(Some(outbound_index))
-                .detour_dialer()
-                .ok_or_else(|| io::Error::other("NTP proxy detour missing DetourHub"))?;
-            if let Some(resolver_id) = prepared.plan.domain_resolver {
-                let addrs = resolve_ntp_addrs(
-                    prepared,
-                    prepared.plan.server.as_ref(),
-                    prepared.plan.port,
-                    Some(resolver_id),
-                    deadline,
-                    cancel,
-                )
-                .await?;
-                let mut last_err = io::Error::other("no NTP addresses resolved");
-                for remote in addrs {
-                    if Instant::now() >= deadline || cancel.is_cancelled() {
-                        break;
-                    }
-                    let dest = weneed_routing_core::Destination::new(
-                        Network::Udp,
-                        Host::Ip(remote.ip().to_canonical()),
-                        remote.port(),
-                    );
-                    match exchange_sntp_detour_udp(prepared, &dialer, dest, deadline, cancel).await
-                    {
-                        Ok(sample) => return Ok(sample),
-                        Err(err) => last_err = err,
-                    }
-                }
-                Err(last_err)
-            } else {
-                // Skip local DNS when detour is set and domainResolver is omitted.
-                let host = match prepared.plan.server.parse::<IpAddr>() {
-                    Ok(ip) => Host::Ip(ip.to_canonical()),
-                    Err(_) => Host::Domain(
-                        DomainName::from_hostname(prepared.plan.server.as_ref())
-                            .map_err(io::Error::other)?,
-                    ),
-                };
-                let dest = weneed_routing_core::Destination::new(
-                    Network::Udp,
-                    host,
-                    prepared.plan.port,
-                );
-                exchange_sntp_detour_udp(prepared, &dialer, dest, deadline, cancel).await
-            }
+        ResolvedDetourTarget::Proxy(_) => (configured, None),
+    };
+    let mut addrs = resolve_ntp_addrs(prepared, resolver, deadline, cancel).await?;
+    if let Some(filter) = filter {
+        addrs.retain(|remote| filter.allows(Network::Udp, *remote));
+    }
+
+    for (index, &remote) in addrs.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        let now = tokio::time::Instant::now().into_std();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // Share the remaining time after DNS, filtering and previous attempts.
+        let remaining = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
+        let until = now + (deadline - now) / remaining;
+        let result = match &target {
+            ResolvedDetourTarget::Direct(direct) => {
+                exchange_sntp_udp(prepared, direct, remote, until, cancel).await
+            }
+            #[cfg(feature = "udp-relay")]
+            ResolvedDetourTarget::Proxy(dialer) => {
+                let host = Host::Ip(remote.ip().to_canonical());
+                let dest = Destination::new(Network::Udp, host, remote.port());
+                exchange_sntp_detour_udp(prepared, dialer, dest, until, cancel).await
+            }
+        };
+        if result.is_ok() || remaining == 1 {
+            return result;
+        }
+    }
+    // A successful lookup is nonempty. Only the direct filter can remove every address.
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "NTP target blocked by direct egress filter",
+    ))
+}
+
+#[cfg(feature = "udp-relay")]
+struct DetourAttempt(CancellationToken);
+
+#[cfg(feature = "udp-relay")]
+impl Drop for DetourAttempt {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
 #[cfg(feature = "udp-relay")]
 async fn exchange_sntp_detour_udp(
     prepared: &PreparedNtpSync,
-    dialer: &crate::dial_detour::DetourDialer,
-    dest: weneed_routing_core::Destination,
+    dialer: &DetourDialer,
+    dest: Destination,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<(i64, u64)> {
-    let open = dialer
-        .open_udp(dest, deadline, cancel.clone())
-        .await
-        .map_err(|err| io::Error::other(format!("NTP proxy UDP detour failed: {err:?}")))?;
+    let attempt = DetourAttempt(CancellationToken::new());
+    let open = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+        () = tokio::time::sleep_until(deadline.into()) => return Err(io::ErrorKind::TimedOut.into()),
+        result = dialer.open_udp(dest, deadline, attempt.0.clone()) => result,
+    }
+    .map_err(|err| io::Error::other(format!("NTP proxy UDP detour failed: {err:?}")))?;
+    if tokio::time::Instant::now().into_std() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let Some(conn) = open.connection else {
         return Err(io::Error::other(
             "NTP proxy UDP detour outbound returned no UDP session",
@@ -662,28 +624,27 @@ mod datagram_retirement;
 
 async fn exchange_sntp_udp(
     prepared: &PreparedNtpSync,
-    dial_platform: &PlatformNetwork,
+    direct: &NtpDirectTarget,
     remote: SocketAddr,
-    source: Option<IpAddr>,
-    dial_sources: DirectDialSources,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<(i64, u64)> {
-    dial_platform
+    direct
+        .platform
         .check_tun_self_loop(remote.ip())
         .map_err(|err| io::Error::other(format!("NTP blocked on TUN self-loop: {err:?}")))?;
-    let bind_ip = source
+    let unspecified = match remote {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let bind_ip = direct
+        .source
         .filter(|ip| ip.is_ipv4() == remote.is_ipv4())
-        .or_else(|| dial_sources.for_address(remote.ip()))
-        .unwrap_or_else(|| {
-            if remote.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            } else {
-                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-            }
-        });
+        .or_else(|| direct.dial_sources.for_address(remote.ip()))
+        .unwrap_or(unspecified);
     let bind_addr = SocketAddr::new(bind_ip, 0);
-    let std_sock = dial_platform
+    let std_sock = direct
+        .platform
         .create_bound_udp(PlatformNetworkPurpose::FreedomUdp, bind_addr, deadline, cancel)
         .map_err(|err| io::Error::other(format!("NTP UDP bind failed: {err:?}")))?;
     std_sock.set_nonblocking(true)?;
@@ -712,12 +673,12 @@ async fn exchange_sntp_udp(
 
 async fn resolve_ntp_addrs(
     prepared: &PreparedNtpSync,
-    host: &str,
-    port: u16,
     domain_resolver: Option<DnsResolverId>,
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<Vec<SocketAddr>> {
+    let host: &str = &prepared.plan.server;
+    let port = prepared.plan.port;
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
     }
