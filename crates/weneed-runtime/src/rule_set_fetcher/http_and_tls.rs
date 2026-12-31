@@ -1132,10 +1132,10 @@ mod rule_set_http1_response_tests {
         let prefix: &[u8] = b"HTTP/1.1 200 OK\r\nETag: \"final\"\r\n";
         let body: &[u8] = b"198.51.100.0/24\n";
         let chunked_body: &[u8] = b"10\r\n198.51.100.0/24\n\r\n0\r\n\r\n";
-        let cases: [(&[u8], Option<u64>, bool, &[u8]); 3] = [
-            (b"Content-Length: 16", Some(16), false, body),
-            (b"Transfer-Encoding: chunked", None, true, chunked_body),
-            (b"Connection: close", None, false, body),
+        let cases = [
+            (b"Content-Length: 16".as_slice(), Some(16_u64), false, body),
+            (b"Transfer-Encoding: chunked".as_slice(), None, true, chunked_body),
+            (b"Connection: close".as_slice(), None, false, body),
         ];
         for (framing, length, chunked, body) in cases {
             let mut buf = [interim, prefix, framing, b"\r\n\r\n", body].concat();
