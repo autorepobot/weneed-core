@@ -298,14 +298,10 @@ fn build_http1_request(ctx: &HttpExchangeCtx<'_>) -> Vec<u8> {
     req
 }
 
-fn parse_http1_headers(head_bytes: &[u8]) -> Result<ParsedHttp1Headers, FetchError> {
+fn parse_http1_headers(head_bytes: &[u8], status: u16) -> Result<ParsedHttp1Headers, FetchError> {
     let head_text = std::str::from_utf8(head_bytes)
         .map_err(|_| FetchError::MalformedResponse("HTTP response headers not UTF-8"))?;
-    let mut lines = head_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or(FetchError::MalformedResponse("missing HTTP status line"))?;
-    let status = parse_status_line(status_line)?;
+    let lines = head_text.split("\r\n").skip(1);
 
     let mut location = None;
     let mut etag = None;
@@ -352,6 +348,50 @@ fn parse_http1_headers(head_bytes: &[u8]) -> Result<ParsedHttp1Headers, FetchErr
     })
 }
 
+enum Http1Head {
+    NeedMore,
+    Skipped,
+    Final(ParsedHttp1Headers, usize),
+}
+
+fn parse_http1_head(buf: &mut Vec<u8>) -> Result<Http1Head, FetchError> {
+    let boundary = find_double_crlf(buf);
+    // Allow up to three bytes of an incomplete delimiter.
+    if boundary.unwrap_or(buf.len().saturating_sub(3)) > MAX_RESPONSE_HEADER_BYTES {
+        return Err(FetchError::MalformedResponse(
+            "HTTP response headers exceed 16 KiB",
+        ));
+    }
+    let Some(end) = boundary else {
+        return Ok(Http1Head::NeedMore);
+    };
+    let head = buf
+        .get(..end)
+        .ok_or(FetchError::MalformedResponse("invalid HTTP header boundary"))?;
+    let line_end = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len());
+    let mut parts = head
+        .get(..line_end)
+        .ok_or(FetchError::MalformedResponse("invalid HTTP status line boundary"))?
+        .splitn(3, |&byte| byte == b' ');
+    let version = parts.next().unwrap_or_default();
+    if !version.starts_with(b"HTTP/1.") || !version.is_ascii() {
+        return Err(FetchError::MalformedResponse("expected HTTP/1.x status line"));
+    }
+    let status = parts
+        .next()
+        .and_then(|code| http::StatusCode::from_bytes(code).ok())
+        .ok_or(FetchError::MalformedResponse("invalid HTTP status code"))?
+        .as_u16();
+    if matches!(status, 100 | 102..=199) {
+        buf.drain(..end.saturating_add(4));
+        return Ok(Http1Head::Skipped);
+    }
+    Ok(Http1Head::Final(parse_http1_headers(head, status)?, end))
+}
+
 pub(super) async fn execute_http1_exchange(
     mut stream: HttpCarrier,
     ctx: &HttpExchangeCtx<'_>,
@@ -361,14 +401,11 @@ pub(super) async fn execute_http1_exchange(
     flush_deadline(&mut stream, ctx.deadline, ctx.cancel).await?;
 
     let mut header_buf = Vec::with_capacity(2048);
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&header_buf) {
-            break pos;
-        }
-        if header_buf.len() >= MAX_RESPONSE_HEADER_BYTES {
-            return Err(FetchError::MalformedResponse(
-                "HTTP response headers exceed 16 KiB",
-            ));
+    let (parsed, header_end) = loop {
+        match parse_http1_head(&mut header_buf)? {
+            Http1Head::Final(parsed, end) => break (parsed, end),
+            Http1Head::Skipped => continue,
+            Http1Head::NeedMore => {}
         }
         let mut tmp = [0u8; 4096];
         let n = read_deadline(&mut stream, &mut tmp, ctx.deadline, ctx.cancel).await?;
@@ -381,27 +418,13 @@ pub(super) async fn execute_http1_exchange(
             .get(..n)
             .ok_or(FetchError::MalformedResponse("HTTP read exceeded buffer"))?;
         header_buf.extend_from_slice(chunk);
-        if header_buf.len() > MAX_RESPONSE_HEADER_BYTES + 4096 {
-            return Err(FetchError::MalformedResponse(
-                "HTTP response headers exceed 16 KiB",
-            ));
-        }
     };
-    let head_bytes = header_buf
-        .get(..header_end)
-        .ok_or(FetchError::MalformedResponse("invalid HTTP header boundary"))?;
-    if head_bytes.len() > MAX_RESPONSE_HEADER_BYTES {
-        return Err(FetchError::MalformedResponse(
-            "HTTP response headers exceed 16 KiB",
-        ));
-    }
     let leftover = header_buf
         .get(header_end.saturating_add(4)..)
         .ok_or(FetchError::MalformedResponse(
             "invalid HTTP header delimiter",
         ))?;
 
-    let parsed = parse_http1_headers(head_bytes)?;
     if parsed.status != 200 {
         return Ok(Http1Response {
             status: parsed.status,
@@ -437,22 +460,6 @@ pub(super) async fn execute_http1_exchange(
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_status_line(line: &str) -> Result<u16, FetchError> {
-    let mut parts = line.splitn(3, ' ');
-    let version = parts
-        .next()
-        .ok_or(FetchError::MalformedResponse("missing HTTP version"))?;
-    if !version.starts_with("HTTP/1.") {
-        return Err(FetchError::MalformedResponse("expected HTTP/1.x status line"));
-    }
-    let code_str = parts
-        .next()
-        .ok_or(FetchError::MalformedResponse("missing HTTP status code"))?;
-    code_str
-        .parse::<u16>()
-        .map_err(|_| FetchError::MalformedResponse("invalid HTTP status code"))
 }
 
 async fn read_exact_len_body(
@@ -1098,5 +1105,85 @@ mod rule_set_h2_wire_window_tests {
             "Rule-set HTTP/2 fetcher must send Stream 0 WINDOW_UPDATE increment 4_128_769 (4 MiB - 65,535)"
         );
         assert_eq!(capture.connection_window_increment, 4_128_769);
+    }
+}
+
+#[cfg(test)]
+mod rule_set_http1_response_tests {
+    use super::*;
+
+    fn step(buf: &mut Vec<u8>) -> Http1Head {
+        parse_http1_head(buf).unwrap()
+    }
+
+    fn expect_final(buf: &mut Vec<u8>) -> (ParsedHttp1Headers, usize) {
+        let Http1Head::Final(parsed, end) = step(buf) else {
+            panic!("expected final HTTP response");
+        };
+        (parsed, end)
+    }
+
+    #[test]
+    fn informational_headers_preserve_final_response() {
+        let interim: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n\
+                               HTTP/1.1 102 Processing\r\n\r\n\
+                               HTTP/1.1 103 Early Hints\r\nX-Test: \x80\xff\r\n\r\n\
+                               HTTP/1.1 103 \xff\r\nETag: \"hint\"\r\n\r\n";
+        let prefix: &[u8] = b"HTTP/1.1 200 OK\r\nETag: \"final\"\r\n";
+        let body: &[u8] = b"198.51.100.0/24\n";
+        let chunked_body: &[u8] = b"10\r\n198.51.100.0/24\n\r\n0\r\n\r\n";
+        let cases: [(&[u8], Option<u64>, bool, &[u8]); 3] = [
+            (b"Content-Length: 16", Some(16), false, body),
+            (b"Transfer-Encoding: chunked", None, true, chunked_body),
+            (b"Connection: close", None, false, body),
+        ];
+        for (framing, length, chunked, body) in cases {
+            let mut buf = [interim, prefix, framing, b"\r\n\r\n", body].concat();
+            assert!((0..4).all(|_| matches!(step(&mut buf), Http1Head::Skipped)));
+            let (parsed, end) = expect_final(&mut buf);
+            assert_eq!((parsed.status, parsed.etag.as_deref()), (200, Some("\"final\"")));
+            assert_eq!((parsed.content_length, parsed.chunked), (length, chunked));
+            assert_eq!(buf.get(end + 4..), Some(body));
+        }
+    }
+
+    #[test]
+    fn informational_headers_preserve_split_response() {
+        let mut buf = b"HTTP/1.1 103 Early Hints\r\nX-Test: ".to_vec();
+        buf.resize(MAX_RESPONSE_HEADER_BYTES, b'a');
+        buf.extend_from_slice(b"\r\n\r");
+        assert!(matches!(step(&mut buf), Http1Head::NeedMore));
+        buf.extend_from_slice(b"\nHTTP/1.1 200");
+        assert!(matches!(step(&mut buf), Http1Head::Skipped));
+        assert!(matches!(step(&mut buf), Http1Head::NeedMore));
+        assert_eq!(buf, b"HTTP/1.1 200");
+        buf.extend_from_slice(b" OK\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(expect_final(&mut buf).0.status, 200);
+    }
+
+    #[test]
+    fn informational_headers_preserve_terminal_status_and_validation() {
+        let mut buf =
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n".to_vec();
+        assert!(matches!(step(&mut buf), Http1Head::Skipped));
+        assert_eq!(expect_final(&mut buf).0.status, 304);
+        let mut buf = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                        Upgrade: websocket\r\n\r\n"
+            .to_vec();
+        assert_eq!(expect_final(&mut buf).0.status, 101);
+
+        let invalid = b"HTTP/1.1 200 OK\r\nX-Test: \xff\r\n\r\n".to_vec();
+        let oversized = vec![b'a'; MAX_RESPONSE_HEADER_BYTES + 4];
+        let bad_status = b"HTTP/1.1 0103 Early Hints\r\n\r\n".to_vec();
+        for (mut buf, expected) in [
+            (invalid, "HTTP response headers not UTF-8"),
+            (oversized, "HTTP response headers exceed 16 KiB"),
+            (bad_status, "invalid HTTP status code"),
+        ] {
+            assert!(matches!(
+                parse_http1_head(&mut buf),
+                Err(FetchError::MalformedResponse(message)) if message == expected
+            ));
+        }
     }
 }
