@@ -138,7 +138,13 @@ fn order_ranked_selection_candidates(
     let mut fallback: Vec<Box<str>> =
         if plan.strategy == weneed_routing_core::NetworkSelectionStrategy::Fallback {
             match &plan.fallback_types {
-                Some(fb_types) => collect_ranked_for_types(candidates, fb_types),
+                Some(fb_types) => {
+                    // Overlapping types must not spend a fallback slot on
+                    // an interface already racing for this same address.
+                    let mut alternatives = collect_ranked_for_types(candidates, fb_types);
+                    alternatives.retain(|iface| !primary.contains(iface));
+                    alternatives
+                }
                 None => candidates
                     .iter()
                     .filter(|iface| {

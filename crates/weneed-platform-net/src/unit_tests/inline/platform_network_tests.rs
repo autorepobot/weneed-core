@@ -1494,6 +1494,46 @@ fn synthetic_multi_nic_routing_snapshot() -> weneed_network_source::host_routes:
 }
 
 #[test]
+fn network_selection_reserves_fallback_for_a_distinct_interface() {
+    use weneed_network_source::host_routes::RouteSelectionPolicy;
+    use weneed_routing_core::{HostNetworkType, NetworkSelectionPlan, NetworkSelectionStrategy};
+
+    let snapshot = synthetic_multi_nic_routing_snapshot();
+    let plan = NetworkSelectionPlan {
+        strategy: NetworkSelectionStrategy::Fallback,
+        types: Some(Box::new([HostNetworkType::Ethernet])),
+        fallback_types: Some(Box::new([HostNetworkType::Ethernet, HostNetworkType::Wifi])),
+        fallback_delay_ms: 300,
+    };
+    let excluded = [Box::from("eth_excl")];
+    let policy = RouteSelectionPolicy {
+        excluded_ifnames: &excluded,
+        ..RouteSelectionPolicy::default()
+    };
+    let selection = super::resolve_network_selection_from_snapshot(
+        &snapshot,
+        Some("203.0.113.2".parse().expect("documentation address")),
+        false,
+        &plan,
+        &policy,
+        None,
+    );
+    let super::NetworkSelectionCandidates::Ordered {
+        primary, fallback, ..
+    } = selection
+    else {
+        panic!("expected a ranked list")
+    };
+    assert_eq!(primary.first().map(AsRef::as_ref), Some("eth0"));
+    assert!(
+        fallback.iter().all(|name| !primary.contains(name)),
+        "{fallback:?}"
+    );
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].as_ref(), "wlan0");
+}
+
+#[test]
 fn fine_grained_route_selection_prefers_on_link_and_static_lpm_while_skipping_tun_and_excluded() {
     use weneed_network_source::host_routes::{
         RouteMatchKind, RouteSelectionOutcome, RouteSelectionPolicy, select_host_route_for_ip,

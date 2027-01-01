@@ -548,9 +548,10 @@ fn next_attempt(
         if now >= gate || (active == 0 && primary_index.is_none()) {
             return Some((fallback_index, now));
         }
-        // Keep a slot free for the first fallback.
+        // The global deadline wins ties. Only reserve a slot when the
+        // fallback can actually use it before the operation expires.
         if let Some(index) = primary_index
-            && active < max_concurrent - 1
+            && (gate >= deadline || active < max_concurrent - 1)
         {
             let at = ordinary_at(&pending[index]);
             if at < gate {
@@ -794,7 +795,7 @@ mod tests {
                 candidates[0].1,
                 NetworkSelectionCandidates::NoMatchingInterface
             );
-            let attempts = build_selected_attempts(&platform, candidates, 300).unwrap();
+            let attempts = build_selected_attempts(&platform, candidates, 300).expect("remaining eligible family");
             assert_eq!(attempts.len(), 1);
             assert_eq!(attempts[0].target.address, accepted);
             assert_eq!(attempt_bind_interface(&attempts[0]), Some("wifi"));
@@ -829,7 +830,7 @@ mod tests {
                 ],
                 300,
             )
-            .unwrap();
+            .expect("eligible adapters for each address");
             assert_eq!(attempt_bind_interface(&attempts[0]), None);
             assert_eq!(attempt_bind_interface(&attempts[1]), Some("wifi"));
             assert_eq!(attempt_bind_interface(&attempts[2]), Some("ethernet"));
@@ -859,7 +860,7 @@ mod tests {
             Some(TcpDispatchError::RouteRejected)
         );
         let targets = addresses.map(selection_target);
-        let unselected = build_direct_attempts(&platform, &targets, None, 300).unwrap();
+        let unselected = build_direct_attempts(&platform, &targets, None, 300).expect("unconstrained direct candidates");
         assert_eq!(
             unselected
                 .iter()
@@ -1165,7 +1166,7 @@ mod tests {
         > {
             let behavior = if target.is_ipv4() { self.v4 } else { self.v6 };
             if let Some(started) = &self.started {
-                let _ = started.send((target, tokio::time::Instant::now()));
+                started.send((target, tokio::time::Instant::now())).expect("attempt observer");
             }
             Box::pin(async move {
                 match behavior {
@@ -1277,7 +1278,7 @@ mod tests {
                 ],
                 300,
             )
-            .unwrap();
+            .expect("preferred and fallback adapters");
             let cancel = CancellationToken::new();
             let race_cancel = cancel.clone();
             let task = tokio::spawn(async move {
@@ -1297,21 +1298,21 @@ mod tests {
             });
             let first = tokio::time::timeout(Duration::from_secs(2), observed.recv())
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("first attempt did not start")
+                .expect("first attempt observer closed");
             assert_eq!(first.0, primary);
             if cap == 3 {
                 let second = tokio::time::timeout(Duration::from_secs(2), observed.recv())
                     .await
-                .unwrap()
-                .unwrap();
+                    .expect("second preferred attempt did not start")
+                    .expect("second preferred observer closed");
                 assert_eq!(second.0, other);
                 assert!(second.1.duration_since(first.1) >= Duration::from_millis(300));
             }
             let backup = tokio::time::timeout(Duration::from_secs(2), observed.recv())
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("fallback did not start")
+                .expect("fallback observer closed");
             assert_eq!(backup.0, fallback);
             assert!(backup.1.duration_since(first.1) >= Duration::from_millis(700));
             assert!(backup.1.duration_since(first.1) < Duration::from_millis(1_000));
@@ -1322,7 +1323,7 @@ mod tests {
                     .is_err());
             }
             cancel.cancel();
-            assert_eq!(task.await.unwrap().err(), Some(TcpDispatchError::Cancelled));
+            assert_eq!(task.await.expect("cancelled race task").err(), Some(TcpDispatchError::Cancelled));
         }
     }
 
@@ -1356,7 +1357,7 @@ mod tests {
             ],
             300,
         )
-        .unwrap();
+        .expect("sequential preferred and backup addresses");
         let cancel = CancellationToken::new();
         let result = race_happy_eyeballs(
             attempts,
@@ -1372,11 +1373,47 @@ mod tests {
         )
         .await;
         assert_eq!(result.err(), Some(TcpDispatchError::Platform(refused)));
-        let first = observed.try_recv().unwrap();
-        let second = observed.try_recv().unwrap();
+        let first = observed.try_recv().expect("sequential primary attempt");
+        let second = observed.try_recv().expect("sequential fallback attempt");
         assert_eq!(first.0, primary);
         assert_eq!(second.0, fallback);
         assert!(second.1.duration_since(first.1) < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn unreachable_fallback_gate_cannot_starve_the_second_address_family() {
+        let platform = PlatformNetwork::default();
+        let selection =
+            ordered_selection(NetworkSelectionStrategy::Fallback, &["wifi"], &["cellular"]);
+        let mut pending = VecDeque::from(
+            build_selected_attempts(
+                &platform,
+                [
+                    (selection_target(v6(1, 443)), selection.clone()),
+                    (selection_target(v4(1, 443)), selection),
+                ],
+                300,
+            )
+            .expect("both families have a primary interface"),
+        );
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_millis(600);
+        let (first, gate) = first_attempt(&pending, now, deadline);
+        assert_eq!(gate, Some(deadline));
+        let first = pending.remove(first).expect("primary attempt");
+        assert!(first.target.address.is_ipv6());
+        assert!(!first.is_fallback);
+        let (index, at) = next_attempt(&pending, gate, 1, 2, now, Some(now), deadline)
+            .expect("one slot remains before the deadline");
+        assert_eq!(at, now + Duration::from_millis(300));
+        assert!(pending[index].target.address.is_ipv4());
+        assert!(!pending[index].is_fallback);
+        pending.remove(index).expect("second primary attempt");
+        // Fast failure of both preferred paths may still release the fallback early.
+        assert_eq!(
+            next_attempt(&pending, gate, 0, 2, now, None, deadline),
+            Some((0, now))
+        );
     }
 
     #[test]
@@ -1398,7 +1435,7 @@ mod tests {
                 ],
                 300,
             )
-            .unwrap(),
+            .expect("ranked attempt queue"),
         );
         let now = tokio::time::Instant::now();
         let gate = now + Duration::from_millis(700);
