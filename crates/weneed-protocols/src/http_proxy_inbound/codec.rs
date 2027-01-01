@@ -23,6 +23,56 @@ use super::tls_accept::{
     HttpView, InboundClientIo, MAX_CHUNK_LINE_BYTES, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS,
 };
 
+// The limit counts bytes before the first delimiter, not the delimiter
+// itself or any body bytes read alongside it. Keep a possible partial
+// delimiter when the limit falls inside a fragmented CRLF sequence.
+struct Boundary {
+    delimiter: &'static [u8],
+    limit: usize,
+    scan_from: usize,
+}
+
+impl Boundary {
+    const HEAD: Self = Self {
+        delimiter: b"\r\n\r\n",
+        limit: MAX_HTTP_HEAD_BYTES,
+        scan_from: 0,
+    };
+    const LINE: Self = Self {
+        delimiter: b"\r\n",
+        limit: MAX_CHUNK_LINE_BYTES,
+        scan_from: 0,
+    };
+
+    fn locate(&mut self, input: &[u8]) -> Result<Option<usize>, ()> {
+        let pending = input.get(self.scan_from..).ok_or(())?;
+        if let Some(at) = pending
+            .windows(self.delimiter.len())
+            .position(|w| w == self.delimiter)
+        {
+            let end = self.scan_from + at;
+            return if end <= self.limit {
+                Ok(Some(end))
+            } else {
+                Err(())
+            };
+        }
+        // With no complete match, only these last bytes can start the
+        // delimiter. The next read need not scan the preceding data again.
+        self.scan_from = input.len().saturating_sub(self.delimiter.len() - 1);
+        if input.len() > self.limit
+            && !(self.scan_from..=self.limit).any(|start| {
+                input
+                    .get(start..)
+                    .is_some_and(|tail| self.delimiter.starts_with(tail))
+            })
+        {
+            return Err(());
+        }
+        Ok(None)
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "Anti-smuggling HTTP/1.1 request head parser validates request line, headers, Host, Upgrade, framing, and keep-alive atomically"
@@ -35,12 +85,13 @@ pub(super) async fn read_proxy_request(
 ) -> Result<Option<ParsedProxyRequest>, StatusCode> {
     let deadline = Instant::now() + timeout;
     let mut chunk = vec![0u8; 4096];
+    let mut boundary = Boundary::HEAD;
     let head_end = loop {
-        if let Some(pos) = prebuf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = boundary
+            .locate(prebuf)
+            .map_err(|()| StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)?
+        {
             break pos;
-        }
-        if prebuf.len() >= MAX_HTTP_HEAD_BYTES {
-            return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
         }
         let n = tokio::select! {
             biased;
@@ -60,9 +111,6 @@ pub(super) async fn read_proxy_request(
         prebuf.extend_from_slice(slice);
     };
 
-    if head_end > MAX_HTTP_HEAD_BYTES {
-        return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
-    }
     let Some(head_bytes) = prebuf.get(..head_end) else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -139,15 +187,12 @@ pub(super) async fn read_proxy_request(
 
     let mut connection_tokens = Vec::new();
     let mut has_conn_close = false;
-    let mut has_conn_keep_alive = false;
     for val in header_map.get_all(CONNECTION) {
         let text = val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
         for tok in text.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             let lower = tok.to_ascii_lowercase();
             if lower == "close" {
                 has_conn_close = true;
-            } else if lower == "keep-alive" {
-                has_conn_keep_alive = true;
             }
             connection_tokens.push(lower);
         }
@@ -159,11 +204,8 @@ pub(super) async fn read_proxy_request(
         proxy_auth_headers.push(s.to_owned());
     }
 
-    let keep_alive = if is_http11 {
-        !has_conn_close
-    } else {
-        has_conn_keep_alive && !has_conn_close
-    };
+    // RFC 9112 section 9.3 forbids a persistent proxy connection with a 1.0 client.
+    let keep_alive = is_http11 && !has_conn_close;
 
     Ok(Some(ParsedProxyRequest {
         method,
@@ -190,15 +232,15 @@ pub(super) async fn read_upstream_response_head<R: NativeSocksRead>(
     policy: Option<&Arc<AsyncPolicyMonitor>>,
 ) -> io::Result<ParsedResponseHead> {
     let mut chunk = vec![0u8; 4096];
+    let mut boundary = Boundary::HEAD;
     let head_end = loop {
-        if let Some(pos) = prebuf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if prebuf.len() >= MAX_HTTP_HEAD_BYTES {
-            return Err(io::Error::new(
+        if let Some(pos) = boundary.locate(prebuf).map_err(|()| {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "upstream HTTP response headers exceed 64 KiB",
-            ));
+            )
+        })? {
+            break pos;
         }
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
@@ -240,11 +282,17 @@ pub(super) async fn read_upstream_response_head<R: NativeSocksRead>(
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad HTTP version")),
     };
     let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-    let status: u16 = code_str
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-numeric status code"))?;
+    let status = StatusCode::from_bytes(code_str.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid three-digit status"))?
+        .as_u16();
     if !(100..=599).contains(&status) || reason.contains(['\r', '\n']) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid status code"));
+    }
+    if status == 101 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected protocol switch on ordinary HTTP proxy",
+        ));
     }
 
     let mut header_map = HeaderMap::new();
@@ -632,11 +680,41 @@ pub(super) fn is_hop_by_hop_header(lower_name: &str, extra_tokens: &[String]) ->
     ) || extra_tokens.iter().any(|t| t == lower_name)
 }
 
+// Only a complete list member is an expectation. A quoted extension may
+// contain commas, escaped quotes and the literal text "100-continue".
+fn expectations(value: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .split(move |ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else {
+                return !quoted && ch == ',';
+            }
+            false
+        })
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+fn append_field(out: &mut String, name: &str, value: &str) {
+    out.push_str(name);
+    out.push_str(": ");
+    out.push_str(value);
+    out.push_str("\r\n");
+}
+
 pub(super) fn serialize_upstream_request_head(
     req: &ParsedProxyRequest,
     canonical_host_hdr: &str,
     origin_target: &str,
-) -> String {
+) -> (String, bool) {
+    let mut expect_continue = false;
     let mut out = String::with_capacity(512);
     let _ = write!(out, "{} {} HTTP/1.1\r\n", req.method.as_str(), origin_target);
     let _ = write!(out, "Host: {canonical_host_hdr}\r\n");
@@ -649,9 +727,20 @@ pub(super) fn serialize_upstream_request_head(
         if lower == "content-length" {
             continue;
         }
-        if let Ok(v) = val.to_str() {
-            let _ = write!(out, "{name}: {v}\r\n");
+        let Ok(value) = val.to_str() else { continue };
+        if lower == "expect" {
+            // Forwarding to HTTP/1.1 must not create a new handshake for
+            // a 1.0 client (RFC 9110 section 10.1.1).
+            let is_continue = |item: &str| item.eq_ignore_ascii_case("100-continue");
+            if !req.is_http11 {
+                for item in expectations(value).filter(|item| !is_continue(item)) {
+                    append_field(&mut out, lower, item);
+                }
+                continue;
+            }
+            expect_continue |= expectations(value).any(is_continue);
         }
+        append_field(&mut out, lower, value);
     }
     match req.framing {
         HttpBodyFraming::None => {}
@@ -663,16 +752,13 @@ pub(super) fn serialize_upstream_request_head(
         }
     }
     out.push_str("\r\n");
-    out
+    (out, expect_continue)
 }
 
 pub(super) fn serialize_client_response_head(resp: &ParsedResponseHead) -> String {
-    let mut out = String::with_capacity(512);
-    if resp.reason.is_empty() {
-        let _ = write!(out, "HTTP/1.1 {}\r\n", resp.status);
-    } else {
-        let _ = write!(out, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
-    }
+    // The space after the status code is required even for an empty reason.
+    let mut out = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    out.reserve(512);
     match (resp.status, resp.client_close) {
         (100..=199, _) => {}
         (_, true) => out.push_str("Connection: close\r\n"),
@@ -683,8 +769,8 @@ pub(super) fn serialize_client_response_head(resp: &ParsedResponseHead) -> Strin
         if lower == "content-length" || is_hop_by_hop_header(lower, &resp.connection_tokens) {
             continue;
         }
-        if let Ok(v) = val.to_str() {
-            let _ = write!(out, "{name}: {v}\r\n");
+        if let Ok(value) = val.to_str() {
+            append_field(&mut out, lower, value);
         }
     }
     match resp.framing {
@@ -770,24 +856,30 @@ pub(super) async fn write_http_error_response(
         let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("\r\n");
-    client.write_all(head.as_bytes()).await?;
-    client.flush().await?;
-    let _ = client.shutdown().await;
-    Ok(())
+    tokio::time::timeout(super::HTTP_CLOSE_GRACE, async {
+        client.write_all(head.as_bytes()).await?;
+        client.flush().await?;
+        client.shutdown().await
+    })
+    .await?
 }
 
 pub(super) async fn read_crlf_line_from_socks<R: NativeSocksRead>(
     reader: &mut R,
     prebuf: &mut Vec<u8>,
 ) -> io::Result<Vec<u8>> {
+    let mut boundary = Boundary::LINE;
     loop {
-        if let Some(pos) = prebuf.windows(2).position(|w| w == b"\r\n") {
-            let line = prebuf.get(..pos).unwrap_or(&[]).to_vec();
+        if let Some(pos) = boundary
+            .locate(prebuf)
+            .map_err(|()| io::Error::new(io::ErrorKind::InvalidData, "chunk line too long"))?
+        {
+            let line = prebuf
+                .get(..pos)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+                .to_vec();
             prebuf.drain(..pos + 2);
             return Ok(line);
-        }
-        if prebuf.len() >= MAX_CHUNK_LINE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk line too long"));
         }
         let mut buf = [0u8; 1024];
         let n = reader.read(&mut buf).await?;
@@ -898,3 +990,7 @@ mod content_length_list_tests;
 #[cfg(test)]
 #[path = "../unit_tests/http_response_lengths.rs"]
 mod response_lengths;
+
+#[cfg(test)]
+#[path = "../unit_tests/http_field_limits.rs"]
+mod field_limits;

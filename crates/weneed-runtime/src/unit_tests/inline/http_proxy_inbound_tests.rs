@@ -53,6 +53,9 @@ fn test_pem(label: &str, der: &[u8]) -> String {
 
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[path = "http_forward_stream.rs"]
+mod http_forward_stream;
+
 #[cfg(feature = "udp-relay")]
 #[path = "stream_uot_datagrams.rs"]
 mod stream_uot_datagrams;

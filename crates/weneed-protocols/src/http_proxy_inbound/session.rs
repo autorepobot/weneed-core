@@ -3,26 +3,20 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use http::header::PROXY_AUTHENTICATE;
 use http::{HeaderName, HeaderValue, Method, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use weneed_config_adapter::{ConnectReplyMode, MixedInboundPlan};
 use weneed_reality_server_flight::CancellationToken;
 
 use weneed_platform_net::connection_budget::StreamBudget;
 use weneed_platform_net::listener_socket::InboundStreamIo;
-use crate::native_socks_relay::{
-    AsyncPolicyMonitor, HttpSingUotContext, SocksSessionContext, serve_native_socks_io,
-};
+use crate::native_socks_relay::{HttpSingUotContext, SocksSessionContext, serve_native_socks_io};
 use crate::native_socks_transport::{
-    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeSocksRead,
-    NativeStreamingWrite, NativeUploadReady, StreamEndPolicy,
+    NativeDispatch, NativeFrontendReport, NativeTcpDispatcher, NativeUploadReady,
 };
-use crate::policy_types::GroupCancellation;
 use crate::socks_async_auth::SocksAsyncAuthHandle;
 use crate::socks_async_session::{
     AsyncSocksSessionError, AsyncSocksSessionEvent, AsyncSocksSessionObserver,
@@ -35,15 +29,10 @@ use crate::{
 };
 
 use super::codec::{
-    consume_chunk_trailers_from_socks, expect_crlf_from_socks, is_bodiless_response,
-    read_chunk_size_line_from_socks, read_empty_reset_content, read_proxy_request,
-    read_upstream_response_head,
-    resolve_proxy_target, serialize_client_response_head, serialize_upstream_request_head,
+    read_proxy_request, resolve_proxy_target, serialize_upstream_request_head,
     verify_proxy_basic_auth, write_connect_200, write_http_error_response,
 };
-use super::tls_accept::{
-    HttpView, InboundClientIo, InboundTransport, MAX_REQUEST_BODY_BYTES, PROXY_AUTH_CHALLENGE,
-};
+use super::tls_accept::{HttpView, InboundClientIo, InboundTransport, PROXY_AUTH_CHALLENGE};
 
 struct HttpConnectSniffSource<'a> {
     client: &'a mut InboundClientIo,
@@ -425,6 +414,7 @@ where
             Ok(None) => {
                 return Ok(S::Report::completed());
             }
+            Err(_) if cancellation.is_cancelled() => return Ok(S::Report::cancelled()),
             Err(status) => {
                 if first_request {
                     observer.observe(AsyncSocksSessionEvent::HandshakeFinished, Instant::now());
@@ -859,7 +849,7 @@ where
                     return Ok(S::Report::address_rejected());
                 }
 
-                let rebuilt_head =
+                let (rebuilt_head, expect_continue) =
                     serialize_upstream_request_head(&req, &canonical_host_hdr, &origin_target);
                 let deadline = Instant::now() + est_timeout;
                 let stream_permit = streams.reserve();
@@ -927,12 +917,7 @@ where
                     host_port_label: &canonical_host_hdr,
                     is_head,
                     client_http11: req.is_http11,
-                    expect_continue: req.is_http11
-                        && req.headers.iter()
-                            .filter(|(name, _)| name.as_str() == "expect")
-                            .filter_map(|(_, value)| value.to_str().ok())
-                            .flat_map(|value| value.split(','))
-                            .any(|token| token.trim().eq_ignore_ascii_case("100-continue")),
+                    expect_continue,
                 };
                 if let Ok(outcome) = Box::pin(session.serve_http_exchange(
                     &mut client,
@@ -961,505 +946,17 @@ where
                         );
                     }
                     if !outcome.keep_alive {
-                        let _ = client.shutdown().await;
                         return Ok(S::Report::completed());
                     }
+                } else if cancellation.is_cancelled() {
+                    return Ok(S::Report::cancelled());
                 } else {
-                    let _ = client.shutdown().await;
                     return Err(AsyncSocksSessionError::Session(
                         SocksSessionError::RelayAborted,
                     ));
                 }
             }
         }
-    }
-}
-
-enum HttpBodyError {
-    Read(io::Error),
-    Write(io::Error),
-}
-
-impl From<io::Error> for HttpBodyError {
-    fn from(error: io::Error) -> Self {
-        Self::Read(error)
-    }
-}
-
-impl HttpBodyError {
-    fn peer_stopped(&self) -> bool {
-        let Self::Write(error) = self else {
-            return false;
-        };
-        matches!(
-            error.kind(),
-            io::ErrorKind::BrokenPipe
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::WriteZero
-        )
-    }
-}
-
-impl From<HttpBodyError> for io::Error {
-    fn from(error: HttpBodyError) -> Self {
-        match error {
-            HttpBodyError::Read(error) | HttpBodyError::Write(error) => error,
-        }
-    }
-}
-
-// Applied only to a stopped upload or a fully delivered rejection.
-const HTTP_UPLOAD_STOP_GRACE: Duration = Duration::from_secs(5);
-
-struct HttpExchange<'a> {
-    req: PreparedForwardHttpRequest<'a>,
-    policy: Option<&'a Arc<AsyncPolicyMonitor>>,
-    client_keep_alive: bool,
-    continued: AtomicBool,
-    complete: AtomicBool,
-    final_head: CancellationToken,
-    rejected: CancellationToken,
-}
-
-impl HttpExchange<'_> {
-    async fn upload(
-        &self,
-        client: &mut (impl AsyncRead + Unpin + Send),
-        prebuf: &mut Vec<u8>,
-        writer: &mut impl NativeStreamingWrite,
-        total: &mut u64,
-        whole_session: bool,
-    ) -> Result<(), HttpBodyError> {
-        let mut reader = UploadReader {
-            io: client,
-            exchange: self,
-            awaiting_expect: self.req.expect_continue && prebuf.is_empty(),
-        };
-        let result = BodyRelay {
-            policy: self.policy,
-            upload_stop: Some(&self.rejected),
-            total,
-        }
-        .copy(&mut reader, writer, prebuf, self.req.framing, false)
-        .await;
-        let complete = result.is_ok();
-        self.complete.store(complete, Ordering::Relaxed);
-        let result = match result {
-            Err(HttpBodyError::Read(error))
-                if error.kind() == io::ErrorKind::UnexpectedEof && self.final_head.is_cancelled() =>
-            {
-                Ok(())
-            }
-            Err(error) if !error.peer_stopped() => return Err(error),
-            result => result,
-        };
-        if !whole_session {
-            let _ = until_deadline((!complete).then(stop_deadline), writer.finish_upload()).await;
-        }
-        result
-    }
-
-    async fn response(
-        &self,
-        reader: &mut impl NativeSocksRead,
-        client: &mut (impl AsyncWrite + Unpin + Send),
-    ) -> io::Result<(bool, u64)> {
-        let mut up_buf = Vec::new();
-        let mut total = 0;
-        let mut resp = loop {
-            let head = read_upstream_response_head(
-                reader,
-                &mut up_buf,
-                self.req.is_head,
-                self.client_keep_alive,
-                self.policy,
-            )
-            .await?;
-            match head.status {
-                200.. => break head,
-                100 => self.continued.store(true, Ordering::Relaxed),
-                101 => return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unexpected 101 Switching Protocols on ordinary HTTP proxy",
-                )),
-                _ => {}
-            }
-            if self.req.client_http11 {
-                total += send_response_head(client, &head).await?;
-            }
-        };
-        self.final_head.cancel();
-        let streaming = !self.complete.load(Ordering::Relaxed);
-        if streaming && resp.status >= 400 {
-            self.rejected.cancel();
-        }
-        resp.client_close |= streaming;
-        if resp.status == 205 && !self.req.is_head {
-            resp.framing = match read_empty_reset_content(reader, &mut up_buf, resp.framing).await {
-                Ok(()) => HttpBodyFraming::ContentLength(0),
-                Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
-                    write_http_error_response(client, StatusCode::BAD_GATEWAY, &[]).await?;
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            };
-        }
-        total += send_response_head(client, &resp).await?;
-
-        let close_delimited = resp.client_close
-            && !is_bodiless_response(self.req.is_head, resp.status)
-            && resp.content_length_raw.is_none();
-        BodyRelay {
-            policy: self.policy,
-            upload_stop: None,
-            total: &mut total,
-        }
-        .copy(
-            reader,
-            &mut ClientBody(&mut *client, streaming),
-            &mut up_buf,
-            resp.framing,
-            close_delimited,
-        )
-        .await?;
-        client.flush().await?;
-        Ok((resp.client_close, total))
-    }
-
-    async fn after_upload(
-        &self,
-        result: Result<(), HttpBodyError>,
-        response: impl Future<Output = io::Result<(bool, u64)>> + Send,
-    ) -> io::Result<(bool, u64)> {
-        let Err(error) = result else { return response.await };
-        if !error.peer_stopped() {
-            return Err(error.into());
-        }
-        // A stopped writer may still have a final response to deliver.
-        tokio::pin!(response);
-        tokio::select! {
-            biased;
-            result = &mut response => result,
-            () = self.final_head.cancelled() => response.await,
-            () = tokio::time::sleep(HTTP_UPLOAD_STOP_GRACE) => Err(error.into()),
-        }
-    }
-
-    async fn drive(
-        &self,
-        upload: impl Future<Output = Result<(), HttpBodyError>> + Send,
-        response: impl Future<Output = io::Result<(bool, u64)>> + Send,
-        deadline: &mut Option<tokio::time::Instant>,
-    ) -> io::Result<(bool, u64)> {
-        if self.complete.load(Ordering::Relaxed) {
-            upload.await?;
-            return response.await;
-        }
-        tokio::pin!(upload, response);
-        let (outcome, pending_upload) = tokio::select! {
-            biased;
-            result = &mut response => (result?, true),
-            result = &mut upload => (self.after_upload(result, &mut response).await?, false),
-        };
-
-        // The same budget covers upload completion and session cleanup, and
-        // begins only after the rejection has been delivered in full.
-        *deadline = self.rejected.is_cancelled().then(stop_deadline);
-        if pending_upload
-            && let Some(Err(error)) = until_deadline(*deadline, upload).await
-            && !error.peer_stopped()
-        {
-            return Err(error.into());
-        }
-        Ok(outcome)
-    }
-}
-
-async fn send_response_head(client: &mut (impl AsyncWrite + Unpin + Send), head: &ParsedResponseHead) -> io::Result<u64> {
-    let wire = serialize_client_response_head(head);
-    client.write_all(wire.as_bytes()).await?;
-    client.flush().await?;
-    Ok(wire.len() as u64)
-}
-
-fn stop_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + HTTP_UPLOAD_STOP_GRACE
-}
-
-// One deadline covers all remaining cleanup after a rejection is delivered.
-async fn until_deadline<T>(
-    deadline: Option<tokio::time::Instant>,
-    work: impl Future<Output = T> + Send,
-) -> Option<T> {
-    match deadline {
-        Some(end) if end <= tokio::time::Instant::now() => None,
-        Some(end) => tokio::time::timeout_at(end, work).await.ok(),
-        None => Some(work.await),
-    }
-}
-
-/// Executes one purified HTTP/1.1 request/response exchange on an established outbound stream.
-///
-/// # Errors
-///
-/// Returns an error for invalid HTTP framing, failed I/O or cancellation.
-#[allow(clippy::too_many_arguments, reason = "HTTP forward exchange inputs")]
-pub async fn execute_http_exchange_on_upstream<R, W>(
-    client: &mut InboundClientIo,
-    client_prebuf: &mut Vec<u8>,
-    req: PreparedForwardHttpRequest<'_>,
-    client_keep_alive: bool,
-    reader: &mut R,
-    writer: &mut W,
-    policy: Option<&Arc<AsyncPolicyMonitor>>,
-    cancellation: &CancellationToken,
-    group_cancels: &[GroupCancellation],
-) -> io::Result<HttpExchangeOutcome>
-where
-    R: NativeSocksRead,
-    W: NativeStreamingWrite,
-{
-    let mut deadline = None;
-    let work = async {
-        write_body(writer, req.head_bytes, |_| {}).await?;
-        let mut uplink_bytes = req.head_bytes.len() as u64;
-        let whole_session = writer.end_policy() == StreamEndPolicy::WholeSession;
-        let complete = matches!(
-            req.framing,
-            HttpBodyFraming::None | HttpBodyFraming::ContentLength(0)
-        );
-        let exchange = HttpExchange {
-            req,
-            policy,
-            client_keep_alive,
-            continued: AtomicBool::new(false),
-            complete: AtomicBool::new(complete),
-            final_head: CancellationToken::new(),
-            rejected: CancellationToken::new(),
-        };
-        let (mut rx, mut tx) = tokio::io::split(&mut *client);
-        let (client_close, downlink_bytes) = exchange
-            .drive(
-                exchange.upload(&mut rx, client_prebuf, writer, &mut uplink_bytes, whole_session),
-                exchange.response(reader, &mut tx),
-                &mut deadline,
-            )
-            .await?;
-        if whole_session {
-            let _ = until_deadline(deadline, async { writer.finish_upload().await }).await;
-        }
-        Ok::<_, io::Error>(HttpExchangeOutcome {
-            keep_alive: client_keep_alive
-                && !client_close
-                && exchange.complete.load(Ordering::Relaxed),
-            uplink_bytes,
-            downlink_bytes,
-        })
-    };
-
-    let result = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(io::Error::from(io::ErrorKind::Interrupted)),
-        () = wait_group_cancels(group_cancels) => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
-        () = wait_policy_opt(policy) => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
-        result = work => result,
-    };
-    if until_deadline(deadline, async { writer.close_session().await }).await.is_none() {
-        writer.abort_session();
-    }
-    result
-}
-
-// The client reader alone observes Expect and rejection. In-flight carrier
-// writes are never interrupted by this adapter.
-struct UploadReader<'a, 'b, R> {
-    io: &'a mut R,
-    exchange: &'a HttpExchange<'b>,
-    awaiting_expect: bool,
-}
-
-impl<R: AsyncRead + Unpin + Send> NativeSocksRead for UploadReader<'_, '_, R> {
-    async fn read<'a>(&'a mut self, output: &'a mut [u8]) -> io::Result<usize> {
-        let exchange = self.exchange;
-        let end_expect = async {
-            exchange.final_head.cancelled().await;
-            if exchange.continued.load(Ordering::Relaxed) {
-                std::future::pending::<()>().await;
-            }
-        };
-        let result = tokio::select! {
-            biased;
-            () = exchange.rejected.cancelled() => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            result = self.io.read(output) => result,
-            () = end_expect, if self.awaiting_expect => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-        };
-        self.awaiting_expect = false;
-        result
-    }
-}
-
-// Both directions use the same HTTP body framing and accounting loop.
-trait HttpBodyWrite: Send {
-    fn write_chunk<'a>(&'a mut self, data: &'a [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a;
-}
-
-impl<W: NativeStreamingWrite> HttpBodyWrite for W {
-    fn write_chunk<'a>(&'a mut self, data: &'a [u8]) -> impl Future<Output = io::Result<usize>> + Send + 'a {
-        self.write(data)
-    }
-}
-
-struct ClientBody<'a, W>(&'a mut W, bool);
-
-impl<W: AsyncWrite + Unpin + Send> HttpBodyWrite for ClientBody<'_, W> {
-    async fn write_chunk<'a>(&'a mut self, data: &'a [u8]) -> io::Result<usize> {
-        self.0.write_all(data).await?;
-        if self.1 {
-            self.0.flush().await?;
-        }
-        Ok(data.len())
-    }
-}
-
-async fn write_body(
-    writer: &mut impl HttpBodyWrite,
-    mut data: &[u8],
-    mut account: impl FnMut(usize) + Send,
-) -> Result<(), HttpBodyError> {
-    while !data.is_empty() {
-        let n = writer.write_chunk(data).await.map_err(HttpBodyError::Write)?;
-        if n == 0 {
-            return Err(HttpBodyError::Write(io::ErrorKind::WriteZero.into()));
-        }
-        data = data.get(n..).ok_or_else(|| {
-            HttpBodyError::Write(io::Error::new(
-                io::ErrorKind::InvalidData, "HTTP body write length exceeded slice",
-            ))
-        })?;
-        account(n);
-    }
-    Ok(())
-}
-
-struct BodyRelay<'a> {
-    policy: Option<&'a Arc<AsyncPolicyMonitor>>,
-    // Present only for the upload direction.
-    upload_stop: Option<&'a CancellationToken>,
-    total: &'a mut u64,
-}
-
-impl BodyRelay<'_> {
-    fn check(&self) -> io::Result<()> {
-        if self.upload_stop.is_some_and(CancellationToken::is_cancelled) {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(())
-    }
-
-    fn account(&mut self, n: usize) {
-        *self.total += n as u64;
-        let Some(p) = self.policy else { return };
-        p.record_activity();
-        if self.upload_stop.is_some() {
-            p.add_uplink_bytes(n as u64);
-        } else {
-            p.add_downlink_bytes(n as u64);
-        }
-    }
-
-    async fn payload(
-        &mut self,
-        reader: &mut impl NativeSocksRead,
-        writer: &mut impl HttpBodyWrite,
-        prebuf: &mut Vec<u8>,
-        mut remaining: Option<u64>,
-    ) -> Result<(), HttpBodyError> {
-        let mut scratch = vec![0; self.policy.map_or(16 * 1024, |p| p.relay_buffer_bytes())];
-        while remaining != Some(0) {
-            self.check()?;
-            let limit = remaining.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-            let buffered = !prebuf.is_empty();
-            let storage = if buffered { &mut *prebuf } else { &mut scratch };
-            let take = storage.len().min(limit);
-            let dst = storage.get_mut(..take).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-            let n = if buffered { take } else { reader.read(dst).await? };
-            match (n, remaining) {
-                (0, None) => break,
-                (0, Some(_)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                _ => {}
-            }
-            let chunk = dst.get(..n).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-            write_body(writer, chunk, |n| self.account(n)).await?;
-            if buffered {
-                prebuf.drain(..n);
-            }
-            remaining = remaining.map(|left| left - n as u64);
-        }
-        Ok(())
-    }
-
-    async fn copy(
-        &mut self,
-        reader: &mut impl NativeSocksRead,
-        writer: &mut impl HttpBodyWrite,
-        prebuf: &mut Vec<u8>,
-        framing: HttpBodyFraming,
-        close_delimited: bool,
-    ) -> Result<(), HttpBodyError> {
-        match framing {
-            HttpBodyFraming::None if close_delimited => {
-                return self.payload(reader, writer, prebuf, None).await;
-            }
-            HttpBodyFraming::None => return Ok(()),
-            HttpBodyFraming::ContentLength(n) => {
-                return self.payload(reader, writer, prebuf, Some(n)).await;
-            }
-            HttpBodyFraming::Chunked => {}
-        }
-        loop {
-            self.check()?;
-            let size = read_chunk_size_line_from_socks(reader, prebuf).await?;
-            if self.upload_stop.is_some() && size > MAX_REQUEST_BODY_BYTES {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk too large").into());
-            }
-            if size == 0 {
-                break;
-            }
-            write_body(writer, format!("{size:x}\r\n").as_bytes(), |_| {}).await?;
-            self.payload(reader, writer, prebuf, Some(size)).await?;
-            self.check()?;
-            expect_crlf_from_socks(reader, prebuf).await?;
-            write_body(writer, b"\r\n", |_| {}).await?;
-        }
-        consume_chunk_trailers_from_socks(reader, prebuf).await?;
-        write_body(writer, b"0\r\n\r\n", |_| {}).await
-    }
-}
-
-pub(super) async fn wait_group_cancels(cancels: &[GroupCancellation]) {
-    if cancels.is_empty() {
-        std::future::pending::<()>().await;
-    } else if let [only] = cancels {
-        only.cancelled().await;
-    } else {
-        let mut futs: Vec<_> = cancels.iter().map(|g| Box::pin(g.cancelled())).collect();
-        std::future::poll_fn(|cx| {
-            for fut in &mut futs {
-                if fut.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-            }
-            Poll::Pending
-        })
-        .await;
-    }
-}
-
-pub(super) async fn wait_policy_opt(policy: Option<&Arc<AsyncPolicyMonitor>>) {
-    match policy {
-        Some(p) => p.wait_cancelled_or_timed_out().await,
-        None => std::future::pending().await,
     }
 }
 
@@ -1470,3 +967,7 @@ mod reset_content;
 #[cfg(test)]
 #[path = "../unit_tests/http_continue.rs"]
 mod http_continue;
+
+#[cfg(test)]
+#[path = "../unit_tests/http_exchange_lifecycle.rs"]
+mod exchange_lifecycle;

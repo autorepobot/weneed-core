@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
-use crate::native_socks_transport::NativeSocksWrite;
+use crate::http_proxy_inbound::{HTTP_CLOSE_GRACE, execute_http_exchange_on_upstream};
+use crate::native_socks_transport::{NativeSocksWrite, NativeStreamingWrite};
 use crate::socks_raw_async_session::{DetourStreamReady, DetourStreamWriter};
 use std::borrow::Cow;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 struct FaultWriter {
     inner: DetourStreamWriter,
     stop: Option<(usize, io::ErrorKind)>,
     closed: bool,
+    submitted: usize,
+    full_after: usize,
+    blocked: CancellationToken,
 }
 
 impl NativeSocksWrite for FaultWriter {
@@ -22,7 +26,17 @@ impl NativeSocksWrite for FaultWriter {
         if let Some((0, kind)) = self.stop {
             return Err(kind.into());
         }
-        let n = self.inner.write(input).await?;
+        let sending = self.inner.write(input);
+        tokio::pin!(sending);
+        let n = std::future::poll_fn(|cx| {
+            let result = sending.as_mut().poll(cx);
+            if result.is_pending() && self.submitted == self.full_after {
+                self.blocked.cancel();
+            }
+            result
+        })
+        .await?;
+        self.submitted += n;
         if let Some((remaining, _)) = &mut self.stop {
             *remaining = remaining.saturating_sub(n);
         }
@@ -42,7 +56,9 @@ impl NativeSocksWrite for FaultWriter {
 impl NativeStreamingWrite for FaultWriter {
     type EndObservation = <DetourStreamWriter as NativeStreamingWrite>::EndObservation;
 
-    fn finish_upload(&mut self) -> impl Future<Output = io::Result<Self::EndObservation>> + Send + '_ {
+    fn finish_upload(
+        &mut self,
+    ) -> impl Future<Output = io::Result<Self::EndObservation>> + Send + '_ {
         self.inner.finish_upload()
     }
 }
@@ -53,11 +69,13 @@ const OK: &str = "200 OK";
 const REJECT: &str = "413 Content Too Large";
 const FIXED: HttpBodyFraming = HttpBodyFraming::ContentLength(4);
 const CHUNKED: HttpBodyFraming = HttpBodyFraming::Chunked;
+const WINDOW: usize = 4096;
 
 enum Step<'a> {
     Upload(&'a str, &'a str),
     Download(Cow<'a, str>, Cow<'a, str>),
     Delay(Duration),
+    UploadBlocked,
     Eof,
 }
 
@@ -80,15 +98,31 @@ fn close_reply(status: &str, body: &str) -> Step<'static> {
     reply(status, "close", body, ("", ""))
 }
 
-async fn play(client: &mut DuplexStream, origin: &mut DuplexStream, head: &str, steps: &[Step<'_>]) -> u64 {
+async fn play(
+    client: &mut DuplexStream,
+    origin: &mut DuplexStream,
+    head: &str,
+    steps: &[Step<'_>],
+    blocked: &CancellationToken,
+) -> u64 {
     let mut downlink = 0;
     let request = Upload("", head);
     for step in std::iter::once(&request).chain(steps) {
         let (from, to, sent, expected, count) = match step {
             Upload(sent, expected) => (&mut *client, &mut *origin, *sent, *expected, 0),
-            Step::Download(sent, expected) => (&mut *origin, &mut *client, sent.as_ref(), expected.as_ref(), expected.len() as u64),
+            Step::Download(sent, expected) => (
+                &mut *origin,
+                &mut *client,
+                sent.as_ref(),
+                expected.as_ref(),
+                expected.len() as u64,
+            ),
             Delay(duration) => {
-                tokio::time::sleep(*duration).await;
+                tokio::time::advance(*duration).await;
+                continue;
+            }
+            Step::UploadBlocked => {
+                blocked.cancelled().await;
                 continue;
             }
             Eof => {
@@ -96,9 +130,13 @@ async fn play(client: &mut DuplexStream, origin: &mut DuplexStream, head: &str, 
                 continue;
             }
         };
-        from.write_all(sent.as_bytes()).await.expect("write wire data");
+        from.write_all(sent.as_bytes())
+            .await
+            .expect("write wire data");
         let mut actual = vec![0; expected.len()];
-        to.read_exact(&mut actual).await.expect("complete wire message");
+        to.read_exact(&mut actual)
+            .await
+            .expect("complete wire message");
         assert_eq!(actual, expected.as_bytes());
         downlink += count;
     }
@@ -117,17 +155,30 @@ async fn wire_case(
     let (mut client, transport) = tokio::io::duplex(4096);
     let addr = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut inbound = InboundClientIo::from_plain(transport, addr(8080), addr(12345));
-    let (mut origin, transport) = tokio::io::duplex(4096);
+    let (mut origin, transport) = tokio::io::duplex(WINDOW);
     let aborted = CancellationToken::new();
-    let DetourStreamReady { mut reader, writer } = DetourStreamReady::new(transport, aborted.clone());
+    let DetourStreamReady { mut reader, writer } =
+        DetourStreamReady::new(transport, aborted.clone());
     let body_header = match framing {
         HttpBodyFraming::ContentLength(n) => format!("Content-Length: {n}\r\n"),
         HttpBodyFraming::Chunked => "Transfer-Encoding: chunked\r\n".to_owned(),
         HttpBodyFraming::None => String::new(),
     };
-    let expectation = if expect { "Expect: 100-continue\r\n" } else { "" };
+    let expectation = if expect {
+        "Expect: 100-continue\r\n"
+    } else {
+        ""
+    };
     let head = format!("POST / HTTP/1.1\r\nHost: test.invalid\r\n{expectation}{body_header}\r\n");
-    let mut writer = FaultWriter { inner: writer, stop: error.map(|kind| (head.len(), kind)), closed: false };
+    let blocked = CancellationToken::new();
+    let mut writer = FaultWriter {
+        inner: writer,
+        stop: error.map(|kind| (head.len(), kind)),
+        closed: false,
+        submitted: 0,
+        full_after: head.len() + WINDOW,
+        blocked: blocked.clone(),
+    };
     let req = PreparedForwardHttpRequest {
         head_bytes: head.as_bytes(),
         framing,
@@ -138,14 +189,30 @@ async fn wire_case(
     };
     let work = async {
         execute_http_exchange_on_upstream(
-            &mut inbound, &mut prefix.to_vec(), req, true, &mut reader, &mut writer,
-            None, &CancellationToken::new(), &[],
-        ).await
+            &mut inbound,
+            &mut prefix.to_vec(),
+            req,
+            true,
+            &mut reader,
+            &mut writer,
+            None,
+            &CancellationToken::new(),
+            &[],
+        )
+        .await
     };
     let (outcome, downlink) = Box::pin(tokio::time::timeout(
-        HTTP_UPLOAD_STOP_GRACE * 2 + Duration::from_secs(2),
-        async { tokio::join!(work, play(&mut client, &mut origin, &head, steps)) },
-    )).await.expect("exchange must make progress");
+        Duration::from_secs(45),
+        async { tokio::join!(work, play(&mut client, &mut origin, &head, steps, &blocked)) },
+    ))
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "stalled exchange: {framing:?}, http11={http11}, expect={expect}, pending={}, accepted={}",
+            blocked.is_cancelled(),
+            writer.submitted
+        )
+    });
     let state = (aborted.is_cancelled(), writer.closed);
     let outcome = outcome.map_err(|error| error.kind());
     let Ok((keep_alive, payload)) = expected else {
@@ -156,7 +223,10 @@ async fn wire_case(
     assert_eq!(outcome.keep_alive, keep_alive);
     assert_eq!(outcome.downlink_bytes, downlink);
     let actual = outcome.uplink_bytes - head.len() as u64;
-    assert!(payload.contains(&actual), "payload {actual} not in {payload:?}");
+    assert!(
+        payload.contains(&actual),
+        "payload {actual} not in {payload:?}"
+    );
     state
 }
 
@@ -169,27 +239,65 @@ async fn non_rejecting_responses_allow_body_progress() {
         (FIXED, "data", true, HINTS, HINTS, "", ""),
         (CHUNKED, CHUNK, true, HINTS, HINTS, "", ""),
         (FIXED, "data", true, PART, "", REST, HINTS),
-        (CHUNKED, CHUNK, false, PART, "", REST, ""),
+        (CHUNKED, CHUNK, true, PART, "", REST, HINTS),
+        (FIXED, "data", false, PART, "", REST, ""),
     ] {
-        wire_case(framing, http11, http11, b"", &[
-            download(first, before), Upload(body, body), reply(OK, "keep-alive", "ok", (rest, after)),
-        ], None, Ok((true, 4..=4))).await;
+        let connection = if http11 { "keep-alive" } else { "close" };
+        wire_case(
+            framing,
+            http11,
+            http11,
+            b"",
+            &[
+                download(first, before),
+                Upload(body, body),
+                reply(OK, connection, "ok", (rest, after)),
+            ],
+            None,
+            Ok((http11, 4..=4)),
+        )
+        .await;
     }
-    let slow = HTTP_UPLOAD_STOP_GRACE + Duration::from_millis(1);
+    let slow = HTTP_CLOSE_GRACE + Duration::from_secs(1);
     for ((expect, ack), (first, tail, delay)) in [(false, ""), (true, ""), (true, CONTINUE)]
-        .into_iter().flat_map(|mode| [(mode, ("o", "k", Duration::ZERO)), (mode, ("ok", "", slow))])
+        .into_iter()
+        .flat_map(|mode| [(mode, ("o", "k", Duration::ZERO)), (mode, ("ok", "", slow))])
     {
-        let (aborted, _) = wire_case(FIXED, true, expect, b"", &[
-            download(ack, ack), Upload("da", "da"), close_reply(OK, first),
-            Delay(delay), Upload("ta", "ta"), download(tail, tail),
-        ], None, Ok((false, 4..=4))).await;
+        let (aborted, _) = wire_case(
+            FIXED,
+            true,
+            expect,
+            b"",
+            &[
+                download(ack, ack),
+                Upload("da", "da"),
+                close_reply(OK, first),
+                Delay(delay),
+                Upload("ta", "ta"),
+                download(tail, tail),
+            ],
+            None,
+            Ok((false, 4..=4)),
+        )
+        .await;
         assert!(!aborted);
     }
     // The first read must distinguish an early final response from 100 + 200.
     for (ack, end, expected) in [("", Eof, 0), (CONTINUE, Upload("data", "data"), 4)] {
-        wire_case(FIXED, true, true, b"", &[
-            reply(OK, "close", "", (ack, ack)), end, download("ok", "ok"),
-        ], None, Ok((false, expected..=expected))).await;
+        wire_case(
+            FIXED,
+            true,
+            true,
+            b"",
+            &[
+                reply(OK, "close", "", (ack, ack)),
+                end,
+                download("ok", "ok"),
+            ],
+            None,
+            Ok((false, expected..=expected)),
+        )
+        .await;
     }
 }
 
@@ -208,27 +316,69 @@ async fn rejection_stops_upload_with_bounded_cleanup() {
         (CHUNKED, "", "2\r\nda\r\n0\r\n", "2\r\nda\r\n", "", BUSY),
     ] {
         let payload = if forwarded.is_empty() { 0 } else { 2 };
-        wire_case(framing, true, status != BUSY, buffered.as_bytes(), &[
-            download(ack, ack), Upload(live, forwarded), close_reply(status, ""), Eof, download("no", "no"),
-        ], None, Ok((false, payload..=payload))).await;
+        wire_case(
+            framing,
+            true,
+            status != BUSY,
+            buffered.as_bytes(),
+            &[
+                download(ack, ack),
+                Upload(live, forwarded),
+                close_reply(status, ""),
+                Eof,
+                download("no", "no"),
+            ],
+            None,
+            Ok((false, payload..=payload)),
+        )
+        .await;
     }
     let start = tokio::time::Instant::now();
-    let state = wire_case(HttpBodyFraming::ContentLength(8192), true, false, &[b'x'; 8192], &[
-        close_reply(REJECT, ""), Delay(HTTP_UPLOAD_STOP_GRACE + Duration::from_secs(1)), download("no", "no"),
-    ], None, Ok((false, 0..=8191))).await;
-    assert!(start.elapsed() >= HTTP_UPLOAD_STOP_GRACE * 2 + Duration::from_secs(1));
+    // Wait until an actual subsequent write is pending on a completely
+    // filled transport. A rejection before that write must prevent it.
+    let state = wire_case(
+        HttpBodyFraming::ContentLength(8192),
+        true,
+        false,
+        &[b'x'; 8192],
+        &[
+            Step::UploadBlocked,
+            close_reply(REJECT, ""),
+            Delay(HTTP_CLOSE_GRACE + Duration::from_secs(1)),
+            download("no", "no"),
+        ],
+        None,
+        Ok((false, WINDOW as u64..=WINDOW as u64)),
+    )
+    .await;
+    assert!(start.elapsed() >= HTTP_CLOSE_GRACE * 2 + Duration::from_secs(1));
     assert_eq!(state, (true, false));
 }
 
 #[tokio::test(start_paused = true)]
 async fn upstream_write_stop_preserves_or_bounds_final_response() {
-    wire_case(FIXED, true, false, b"data", &[
-        Eof, Delay(Duration::from_millis(1)), close_reply(REJECT, ""),
-        Delay(HTTP_UPLOAD_STOP_GRACE + Duration::from_millis(1)), download("no", "no"),
-    ], Some(io::ErrorKind::BrokenPipe), Ok((false, 0..=0))).await;
+    wire_case(
+        FIXED,
+        true,
+        false,
+        b"data",
+        &[
+            Eof,
+            Delay(Duration::from_millis(1)),
+            close_reply(REJECT, ""),
+            Delay(HTTP_CLOSE_GRACE + Duration::from_secs(1)),
+            download("no", "no"),
+        ],
+        Some(io::ErrorKind::BrokenPipe),
+        Ok((false, 0..=0)),
+    )
+    .await;
     for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::InvalidData] {
         let start = tokio::time::Instant::now();
         wire_case(FIXED, true, false, b"data", &[], Some(kind), Err(kind)).await;
-        assert_eq!(start.elapsed() >= HTTP_UPLOAD_STOP_GRACE, kind == io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            start.elapsed() >= HTTP_CLOSE_GRACE,
+            kind == io::ErrorKind::BrokenPipe
+        );
     }
 }

@@ -49,6 +49,16 @@ impl UplinkIdle {
     }
 }
 
+/// Refreshing next-input fallback after a transport response EOF. The HTTP
+/// relay observes its own message boundaries but uses the same idle policy.
+#[cfg(feature = "experimental-vless-raw-async")]
+pub(crate) fn upload_idle_after_response(
+    policy: Option<&AsyncPolicyMonitor>,
+    end: StreamEndPolicy,
+) -> Option<Duration> {
+    UplinkIdle::resolve(policy).fallback(end)
+}
+
 enum UploadAdmission {
     Independent,
     Carrier(CancellationToken),

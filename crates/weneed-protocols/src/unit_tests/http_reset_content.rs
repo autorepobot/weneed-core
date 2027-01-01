@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
-use crate::native_socks_transport::NativeSocksWrite;
+use crate::http_proxy_inbound::execute_http_exchange_on_upstream;
+use crate::native_socks_transport::{NativeSocksRead, NativeSocksWrite, NativeStreamingWrite};
 use std::future::ready;
 use tokio::net::{TcpListener, TcpStream};
 

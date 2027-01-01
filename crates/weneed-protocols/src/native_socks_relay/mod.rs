@@ -39,6 +39,8 @@ mod streaming;
 mod supervision;
 mod udp_associate;
 
+#[cfg(feature = "experimental-vless-raw-async")]
+pub(crate) use completion::upload_idle_after_response;
 pub use policy_session::{
     ASYNC_SOCKS_RELAY_BUFFER_BYTES, AsyncPolicyMonitor, HandshakeCompletion, SocksSessionContext,
     serve_native_socks_io, serve_native_socks_session_with_options_and_netns,
