@@ -1,15 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Instant;
+
 use tokio::task::{AbortHandle, JoinError, JoinSet};
-use weneed_config_adapter::{NativeDnsQueryOptions, NativeDnsRule, NativeDnsRuleAction};
+use weneed_config_adapter::{
+    NativeDnsPlan, NativeDnsQueryOptions, NativeDnsRule, NativeDnsRuleAction, NativeDnsSelection,
+};
 use weneed_routing_core::{DnsResponseMatch, Truth};
 
-use super::{
-    Arc, BootstrapCacheAction, CacheAction, Future, HashMap, Instant, IpAddr, Ipv4Addr, Ipv6Addr,
-    LookupFailure, LookupOutcome, NativeDnsPlan, NativeDnsSelection, NativeExecutor, NativeRequest,
-    PreparedNativeDns, collect_target_env, rule_target,
-};
+use super::executor::NativeExecutor;
+use super::selection::{collect_target_env, rule_target};
+use super::{NativeRequest, PreparedNativeDns};
+use crate::config_driven_dns::{BootstrapCacheAction, CacheAction, LookupFailure, LookupOutcome};
 
 type TrustedPeerDescriptor = (Box<str>, Option<u32>, Option<u32>);
 type TrustedPeerCheck = (Box<str>, Option<u32>, Option<u32>, u64);
@@ -256,7 +263,7 @@ fn rule_truth(
 impl NativeExecutor {
     pub(super) async fn run_dns_program(self: &Arc<Self>, mut request: NativeRequest) -> LookupOutcome {
         let mut jobs = EvaluationJobs::default();
-        request.mode.capture_response = true;
+        request.capture_response();
         let terminal = match self.choose_rule(&request, &mut jobs).await {
             Ok(terminal) => terminal,
             Err(failure) => return LookupOutcome::failure(failure),
@@ -284,7 +291,7 @@ impl NativeExecutor {
         }
         #[cfg(test)]
         if let Some(key) = self
-            .view
+            .view()
             .local_ingress
             .test_trusted_key_for_tag(plan.resolver_tag(resolver))
         {
@@ -296,10 +303,10 @@ impl NativeExecutor {
     fn capture_trusted_peer_check(&self, resolver: usize) -> Option<TrustedPeerCheck> {
         let (path, uid, gid) = self.trusted_peer_descriptor(resolver)?;
         let peer_gen = self
-            .view
+            .view()
             .local_ingress
             .recheck_unix_trusted_peer(&path, uid, gid)
-            .unwrap_or_else(|_| self.view.local_ingress.unix_peer_generation(&path));
+            .unwrap_or_else(|_| self.view().local_ingress.unix_peer_generation(&path));
         Some((path, uid, gid, peer_gen))
     }
 
@@ -311,7 +318,7 @@ impl NativeExecutor {
             return Ok(None);
         };
         let peer_gen = self
-            .view
+            .view()
             .local_ingress
             .recheck_unix_trusted_peer(&path, uid, gid)
             .map_err(|_| ())?;
@@ -338,7 +345,7 @@ impl NativeExecutor {
                 None => DepState::Fresh,
                 Some((path, uid, gid, captured_gen)) => {
                     if self
-                        .view
+                        .view()
                         .local_ingress
                         .recheck_unix_trusted_peer(path, *uid, *gid)
                         == Ok(*captured_gen)
@@ -379,7 +386,7 @@ impl NativeExecutor {
                 jobs.nested.append(&mut outcome.metadata.evaluations);
                 if let Some((ref path, uid, gid, expected_gen)) = unix_check
                     && self
-                        .view
+                        .view()
                         .local_ingress
                         .recheck_unix_trusted_peer(path, uid, gid)
                         != Ok(expected_gen)
@@ -577,8 +584,8 @@ impl NativeExecutor {
         if *request.cancellation.borrow() {
             return Err(LookupFailure::Cancelled);
         }
-        if self.view.resolver_scope.is_some_and(|scope| {
-            self.view.platform.network_authority().publish_resolution(scope, ()).is_err()
+        if self.view().resolver_scope.is_some_and(|scope| {
+            self.view().platform.network_authority().publish_resolution(scope, ()).is_err()
         }) {
             return Err(LookupFailure::NetworkScope);
         }

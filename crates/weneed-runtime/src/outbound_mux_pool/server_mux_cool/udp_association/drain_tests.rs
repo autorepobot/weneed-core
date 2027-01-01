@@ -35,6 +35,43 @@ async fn end_deadline_covers_in_flight_work_saturated_uploads_and_permit_release
     .expect("terminal could not interrupt a blocked destination");
 }
 
+async fn drain_after_resume(global: bool, overflow: bool) {
+    let mut fixture = Fixture::new().await;
+    let mut carrier = Carrier::new(3);
+    carrier.open(&fixture, global, b"in flight").await;
+    fixture.request_started().await;
+    for index in 0..MUX_CHANNEL_CAP {
+        carrier.keep(&fixture, &index.to_be_bytes()).await;
+    }
+    if overflow {
+        carrier.keep(&fixture, b"refused").await;
+    }
+    fixture.release();
+    let source = fixture.receive(b"in flight").await;
+    for index in 0..MUX_CHANNEL_CAP {
+        assert_eq!(fixture.receive(&index.to_be_bytes()).await, source);
+    }
+    // A fresh receipt proves progress after the temporary backlog. It must
+    // not hide an earlier refusal or resurrect the refused packet.
+    carrier.keep(&fixture, b"recovered").await;
+    assert_eq!(fixture.receive(b"recovered").await, source);
+    carrier.finish(&fixture, None);
+    carrier.complete(&mut fixture, overflow).await;
+}
+
+#[tokio::test]
+async fn resumed_upload_preserves_the_admitted_prefix_and_reports_only_actual_overflow() {
+    tokio::time::timeout(LIMIT, async {
+        for global in [false, true] {
+            for overflow in [false, true] {
+                drain_after_resume(global, overflow).await;
+            }
+        }
+    })
+    .await
+    .expect("resumed upload did not finish and release both permits");
+}
+
 #[tokio::test]
 async fn cancelling_an_in_flight_local_submission_releases_both_budgets() {
     tokio::time::timeout(LIMIT, async {
