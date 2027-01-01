@@ -304,6 +304,16 @@ impl CommandRunner for MockLinuxRunner {
                 Ok(CmdOutput { success: false, ..Default::default() })
             }
             "dbus-send" => {
+                assert_eq!(
+                    args,
+                    &[
+                        "--session",
+                        "--type=signal",
+                        "/KIO/Scheduler",
+                        "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+                        "string:",
+                    ]
+                );
                 *self.dbus_calls.lock().unwrap() += 1;
                 Ok(CmdOutput { success: true, ..Default::default() })
             }

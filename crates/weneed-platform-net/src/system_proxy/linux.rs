@@ -373,8 +373,8 @@ impl DesktopKvBackend for LinuxDesktopProxyBackend {
             drop(self.runner.run(
                 "dbus-send",
                 &[
-                    "--type=method_call",
-                    "--dest=org.kde.KIO.Scheduler",
+                    "--session",
+                    "--type=signal",
                     "/KIO/Scheduler",
                     "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
                     "string:",
