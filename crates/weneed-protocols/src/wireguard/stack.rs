@@ -240,18 +240,9 @@ pub struct WgUdpDatagram {
     pub payload: Vec<u8>,
 }
 
-// Each allocated port can enqueue exactly one release before it can be reused.
-// A full data command queue must never prevent the last owner from closing it.
-pub(super) struct WgUdpPortGuard {
-    pub(super) port: u16,
-    pub(super) released: mpsc::UnboundedSender<u16>,
-}
-
-impl Drop for WgUdpPortGuard {
-    fn drop(&mut self) {
-        let _ = self.released.send(self.port);
-    }
-}
+mod udp_port;
+use udp_port::WgUdpPortGuard;
+pub(super) use udp_port::{EPHEMERAL_COUNT, FIRST_EPHEMERAL, PortReturns};
 
 /// Outbound UDP reader half after splitting [`WgUdpSocket`].
 pub struct WgUdpReader {
@@ -260,6 +251,11 @@ pub struct WgUdpReader {
 }
 
 impl WgUdpReader {
+    #[cfg(test)]
+    fn release_and_observe(self) -> mpsc::Receiver<WgUdpDatagram> {
+        self.rx
+    }
+
     /// Receives the next return datagram from the tunnel.
     pub async fn recv_from(&mut self) -> Option<WgUdpDatagram> {
         self.rx.recv().await
@@ -273,6 +269,7 @@ pub struct WgUdpWriter {
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
     cmd_tx: mpsc::Sender<StackCmd>,
+    stop_rx: watch::Receiver<bool>,
     notify: Arc<Notify>,
     guard: Arc<WgUdpPortGuard>,
 }
@@ -292,15 +289,17 @@ impl WgUdpWriter {
         };
         let ip = ip.ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, missing))?;
         let src = SocketAddr::new(ip, self.port);
-        self.cmd_tx
-            .send(StackCmd::SendOutboundUdp {
+        udp_port::enqueue(
+            &self.cmd_tx,
+            &self.stop_rx,
+            StackCmd::SendOutboundUdp {
                 guard: Arc::clone(&self.guard),
                 src,
                 dst,
                 payload,
-            })
-            .await
-            .map_err(|_| stack_stopped())?;
+            },
+        )
+        .await?;
         self.notify.notify_one();
         Ok(())
     }
@@ -781,17 +780,26 @@ impl WgVirtualStackHandle {
             ));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(StackCmd::OpenOutboundUdp { reply_tx })
-            .await
-            .map_err(|_| stack_stopped())?;
+        let mut stop = self.stop_rx.clone();
+        udp_port::enqueue(&self.cmd_tx, &stop, StackCmd::OpenOutboundUdp { reply_tx }).await?;
         self.cmd_notify.notify_one();
-        let (guard, local_v4, local_v6, rx) = reply_rx.await.map_err(|_| stack_stopped())??;
+        let binding = tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(stack_stopped()),
+            () = self.cmd_tx.closed() => return Err(stack_stopped()),
+            result = reply_rx => result.map_err(|_| stack_stopped())?,
+        };
+        // Shutdown can win after the reply was queued but before it was claimed.
+        if *stop.borrow() || self.cmd_tx.is_closed() {
+            return Err(stack_stopped());
+        }
+        let (guard, local_v4, local_v6, rx) = binding?;
         let writer = WgUdpWriter {
-            port: guard.port,
+            port: guard.port(),
             local_v4,
             local_v6,
             cmd_tx: self.cmd_tx.clone(),
+            stop_rx: stop,
             notify: Arc::clone(&self.cmd_notify),
             guard: Arc::new(guard),
         };
@@ -926,22 +934,6 @@ pub(super) enum StackCmd {
     RevokePeer {
         peer_id: u32,
     },
-}
-
-impl StackCmd {
-    // Consume pending releases before either kind of port allocation.
-    pub(super) fn reclaim_udp_port(
-        &self,
-        closed_ports: &mut mpsc::UnboundedReceiver<u16>,
-        outbound_udp: &mut HashMap<u16, mpsc::Sender<WgUdpDatagram>>,
-    ) -> Option<u16> {
-        if !matches!(self, Self::DialTcp { .. } | Self::OpenOutboundUdp { .. }) {
-            return None;
-        }
-        let port = closed_ports.try_recv().ok()?;
-        outbound_udp.remove(&port);
-        Some(port)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -1193,7 +1185,7 @@ impl StackEngine {
             outbound_udp: HashMap::new(),
             inbound_udp: HashMap::new(),
             pending_pings: HashMap::new(),
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: FIRST_EPHEMERAL,
             allocated_tcp_bytes: 0,
             began: Instant::now(),
             outbound_l3,
@@ -1211,10 +1203,10 @@ impl StackEngine {
     }
 
     fn alloc_ephemeral_port(&mut self) -> io::Result<u16> {
-        for _ in 0..16384 {
+        for _ in 0..EPHEMERAL_COUNT {
             let candidate = self.next_ephemeral_port;
             self.next_ephemeral_port = if self.next_ephemeral_port == u16::MAX {
-                49152
+                FIRST_EPHEMERAL
             } else {
                 self.next_ephemeral_port + 1
             };
@@ -1337,13 +1329,10 @@ impl StackEngine {
         );
     }
 
-    fn handle_cmd(
-        &mut self,
-        cmd: StackCmd,
-        released: &mpsc::UnboundedSender<u16>,
-        closed_ports: &mut mpsc::UnboundedReceiver<u16>,
-    ) {
-        while cmd.reclaim_udp_port(closed_ports, &mut self.outbound_udp).is_some() {}
+    fn handle_cmd(&mut self, cmd: StackCmd, ports: &mut PortReturns) {
+        ports.before_command(&cmd, |port| {
+            self.outbound_udp.remove(&port);
+        });
         match cmd {
             StackCmd::DialTcp {
                 dst,
@@ -1351,13 +1340,13 @@ impl StackEngine {
                 reply_tx,
             } => self.dial_tcp(dst, deadline, reply_tx),
             StackCmd::OpenOutboundUdp { reply_tx } => {
-                let res = self.alloc_ephemeral_port().map(|port| {
+                let res = ports.allocate(|| self.alloc_ephemeral_port()).map(|guard| {
                     let (tx, rx) = mpsc::channel(256);
-                    self.outbound_udp.insert(port, tx);
-                    let guard = WgUdpPortGuard { port, released: released.clone() };
+                    self.outbound_udp.insert(guard.port(), tx);
                     (guard, self.local_v4, self.local_v6, rx)
                 });
-                let _ = reply_tx.send(res);
+                // An abandoned response returns the binding through its guard.
+                drop(reply_tx.send(res));
             }
             StackCmd::SendOutboundUdp {
                 guard,
@@ -1365,7 +1354,7 @@ impl StackEngine {
                 dst,
                 payload,
             } => {
-                if self.outbound_udp.contains_key(&guard.port)
+                if self.outbound_udp.contains_key(&guard.port())
                     && let Ok(pkt) = build_udp_ip_packet(src, dst, &payload, self.cfg.mtu)
                 {
                     let _ = self.outbound_l3.try_send(pkt);
@@ -1887,7 +1876,7 @@ async fn run_stack_actor(
     mut stop_rx: watch::Receiver<bool>,
     notify: Arc<Notify>,
 ) {
-    let (released, mut closed_ports) = mpsc::unbounded_channel::<u16>();
+    let mut ports = PortReturns::new();
     let (inbound_udp_reply_tx, mut inbound_udp_reply_rx) = mpsc::channel::<InboundUdpReply>(512);
     let mut engine = StackEngine::new(
         cfg,
@@ -1904,17 +1893,17 @@ async fn run_stack_actor(
         if *stop_rx.borrow() {
             break;
         }
-        // Busy ingress can skip the select below for many consecutive steps.
-        for _ in 0..64 {
-            let Ok(port) = closed_ports.try_recv() else { break };
-            engine.outbound_udp.remove(&port);
-        }
         for _ in 0..64 {
             match cmd_rx.try_recv() {
-                Ok(cmd) => engine.handle_cmd(cmd, &released, &mut closed_ports),
+                Ok(cmd) => engine.handle_cmd(cmd, &mut ports),
                 Err(_) => break,
             }
         }
+        // Busy ingress may skip the select below. Retire completed sends
+        // before classifying further packets for a local endpoint.
+        ports.drain(|port| {
+            engine.outbound_udp.remove(&port);
+        });
         for _ in 0..64 {
             match inbound_udp_reply_rx.try_recv() {
                 Ok(rep) => {
@@ -1970,13 +1959,16 @@ async fn run_stack_actor(
             _ = stop_rx.changed() => break,
             () = notify.notified() => {}
             () = tokio::time::sleep_until(wake) => {}
-            Some(port) = closed_ports.recv() => {
+            Some(port) = ports.next() => {
                 engine.outbound_udp.remove(&port);
             }
             Some(cmd) = cmd_rx.recv() => {
-                engine.handle_cmd(cmd, &released, &mut closed_ports);
+                engine.handle_cmd(cmd, &mut ports);
             }
             Some((peer_id, pkt)) = ingress_rx.recv() => {
+                ports.drain(|port| {
+                    engine.outbound_udp.remove(&port);
+                });
                 engine.handle_inbound_packet(peer_id, pkt);
             }
             Some(rep) = inbound_udp_reply_rx.recv() => {
@@ -2375,6 +2367,17 @@ mod wg_icmp_dscp_tests {
 }
 
 #[cfg(test)]
+mod udp_egress_tests;
+#[cfg(test)]
+mod udp_ownership_tests;
+#[cfg(test)]
+mod udp_port_capacity;
+#[cfg(test)]
+mod udp_retirement_tests;
+#[cfg(test)]
+mod udp_stop_tests;
+
+#[cfg(test)]
 mod dial_deadline_tests {
     use super::*;
 
@@ -2563,27 +2566,27 @@ mod dial_deadline_tests {
     #[test]
     fn abandoned_udp_reply_releases_its_port() {
         let mut engine = smoltcp_engine();
-        let (released, mut ports) = mpsc::unbounded_channel();
+        let mut ports = PortReturns::new();
         for early in [true, false] {
             let (reply_tx, mut reply_rx) = oneshot::channel();
             if early {
                 reply_rx.close();
             }
-            engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &released, &mut ports);
+            engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &mut ports);
             drop(reply_rx);
-            let port = ports.try_recv().unwrap();
-            assert!(engine.outbound_udp.remove(&port).is_some());
-            assert!(ports.try_recv().is_err());
+            assert_eq!(engine.outbound_udp.len(), 1);
+            ports.drain(|port| assert!(engine.outbound_udp.remove(&port).is_some()));
+            assert!(engine.outbound_udp.is_empty());
         }
 
         let (tx, _rx) = mpsc::channel(1);
-        engine.outbound_udp.extend((49152..=u16::MAX).map(|port| (port, tx.clone())));
-        drop(WgUdpPortGuard { port: 49152, released: released.clone() });
+        engine.outbound_udp.extend((FIRST_EPHEMERAL..=u16::MAX).map(|port| (port, tx.clone())));
+        drop(ports.allocate(|| Ok(FIRST_EPHEMERAL)).expect("return slot"));
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &released, &mut ports);
-        let (guard, ..) = reply_rx.try_recv().unwrap().unwrap();
-        assert_eq!(guard.port, 49152);
-        assert!(ports.try_recv().is_err());
+        engine.handle_cmd(StackCmd::OpenOutboundUdp { reply_tx }, &mut ports);
+        let (guard, ..) = reply_rx.try_recv().expect("reply").expect("reused port");
+        assert_eq!(guard.port(), FIRST_EPHEMERAL);
+        ports.drain(|port| panic!("duplicate return for {port}"));
     }
 
     #[tokio::test]
