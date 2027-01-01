@@ -8,11 +8,11 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
 use http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, HOST,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     ORIGIN, VARY,
 };
-use http::{HeaderMap, Method, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use http::{HeaderMap, StatusCode};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{NativeApiListenEndpoint, NativeApiListenPlan, NativeApiProtocol};
@@ -21,14 +21,9 @@ use weneed_reality_server_flight::CancellationToken;
 use crate::tls_client_auth::ClientCertificateAdmission;
 
 use super::grpc_wire;
-use super::handlers::{
-    self, DispatchOutcome, dispatch_request, error_response, run_stream, send_immediate,
-    verify_credentials,
-};
-use super::http_wire::{
-    ParsedHttpRequest, header_matches_origin, normalize_header_origin, read_http_request,
-    validate_loopback_host,
-};
+use super::http_wire::{ParsedHttpRequest, header_matches_origin, normalize_header_origin};
+mod http1;
+use http1::serve_http_io;
 #[cfg(unix)]
 use super::WsTicketStore;
 #[cfg(unix)]
@@ -41,6 +36,9 @@ use super::{
 pub(super) trait ApiIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ApiIo for T {}
 pub(super) type BoxedApiIo = Box<dyn ApiIo>;
+
+#[cfg(test)]
+mod http1_tests;
 
 struct ActiveApiSessionGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -510,175 +508,28 @@ async fn serve_plaintext_connection(
     }
 }
 
-#[allow(clippy::too_many_lines, reason = "sequential security gates & keep-alive HTTP/1 loop")]
-async fn serve_http_io(
-    phys: Arc<ApiPhysicalListener>,
-    mut io: BoxedApiIo,
-    meta: ConnSessionMeta,
-    accept_stop: CancellationToken,
-    stop: CancellationToken,
-) {
-    let mut prebuf = Vec::with_capacity(4096);
-    loop {
-        let read_fut = read_http_request(&mut io, API_REQUEST_TIMEOUT, &mut prebuf);
-        let parsed = tokio::select! {
-            biased;
-            () = accept_stop.cancelled() => break,
-            () = stop.cancelled() => break,
-            res = read_fut => res,
-        };
-        let req = match parsed {
-            Ok(Some(r)) => r,
-            Ok(None) => break,
-            Err(status) => {
-                let resp = error_response(status, status.canonical_reason().unwrap_or("bad request"), Vec::new());
-                let _ = send_immediate(&mut io, resp, false, false).await;
-                break;
-            }
-        };
-
-        // Gate 1: Auth generation, mTLS cert expiry/revocation, Unix runtime ACL.
-        #[cfg(unix)]
-        {
-            let _ = enforce_unix_acl_tick(&phys);
-        }
-        let st = phys.current_state();
-        let is_head = req.method == Method::HEAD;
-        if !meta.still_authorized(&st) {
-            // A stale connection does not own the current generation's revocation token.
-            st.bridge
-                .event_bus
-                .publish_auth_failure("authEpochRevoked", &req.path);
-            let status = if st.acl_revoked {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::UNAUTHORIZED
-            };
-            let resp = error_response(status, "authentication session expired or revoked", Vec::new());
-            let _ = send_immediate(&mut io, resp, false, is_head).await;
-            break;
-        }
-
-        // Gate 2: Check the loopback TCP Host to prevent DNS rebinding.
-        let host_hdr = req.headers.get(HOST).and_then(|v| v.to_str().ok()).map(str::to_owned);
-        if st.transport.is_tcp
-            && st.transport.is_loopback
-            && let Err(status) = validate_loopback_host(host_hdr.as_deref(), st.listen_port)
-        {
-            st.bridge
-                .event_bus
-                .publish_auth_failure("loopbackHostRejected", &req.path);
-            let resp = error_response(status, "Host header forbidden on loopback management listener", Vec::new());
-            let _ = send_immediate(&mut io, resp, false, is_head).await;
-            break;
-        }
-
-        // Gate 3: Pre-dispatch Origin & CORS check.
-        let (cors_headers, origin_ok, normalized_origin) = evaluate_origin_and_cors(
-            &req.headers,
-            &st,
-            host_hdr.as_deref(),
-            meta.is_tls,
-        );
-        if st.transport.is_tcp && !origin_ok {
-            st.bridge
-                .event_bus
-                .publish_auth_failure("originForbidden", &req.path);
-            let resp = error_response(StatusCode::FORBIDDEN, "Origin not allowed", Vec::new());
-            let _ = send_immediate(&mut io, resp, false, is_head).await;
-            break;
-        }
-
-        // Handle OPTIONS CORS preflight before write/credential checks.
-        if req.method == Method::OPTIONS {
-            let mut preflight = cors_headers;
-            preflight.push((
-                ACCESS_CONTROL_ALLOW_METHODS.as_str().to_owned(),
-                "GET, POST, PUT, PATCH, DELETE, OPTIONS".to_owned(),
-            ));
-            preflight.push((
-                ACCESS_CONTROL_ALLOW_HEADERS.as_str().to_owned(),
-                "Authorization, Content-Type, X-Weneed-Api, If-Match".to_owned(),
-            ));
-            if st.cors.allow_private_network
-                && req
-                    .headers
-                    .get("access-control-request-private-network")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-            {
-                preflight.push((
-                    "Access-Control-Allow-Private-Network".to_owned(),
-                    "true".to_owned(),
-                ));
-            }
-            let resp = handlers::ImmediateResponse {
-                status: StatusCode::NO_CONTENT,
-                content_type: None,
-                extra_headers: preflight,
-                body: Vec::new(),
-            };
-            let final_ka = req.keep_alive && !accept_stop.is_cancelled();
-            let _ = send_immediate(&mut io, resp, final_ka, is_head).await;
-            if !final_ka {
-                break;
-            }
-            continue;
-        }
-
-        // Gate 4: Require non-simple requests for TCP mutations to prevent CSRF.
-        if st.transport.is_tcp
-            && matches!(req.method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
-            && let Err((status, msg)) = check_write_csrf_gate(&req, &st, normalized_origin.as_deref())
-        {
-            st.bridge
-                .event_bus
-                .publish_auth_failure("csrfGateRejected", &req.path);
-            let resp = error_response(status, msg, cors_headers);
-            let _ = send_immediate(&mut io, resp, false, is_head).await;
-            break;
-        }
-
-        // Gate 5: Credentials (Bearer secret / ws-ticket / clash ?token= / mTLS).
-        if let Err((status, msg)) = verify_credentials(&req, &st, &meta) {
-            st.bridge
-                .event_bus
-                .publish_auth_failure("credentialsRejected", &req.path);
-            let resp = error_response(status, msg, cors_headers);
-            let _ = send_immediate(&mut io, resp, false, is_head).await;
-            break;
-        }
-
-        let keep_alive = req.keep_alive;
-        let _reply = (req.method == Method::POST && req.path == "/api/v1/reload")
-            .then(|| phys.reload_reply());
-        match dispatch_request(req, Arc::clone(&st), cors_headers).await {
-            DispatchOutcome::Immediate(resp) => {
-                // Re-check post-dispatch if a reload inside this very handler changed our listener auth gen:
-                let post_st = phys.current_state();
-                let auth_rotated = post_st.auth_gen != meta.conn_auth_gen;
-                let final_ka = keep_alive && !auth_rotated && !accept_stop.is_cancelled();
-                let _ = send_immediate(&mut io, resp, final_ka, is_head).await;
-                if !final_ka {
-                    break;
-                }
-            }
-            DispatchOutcome::Stream(kind, extra_headers) => {
-                run_stream(
-                    &mut io,
-                    &mut prebuf,
-                    kind,
-                    extra_headers,
-                    st,
-                    &meta,
-                    stop.clone(),
-                )
-                .await;
-                break;
-            }
-        }
+pub(super) fn preflight_headers(
+    state: &ApiEndpointState,
+    headers: &HeaderMap,
+    mut preflight: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    preflight.push((
+        ACCESS_CONTROL_ALLOW_METHODS.as_str().to_owned(),
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS".to_owned(),
+    ));
+    preflight.push((
+        ACCESS_CONTROL_ALLOW_HEADERS.as_str().to_owned(),
+        "Authorization, Content-Type, X-Weneed-Api, If-Match".to_owned(),
+    ));
+    if state.cors.allow_private_network
+        && headers
+            .get("access-control-request-private-network")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        preflight.push(("Access-Control-Allow-Private-Network".to_owned(), "true".to_owned()));
     }
-    let _ = io.shutdown().await;
+    preflight
 }
 
 pub(super) fn evaluate_origin_and_cors(
@@ -732,6 +583,8 @@ fn is_application_json(headers: &HeaderMap) -> bool {
     essence.eq_ignore_ascii_case("application/json")
 }
 
+const JSON_REQUIRED: &str = "write requests with a body require Content-Type: application/json";
+
 pub(super) fn check_write_csrf_gate(
     req: &ParsedHttpRequest,
     state: &ApiEndpointState,
@@ -750,10 +603,7 @@ pub(super) fn check_write_csrf_gate(
     }
     let has_json_ct = is_application_json(&req.headers);
     if !req.body.is_empty() && !has_json_ct {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "write requests with a body require Content-Type: application/json",
-        ));
+        return Err((StatusCode::FORBIDDEN, JSON_REQUIRED));
     }
     if req.body.is_empty() {
         let has_auth = req.headers.contains_key(http::header::AUTHORIZATION);

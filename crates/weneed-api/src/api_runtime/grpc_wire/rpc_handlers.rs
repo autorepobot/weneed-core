@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
+use crate::api_runtime::handlers::DispatchOutcome;
 use crate::api_runtime::{ApiReloadFailure, ApiReloadInvoke};
 use std::borrow::Cow;
 
@@ -15,18 +16,11 @@ pub(super) async fn dispatch_grpc_rpc(
     st: Arc<ApiEndpointState>,
     conn_meta: Arc<ConnSessionMeta>,
     path: &str,
-    body_stream: RecvStream,
+    raw_body: &[u8],
     mut respond: SendResponse<Bytes>,
     stop: CancellationToken,
 ) {
-    let raw_body = match read_h2_body(body_stream, MAX_GRPC_MESSAGE_BYTES + 5, &stop).await {
-        Ok(b) => b,
-        Err(msg) => {
-            send_grpc_error(&mut respond, GRPC_INVALID_ARGUMENT, msg);
-            return;
-        }
-    };
-    let payload = match unwrap_single_grpc_frame(&raw_body) {
+    let payload = match unwrap_single_grpc_frame(raw_body) {
         Ok(p) => p,
         Err((code, msg)) => {
             send_grpc_error(&mut respond, code, msg);

@@ -17,7 +17,9 @@ pub(super) const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub(super) const MAX_HEADERS: usize = 128;
 pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 128 * 1024;
 pub(super) const RELOAD_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+mod request_body;
+pub(super) use request_body::{BodyMode, BodyReadError};
+use request_body::PendingBody;
 
 #[cfg(test)]
 mod response_lengths;
@@ -142,20 +144,25 @@ fn parse_ws_upgrade_headers(
     Ok((true, Some(key_str.to_owned())))
 }
 
-pub(super) async fn read_http_request<T: AsyncRead + Unpin>(
+pub(super) async fn read_http_head<T: AsyncRead + Unpin>(
     io: &mut T,
     timeout: Duration,
     prebuf: &mut Vec<u8>,
-) -> Result<Option<ParsedHttpRequest>, StatusCode> {
+) -> Result<Option<(ParsedHttpRequest, PendingBody)>, StatusCode> {
+    let mut scan = 0;
     let head_end = loop {
-        if let Some(pos) = prebuf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+        if let Some(pos) = prebuf[scan..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break scan + pos;
         }
-        if prebuf.len() >= MAX_HEAD_BYTES {
+        // The delimiter may arrive separately at the exact content limit.
+        let remaining = (MAX_HEAD_BYTES + 4).saturating_sub(prebuf.len());
+        if remaining == 0 {
             return Err(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
         }
+        scan = prebuf.len().saturating_sub(3);
         let mut chunk = [0u8; 4096];
-        let read_res = tokio::time::timeout(timeout, io.read(&mut chunk))
+        let size = chunk.len().min(remaining);
+        let read_res = tokio::time::timeout(timeout, io.read(&mut chunk[..size]))
             .await
             .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
         let n = read_res.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -174,9 +181,6 @@ pub(super) async fn read_http_request<T: AsyncRead + Unpin>(
     }
     let head_slice = prebuf.get(..head_end).ok_or(StatusCode::BAD_REQUEST)?;
     let (method, path, query, is_http11, headers) = parse_request_head(head_slice)?;
-
-    let consumed = head_end.saturating_add(4);
-    prebuf.drain(..consumed.min(prebuf.len()));
 
     let host_count = headers.get_all(HOST).iter().count();
     if host_count > 1 || (is_http11 && host_count == 0) {
@@ -209,12 +213,6 @@ pub(super) async fn read_http_request<T: AsyncRead + Unpin>(
     let (is_ws_upgrade, ws_key) =
         parse_ws_upgrade_headers(&method, is_http11, has_conn_upgrade, framing, &headers)?;
 
-    let body = match framing {
-        BodyFraming::None => Vec::new(),
-        BodyFraming::ContentLength(len) => read_exact_body(io, prebuf, len, timeout).await?,
-        BodyFraming::Chunked => read_chunked_body(io, prebuf, max_body, timeout).await?,
-    };
-
     let keep_alive = !is_ws_upgrade
         && if is_http11 {
             !has_conn_close
@@ -222,16 +220,20 @@ pub(super) async fn read_http_request<T: AsyncRead + Unpin>(
             has_conn_keep_alive && !has_conn_close
         };
 
-    Ok(Some(ParsedHttpRequest {
+    let request = ParsedHttpRequest {
         method,
         path,
         query,
         headers,
-        body,
+        body: Vec::new(),
         keep_alive,
         is_ws_upgrade,
         ws_key,
-    }))
+    };
+    // Leave the request line available for method-aware error replies until
+    // all header and framing checks have passed.
+    prebuf.drain(..head_end + 4);
+    Ok(Some((request, PendingBody::new(framing, max_body))))
 }
 
 fn parse_body_framing(
@@ -279,100 +281,6 @@ fn parse_body_framing(
         return Ok(BodyFraming::ContentLength(expected.unwrap_or(0)));
     }
     Ok(BodyFraming::None)
-}
-
-async fn read_exact_body<T: AsyncRead + Unpin>(
-    io: &mut T,
-    prebuf: &mut Vec<u8>,
-    len: usize,
-    timeout: Duration,
-) -> Result<Vec<u8>, StatusCode> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut body = Vec::with_capacity(len);
-    let take_pre = prebuf.len().min(len);
-    if let Some(prefix) = prebuf.get(..take_pre)
-        && !prefix.is_empty()
-    {
-        body.extend_from_slice(prefix);
-        prebuf.drain(..take_pre);
-    }
-    if body.len() < len {
-        let start = body.len();
-        body.resize(len, 0);
-        let tail = body.get_mut(start..).ok_or(StatusCode::BAD_REQUEST)?;
-        tokio::time::timeout(timeout, io.read_exact(tail))
-            .await
-            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-    }
-    Ok(body)
-}
-
-async fn read_chunked_body<T: AsyncRead + Unpin>(
-    io: &mut T,
-    prebuf: &mut Vec<u8>,
-    max_body: usize,
-    timeout: Duration,
-) -> Result<Vec<u8>, StatusCode> {
-    let mut out = Vec::new();
-    loop {
-        let line_bytes = read_crlf_line(io, prebuf, MAX_CHUNK_LINE_BYTES, timeout).await?;
-        let line_str = std::str::from_utf8(&line_bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
-        let size_hex = line_str.split(';').next().unwrap_or("").trim();
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        if chunk_len == 0 {
-            loop {
-                let trailer = read_crlf_line(io, prebuf, MAX_CHUNK_LINE_BYTES, timeout).await?;
-                if trailer.is_empty() {
-                    return Ok(out);
-                }
-            }
-        }
-        if out.len().saturating_add(chunk_len) > max_body {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        let chunk_data = read_exact_body(io, prebuf, chunk_len, timeout).await?;
-        out.extend_from_slice(&chunk_data);
-        let crlf = read_exact_body(io, prebuf, 2, timeout).await?;
-        if crlf != b"\r\n" {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-}
-
-async fn read_crlf_line<T: AsyncRead + Unpin>(
-    io: &mut T,
-    prebuf: &mut Vec<u8>,
-    limit: usize,
-    timeout: Duration,
-) -> Result<Vec<u8>, StatusCode> {
-    loop {
-        if let Some(pos) = prebuf.windows(2).position(|w| w == b"\r\n") {
-            let line = prebuf.get(..pos).ok_or(StatusCode::BAD_REQUEST)?.to_vec();
-            let drain_end = pos.saturating_add(2).min(prebuf.len());
-            prebuf.drain(..drain_end);
-            return Ok(line);
-        }
-        if prebuf.len() >= limit {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let mut buf = [0u8; 1024];
-        let n = tokio::time::timeout(timeout, io.read(&mut buf))
-            .await
-            .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        if n == 0 {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let received = buf.get(..n).ok_or(StatusCode::BAD_REQUEST)?;
-        prebuf.extend_from_slice(received);
-    }
 }
 
 pub(super) async fn write_http_response<T: AsyncWrite + Unpin>(

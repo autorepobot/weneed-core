@@ -619,6 +619,23 @@ impl Drop for ApiPhysicalListener {
 }
 
 impl ApiPhysicalListener {
+    #[cfg(test)]
+    pub(super) fn in_memory(initial: Arc<ApiEndpointState>) -> Arc<Self> {
+        let address = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, initial.listen_port));
+        Arc::new(Self {
+            key: PhysicalEndpointKey::Tcp(address, 0, None),
+            actual_tcp: Some(address),
+            state: RwLock::new(initial),
+            stop: CancellationToken::new(),
+            session_stop: CancellationToken::new(),
+            active_sessions: Arc::new(AtomicUsize::new(0)),
+            accept_released: (Mutex::new(false), Condvar::new()),
+            reload_replies: AtomicUsize::new(0),
+            owners: Mutex::new(1),
+            join: Mutex::new(None),
+        })
+    }
+
     // The worker itself owns an Arc. Upgrading a Weak cannot by itself reserve
     // a reusable socket after the last host has begun listener shutdown.
     fn try_retain(&self) -> bool {

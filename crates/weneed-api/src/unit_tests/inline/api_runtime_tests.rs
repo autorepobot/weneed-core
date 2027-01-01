@@ -554,7 +554,7 @@ async fn selection_job_outlives_disconnected_waiter_without_blocking_api_thread(
         .expect("second selection"));
 }
 
-fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &[&str]) -> Arc<ApiEndpointState> {
+pub(super) fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &[&str]) -> Arc<ApiEndpointState> {
     let origins_json: Vec<String> = allow_origins.iter().map(|o| format!("\"{o}\"")).collect();
     let secret_part = match secret {
         Some(sec) => format!("\"secret\":\"{sec}\","),
