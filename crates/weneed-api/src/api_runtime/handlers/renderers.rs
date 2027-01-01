@@ -106,6 +106,26 @@ pub(super) fn json_str(s: &str) -> String {
     out
 }
 
+pub(super) fn render_version() -> String {
+    let info = crate::api_runtime::version::ProgramVersion::current();
+    let mut out = format!(
+        "{{\"name\":{},\"version\":{},\"apiVersion\":{},\"configSchemaVersion\":{}",
+        json_str(info.name), json_str(info.version), json_str(info.api_version),
+        json_str(&info.config_schema_version)
+    );
+    if let Some(build) = info.build {
+        out.push_str(",\"build\":{\"target\":");
+        push_json_str(&mut out, build.target);
+        if let Some(revision) = build.revision {
+            out.push_str(",\"revision\":");
+            push_json_str(&mut out, revision);
+        }
+        out.push('}');
+    }
+    out.push('}');
+    out
+}
+
 pub(in crate::api_runtime) fn render_weneed_status(state: &ApiEndpointState) -> String {
     let handles = state.bridge.handles();
     let bus = &state.bridge.event_bus;

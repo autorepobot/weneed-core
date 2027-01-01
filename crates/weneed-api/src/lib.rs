@@ -21,6 +21,10 @@
 //! `weneed-dns`, `weneed-stream-transport`, `weneed-protocols`, and frozen lower-layer crates. Zero `unsafe`
 //! code; zero dependency on `weneed-runtime` or `weneed-tun-platform`.
 
+#[cfg(test)]
+#[path = "../build_support/metadata.rs"]
+mod build_metadata;
+
 pub mod api_hooks;
 
 // =========================================================================

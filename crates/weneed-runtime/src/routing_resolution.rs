@@ -1294,7 +1294,7 @@ async fn drive_native_route_steps_borrowed<'a>(
         ingress
             .host_env
             .is_none()
-            .then(|| env.host_network_snapshot())
+            .then(|| env.route_host_snapshot())
             .flatten()
     });
     let neighbor_owned = shared_env.and_then(|env| {
@@ -1325,7 +1325,7 @@ async fn drive_native_route_steps_borrowed<'a>(
         check_dispatch_lifetime(ctx.deadline, ctx.cancellation)?;
         let step_ingress = build_step_ingress(
             &ingress,
-            host_env_owned.as_ref(),
+            host_env_owned.as_deref(),
             neighbor_owned.as_ref(),
             &sniff_state.sniff_meta,
         );
@@ -1626,6 +1626,10 @@ pub(crate) fn synthesize_icmp_echo_reply_payload(
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "unit_tests/host_network_reads.rs"]
+mod host_network_reads;
 
 #[cfg(test)]
 #[path = "unit_tests/inline/routing_resolution_tests.rs"]

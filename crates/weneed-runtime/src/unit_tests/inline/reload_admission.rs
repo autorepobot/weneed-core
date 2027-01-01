@@ -12,6 +12,12 @@ use serde_json::{Value, json};
 use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions, UdpReloadFixture};
 use crate::{CoreReloadBlock, CoreReloadRecovery, CoreReloadSnapshot};
 
+#[path = "mixed_generation_limits.rs"]
+mod mixed_generation_limits;
+
+#[path = "reload_receipt.rs"]
+mod reload_receipt;
+
 fn stream_config(fixture: &UdpReloadFixture, limit: usize) -> Value {
     json!({
         "general": {
@@ -77,10 +83,7 @@ fn await_drains(host: &mut CoreReloadHost, remaining: usize) {
 }
 
 fn stop(host: CoreReloadHost, fixture: UdpReloadFixture) {
-    let (_, report) = host.shutdown_and_take_control();
-    let report = report.expect("join supervisor").expect("active host");
-    assert!(report.is_clean(), "{report:?}");
-    std::fs::remove_dir_all(fixture.dir).expect("release fixture");
+    super::directory::stop(host, fixture, None).expect("release owned reload files");
 }
 
 #[test]
@@ -458,11 +461,14 @@ fn failed_recovery_is_bounded_and_does_not_advertise_stale_addresses() {
 
 #[test]
 fn retired_rule_updates_stop_while_the_original_tcp_session_drains() {
+    use super::directory::Extra;
     use crate::api_runtime::{RuleSetCheck, RuleSetRefreshError};
     use std::sync::Arc;
     let fixture = UdpReloadFixture::new("retire-update-authority");
-    let path = fixture.dir.join("managed-rules.txt");
-    std::fs::write(&path, b"192.0.2.0/24\n").expect("initial managed payload");
+    let path = fixture.dir.join(Extra::ManagedRules.name());
+    std::fs::File::create_new(&path)
+        .and_then(|mut file| file.write_all(b"192.0.2.0/24\n"))
+        .expect("initial managed payload");
     let mut config = stream_config(&fixture, 1);
     config["general"]["api"] = json!({
         "enabled":true,"secret":"local-rule-owner","protocols":["weneedHttp"],
@@ -506,7 +512,9 @@ fn retired_rule_updates_stop_while_the_original_tcp_session_drains() {
         .build()
         .expect("test driver");
     let staged = path.with_extension("staged");
-    std::fs::write(&staged, b"203.0.113.0/24\n").expect("pending changes");
+    std::fs::File::create_new(&staged)
+        .and_then(|mut file| file.write_all(b"203.0.113.0/24\n"))
+        .expect("pending changes");
     std::fs::rename(staged, &path).expect("publish changes");
     let updated = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(30), first.refresh()).await })
@@ -535,5 +543,6 @@ fn retired_rule_updates_stop_while_the_original_tcp_session_drains() {
         "former API authority still held after cleanup"
     );
     drop(active);
-    stop(host, fixture);
+    super::directory::stop(host, fixture, Some(Extra::ManagedRules))
+        .expect("release the managed payload and reload log");
 }

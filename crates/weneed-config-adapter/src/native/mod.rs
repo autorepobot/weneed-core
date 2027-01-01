@@ -309,7 +309,8 @@ use platform_validation::{
     validate_tun_auto_redirect_marks, validate_tun_group,
 };
 
-const SCHEMA_VERSION: (u64, u64) = (1, 0);
+/// Current native configuration schema accepted by the version validator.
+pub const SCHEMA_VERSION: (u64, u64) = (1, 0);
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const ROOT_FIELDS: [&str; 9] = [
     "$schema",

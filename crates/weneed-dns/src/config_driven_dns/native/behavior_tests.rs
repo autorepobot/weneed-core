@@ -21,6 +21,8 @@ use crate::config_driven_dns::{
     PreparedDnsTransport, prepare_dns_plan_with_remote_and_quic,
 };
 
+mod host_network_reads;
+
 const BOUND: Duration = Duration::from_secs(15);
 
 fn prepare(dns: &Value) -> PreparedDnsPlan {

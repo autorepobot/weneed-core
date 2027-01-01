@@ -250,7 +250,7 @@ fn rule_truth(
         request.query_type,
         prepared.plan.should_collect_process(),
         request.sniff_protocol,
-        host_env.as_ref(),
+        host_env.as_deref(),
         neighbor.as_ref(),
     )
     .with_dns_response(response);

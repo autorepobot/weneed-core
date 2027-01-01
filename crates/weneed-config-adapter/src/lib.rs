@@ -77,6 +77,7 @@ pub use http_inbound::{HttpInboundPlan, MixedInboundPlan};
 pub use http_upgrade::{HttpUpgradeEarlyData, HttpUpgradeEarlyDataPlacement, HttpUpgradePlan};
 pub use legacy_http::{LegacyHttpPlan, LegacyHttpVersions};
 pub use mkcp::{MkcpMode, MkcpObfsPlan, MkcpPlan};
+pub use native::SCHEMA_VERSION as NATIVE_SCHEMA_VERSION;
 pub use native::{parse_native_config_json, parse_native_config_json_for_platform};
 pub use native::{
     DnsSvcbRecord, InboundAccessControl, NativeDnsInboundPlan, NativeDnsInboundTransport,

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::dial_overrides::HostNetworkType;
 use crate::live_rule_set::LiveRuleSet;
 
+mod host_inputs;
+
 /// Policy governing LAN neighbor (`sourceMacAddress` / `sourceHostname` / `neighborDomain`) collection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum FindNeighborMode {
@@ -113,6 +115,12 @@ pub struct HostNetworkSnapshot {
 pub trait HostNetworkEnvProvider: Send + Sync + std::fmt::Debug {
     /// Returns a fresh snapshot of host network environment metadata.
     fn snapshot(&self) -> HostNetworkSnapshot;
+
+    /// Returns a snapshot that can be pinned for the lifetime of one decision.
+    /// Caching providers may share an immutable generation with other readers.
+    fn shared_snapshot(&self) -> Arc<HostNetworkSnapshot> {
+        Arc::new(self.snapshot())
+    }
 }
 
 /// Static predicate flags aggregated from `route`, `dns`, and `ruleSets` parsing.
@@ -155,6 +163,7 @@ pub struct SharedRouteEnv {
     watched_rule_sets: Mutex<Vec<Weak<LiveRuleSet>>>,
     neighbor_resolver: OnceLock<Arc<NeighborResolver>>,
     host_env_provider: OnceLock<Arc<dyn HostNetworkEnvProvider>>,
+    host_inputs: host_inputs::HostInputs,
     clock_reader: OnceLock<ClockReader>,
     local_time: OnceLock<Arc<crate::LocalTimeZone>>,
 }
@@ -183,6 +192,7 @@ impl SharedRouteEnv {
             watched_rule_sets: Mutex::new(Vec::new()),
             neighbor_resolver: OnceLock::new(),
             host_env_provider: OnceLock::new(),
+            host_inputs: host_inputs::HostInputs::default(),
             clock_reader: OnceLock::new(),
             local_time: OnceLock::new(),
         }

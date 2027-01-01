@@ -336,7 +336,7 @@ where
             ingress
                 .host_env
                 .is_none()
-                .then(|| env.host_network_snapshot())
+                .then(|| env.route_host_snapshot())
                 .flatten()
         });
         let neighbor_owned = shared_env.and_then(|env| {
@@ -349,7 +349,7 @@ where
         let step_ingress = build_precheck_step_ingress(
             ingress,
             shared_env,
-            host_env_owned.as_ref(),
+            host_env_owned.as_deref(),
             neighbor_owned.as_ref(),
         );
         let target_view =
@@ -521,7 +521,7 @@ where
             crate::process_info::ensure_shared_route_env_wired(env, self.ntp_clock.as_ref());
         }
         let host_env_owned = shared_env
-            .and_then(|env| ingress.host_env.is_none().then(|| env.host_network_snapshot()).flatten());
+            .and_then(|env| ingress.host_env.is_none().then(|| env.route_host_snapshot()).flatten());
         let neighbor_owned = shared_env.and_then(|env| {
             (!ingress.source_rewritten
                 && env.is_neighbor_collection_active()
@@ -532,7 +532,7 @@ where
         let step_ingress = build_precheck_step_ingress(
             &ingress,
             shared_env,
-            host_env_owned.as_ref(),
+            host_env_owned.as_deref(),
             neighbor_owned.as_ref(),
         );
         let Some(walk) =

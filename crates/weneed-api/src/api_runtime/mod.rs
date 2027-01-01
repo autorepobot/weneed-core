@@ -36,6 +36,7 @@ mod rule_sets;
 mod selection;
 mod server;
 pub mod ui_bundle;
+mod version;
 mod ws_wire;
 
 pub use bridge::{

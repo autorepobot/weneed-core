@@ -336,6 +336,7 @@ pub(super) fn parse(
         ));
     }
     let hijacks_dns = validate_dns_actions(&rules, &rules_path, tuns)?;
+    shared_route_env.register_route_host_inputs(&rules);
     rules.insert(
         0,
         NativeRouteRule {

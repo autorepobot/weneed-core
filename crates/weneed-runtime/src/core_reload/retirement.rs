@@ -106,15 +106,17 @@ impl CoreReloadHost {
         control.stop_accepting_listeners();
         let stop_now = !control.has_active_sessions()
             || (allow_interruption && previous.reload_drain_secs == 0);
-        let reply_may_be_in_flight = control.api_handoff_handle()
-            .is_some_and(|api| api.retiring_with_active_sessions());
-        if stop_now && !reply_may_be_in_flight {
+        // A removed listener held by retired_api can reply independently.
+        // This host cannot release that ownership while joining the old core.
+        if stop_now && !control.api_handoff_handle()
+            .is_some_and(|api| api.needs_deferred_join(&self.retired_api))
+        {
             control.skip_shutdown_drain();
             self.retirement.record(old.shutdown());
             return;
         }
-        // A management response is sent by the CLI host only after install
-        // returns. Do not join its old listener on that same call stack.
+        // Never wait on a reply owned only by this generation on the
+        // same call stack that must deliver the reload result.
         let grace = if stop_now {
             Some(Duration::ZERO)
         } else {

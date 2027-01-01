@@ -5,7 +5,7 @@
 
 use super::{
     GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, ProtoField, decode_proto_fields, push_proto_bool,
-    push_proto_bytes, push_proto_str,
+    push_proto_bytes, push_proto_str, visit_proto_fields,
 };
 use crate::api_runtime::outbounds::{ApiOutboundCatalog, Origin, OutboundInfo};
 
@@ -27,7 +27,7 @@ fn encode(info: &OutboundInfo, out: &mut Vec<u8>) {
 }
 
 pub(super) fn list(catalog: &ApiOutboundCatalog, payload: &[u8]) -> RpcResult {
-    decode_proto_fields(payload).map_err(|err| (GRPC_INVALID_ARGUMENT, err))?;
+    visit_proto_fields(payload, |_, _| {}).map_err(|err| (GRPC_INVALID_ARGUMENT, err))?;
     let mut out = Vec::new();
     let mut entry = Vec::new();
     for info in catalog.entries() {

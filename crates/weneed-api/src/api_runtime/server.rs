@@ -572,11 +572,22 @@ impl ApiHandoffHandle {
     /// A replaced listener may still owe an already admitted request its reply.
     #[must_use]
     pub fn retiring_with_active_sessions(&self) -> bool {
-        self.listeners.iter().filter_map(Weak::upgrade).any(|listener| {
-            listener.stop.is_cancelled() && listener.has_active_sessions()
-        })
+        self.needs_deferred_join(&[])
     }
 
+    /// A generation can be joined when every retiring listener with work
+    /// still in flight has an independent owner through that join. Compare
+    /// physical identity: a replacement may already use the same address.
+    #[must_use]
+    pub fn needs_deferred_join(&self, retained: &[ApiHandoffSet]) -> bool {
+        self.listeners.iter().filter_map(Weak::upgrade).any(|listener| {
+            listener.stop.is_cancelled()
+                && listener.has_active_sessions()
+                && !retained.iter().any(|set| {
+                    set.listeners.iter().any(|held| Arc::ptr_eq(held, &listener))
+                })
+        })
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

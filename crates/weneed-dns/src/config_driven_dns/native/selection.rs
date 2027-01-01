@@ -69,7 +69,7 @@ impl PreparedNativeDns {
             query_type,
             self.plan.should_collect_process(),
             sniff_protocol,
-            host_env.as_ref(),
+            host_env.as_deref(),
             neighbor.as_ref(),
         );
         if let Some(preferred) = preferred.as_deref() {
@@ -124,10 +124,10 @@ pub(super) fn collect_target_env(
     ingress: Option<&DnsIngress>,
     shared_route_env: &weneed_routing_core::SharedRouteEnv,
 ) -> (
-    Option<weneed_routing_core::HostNetworkSnapshot>,
+    Option<Arc<weneed_routing_core::HostNetworkSnapshot>>,
     Option<weneed_routing_core::NeighborEntry>,
 ) {
-    let host_env = shared_route_env.host_network_snapshot();
+    let host_env = shared_route_env.dns_host_snapshot();
     let neighbor = if shared_route_env.is_neighbor_collection_active() {
         ingress
             .filter(|i| !i.source_rewritten)

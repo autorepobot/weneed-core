@@ -3,7 +3,9 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{FindProcessMode, RoutingPlan};
@@ -272,7 +274,7 @@ struct CachedHostEnv {
 
 #[derive(Debug, Default)]
 pub struct RuntimeHostNetworkEnvProvider {
-    cache: Mutex<CachedHostEnv>,
+    cache: RwLock<CachedHostEnv>,
 }
 
 impl RuntimeHostNetworkEnvProvider {
@@ -281,12 +283,33 @@ impl RuntimeHostNetworkEnvProvider {
         Self::default()
     }
 
+    #[cfg(test)]
     fn snapshot_with(
         &self,
         clock: impl Fn() -> Instant,
         collect: impl FnOnce() -> HostNetworkSnapshot,
     ) -> HostNetworkSnapshot {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        self.shared_with(clock, collect).as_ref().clone()
+    }
+
+    fn shared_with(
+        &self,
+        clock: impl Fn() -> Instant,
+        collect: impl FnOnce() -> HostNetworkSnapshot,
+    ) -> Arc<HostNetworkSnapshot> {
+        {
+            let cache = self.cache.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some((sampled, _)) = &cache.native
+                && clock().saturating_duration_since(*sampled) < HOST_ENV_CACHE_TTL
+                && let Some((generation, snapshot)) = &cache.merged
+                && *generation == HOST_ATTRS_GENERATION.load(Ordering::Acquire)
+            {
+                return Arc::clone(snapshot);
+            }
+        }
+        // Recheck after taking the writer lock. Another reader may have
+        // published or merged the current generation in the meantime.
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         let now = clock();
         let (native, merged_cache) = match &mut *cache {
             CachedHostEnv {
@@ -299,7 +322,7 @@ impl RuntimeHostNetworkEnvProvider {
                 drop(cache);
                 let started_at = clock();
                 let probed = collect();
-                cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
                 let CachedHostEnv { native, merged } = &mut *cache;
                 // A probe that started earlier must not replace an already-published sample.
                 let (_, native) = match native {
@@ -329,21 +352,26 @@ impl RuntimeHostNetworkEnvProvider {
             merged
         };
         drop(cache);
-        // Only the Arc is cloned under the lock, not the owned result.
-        snapshot.as_ref().clone()
+        // A decision pins only its immutable generation. The cache has no
+        // back-reference to readers or to the previous merged generation.
+        snapshot
     }
 }
 
 impl HostNetworkEnvProvider for RuntimeHostNetworkEnvProvider {
     fn snapshot(&self) -> HostNetworkSnapshot {
+        self.shared_snapshot().as_ref().clone()
+    }
+
+    fn shared_snapshot(&self) -> Arc<HostNetworkSnapshot> {
         #[cfg(test)]
         if let Ok(guard) = TEST_HOST_ENV_OVERRIDE.lock()
             && let Some(override_snap) = guard.as_ref()
         {
-            return override_snap.clone();
+            return Arc::new(override_snap.clone());
         }
 
-        self.snapshot_with(Instant::now, collect_host_network_snapshot)
+        self.shared_with(Instant::now, collect_host_network_snapshot)
     }
 }
 
@@ -870,6 +898,63 @@ mod tests {
     }
 
     #[test]
+    fn host_network_readers_share_only_the_published_generation() {
+        let guard = HostEnvTestGuard::new();
+        let provider = RuntimeHostNetworkEnvProvider::new();
+        guard.set_override(HostNetworkAttributesOverride {
+            wifi_ssid: Some("Previous".into()),
+            network_is_expensive: Some(false),
+            ..Default::default()
+        });
+        let previous = provider.shared_snapshot();
+        let old = Arc::downgrade(&previous);
+        let published = || {
+            let cache = provider.cache.read().expect("published snapshot");
+            Arc::clone(&cache.merged.as_ref().expect("cached value").1)
+        };
+        assert!(Arc::ptr_eq(&previous, &published()));
+        guard.set_override(HostNetworkAttributesOverride {
+            wifi_ssid: Some("Current".into()),
+            network_is_expensive: Some(true),
+            ..Default::default()
+        });
+        let current = provider.shared_snapshot();
+        assert!(Arc::ptr_eq(&current, &published()));
+        assert!(!Arc::ptr_eq(&previous, &current));
+        assert_eq!(previous.wifi_ssid.as_deref(), Some("Previous"));
+        assert_eq!(previous.network_is_expensive, Some(false));
+        assert_eq!(current.wifi_ssid.as_deref(), Some("Current"));
+        assert_eq!(current.network_is_expensive, Some(true));
+        drop(previous);
+        assert!(old.upgrade().is_none(), "unreferenced previous view retained");
+        let mut owned = provider.snapshot();
+        owned.wifi_ssid = None;
+        assert!(owned.wifi_ssid.is_none());
+        assert_eq!(current.wifi_ssid.as_deref(), Some("Current"));
+    }
+
+    #[test]
+    fn a_fresh_host_view_does_not_serialize_independent_readers() {
+        let _guard = HostEnvTestGuard::new();
+        let provider = RuntimeHostNetworkEnvProvider::new();
+        let now = Instant::now();
+        let value = provider.shared_with(|| now, || wifi_snapshot("observed"));
+        let pin = provider.cache.read().expect("concurrent reader");
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = &provider;
+            scope.spawn(move || {
+                let snap = shared.shared_with(|| now, || panic!("unexpected refresh"));
+                tx.send(snap).expect("send shared view");
+            });
+            let observed = rx.recv_timeout(Duration::from_secs(30));
+            // Release the lock even on failure so the reader can be joined.
+            drop(pin);
+            assert!(Arc::ptr_eq(&value, &observed.expect("concurrent cache hit")));
+        });
+    }
+
+    #[test]
     fn host_network_attributes_override_applies_immediately_and_clears_cleanly() {
         let guard = HostEnvTestGuard::new();
 
@@ -972,7 +1057,7 @@ mod tests {
             assert_eq!(late, new);
             let cache = provider
                 .cache
-                .lock()
+                .read()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(
                 cache.native,
@@ -1055,7 +1140,7 @@ mod tests {
             // Inspect the cache directly; another snapshot() could repair stale state.
             let cache = provider
                 .cache
-                .lock()
+                .read()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(
                 cache
@@ -1095,7 +1180,7 @@ mod tests {
         let assert_cache = |ts| {
             let cache = provider
                 .cache
-                .lock()
+                .read()
                 .unwrap_or_else(PoisonError::into_inner);
             assert_eq!(cache.native.as_ref().map(|(instant, _)| *instant), Some(ts));
         };

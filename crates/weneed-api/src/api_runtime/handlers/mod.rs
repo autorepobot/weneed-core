@@ -243,10 +243,7 @@ pub(super) async fn dispatch_request(
                 );
             }
             (Method::GET | Method::HEAD, "/api/v1/version") => {
-                let body = format!(
-                    "{{\"name\":\"weneed-core\",\"version\":{},\"schema\":\"1.0\"}}",
-                    json_str(env!("CARGO_PKG_VERSION"))
-                );
+                let body = renderers::render_version();
                 return DispatchOutcome::json(StatusCode::OK, body, cors_headers);
             }
             (Method::GET | Method::HEAD, "/api/v1/stats") => {

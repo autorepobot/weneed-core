@@ -8,6 +8,7 @@ use std::borrow::Cow;
 
 mod outbounds;
 mod rule_sets;
+mod version;
 
 // ---------- gRPC Server Dispatch ----------
 
@@ -82,6 +83,7 @@ async fn dispatch_unary_grpc_rpc(
         | "/v2ray.core.app.stats.command.StatsService/GetUsersStats" => {
             handle_grpc_users_stats(st, payload)
         }
+        "/weneed.api.v1.ManagementService/GetVersion" => version::get(payload),
         "/weneed.api.v1.ManagementService/GetStatus" => {
             Ok(encode_proto_string_msg(1, &render_weneed_status(st)))
         }
@@ -196,8 +198,16 @@ enum ProtoField<'a> {
     Fixed,
 }
 
-fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'static str> {
+fn decode_proto_fields(data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'static str> {
     let mut out = Vec::new();
+    visit_proto_fields(data, |number, field| out.push((number, field)))?;
+    Ok(out)
+}
+
+fn visit_proto_fields<'a>(
+    mut data: &'a [u8],
+    mut visit: impl FnMut(u32, ProtoField<'a>),
+) -> Result<(), &'static str> {
     while !data.is_empty() {
         let (key, rest) = read_varint(data)?;
         data = rest;
@@ -209,11 +219,11 @@ fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'
             0 => {
                 let (v, next) = read_varint(data)?;
                 data = next;
-                out.push((field_no, ProtoField::Varint(v)));
+                visit(field_no, ProtoField::Varint(v));
             }
             1 => {
                 data = data.get(8..).ok_or("truncated protobuf fixed64")?;
-                out.push((field_no, ProtoField::Fixed));
+                visit(field_no, ProtoField::Fixed);
             }
             2 => {
                 let (len, next) = read_varint(data)?;
@@ -223,16 +233,16 @@ fn decode_proto_fields(mut data: &[u8]) -> Result<Vec<(u32, ProtoField<'_>)>, &'
                     .split_at_checked(len_usize)
                     .ok_or("truncated protobuf bytes field")?;
                 data = tail;
-                out.push((field_no, ProtoField::Len(slice)));
+                visit(field_no, ProtoField::Len(slice));
             }
             5 => {
                 data = data.get(4..).ok_or("truncated protobuf fixed32")?;
-                out.push((field_no, ProtoField::Fixed));
+                visit(field_no, ProtoField::Fixed);
             }
             _ => return Err("unsupported protobuf wire type"),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn read_varint(data: &[u8]) -> Result<(u64, &[u8]), &'static str> {

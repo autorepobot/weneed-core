@@ -19,6 +19,9 @@ use super::*;
 #[path = "api_stream_lifetime_tests.rs"]
 mod streaming;
 
+#[path = "version_contract.rs"]
+mod version_contract;
+
 #[path = "event_websocket_read.rs"]
 mod event_websocket_read;
 
@@ -152,15 +155,23 @@ fn start_api_on_free_port<F>(build: F) -> (std::net::SocketAddr, ApiServerOwner)
 where
     F: Fn(std::net::SocketAddr) -> weneed_config_adapter::CoreConfigPlan,
 {
+    start_prepared_on_free_port(|address| {
+        let plan = build(address);
+        let bridge = Arc::clone(&test_state(false, Some("fixture-reload"), &[]).bridge);
+        PreparedApiServer::prepare(&plan, bridge).expect("prepare listener")
+    })
+}
+
+fn start_prepared_on_free_port(
+    prepare: impl Fn(std::net::SocketAddr) -> PreparedApiServer,
+) -> (std::net::SocketAddr, ApiServerOwner) {
     use std::net::{Ipv4Addr, TcpListener};
 
     for attempt in 0..8 {
         let reservation =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve local API socket");
         let address = reservation.local_addr().expect("reservation address");
-        let plan = build(address);
-        let bridge = Arc::clone(&test_state(false, Some("fixture-reload"), &[]).bridge);
-        let prepared = PreparedApiServer::prepare(&plan, bridge).expect("prepare listener");
+        let prepared = prepare(address);
         drop(reservation);
         match prepared.start(CancellationToken::new()) {
             Ok(owner) => return (address, owner),

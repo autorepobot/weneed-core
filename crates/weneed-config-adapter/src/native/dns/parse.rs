@@ -474,6 +474,7 @@ pub(in crate::native) fn parse(
         Arc::new(RwLock::new(Box::<[LocalDnsIngressEntry]>::default()));
     let shared_tun_overlays = Arc::new(RwLock::new(Box::<[NativeTunDnsOverlayEntry]>::default()));
     let shared_route_env = sets.shared_route_env();
+    shared_route_env.register_dns_host_inputs(rules.iter().filter_map(|rule| rule.when.as_ref()));
     let has_neighbor_domain = resolvers.iter().any(|r| {
         matches!(
             &r.kind,

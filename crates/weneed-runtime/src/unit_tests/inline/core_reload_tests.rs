@@ -6,7 +6,6 @@ use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use weneed_config_adapter::load_core_config_json_at;
@@ -31,17 +30,9 @@ fn test_policy() -> CoreHostPolicy {
     CoreHostPolicy::new(8, listener, poll, poll, Duration::from_secs(10)).unwrap()
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "weneed-core-reload-{label}-{}-{id}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+#[path = "reload_fixture_directory.rs"]
+mod directory;
+use directory::private_directory as temp_dir;
 
 fn free_loopback_port() -> u16 {
     crate::test_ports::free_v4_tcp_port()
@@ -2261,10 +2252,12 @@ struct UdpReloadFixture {
 impl UdpReloadFixture {
     fn new(label: &str) -> Self {
         let dir = temp_dir(label);
+        let log_path = dir.join("runtime.log");
+        fs::File::create_new(&log_path).expect("reserve reload fixture log");
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback target");
         target.set_nonblocking(true).expect("bound target accept");
         Self {
-            log_path: dir.join("runtime.log"),
+            log_path,
             dir,
             socks_port: free_loopback_port(),
             dns_port: crate::test_ports::free_v4_udp_port(),

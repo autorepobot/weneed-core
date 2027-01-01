@@ -459,6 +459,9 @@ impl<R: Resolver> Router<R> {
     /// Installs the native condition tree rules in declaration order.
     #[must_use]
     pub fn with_native_rules(mut self, rules: Vec<NativeRouteRule>) -> Self {
+        if let Some(env) = NativeRouteRule::find_shared_route_env(&rules) {
+            env.retain_installed_host_inputs(&rules);
+        }
         self.native_rules = Some(rules);
         self
     }
@@ -636,7 +639,7 @@ impl<R: Resolver> Router<R> {
             ingress
                 .host_env
                 .is_none()
-                .then(|| env.host_network_snapshot())
+                .then(|| env.route_host_snapshot())
                 .flatten()
         });
         let neighbor_owned = shared_env.and_then(|env| {
@@ -648,7 +651,7 @@ impl<R: Resolver> Router<R> {
         });
         let effective_ingress = IngressContext {
             route_time: ingress.route_time.or_else(|| shared_env.map(|env| env.route_time())),
-            host_env: ingress.host_env.or(host_env_owned.as_ref()),
+            host_env: ingress.host_env.or(host_env_owned.as_deref()),
             source_mac: if ingress.source_rewritten {
                 None
             } else {
