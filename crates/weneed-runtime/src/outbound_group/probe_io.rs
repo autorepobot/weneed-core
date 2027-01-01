@@ -518,94 +518,67 @@ pub(super) async fn read_http_head(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> io::Result<(u16, Option<u64>, bool, bool)> {
-    const MAX_INTERIM_RESPONSES: usize = 16;
-    let mut interim_count = 0usize;
-    loop {
-        let header_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "response header too large",
-                ));
-            }
-            let mut chunk = [0u8; 2048];
-            let n = stream.read_deadline(&mut chunk, deadline, cancel).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "EOF before response headers",
-                ));
-            }
-            let Some(slice) = chunk.get(..n) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "probe read exceeded buffer length",
-                ));
-            };
-            buf.extend_from_slice(slice);
-        };
-        let head_bytes = header_end
-            .checked_sub(4)
-            .and_then(|end| buf.get(..end))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "malformed response headers")
-            })?;
-        let head = std::str::from_utf8(head_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 headers"))?;
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().unwrap_or("");
-        let mut parts = status_line.split_whitespace();
-        let ver = parts.next().unwrap_or("");
-        if !ver.starts_with("HTTP/1.") {
+    let mut heads = weneed_transport_core::http1_response::ResponseHeads::new(MAX_HTTP_HEADER_BYTES);
+    let final_head = loop {
+        if let Some(head) = heads
+            .scan(buf)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        {
+            break head;
+        }
+        let mut chunk = [0u8; 2048];
+        let n = stream.read_deadline(&mut chunk, deadline, cancel).await?;
+        if n == 0 {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not HTTP/1.x",
+                io::ErrorKind::UnexpectedEof,
+                "EOF before response headers",
             ));
         }
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status"))?;
-        if (100..=199).contains(&status) {
-            // Skip interim 1xx headers and evaluate the first non-1xx final response.
-            buf.drain(..header_end);
-            interim_count += 1;
-            if interim_count > MAX_INTERIM_RESPONSES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "too many interim 1xx HTTP responses",
-                ));
-            }
-            continue;
-        }
-        let mut content_length = None;
-        let mut chunked = false;
-        let mut conn_close = ver == "HTTP/1.0";
-        for line in lines {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<u64>().ok();
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if name.eq_ignore_ascii_case("connection") {
-                let low = value.trim().to_ascii_lowercase();
-                if low.contains("close") {
-                    conn_close = true;
-                } else if low.contains("keep-alive") {
-                    conn_close = false;
-                }
-            }
-        }
-        buf.drain(..header_end);
-        return Ok((status, content_length, chunked, conn_close));
+        let Some(slice) = chunk.get(..n) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "probe read exceeded buffer length",
+            ));
+        };
+        buf.extend_from_slice(slice);
+    };
+    let status = final_head.status;
+    if status == 101 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected protocol switch for HTTP probe",
+        ));
     }
+    let head_bytes = buf.get(..final_head.boundary)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed response headers"))?;
+    let head = std::str::from_utf8(head_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 headers"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut conn_close = status_line.starts_with("HTTP/1.0");
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<u64>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("connection") {
+            let low = value.trim().to_ascii_lowercase();
+            if low.contains("close") {
+                conn_close = true;
+            } else if low.contains("keep-alive") {
+                conn_close = false;
+            }
+        }
+    }
+    buf.drain(..final_head.boundary + 4);
+    Ok((status, content_length, chunked, conn_close))
 }
 
 async fn drain_chunked_http_body(
@@ -735,6 +708,35 @@ mod tests {
         let ready =
             RawUploadReady::DetourStream(DetourStreamReady::new(client, CancellationToken::new()));
         (LeafStream::try_from(ready).expect("leaf stream"), server)
+    }
+
+    #[tokio::test]
+    async fn informational_probe_accepts_opaque_hints_but_never_reads_beyond_a_switch() {
+        let (connection, mut peer) = duplex_carrier(1024);
+        let mut stream = ProbeStream::Carrier(connection);
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut buf = Vec::new();
+        peer.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nX-Hint: \xff\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+        )
+        .await
+        .expect("queue probe response");
+        let head = read_http_head(&mut stream, &mut buf, deadline, &cancel)
+            .await
+            .expect("final probe response");
+        assert_eq!(head, (200, Some(3), false, false));
+        assert_eq!(buf, b"abc");
+        buf.clear();
+        peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .expect("queue terminal response");
+        peer.shutdown().await.expect("finish probe response");
+        let error = read_http_head(&mut stream, &mut buf, deadline, &cancel)
+            .await
+            .expect_err("probe did not negotiate an upgrade");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     async fn read_one_http_request(peer: &mut tokio::io::DuplexStream) {

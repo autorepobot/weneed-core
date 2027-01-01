@@ -834,9 +834,7 @@ impl RealmHttpClient {
             io.write_all(body).await?;
         }
         io.flush().await?;
-        let (status, headers, mut buf) = read_h1_response_head(&mut io, deadline, cancel).await?;
-        let resp_body = read_h1_response_body(&mut io, &headers, &mut buf, deadline, cancel).await?;
-        Ok((status, resp_body))
+        read_h1_json_response(&mut io, deadline, cancel).await
     }
 
     async fn try_pooled_h2(
@@ -1188,12 +1186,13 @@ async fn read_h1_response_head(
 ) -> io::Result<(StatusCode, HeaderMap, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
-    let head_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() >= MAX_HTTP_HEAD_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response header too large"));
+    let mut heads = weneed_transport_core::http1_response::ResponseHeads::new(MAX_HTTP_HEAD_BYTES);
+    let final_head = loop {
+        if let Some(head) = heads
+            .scan(&mut buf)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        {
+            break head;
         }
         let n = tokio::select! {
             biased;
@@ -1209,24 +1208,14 @@ async fn read_h1_response_head(
         })?;
         buf.extend_from_slice(slice);
     };
+    let head_end = final_head.boundary;
     let head_bytes = buf.get(..head_end).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "truncated HTTP response header")
     })?;
     let head_str = std::str::from_utf8(head_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP response header"))?;
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty HTTP response"))?;
-    let mut parts = status_line.splitn(3, ' ');
-    let _ver = parts.next();
-    let code_str = parts
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?;
-    let code: u16 = code_str
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code"))?;
-    let status = StatusCode::from_u16(code)
+    let lines = head_str.split("\r\n").skip(1);
+    let status = StatusCode::from_u16(final_head.status)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unknown HTTP status code"))?;
     let mut headers = HeaderMap::new();
     for line in lines {
@@ -1244,6 +1233,25 @@ async fn read_h1_response_head(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated HTTP header delimiter"))?
         .to_vec();
     Ok((status, headers, leftover))
+}
+
+async fn read_h1_json_response(
+    io: &mut RealmTransportIo,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<(StatusCode, Vec<u8>)> {
+    let (status, headers, mut buf) = read_h1_response_head(io, deadline, cancel).await?;
+    // Realm never negotiates an upgrade. Bytes after a switch do not belong
+    // to an HTTP body, even if the peer keeps the stream open.
+    match status {
+        StatusCode::SWITCHING_PROTOCOLS => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected Realm protocol switch"));
+        }
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => return Ok((status, Vec::new())),
+        _ => {}
+    }
+    let resp_body = read_h1_response_body(io, &headers, &mut buf, deadline, cancel).await?;
+    Ok((status, resp_body))
 }
 
 async fn read_h1_response_body(
@@ -1451,3 +1459,6 @@ async fn decode_h1_chunked_full(
 fn strip_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
+
+#[cfg(test)]
+mod response_tests;

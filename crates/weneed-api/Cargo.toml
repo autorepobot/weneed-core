@@ -19,6 +19,7 @@ test-support = [
 
 [dependencies]
 weneed-platform-net = { path = "../weneed-platform-net" }
+weneed-transport-core = { path = "../weneed-transport-core" }
 weneed-tls-certs = { path = "../weneed-tls-certs" }
 weneed-dns = { path = "../weneed-dns" }
 weneed-stream-transport = { path = "../weneed-stream-transport" }

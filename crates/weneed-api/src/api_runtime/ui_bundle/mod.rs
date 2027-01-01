@@ -850,12 +850,10 @@ async fn read_http_response_head(
     cancel: &CancellationToken,
 ) -> Result<(u16, BTreeMap<String, Vec<String>>, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(2048);
-    let end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() >= MAX_UI_HEADER_BYTES {
-            return Err("UI HTTP response headers exceed 32 KiB limit".to_owned());
+    let mut heads = weneed_transport_core::http1_response::ResponseHeads::new(MAX_UI_HEADER_BYTES);
+    let final_head = loop {
+        if let Some(head) = heads.scan(&mut buf).map_err(|error| error.to_string())? {
+            break head;
         }
         let mut tmp = [0u8; 4096];
         let n = read_deadline(stream, &mut tmp, deadline, cancel).await?;
@@ -868,7 +866,7 @@ async fn read_http_response_head(
         buf.extend_from_slice(chunk);
     };
     let (head_bytes, after_head) = buf
-        .split_at_checked(end)
+        .split_at_checked(final_head.boundary)
         .ok_or_else(|| "UI HTTP header framing error".to_owned())?;
     let head = std::str::from_utf8(head_bytes)
         .map_err(|_| "UI HTTP headers not valid UTF-8".to_owned())?;
@@ -876,17 +874,8 @@ async fn read_http_response_head(
         .get(4..)
         .ok_or_else(|| "UI HTTP header terminator error".to_owned())?
         .to_vec();
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| "missing HTTP status line".to_owned())?;
-    let mut parts = status_line.splitn(3, ' ');
-    let ver = parts.next().unwrap_or("");
-    if !ver.starts_with("HTTP/1.") {
-        return Err(format!("expected HTTP/1.x status, got '{ver}'"));
-    }
-    let status = parts
-        .next()
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "invalid HTTP status code".to_owned())?;
+    let lines = head.split("\r\n").skip(1);
+    let status = final_head.status;
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -1072,6 +1061,9 @@ mod tests {
         assert!(ui_download_deadline(1).is_ok());
     }
 }
+
+#[cfg(test)]
+mod download_headers;
 
 #[cfg(test)]
 mod pointer_tests {

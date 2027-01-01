@@ -179,7 +179,8 @@ impl CertHttpClient {
     ) -> Result<CertHttpResponse, String> {
         flush_deadline(&mut carrier, deadline, cancel).await?;
 
-        let (header_buf, header_end) = read_http_headers(&mut carrier, deadline, cancel).await?;
+        let (header_buf, final_head) = read_http_headers(&mut carrier, deadline, cancel).await?;
+        let header_end = final_head.boundary;
         let head_bytes = header_buf
             .get(..header_end)
             .ok_or_else(|| "HTTP header boundary out of range".to_owned())?;
@@ -187,10 +188,11 @@ impl CertHttpClient {
             .map_err(|_| "HTTP response headers not UTF-8".to_owned())?;
         let leftover = header_buf.get(header_end + 4..).unwrap_or_default();
 
-        let (status, headers, content_length, chunked) = parse_response_headers(head_text)?;
+        let (status, headers, content_length, chunked) =
+            parse_response_headers(head_text, final_head.status)?;
 
         let body = if method.eq_ignore_ascii_case("HEAD")
-            || matches!(status, 204 | 304)
+            || matches!(status, 101 | 204 | 304)
             || content_length == Some(0)
         {
             Vec::new()
@@ -433,14 +435,12 @@ async fn read_http_headers(
     carrier: &mut Carrier,
     deadline: Instant,
     cancel: &CancellationToken,
-) -> Result<(Vec<u8>, usize), String> {
+) -> Result<(Vec<u8>, weneed_transport_core::http1_response::ResponseHead), String> {
     let mut header_buf = Vec::with_capacity(2048);
+    let mut heads = weneed_transport_core::http1_response::ResponseHeads::new(MAX_CERT_HTTP_HEADER_BYTES);
     loop {
-        if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            return Ok((header_buf, pos));
-        }
-        if header_buf.len() >= MAX_CERT_HTTP_HEADER_BYTES {
-            return Err("HTTP response headers exceed limit".to_owned());
+        if let Some(head) = heads.scan(&mut header_buf).map_err(|error| error.to_string())? {
+            return Ok((header_buf, head));
         }
         let mut tmp = [0u8; 4096];
         let n = read_deadline(carrier, &mut tmp, deadline, cancel).await?;
@@ -454,13 +454,8 @@ async fn read_http_headers(
     }
 }
 
-fn parse_response_headers(head_text: &str) -> Result<ParsedHttpHeaders, String> {
-    let mut lines = head_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "missing HTTP status line".to_owned())?;
-    let status = parse_status_line(status_line)?;
-
+fn parse_response_headers(head_text: &str, status: u16) -> Result<ParsedHttpHeaders, String> {
+    let lines = head_text.split("\r\n").skip(1);
     let mut headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut content_length: Option<u64> = None;
     let mut chunked = false;
@@ -487,22 +482,6 @@ fn parse_response_headers(head_text: &str) -> Result<ParsedHttpHeaders, String> 
         headers.entry(lower).or_default().push(val);
     }
     Ok((status, headers, content_length, chunked))
-}
-
-fn parse_status_line(line: &str) -> Result<u16, String> {
-    let mut parts = line.splitn(3, ' ');
-    let version = parts
-        .next()
-        .ok_or_else(|| "missing HTTP status version".to_owned())?;
-    if !version.starts_with("HTTP/1.") {
-        return Err(format!("expected HTTP/1.x status line, got '{version}'"));
-    }
-    let code_str = parts
-        .next()
-        .ok_or_else(|| "missing HTTP status code".to_owned())?;
-    code_str
-        .parse::<u16>()
-        .map_err(|_| format!("invalid HTTP status code '{code_str}'"))
 }
 
 async fn write_all_deadline(
@@ -1072,6 +1051,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod informational;
 
 #[cfg(test)]
 #[path = "unit_tests/tcp_dns_fallback_tests.rs"]

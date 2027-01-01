@@ -348,48 +348,23 @@ fn parse_http1_headers(head_bytes: &[u8], status: u16) -> Result<ParsedHttp1Head
     })
 }
 
-enum Http1Head {
-    NeedMore,
-    Skipped,
-    Final(ParsedHttp1Headers, usize),
-}
+fn parse_http1_head(
+    heads: &mut weneed_transport_core::http1_response::ResponseHeads,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(ParsedHttp1Headers, usize)>, FetchError> {
+    use weneed_transport_core::http1_response::ResponseHeadError;
 
-fn parse_http1_head(buf: &mut Vec<u8>) -> Result<Http1Head, FetchError> {
-    let boundary = find_double_crlf(buf);
-    // Allow up to three bytes of an incomplete delimiter.
-    if boundary.unwrap_or(buf.len().saturating_sub(3)) > MAX_RESPONSE_HEADER_BYTES {
-        return Err(FetchError::MalformedResponse(
-            "HTTP response headers exceed 16 KiB",
-        ));
-    }
-    let Some(end) = boundary else {
-        return Ok(Http1Head::NeedMore);
+    let Some(head) = heads.scan(buf).map_err(|error| {
+        FetchError::MalformedResponse(match error {
+            ResponseHeadError::TooLarge => "HTTP response headers exceed 16 KiB",
+            other => other.message(),
+        })
+    })? else {
+        return Ok(None);
     };
-    let head = buf
-        .get(..end)
+    let fields = buf.get(..head.boundary)
         .ok_or(FetchError::MalformedResponse("invalid HTTP header boundary"))?;
-    let line_end = head
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .unwrap_or(head.len());
-    let mut parts = head
-        .get(..line_end)
-        .ok_or(FetchError::MalformedResponse("invalid HTTP status line boundary"))?
-        .splitn(3, |&byte| byte == b' ');
-    let version = parts.next().unwrap_or_default();
-    if !version.starts_with(b"HTTP/1.") || !version.is_ascii() {
-        return Err(FetchError::MalformedResponse("expected HTTP/1.x status line"));
-    }
-    let status = parts
-        .next()
-        .and_then(|code| http::StatusCode::from_bytes(code).ok())
-        .ok_or(FetchError::MalformedResponse("invalid HTTP status code"))?
-        .as_u16();
-    if matches!(status, 100 | 102..=199) {
-        buf.drain(..end.saturating_add(4));
-        return Ok(Http1Head::Skipped);
-    }
-    Ok(Http1Head::Final(parse_http1_headers(head, status)?, end))
+    Ok(Some((parse_http1_headers(fields, head.status)?, head.boundary)))
 }
 
 pub(super) async fn execute_http1_exchange(
@@ -401,11 +376,10 @@ pub(super) async fn execute_http1_exchange(
     flush_deadline(&mut stream, ctx.deadline, ctx.cancel).await?;
 
     let mut header_buf = Vec::with_capacity(2048);
+    let mut heads = weneed_transport_core::http1_response::ResponseHeads::new(MAX_RESPONSE_HEADER_BYTES);
     let (parsed, header_end) = loop {
-        match parse_http1_head(&mut header_buf)? {
-            Http1Head::Final(parsed, end) => break (parsed, end),
-            Http1Head::Skipped => continue,
-            Http1Head::NeedMore => {}
+        if let Some(head) = parse_http1_head(&mut heads, &mut header_buf)? {
+            break head;
         }
         let mut tmp = [0u8; 4096];
         let n = read_deadline(&mut stream, &mut tmp, ctx.deadline, ctx.cancel).await?;
@@ -456,10 +430,6 @@ pub(super) async fn execute_http1_exchange(
         last_modified: parsed.last_modified,
         body,
     })
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 async fn read_exact_len_body(
@@ -1112,15 +1082,12 @@ mod rule_set_h2_wire_window_tests {
 mod rule_set_http1_response_tests {
     use super::*;
 
-    fn step(buf: &mut Vec<u8>) -> Http1Head {
-        parse_http1_head(buf).unwrap()
-    }
+    use weneed_transport_core::http1_response::ResponseHeads;
 
     fn expect_final(buf: &mut Vec<u8>) -> (ParsedHttp1Headers, usize) {
-        let Http1Head::Final(parsed, end) = step(buf) else {
-            panic!("expected final HTTP response");
-        };
-        (parsed, end)
+        parse_http1_head(&mut ResponseHeads::new(MAX_RESPONSE_HEADER_BYTES), buf)
+            .expect("valid response sequence")
+            .expect("expected final HTTP response")
     }
 
     #[test]
@@ -1139,7 +1106,6 @@ mod rule_set_http1_response_tests {
         ];
         for (framing, length, chunked, body) in cases {
             let mut buf = [interim, prefix, framing, b"\r\n\r\n", body].concat();
-            assert!((0..4).all(|_| matches!(step(&mut buf), Http1Head::Skipped)));
             let (parsed, end) = expect_final(&mut buf);
             assert_eq!((parsed.status, parsed.etag.as_deref()), (200, Some("\"final\"")));
             assert_eq!((parsed.content_length, parsed.chunked), (length, chunked));
@@ -1152,20 +1118,81 @@ mod rule_set_http1_response_tests {
         let mut buf = b"HTTP/1.1 103 Early Hints\r\nX-Test: ".to_vec();
         buf.resize(MAX_RESPONSE_HEADER_BYTES, b'a');
         buf.extend_from_slice(b"\r\n\r");
-        assert!(matches!(step(&mut buf), Http1Head::NeedMore));
+        let mut heads = ResponseHeads::new(MAX_RESPONSE_HEADER_BYTES);
+        assert!(parse_http1_head(&mut heads, &mut buf).expect("partial interim").is_none());
         buf.extend_from_slice(b"\nHTTP/1.1 200");
-        assert!(matches!(step(&mut buf), Http1Head::Skipped));
-        assert!(matches!(step(&mut buf), Http1Head::NeedMore));
+        assert!(parse_http1_head(&mut heads, &mut buf).expect("partial final").is_none());
         assert_eq!(buf, b"HTTP/1.1 200");
         buf.extend_from_slice(b" OK\r\nContent-Length: 0\r\n\r\n");
-        assert_eq!(expect_final(&mut buf).0.status, 200);
+        let (parsed, _) = parse_http1_head(&mut heads, &mut buf)
+            .expect("valid final head")
+            .expect("complete final head");
+        assert_eq!(parsed.status, 200);
+    }
+
+    #[tokio::test]
+    async fn informational_exchange_reads_only_the_final_rule_set() {
+        use crate::rule_set_fetcher::CancelOnDrop;
+        use std::time::Duration;
+
+        let url = "http://127.0.0.1/rules";
+        let config = serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "ruleSets": [{
+                "tag": "remote-rules", "type": "remote",
+                "settings": {"url": url, "format": "textIp"}
+            }],
+            "inbound": [{
+                "tag": "local", "protocol": "socks",
+                "listen": {"address": "127.0.0.1", "port": 1080},
+                "settings": {"udpRelay": false}
+            }],
+            "outbound": [{"tag": "direct", "protocol": "direct"}],
+            "route": {
+                "final": "direct",
+                "rules": [{"when": {"ruleSet": ["remote-rules"]},
+                           "action": {"type": "route", "outbound": "direct"}}]
+            }
+        });
+        let plan = weneed_config_adapter::parse_native_config_json(&config.to_string())
+            .expect("test rule-set plan");
+        let group = plan.rule_sets().expect("rule sets").remote_groups.first().expect("group");
+        let expected = b"198.51.100.0/24\n";
+        for body in [
+            b"Content-Length: 16\r\n\r\n198.51.100.0/24\n".as_slice(),
+            b"Transfer-Encoding: chunked\r\n\r\n10\r\n198.51.100.0/24\n\r\n0\r\n\r\n",
+            b"Connection: close\r\n\r\n198.51.100.0/24\n",
+        ] {
+            let ctx = HttpExchangeCtx {
+                url: &ParsedHttpUrl::parse(url).expect("loopback URL"),
+                group,
+                is_initial_origin: true,
+                conditional: None,
+                max_body_bytes: expected.len() as u64,
+                deadline: Instant::now() + Duration::from_secs(30),
+                cancel: &CancellationToken::new(),
+            };
+            let (stream, mut peer) = tokio::io::duplex(512);
+            let carrier = HttpCarrier::Plain(ConnectedStream::DetourDuplex {
+                stream,
+                _bridge_cancel: CancelOnDrop(CancellationToken::new()),
+            });
+            let head = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\
+                         ETag: \"old\"\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"new\"\r\n";
+            let wire = [head.as_slice(), body].concat();
+            peer.write_all(&wire).await.expect("queue response");
+            peer.shutdown().await.expect("finish response");
+            let result = execute_http1_exchange(carrier, &ctx).await.expect("fetch rule set");
+            assert_eq!(result.status, 200);
+            assert_eq!(result.etag.as_deref(), Some("\"new\""));
+            assert_eq!(result.body, expected);
+        }
     }
 
     #[test]
     fn informational_headers_preserve_terminal_status_and_validation() {
         let mut buf =
             b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n".to_vec();
-        assert!(matches!(step(&mut buf), Http1Head::Skipped));
         assert_eq!(expect_final(&mut buf).0.status, 304);
         let mut buf = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
                         Upgrade: websocket\r\n\r\n"
@@ -1181,7 +1208,7 @@ mod rule_set_http1_response_tests {
             (bad_status, "invalid HTTP status code"),
         ] {
             assert!(matches!(
-                parse_http1_head(&mut buf),
+                parse_http1_head(&mut ResponseHeads::new(MAX_RESPONSE_HEADER_BYTES), &mut buf),
                 Err(FetchError::MalformedResponse(message)) if message == expected
             ));
         }

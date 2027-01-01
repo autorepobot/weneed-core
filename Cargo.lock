@@ -2056,6 +2056,7 @@ dependencies = [
  "weneed-routing-core",
  "weneed-stream-transport",
  "weneed-tls-certs",
+ "weneed-transport-core",
 ]
 
 [[package]]

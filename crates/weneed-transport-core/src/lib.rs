@@ -14,9 +14,10 @@
     )
 )]
 
-//! Runtime-independent Reality and XHTTP transport state machines.
+//! Runtime-independent transport and HTTP framing state machines.
 
 pub mod diag_observe;
+pub mod http1_response;
 mod packet;
 mod reality;
 
