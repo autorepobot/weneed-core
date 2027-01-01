@@ -398,13 +398,20 @@ impl AccountRuntime {
         }
     }
 
-    fn evict_ip_slot(&mut self, evict_k: &PolicyIpKey, preserve_id: Option<u64>) {
-        let Some(evicted) = self.ips.remove(evict_k) else {
-            return;
+    fn evict_ip_slot(
+        &mut self,
+        evict_k: &PolicyIpKey,
+        preserve_id: Option<u64>,
+        pending: &mut PendingEvictions,
+        peer_limit: Option<usize>,
+    ) -> Result<(), PolicyRejectReason> {
+        let Some(evicted) = self.ips.get(evict_k) else {
+            return Ok(());
         };
         let mut dead_ids: Vec<u64> = evicted
             .active_ids
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|id| Some(*id) != preserve_id)
             .collect();
         if !dead_ids.is_empty() {
@@ -421,11 +428,27 @@ impl AccountRuntime {
                 .collect();
             dead_ids.extend(child_ids);
         }
-        for dead_id in dead_ids {
-            if let Some(slot) = self.remove_session(dead_id) {
-                slot.cancel.cancel();
+        // A peer can switch to a stricter profile while old flows are active.
+        // Do not evict them if the incoming flow still cannot get a policy slot.
+        if let Some(limit) = peer_limit
+            && limit > 0
+            && self.counted_sessions >= limit
+        {
+            let released = dead_ids.iter()
+                .filter_map(|id| self.sessions.get(id))
+                .filter(|slot| slot.counts_toward_connection_limit)
+                .count();
+            if self.counted_sessions.saturating_sub(released) >= limit {
+                return Err(PolicyRejectReason::MaxUserConnectionsExceeded);
             }
         }
+        self.ips.remove(evict_k);
+        for dead_id in dead_ids {
+            if let Some(slot) = self.remove_session(dead_id) {
+                pending.0.push(slot.cancel);
+            }
+        }
+        Ok(())
     }
 
     fn prune_expired_grace(&mut self, now: Instant) {
@@ -440,6 +463,34 @@ impl AccountRuntime {
 }
 
 type AccountMapKey = (Box<str>, Box<str>);
+
+/// The caller owns the outermost admission lock. Return every guard to its
+/// owner before a retired flow can run its wake callback on this thread.
+#[derive(Default)]
+pub(crate) struct PendingEvictions(Vec<CancellationToken>);
+
+impl PendingEvictions {
+    pub(crate) fn defer<T>(update: impl FnOnce(&mut Self) -> T) -> T {
+        let mut pending = Self::default();
+        let result = update(&mut pending);
+        pending.notify();
+        result
+    }
+
+    fn notify(self) {
+        for token in self.0 {
+            token.cancel();
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "experimental-vless-raw-async"), derive(Clone, Copy))]
+enum SessionKind {
+    Connection,
+    Carrier,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    Peer(CancellationToken),
+}
 
 /// Shared runtime enforcer for `general.connectionPolicy` limits, validity, and timeouts.
 pub struct PolicyEnforcer {
@@ -465,6 +516,18 @@ impl PolicyEnforcer {
         &self.plan
     }
 
+    #[cfg(all(test, feature = "experimental-vless-raw-async"))]
+    pub(crate) fn peer_table_available(&self) -> bool {
+        self.accounts.try_lock().is_ok()
+    }
+
+    #[cfg(all(test, feature = "experimental-vless-raw-async"))]
+    pub(crate) fn peer_registrations(&self, tag: &str, account_id: &str) -> usize {
+        self.accounts.lock().expect("policy state")
+            .get(&(tag.into(), account_id.into()))
+            .map_or(0, |account| account.sessions.len())
+    }
+
     #[must_use]
     pub fn clock(&self) -> &Arc<NtpClock> {
         &self.clock
@@ -474,20 +537,26 @@ impl PolicyEnforcer {
     /// transitioning their active IP slots into disconnected grace state and returning kicked count.
     #[must_use]
     pub fn kick_account(&self, inbound_tag: &str, account_id: &str) -> usize {
+        let tokens = self.take_account_cancellations(inbound_tag, account_id);
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    /// Transfer the existing session table without allocating a second list.
+    /// Callers release their admission locks before waking the affected flows.
+    pub(crate) fn take_account_cancellations(
+        &self,
+        inbound_tag: &str,
+        account_id: &str,
+    ) -> impl ExactSizeIterator<Item = CancellationToken> + use<> {
         let key: (Box<str>, Box<str>) = (inbound_tag.into(), account_id.into());
         let now = Instant::now();
-        let tokens: Vec<CancellationToken> = {
-            let mut map = self
-                .accounts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(acct) = map.get_mut(&key) else {
-                return 0;
-            };
-            let tokens: Vec<CancellationToken> = std::mem::take(&mut acct.sessions)
-                .into_values()
-                .map(|slot| slot.cancel)
-                .collect();
+        let mut map = self.accounts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sessions = if let Some(acct) = map.get_mut(&key) {
+            let sessions = std::mem::take(&mut acct.sessions);
             acct.counted_sessions = 0;
             for slot in acct.ips.values_mut() {
                 if !slot.active_ids.is_empty() {
@@ -496,13 +565,11 @@ impl PolicyEnforcer {
                 }
             }
             acct.prune_expired_grace(now);
-            tokens
+            sessions
+        } else {
+            BTreeMap::new()
         };
-        let count = tokens.len();
-        for tok in tokens {
-            tok.cancel();
-        }
-        count
+        sessions.into_values().map(|slot| slot.cancel)
     }
 
     /// Effective inbound baseline policy values (`users[].policy` > `inbound.policy` > global).
@@ -555,7 +622,28 @@ impl PolicyEnforcer {
         account: Option<(&str, &NativeAccountControl)>,
         client_ip: Option<IpAddr>,
     ) -> Result<AdmittedPolicySession, PolicyRejectReason> {
-        self.admit_session_inner(inbound_tag, inbound_policy, account, client_ip, true)
+        PendingEvictions::defer(|pending| {
+            self.admit_session_inner(
+                inbound_tag, inbound_policy, account, client_ip, SessionKind::Connection, pending,
+            )
+        })
+    }
+
+    /// A `WireGuard` flow has one cancellation identity shared by the policy
+    /// slot, its task and any number of per-destination statistics records.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(crate) fn admit_peer_flow(
+        self: &Arc<Self>,
+        inbound_tag: &str,
+        inbound_policy: Option<&str>,
+        account: (&str, &NativeAccountControl),
+        client_ip: IpAddr,
+        cancel: CancellationToken,
+        pending: &mut PendingEvictions,
+    ) -> Result<AdmittedPolicySession, PolicyRejectReason> {
+        self.admit_session_inner(
+            inbound_tag, inbound_policy, Some(account), Some(client_ip), SessionKind::Peer(cancel), pending,
+        )
     }
 
     /// Admit an outer multiplexed carrier connection (`anytls`, `hysteria2`, `tuic`,
@@ -577,7 +665,11 @@ impl PolicyEnforcer {
         account: Option<(&str, &NativeAccountControl)>,
         client_ip: Option<IpAddr>,
     ) -> Result<AdmittedPolicySession, PolicyRejectReason> {
-        self.admit_session_inner(inbound_tag, inbound_policy, account, client_ip, false)
+        PendingEvictions::defer(|pending| {
+            self.admit_session_inner(
+                inbound_tag, inbound_policy, account, client_ip, SessionKind::Carrier, pending,
+            )
+        })
     }
 
     #[allow(
@@ -590,7 +682,8 @@ impl PolicyEnforcer {
         inbound_policy: Option<&str>,
         account: Option<(&str, &NativeAccountControl)>,
         client_ip: Option<IpAddr>,
-        count_connection: bool,
+        kind: SessionKind,
+        pending: &mut PendingEvictions,
     ) -> Result<AdmittedPolicySession, PolicyRejectReason> {
         let Some((account_id, control)) = account else {
             let values = self.plan.inbound_values(inbound_policy, None);
@@ -627,7 +720,12 @@ impl PolicyEnforcer {
         let key: (Box<str>, Box<str>) = (inbound_tag.into(), account_id.into());
         let now = Instant::now();
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let cancel = CancellationToken::new();
+        let (count_connection, cancel, peer_limit) = match kind {
+            SessionKind::Connection => (true, CancellationToken::new(), None),
+            SessionKind::Carrier => (false, CancellationToken::new(), None),
+            #[cfg(feature = "experimental-vless-raw-async")]
+            SessionKind::Peer(cancel) => (true, cancel, Some(values.max_user_connections)),
+        };
 
         let rate_limiter = {
             let mut map = self
@@ -659,7 +757,7 @@ impl PolicyEnforcer {
                             .or_else(|| acct.ips.iter().min_by_key(|(_, s)| (s.last_active, s.seq)))
                             .map(|(k, _)| *k);
                         if let Some(evict_k) = evict_key {
-                            acct.evict_ip_slot(&evict_k, None);
+                            acct.evict_ip_slot(&evict_k, None, pending, peer_limit)?;
                         }
                     }
                 }
@@ -985,6 +1083,7 @@ impl AdmittedPolicySession {
             return Err(PolicyRejectReason::AccountDisabledOrExpired);
         }
         let next_key = normalize_policy_ip(new_ip, self.values.ip_limit.ipv6_prefix_len);
+        let mut pending = PendingEvictions::default();
         let mut ip_guard = self
             .ip_key
             .lock()
@@ -1045,7 +1144,7 @@ impl AdmittedPolicySession {
                         .or_else(|| acct.ips.iter().min_by_key(|(_, s)| (s.last_active, s.seq)))
                         .map(|(k, _)| *k);
                     if let Some(evict_k) = evict_key {
-                        acct.evict_ip_slot(&evict_k, Some(self.session_id));
+                        acct.evict_ip_slot(&evict_k, Some(self.session_id), &mut pending, None)?;
                     }
                 }
             }
@@ -1076,6 +1175,9 @@ impl AdmittedPolicySession {
         slot.last_active = now;
         slot.disconnected_at = None;
         *ip_guard = Some(next_key);
+        drop(map);
+        drop(ip_guard);
+        pending.notify();
         Ok(())
     }
 

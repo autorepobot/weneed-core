@@ -276,6 +276,8 @@ impl RunOwnerArgs<'_> {
 
 pub(super) fn run_owner(mut args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport {
     let observer = args.observer;
+    #[cfg(feature = "quic")]
+    let transport_exit = super::transport_exit::Worker(&observer.transport_exit);
     observer.update(|s| s.owner_alive = true);
     let policy = args.prepared.policy;
     let (mut runtime, mut transports) = match args.startup.take().and_then(super::StartupIo::claim)
@@ -342,6 +344,8 @@ pub(super) fn run_owner(mut args: RunOwnerArgs<'_>) -> CoreNativeRawSocksReport 
         }
         _ => None,
     };
+    #[cfg(feature = "quic")]
+    drop(transport_exit);
     drop(runtime);
     if closed.is_some() {
         prepared.bundle.platform.network_authority().stop();

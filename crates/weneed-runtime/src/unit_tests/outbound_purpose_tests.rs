@@ -24,6 +24,10 @@ use crate::{
 
 const UUID: &str = "b2fd7b8e-fd29-4cff-8273-dcdba8731ee8";
 
+#[cfg(any(feature = "transport-tuic", feature = "transport-hysteria2"))]
+#[path = "outbound_retirement_tests.rs"]
+mod idle_retirement;
+
 struct HttpPeer {
     port: u16,
     worker: SocketWorker<io::Result<Vec<String>>>,

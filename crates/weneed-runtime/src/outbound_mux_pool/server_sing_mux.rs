@@ -572,7 +572,7 @@ async fn handle_sing_mux_tcp_substream(
     let mut replied = false;
     match ctx
         .dispatcher
-        .precheck_static_route(&pending, ctx.peer_addr, &cancellation)
+        .precheck_static_route(&pending, ctx.peer_addr, deadline, &cancellation).await
     {
         Ok(()) => {}
         Err(crate::TcpDispatchError::DnsIntercept) if ctx.dispatcher.dns_hijack().is_some() => {

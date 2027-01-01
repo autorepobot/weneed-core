@@ -1128,8 +1128,7 @@ impl AdaptiveUdpNatPool {
             }),
             ServerUdpOutboundKind::Direct {
                 real_remote,
-                resolved_bind_opt,
-                route_network_selection,
+                binding,
                 route_udp_noise,
                 udp_connect: false,
             } => {
@@ -1169,8 +1168,7 @@ impl AdaptiveUdpNatPool {
                         logical_key,
                         dest,
                         real_remote,
-                        resolved_bind_opt,
-                        route_network_selection,
+                        binding,
                         route_udp_noise,
                         plan.udp_disable_domain_unmapping,
                         deadline,

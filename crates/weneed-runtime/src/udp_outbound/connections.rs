@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use tokio::io::AsyncWriteExt;
 use weneed_protocols::udp_hooks::{
-    ProtocolFullConeReader, ProtocolFullConeWriter, ProtocolMultiTargetUdpReader,
+    FullConeDelivery, ProtocolFullConeReader, ProtocolFullConeWriter, ProtocolMultiTargetUdpReader,
     ProtocolMultiTargetUdpWriter, ProtocolUdpConnection, ProtocolUdpReader, ProtocolUdpWriter,
     UdpConnection, UdpDispatchError, UdpFullConeOpen, UdpFullConePacket, UdpFullConeReader,
     UdpFullConeWriter, UdpReader, UdpWriter,
@@ -1042,19 +1042,31 @@ impl ProtocolFullConeReader for GroupCancelledFullConeReader {
         self.inner.is_blackhole()
     }
 
+    fn per_socket_delivery(&self) -> bool {
+        self.inner.per_socket_delivery()
+    }
+
     fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>> {
-        Box::pin(async move {
-            if self.cancel.is_cancelled() {
-                return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+        Box::pin(async move { self.receive().await.map(|(packet, _)| packet) })
+    }
+
+    fn recv_for_delivery(&mut self) -> NativeFuture<'_, Result<FullConeDelivery, UdpDispatchError>> {
+        Box::pin(self.receive())
+    }
+}
+
+impl GroupCancelledFullConeReader {
+    async fn receive(&mut self) -> Result<FullConeDelivery, UdpDispatchError> {
+        if self.cancel.is_cancelled() {
+            return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+        }
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
             }
-            tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => {
-                    Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
-                }
-                res = self.inner.recv_from() => res,
-            }
-        })
+            res = self.inner.recv_for_delivery() => res,
+        }
     }
 }
 

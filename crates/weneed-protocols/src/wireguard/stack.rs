@@ -619,6 +619,11 @@ impl Drop for WgVirtualStack {
     }
 }
 
+#[cfg(feature = "experimental-vless-raw-async")]
+mod peer_revocation;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub(super) use peer_revocation::PeerRevocation;
+
 impl WgVirtualStackHandle {
     pub(super) fn from_parts(
         config: Arc<WgStackConfig>,

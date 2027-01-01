@@ -1671,8 +1671,8 @@ fn freebsd_escape_routing_table_default_one_and_multi_tun_agreement() {
         .is_err()
     );
 
-    // Positive: two FreeBSD TUNs agreeing on 1 (one omitted, one explicit) + defaults.routingTable = 1 succeeds.
-    let multi_tun_agree = json!({
+    // Equal escape FIBs do not isolate two automatic owners of the capture FIB.
+    let mut multi_tun_agree = json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
             "defaults": {"outbound": {"routingTable": 1}}
@@ -1702,12 +1702,20 @@ fn freebsd_escape_routing_table_default_one_and_multi_tun_agreement() {
         "outbound": [{"tag": "d", "protocol": "direct"}],
         "route": {"final": "d"}
     });
+    let conflict = parse_native_config_json_for_platform(
+        &multi_tun_agree.to_string(),
+        None,
+        TunHostPlatform::FreeBsd,
+    )
+    .expect_err("two automatic owners of the process FIB");
+    assert!(conflict.to_string().contains("capture FIB"), "{conflict}");
+    multi_tun_agree["inbound"][0]["settings"]["route"] = json!({"autoRoute":false});
     parse_native_config_json_for_platform(
         &multi_tun_agree.to_string(),
         None,
         TunHostPlatform::FreeBsd,
     )
-    .expect("matching FreeBSD escapeRoutingTable=1 should succeed");
+    .expect("one automatic owner with matching escapeRoutingTable=1");
 }
 
 // =========================================================================

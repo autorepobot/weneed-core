@@ -4,6 +4,7 @@
 //! Bounded ring-buffer event stream with `bootId`, monotonic `seq`, `minReplaySeq`, and `gap` frames.
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -14,6 +15,40 @@ use crate::log_runtime::{format_rfc3339_utc, push_json_str};
 
 /// Maximum retained history events in the ring buffer for bounded short-window replay.
 pub const EVENT_RING_CAPACITY: usize = 512;
+
+/// One outstanding refresh per published listener set. Retirement and
+/// delivery compete for the same notice, so a handoff can carry an unsent
+/// change forward without replaying an earlier owner's late notification.
+#[derive(Default)]
+pub struct CapabilityRefresh(AtomicU8);
+
+impl CapabilityRefresh {
+    const QUIET: u8 = 0;
+    const PENDING: u8 = 1;
+    const RETIRED: u8 = 2;
+
+    /// Mark a changed view while it is still protected by the owner's lock.
+    #[must_use]
+    pub fn request(&self) -> bool {
+        matches!(
+            self.0.compare_exchange(
+                Self::QUIET, Self::PENDING, Ordering::AcqRel, Ordering::Acquire,
+            ),
+            Ok(_) | Err(Self::PENDING)
+        )
+    }
+
+    /// Permanently stop delivery. Return any unclaimed obligation to the caller.
+    pub fn retire(&self) -> bool {
+        self.0.swap(Self::RETIRED, Ordering::AcqRel) == Self::PENDING
+    }
+
+    fn claim(&self) -> bool {
+        self.0.compare_exchange(
+            Self::PENDING, Self::QUIET, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+}
 
 /// Structured event published into [`EventBus`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,12 +155,30 @@ impl EventBus {
 
     /// Appends a pre-formatted JSON object payload to the ring buffer without blocking.
     pub fn publish(&self, kind: &'static str, data_json: String) -> u64 {
+        self.append_current(kind, data_json, None)
+    }
+
+    /// A superseded listener cannot append a delayed refresh after the new
+    /// replay boundary. Never invoke a subscriber while holding a bridge lock.
+    pub fn publish_capabilities_changed(&self, active: &CapabilityRefresh) {
+        self.append_current("capabilitiesChanged", "{}".to_owned(), Some(active));
+    }
+
+    fn append_current(
+        &self,
+        kind: &'static str,
+        data_json: String,
+        active: Option<&CapabilityRefresh>,
+    ) -> u64 {
         let ts = format_rfc3339_utc(SystemTime::now()).into_boxed_str();
         let seq = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.is_some_and(|gate| !gate.claim()) {
+                return 0;
+            }
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);
             if state.ring.len() >= self.capacity {

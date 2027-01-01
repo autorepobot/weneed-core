@@ -14,7 +14,12 @@ use crate::json::JsonObject;
 use crate::{ConfigError, ConfigWarning, InboundDetourPlan};
 
 
+mod group;
+mod linux_rules;
 mod platform;
+
+pub(super) use group::validate_group;
+pub use linux_rules::NativeTunLinuxRules;
 
 use platform::{parse_dns, parse_filter, parse_platform};
 
@@ -87,8 +92,9 @@ impl NativeTunStack {
 pub(super) fn parse_stack(settings: &mut JsonObject) -> Result<NativeTunStack, ConfigError> {
     let stack_path = settings.field_path("stack");
     match optional_string(settings, "stack")?.as_deref() {
-        None | Some("weneed") => Ok(NativeTunStack::Weneed),
-        Some("smoltcp") => Ok(NativeTunStack::Smoltcp),
+        None => Ok(NativeTunStack::default()),
+        Some(name) if name == NativeTunStack::Weneed.as_str() => Ok(NativeTunStack::Weneed),
+        Some(name) if name == NativeTunStack::Smoltcp.as_str() => Ok(NativeTunStack::Smoltcp),
         Some("mixed" | "system" | "gvisor") => Err(invalid(
             &stack_path,
             "\"system\", \"mixed\", and \"gvisor\" TUN stacks are retired; use \"weneed\" or \"smoltcp\"",
@@ -1557,6 +1563,8 @@ fn parse_auto_redirect(
     })
 }
 
+#[cfg(test)]
+mod group_tests;
 #[cfg(test)]
 mod routing_tests;
 

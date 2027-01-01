@@ -8,9 +8,22 @@ use super::{DeviceEngine, Duration, Instant, WgPeerSpec, canonicalize_socket_add
 impl DeviceEngine {
     pub(super) async fn update_peer_inner(
         &mut self,
-        mut spec: WgPeerSpec,
+        spec: WgPeerSpec,
         revoke: bool,
     ) -> Result<(), String> {
+        let retire = revoke || !spec.enabled;
+        let peer_id = self.apply_peer_spec(spec, revoke)?;
+        if retire {
+            self.stack.revoke_peer(peer_id).await;
+        }
+        Ok(())
+    }
+
+    pub(in crate::wireguard::device) fn apply_peer_spec(
+        &mut self,
+        mut spec: WgPeerSpec,
+        revoke: bool,
+    ) -> Result<u32, String> {
         let slot = self
             .pubkey_to_slot
             .get(&spec.remote_public)
@@ -75,8 +88,7 @@ impl DeviceEngine {
             entry.next_handshake_deadline = None;
             entry.handshake_attempts = 0;
             entry.last_recv_auth_pkt = None;
-            self.stack.revoke_peer(peer_id).await;
         }
-        Ok(())
+        Ok(peer_id)
     }
 }

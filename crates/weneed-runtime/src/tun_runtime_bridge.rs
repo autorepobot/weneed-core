@@ -277,9 +277,10 @@ impl PreparedTunCore {
             ui_network,
             resource_budgets: Some(Arc::clone(&bundle.resource_budgets)),
         };
-        let api_bridge = crate::api_runtime::ApiControlBridge::new_inheriting(
+        let api_bridge = crate::api_runtime::ApiControlBridge::new_inheriting_with_support(
             Arc::clone(&bundle.event_bus),
             api_handles,
+            crate::protocol_availability::supported,
         );
         let api_server =
             crate::api_runtime::PreparedApiServer::prepare(config, Arc::clone(&api_bridge))
@@ -816,7 +817,8 @@ impl PreparedTunCore {
         };
         let tun = self.native_tun.as_deref().cloned();
         let dns_config = self.dns_config.clone();
-        self.start_devices(
+        let registry = Arc::clone(&self.live_reload);
+        let startup = self.start_devices(
             stop,
             vec![PreparedDeviceInput {
                 io: core_io,
@@ -828,7 +830,20 @@ impl PreparedTunCore {
                 runtime_ipv6_addresses: None,
                 runtime_mtu: None,
             }],
-        )
+        );
+        Self::finish_independent_start(registry, startup)
+    }
+
+    // A public packet owner has no outer host to commit its certificate
+    // workers. Keep device ownership in the startup future even if dropped
+    // before its first poll, and activate only after the full startup succeeds.
+    async fn finish_independent_start(
+        registry: Arc<crate::live_reload::LiveReloadRegistry>,
+        startup: impl Future<Output = io::Result<TunCore>> + Send,
+    ) -> io::Result<TunCore> {
+        let core = startup.await?;
+        registry.activate_certificate_publication();
+        Ok(core)
     }
 
     /// Starts 1..=16 native TUN packet devices sharing one Core dispatcher, DNS engine,
@@ -836,6 +851,14 @@ impl PreparedTunCore {
     /// # Errors
     /// Returns startup errors and closes every transferred device backend on failure.
     pub fn start_multi_tun(
+        self,
+        devices: Vec<TunDeviceRuntimeSpec>,
+    ) -> impl Future<Output = io::Result<TunCore>> + Send {
+        let registry = Arc::clone(&self.live_reload);
+        Self::finish_independent_start(registry, self.stage_device_batch(devices))
+    }
+
+    fn stage_device_batch(
         self,
         devices: Vec<TunDeviceRuntimeSpec>,
     ) -> impl Future<Output = io::Result<TunCore>> + Send {
@@ -1170,7 +1193,8 @@ impl PreparedSystemTunCore<RuntimeTunHostMeta> for PreparedTunCore {
         devices: Vec<TunDeviceRuntimeSpec>,
     ) -> NativeFuture<'static, io::Result<Box<dyn StartedSystemTunCore>>> {
         Box::pin(async move {
-            let core = (*self).start_multi_tun(devices).await?;
+            // System owners are committed by StagedCore after host promotion.
+            let core = (*self).stage_device_batch(devices).await?;
             Ok(Box::new(core) as Box<dyn StartedSystemTunCore>)
         })
     }

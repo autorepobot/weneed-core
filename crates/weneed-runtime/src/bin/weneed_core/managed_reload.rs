@@ -10,7 +10,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use weneed_config_adapter::NativeLifecyclePlan;
 use weneed_runtime::api_runtime::{
-    ApiReloadCallback, ApiReloadFailure, ApiReloadFuture, ApiReloadInvoke, ApiReloadOutcome,
+    ApiCutoverFailure, ApiReloadCallback, ApiReloadFailure, ApiReloadFuture, ApiReloadInvoke,
+    ApiReloadOutcome,
 };
 use weneed_runtime::{
     CancellationToken, CoreInstance, CorePrepareError, CoreReloadError, CoreReloadHost,
@@ -241,6 +242,14 @@ fn apply(
     for w in warnings_out {
         eprintln!("{w}");
     }
+    project_result(res, load_err, || host.snapshot().last_recovery)
+}
+
+fn project_result(
+    res: Result<weneed_runtime::CoreReloadSnapshot, CoreReloadError>,
+    load_err: Option<CliLoadError>,
+    recovery: impl FnOnce() -> Option<weneed_runtime::CoreReloadRecovery>,
+) -> Result<ApiReloadOutcome, ApiReloadFailure> {
     match res {
         Ok(snap) => Ok(ApiReloadOutcome {
             config_gen: snap.config_gen,
@@ -257,27 +266,55 @@ fn apply(
             has_runtime_mutations,
         }),
         Err(CoreReloadError::Blocked(reason)) => {
-            let message = host.snapshot().last_recovery.map_or_else(
+            let message = recovery().map_or_else(
                 || reason.to_string(),
                 |outcome| format!("{reason} (recovery={})", outcome.as_str()),
             );
             Err(ApiReloadFailure::Blocked(message))
         }
         Err(CoreReloadError::ActiveStopped) => Err(ApiReloadFailure::Unavailable),
-        Err(CoreReloadError::StatePromotion(error)) => Err(ApiReloadFailure::Start(error.to_string())),
-        Err(CoreReloadError::Start(error)) => {
-            let outcome = host
-                .snapshot()
-                .last_recovery
-                .map_or("unknown", |state| state.as_str());
-            Err(ApiReloadFailure::Start(format!(
-                "{error} (recovery={outcome})"
-            )))
-        }
+        // Underlying errors can include local paths. Forward only the
+        // failing stage and this transaction's recovery outcome.
+        Err(CoreReloadError::StatePromotion(_)) => Err(ApiReloadFailure::Cutover(
+            ApiCutoverFailure::StatePublication(recovery()),
+        )),
+        Err(CoreReloadError::Start(_)) => Err(ApiReloadFailure::Cutover(
+            ApiCutoverFailure::Startup(recovery()),
+        )),
         Err(CoreReloadError::Prepare(p)) => match load_err {
             Some(CliLoadError::InvalidConfig(msg)) => Err(ApiReloadFailure::InvalidConfig(msg)),
             Some(CliLoadError::Other(msg)) => Err(ApiReloadFailure::Prepare(msg)),
             _ => Err(ApiReloadFailure::Prepare(p.to_string())),
         },
+    }
+}
+
+#[cfg(test)]
+mod recovery_receipt {
+    use super::*;
+    use weneed_runtime::CoreReloadRecovery;
+
+    #[test]
+    fn state_publication_failure_keeps_the_actual_recovery_outcome() {
+        for state in [
+            CoreReloadRecovery::Rebuilt,
+            CoreReloadRecovery::ListenersResumed,
+            CoreReloadRecovery::Unchanged,
+            CoreReloadRecovery::UncleanRollback,
+            CoreReloadRecovery::PreparationFailed,
+            CoreReloadRecovery::Stopping,
+        ] {
+            let error = std::io::Error::other("internal test cause");
+            let failure = project_result(
+                Err(CoreReloadError::StatePromotion(error)), None, || Some(state),
+            ).expect_err("cannot report a failed publication as success");
+            let ApiReloadFailure::Cutover(receipt) = failure else {
+                panic!("unexpected failure category");
+            };
+            let message = receipt.to_string();
+            assert!(message.ends_with(&format!("(recovery={})",state.as_str())), "{state:?}: {message}");
+            assert!(!message.contains("internal test cause"));
+            assert_eq!(receipt, ApiCutoverFailure::StatePublication(Some(state)));
+        }
     }
 }

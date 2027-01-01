@@ -647,7 +647,7 @@ pub(super) async fn serve_ss_raw_forward(
     }
     let initial_payload = pending.take_initial_payload();
     let mut precheck_hijack = false;
-    match dispatcher.precheck_static_route(&pending, verified_peer, session_cancel) {
+    match dispatcher.precheck_static_route(&pending, verified_peer, deadline, session_cancel).await {
         Ok(()) => {}
         Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
             return Ok(AsyncRawSocksSessionTermination::Blocked);

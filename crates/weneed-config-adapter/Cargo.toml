@@ -30,5 +30,8 @@ weneed-nowhere-wire = { path = "../weneed-nowhere-wire", default-features = fals
 weneed-routing-core = { path = "../weneed-routing-core" }
 zeroize.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+weneed-windows-tun = { path = "../weneed-windows-tun" }
+
 [lints]
 workspace = true

@@ -166,6 +166,9 @@ async fn native_dispatch_panic_sends_rst_and_balances_owned_resources() {
     client.stop().await.unwrap();
 }
 
+#[path = "tun_live_handoff.rs"]
+mod live_handoff;
+
 #[path = "tun_start_ownership.rs"]
 mod start_ownership;
 

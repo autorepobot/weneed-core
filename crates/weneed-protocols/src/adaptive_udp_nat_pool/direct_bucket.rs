@@ -4,7 +4,7 @@
 //! Direct outbound Adaptive Full-Cone / EIM / ADM / APDM UDP NAT bucket.
 //!
 //! - Under `EndpointIndependent` (default), all non-conflicting destinations in the same
-//!   route bucket and IP family share a single primary egress UDP socket (true RFC 4787 EIM).
+//!   route bucket, IP family and physical binding share a primary egress UDP socket.
 //! - Only when two distinct logical destinations resolve to the exact same `(real_ip, real_port)`
 //!   does the bucket atomically assign an on-demand isolation socket (capped per family).
 //! - A successful send publishes reverse restoration atomically and obeys `DATA_UNMAPPED` for
@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -28,17 +28,22 @@ use super::{
 };
 use weneed_platform_net::anti_dpi::UdpNoiseSender;
 use weneed_platform_net::connection_budget::ConnectionPermit;
+use weneed_platform_net::platform_network::UdpEgressBinding;
+use crate::policy_types::GroupCancellation;
 use crate::udp_hooks::{
-    BoundServerDirectUdpSocket, ServerDirectUdpBindRequest, UdpDispatcher, UdpDispatchError,
+    BoundServerDirectUdpSocket, ServerDirectUdpBinding, ServerDirectUdpBindRequest, UdpDispatcher, UdpDispatchError,
     UdpRouteBucket,
 };
 use crate::{NetworkAuthority, PathLease, PlatformNetworkError};
-use crate::udp_hooks::direct_send::{DirectWrite, Submission};
+use crate::udp_hooks::direct_send::{DirectWrite, Mapping, Submission, can_share_path};
 
 const DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET: usize = 4096;
 
 #[derive(Default)]
 struct DirectFlowTable {
+    // One lock protects both the route and the socket it names. Only
+    // writers borrow a strong registry handle, including before publication.
+    sockets_by_id: HashMap<u64, Arc<DirectSendHandle>>,
     /// Active flow lock: `logical_dest_key -> (socket_id, locked_real_remote)`.
     flows: HashMap<LogicalDestKey, (u64, SocketAddr)>,
     /// Atomic reverse map: `(socket_id, real_remote) -> (logical_dest_key, original_client_dest, disable_domain_unmapping)`.
@@ -69,22 +74,36 @@ impl DirectFlowTable {
         }
     }
 
-    fn purge_socket(&mut self, socket_id: u64) {
-        self.flows.retain(|_, (sid, _)| *sid != socket_id);
-        self.reverse.retain(|(sid, _), _| *sid != socket_id);
-        self.allowed_endpoints.retain(|(sid, _)| *sid != socket_id);
-        self.allowed_ips.retain(|(sid, _)| *sid != socket_id);
-        self.active_sockets.remove(&socket_id);
+    fn detach_socket(&mut self, socket_id: u64) -> Option<Arc<DirectSendHandle>> {
+        if self.active_sockets.remove(&socket_id) {
+            self.flows.retain(|_, (sid, _)| *sid != socket_id);
+            self.reverse.retain(|(sid, _), _| *sid != socket_id);
+            self.allowed_endpoints.retain(|(sid, _)| *sid != socket_id);
+            self.allowed_ips.retain(|(sid, _)| *sid != socket_id);
+        }
+        self.sockets_by_id.remove(&socket_id)
     }
 }
 
-#[derive(Clone)]
 struct DirectSendHandle {
     id: u64,
     socket: Arc<tokio::net::UdpSocket>,
+    group_cancel: Option<Arc<GroupCancellation>>,
     lease: Option<PathLease>,
     authority: Option<NetworkAuthority>,
-    udp_noise: Option<Arc<tokio::sync::Mutex<UdpNoiseSender>>>,
+    udp_noise: Option<tokio::sync::Mutex<UdpNoiseSender>>,
+    _permit: Option<ConnectionPermit>,
+    _count_guard: SocketCountGuard,
+}
+
+impl DirectSendHandle {
+    fn shares_owner(&self, owner: Option<&GroupCancellation>) -> bool {
+        match (self.group_cancel.as_deref(), owner) {
+            (None, None) => true,
+            (Some(current), Some(other)) => current.same_generation(other),
+            _ => false,
+        }
+    }
 }
 
 struct SocketCountGuard {
@@ -125,19 +144,32 @@ impl Drop for ReaderTaskGuard {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct BindingGroup {
+    mapping: SlotGroupKey,
+    binding: UdpEgressBinding,
+}
+
+// A group observer belongs to the physical socket. Eviction and an
+// abandoned bind must release it even when the bucket stays open.
+struct SocketLifetime(CancellationToken);
+
+impl Drop for SocketLifetime {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct BoundPoolSocket {
     id: u64,
-    group_key: SlotGroupKey,
-    handle: DirectSendHandle,
-    _permit: Option<ConnectionPermit>,
-    _count_guard: SocketCountGuard,
-    cancel: CancellationToken,
+    group_key: BindingGroup,
+    writers: Weak<DirectSendHandle>,
+    lifetime: SocketLifetime,
     reader_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for BoundPoolSocket {
     fn drop(&mut self) {
-        self.cancel.cancel();
         self.reader_task.abort();
     }
 }
@@ -145,8 +177,8 @@ impl Drop for BoundPoolSocket {
 #[derive(Default)]
 struct DirectSocketPool {
     next_id: u64,
-    primaries: HashMap<(SlotGroupKey, bool), BoundPoolSocket>,
-    primary_order: VecDeque<(SlotGroupKey, bool)>,
+    primaries: HashMap<(BindingGroup, bool), BoundPoolSocket>,
+    primary_order: VecDeque<(BindingGroup, bool)>,
     isolated_v4: Vec<BoundPoolSocket>,
     isolated_v6: Vec<BoundPoolSocket>,
 }
@@ -164,7 +196,6 @@ pub(super) struct DirectBucket {
     rate_limiter: Option<Arc<crate::connection_policy::PolicyRateLimiter>>,
     created_at: Instant,
     table: Arc<Mutex<DirectFlowTable>>,
-    sockets_by_id: Mutex<HashMap<u64, DirectSendHandle>>,
     pool: tokio::sync::Mutex<DirectSocketPool>,
     cancel: CancellationToken,
 }
@@ -209,7 +240,6 @@ impl DirectBucket {
             rate_limiter,
             created_at,
             table: Arc::new(Mutex::new(DirectFlowTable::default())),
-            sockets_by_id: Mutex::new(HashMap::new()),
             pool: tokio::sync::Mutex::new(DirectSocketPool::default()),
             cancel,
         }
@@ -285,11 +315,20 @@ impl DirectBucket {
         tokio::spawn(async move {
             let _task_guard = guard;
             let mut buf = vec![0u8; MAX_UDP_PAYLOAD_LEN + 1];
+            let revoked = async {
+                if let Some(lease) = &lease {
+                    lease.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(revoked);
             loop {
                 let recv_res = tokio::select! {
                     biased;
                     () = bucket_cancel.cancelled() => break,
                     () = socket_cancel.cancelled() => break,
+                    () = &mut revoked => break,
                     res = socket.recv_from(&mut buf) => res,
                 };
                 match recv_res {
@@ -368,6 +407,7 @@ impl DirectBucket {
                             biased;
                             () = bucket_cancel.cancelled() => break,
                             () = socket_cancel.cancelled() => break,
+                            () = &mut revoked => break,
                             send_res = reply_tx.send(reply) => {
                                 if send_res.is_err() {
                                     break;
@@ -385,23 +425,37 @@ impl DirectBucket {
                     Err(_) => break,
                 }
             }
+            if lease.as_ref().is_some_and(PathLease::is_revoked) {
+                // A retired group member may never receive another packet.
+                // Detach its physical resources even when the pool stays idle.
+                let retired = table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .detach_socket(socket_id);
+                drop(retired);
+            }
         })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Internal socket bind helper passes route, network selection, UDP noise, and deadline context"
-    )]
     async fn bind_pool_socket(
         &self,
         socket_id: u64,
-        group_key: SlotGroupKey,
+        group_key: BindingGroup,
+        group_cancel: Option<Arc<GroupCancellation>>,
         real_remote: SocketAddr,
-        resolved_bind_opt: Option<IpAddr>,
-        route_network_selection: Option<Arc<weneed_routing_core::NetworkSelectionPlan>>,
         route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
         deadline: Instant,
-    ) -> Result<BoundPoolSocket, UdpDispatchError> {
+    ) -> Result<(BoundPoolSocket, Arc<DirectSendHandle>), UdpDispatchError> {
+        let lifetime = SocketLifetime(CancellationToken::new());
+        let request = ServerDirectUdpBindRequest {
+            outbound_index: self.bucket.outbound_index,
+            real_remote,
+            binding: ServerDirectUdpBinding {
+                egress: group_key.binding.clone(),
+                group_cancel: group_cancel.clone(),
+            },
+            source: self.source,
+            route_udp_noise,
+            deadline,
+        };
         let BoundServerDirectUdpSocket {
             socket,
             lease,
@@ -409,67 +463,147 @@ impl DirectBucket {
             authority,
             egress_filter,
             udp_noise,
-        } = self
-            .dispatcher
-            .bind_server_direct_udp_socket(
-                ServerDirectUdpBindRequest {
-                    outbound_index: self.bucket.outbound_index,
-                    real_remote,
-                    resolved_bind_opt,
-                    source: self.source,
-                    route_network_selection,
-                    route_udp_noise,
-                    deadline,
-                },
-                &self.cancel,
-            )
-            .await?;
-        let socket_cancel = CancellationToken::new();
-        let reader_task = self.spawn_socket_reader(
-            socket_id,
-            Arc::clone(&socket),
-            lease.clone(),
-            authority.clone(),
-            egress_filter,
-            socket_cancel.clone(),
-        );
-        let handle = DirectSendHandle {
+        } = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled)),
+            result = self.dispatcher.bind_server_direct_udp_socket(request, &lifetime.0) => result?,
+        };
+        if self.cancel.is_cancelled() || lease.as_ref().is_some_and(PathLease::is_revoked) {
+            return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
+        }
+        let handle = Arc::new(DirectSendHandle {
             id: socket_id,
             socket,
+            group_cancel,
             lease,
             authority,
-            udp_noise: udp_noise.map(|n| Arc::new(tokio::sync::Mutex::new(n))),
-        };
-        let count_guard = SocketCountGuard::new(Arc::clone(&self.counters));
-        Ok(BoundPoolSocket {
+            udp_noise: udp_noise.map(tokio::sync::Mutex::new),
+            _permit: permit,
+            _count_guard: SocketCountGuard::new(Arc::clone(&self.counters)),
+        });
+        // Register before starting the reader. An immediately revoked lease
+        // must not disappear before its handle is reachable for cleanup.
+        self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sockets_by_id.insert(socket_id, Arc::clone(&handle));
+        let reader_task = self.spawn_socket_reader(
+            socket_id,
+            Arc::clone(&handle.socket),
+            handle.lease.clone(),
+            handle.authority.clone(),
+            egress_filter,
+            lifetime.0.clone(),
+        );
+        let bound = BoundPoolSocket {
             id: socket_id,
             group_key,
-            handle,
-            _permit: permit,
-            _count_guard: count_guard,
-            cancel: socket_cancel,
+            writers: Arc::downgrade(&handle),
+            lifetime,
             reader_task,
+        };
+        Ok((bound, handle))
+    }
+
+    fn cached(&self, key: &LogicalDestKey) -> Option<(Arc<DirectSendHandle>, SocketAddr)> {
+        let mut table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (id, peer) = *table.flows.get(key)?;
+        let handle = table.sockets_by_id.get(&id)?;
+        if handle.group_cancel.as_deref().is_some_and(GroupCancellation::is_cancelled) {
+            // A switch back to the same member can beat the reader's wake.
+            // The new generation must not inherit the cancelled mapping.
+            let retired = table.detach_socket(id);
+            drop(table);
+            drop(retired);
+            return None;
+        }
+        Some((Arc::clone(handle), peer))
+    }
+
+    fn share_socket(
+        &self,
+        pool: &DirectSocketPool,
+        key: &(BindingGroup, bool),
+        logical: &LogicalDestKey,
+        remote: SocketAddr,
+        owner: Option<&GroupCancellation>,
+    ) -> Option<Arc<DirectSendHandle>> {
+        let isolated = if key.1 { &pool.isolated_v6 } else { &pool.isolated_v4 };
+        let table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.primaries.get(key).into_iter().chain(isolated).find_map(|slot| {
+            let handle = table.sockets_by_id.get(&slot.id)?;
+            (slot.group_key == key.0
+                && handle.shares_owner(owner)
+                && table.reverse.get(&(slot.id, remote)).is_none_or(|(bound, _, _)| bound == logical)
+                && can_share_path(handle.authority.as_ref(), handle.lease.as_ref()))
+                .then(|| Arc::clone(handle))
         })
     }
 
-    /// Sends one datagram through this Direct Adaptive bucket, atomically reserving
-    /// `(slot_id, real_remote) -> original_dest` before emitting any bytes.
-    fn cached(&self, key: &LogicalDestKey) -> Option<(DirectSendHandle, SocketAddr)> {
-        let (id, peer) = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .flows.get(key).copied()?;
-        self.sockets_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id).cloned().map(|socket| (socket, peer))
+    // The caller holds the async pool lock. Only withdraw slots that no
+    // sender holds. Drop pooled resources outside the synchronous table lock.
+    fn withdraw(&self, slot: &BoundPoolSocket, allow_oldest: bool) -> bool {
+        let mut table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(handle) = table.sockets_by_id.get(&slot.id) else {
+            return slot.writers.strong_count() == 0;
+        };
+        if Arc::strong_count(handle) != 1 {
+            return false;
+        }
+        if !allow_oldest && table.active_sockets.contains(&slot.id)
+            && !handle.lease.as_ref().is_some_and(PathLease::is_revoked)
+        {
+            return false;
+        }
+        let retired = table.detach_socket(slot.id);
+        drop(table);
+        drop(retired);
+        true
+    }
+
+    fn reserve_slot(
+        &self,
+        pool: &mut DirectSocketPool,
+        key: &(BindingGroup, bool),
+    ) -> Result<bool, UdpDispatchError> {
+        let full = UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit);
+        let isolated = if key.1 { &mut pool.isolated_v6 } else { &mut pool.isolated_v4 };
+        isolated.retain(|slot| !self.withdraw(slot, false));
+        if let Some(primary) = pool.primaries.get(key) {
+            if !self.withdraw(primary, false) {
+                return if isolated.len() < MAX_ISOLATION_SOCKETS_PER_FAMILY { Ok(false) } else { Err(full) };
+            }
+            pool.primaries.remove(key);
+            pool.primary_order.retain(|k| k != key);
+        }
+        if pool.primaries.len() >= DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET {
+            // Preserve FIFO for a genuinely full primary cache. Prefer a
+            // retired or never-published slot, and never evict an active writer.
+            let empty = pool.primary_order.iter().position(|k| {
+                pool.primaries.get(k).is_some_and(|slot| self.withdraw(slot, false))
+            });
+            let index = if let Some(index) = empty {
+                index
+            } else if pool.primary_order.front().and_then(|k| pool.primaries.get(k))
+                .is_some_and(|slot| self.withdraw(slot, true))
+            {
+                0
+            } else {
+                return Err(full);
+            };
+            if let Some(old) = pool.primary_order.remove(index) {
+                pool.primaries.remove(&old);
+            }
+        }
+        Ok(true)
     }
 
     async fn select_socket(
         &self,
         logical_key: &LogicalDestKey,
         real_remote: SocketAddr,
-        resolved_bind_opt: Option<IpAddr>,
-        route_network_selection: Option<Arc<weneed_routing_core::NetworkSelectionPlan>>,
+        binding: ServerDirectUdpBinding,
         route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
         deadline: Instant,
-    ) -> Result<(DirectSendHandle, SocketAddr), UdpDispatchError> {
+    ) -> Result<(Arc<DirectSendHandle>, SocketAddr), UdpDispatchError> {
         if let Some(hit) = self.cached(logical_key) {
             return Ok(hit);
         }
@@ -477,95 +611,39 @@ impl DirectBucket {
         if let Some(hit) = self.cached(logical_key) {
             return Ok(hit);
         }
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled()
+            || binding.group_cancel.as_deref().is_some_and(GroupCancellation::is_cancelled)
+        {
             return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
         }
-        let is_v6 = real_remote.is_ipv6();
-        let group_key = SlotGroupKey::from_mapping(self.bucket.mapping, logical_key);
-        let primary_key = (group_key.clone(), is_v6);
-
-        if !pool.primaries.contains_key(&primary_key) {
-            // Enforce bounded slot-group cap under ADM/APDM to avoid unbounded FD growth.
-            if pool.primaries.len() >= DEFAULT_MAX_SLOT_GROUPS_PER_BUCKET
-                && let Some(evict_key) = pool.primary_order.pop_front()
-                && let Some(evicted) = pool.primaries.remove(&evict_key)
-            {
-                self.sockets_by_id
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&evicted.id);
-                self.table
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .purge_socket(evicted.id);
-                evicted.cancel.cancel();
-                evicted.reader_task.abort();
-            }
-            let primary_id = pool.next_id;
-            pool.next_id = pool.next_id.saturating_add(1);
-            let bound = self
-                .bind_pool_socket(
-                    primary_id,
-                    group_key.clone(),
-                    real_remote,
-                    resolved_bind_opt,
-                    route_network_selection.clone(),
-                    route_udp_noise.clone(),
-                    deadline,
-                )
-                .await?;
-            self.sockets_by_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(bound.id, bound.handle.clone());
-            pool.primary_order.push_back(primary_key.clone());
-            pool.primaries.insert(primary_key.clone(), bound);
-        }
-
-        let Some(primary) = pool.primaries.get(&primary_key) else {
-            return Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit));
+        let group = BindingGroup {
+            mapping: SlotGroupKey::from_mapping(self.bucket.mapping, logical_key),
+            binding: binding.egress,
         };
-        let isolated = if is_v6 { &pool.isolated_v6 } else { &pool.isolated_v4 };
-        {
-            let table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for socket in std::iter::once(primary).chain(isolated.iter()) {
-                if socket.group_key == group_key && table.reverse.get(&(socket.id, real_remote))
-                    .is_none_or(|(bound, _, _)| bound == logical_key)
-                {
-                    return Ok((socket.handle.clone(), real_remote));
-                }
+        let key = (group.clone(), real_remote.is_ipv6());
+        if let Some(handle) = self.share_socket(&pool, &key, logical_key, real_remote, binding.group_cancel.as_deref()) {
+            return Ok((handle, real_remote));
+        }
+        let id = pool.next_id;
+        let next = id.checked_add(1)
+            .ok_or(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit))?;
+        let primary = self.reserve_slot(&mut pool, &key)?;
+        pool.next_id = next;
+        let (bound, handle) = self.bind_pool_socket(
+            id, group, binding.group_cancel, real_remote, route_udp_noise, deadline,
+        ).await?;
+        if primary {
+            pool.primary_order.push_back(key.clone());
+            pool.primaries.insert(key, bound);
+        } else {
+            self.counters.total_isolated_sockets_created.fetch_add(1, Ordering::Relaxed);
+            if key.1 {
+                pool.isolated_v6.push(bound);
+            } else {
+                pool.isolated_v4.push(bound);
             }
         }
-        if isolated.len() >= MAX_ISOLATION_SOCKETS_PER_FAMILY {
-            return Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit));
-        }
-        let iso_id = pool.next_id;
-        pool.next_id = pool.next_id.saturating_add(1);
-        let bound = self
-            .bind_pool_socket(
-                iso_id,
-                group_key,
-                real_remote,
-                resolved_bind_opt,
-                route_network_selection,
-                route_udp_noise,
-                deadline,
-            )
-            .await?;
-        self.counters
-            .total_isolated_sockets_created
-            .fetch_add(1, Ordering::Relaxed);
-        let chosen = bound.handle.clone();
-        self.sockets_by_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(bound.id, chosen.clone());
-        if is_v6 {
-            pool.isolated_v6.push(bound);
-        } else {
-            pool.isolated_v4.push(bound);
-        }
-        Ok((chosen, real_remote))
+        Ok((handle, real_remote))
     }
 
     #[allow(clippy::too_many_arguments, reason = "One routing decision carries independent physical and logical identities")]
@@ -574,8 +652,7 @@ impl DirectBucket {
         logical_key: LogicalDestKey,
         original_dest: Destination,
         real_remote: SocketAddr,
-        resolved_bind_opt: Option<IpAddr>,
-        route_network_selection: Option<Arc<weneed_routing_core::NetworkSelectionPlan>>,
+        egress: ServerDirectUdpBinding,
         route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
         disable_domain_unmapping: bool,
         deadline: Instant,
@@ -590,34 +667,38 @@ impl DirectBucket {
         // another selection. Already submitted application data is final.
         for _ in 0..=MAX_ISOLATION_SOCKETS_PER_FAMILY + 1 {
             admission.check()?;
+            if egress.group_cancel.as_deref().is_some_and(GroupCancellation::is_cancelled) {
+                return Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled));
+            }
             let (handle, send_remote) = self.select_socket(
-                &logical_key, real_remote, resolved_bind_opt,
-                route_network_selection.clone(), route_udp_noise.clone(), deadline,
+                &logical_key, real_remote, egress.clone(), route_udp_noise.clone(), deadline,
             ).await?;
             admission.check()?;
             let binding = (handle.id, send_remote);
             let write = DirectWrite {
                 socket: &handle.socket,
                 remote: send_remote,
-                lease: handle.authority.as_ref().zip(handle.lease.as_ref()),
+                authority: handle.authority.as_ref(),
+                lease: handle.lease.as_ref(),
+                group: handle.group_cancel.as_deref(),
                 stop: &self.cancel,
             };
             let mut noise = match &handle.udp_noise {
-                Some(lock) => Some(lock.lock().await),
+                Some(lock) => Some(write.wait(lock.lock()).await?),
                 None => None,
             };
             if let Some(sender) = noise.as_mut() {
                 admission.check()?;
-                write.check_path()?;
-                let emitted = sender.send_noise_if_needed(send_remote.ip(), |packet| {
-                    let socket = Arc::clone(&handle.socket);
+                let established = self.cached(&logical_key).is_some_and(|(active, peer)| (active.id, peer) == binding);
+                let prefix = &write;
+                let emitted = write.wait(sender.send_noise_if_needed(send_remote.ip(), |packet| {
                     async move {
                         if admission.check().is_err() {
                             return Err(io::ErrorKind::Interrupted.into());
                         }
-                        socket.send_to(&packet, send_remote).await.map(|_| ())
+                        prefix.send_prefix(&packet, established).await
                     }
-                }).await;
+                })).await?;
                 if emitted.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) {
                     admission.check()?;
                 }
@@ -625,14 +706,16 @@ impl DirectBucket {
             }
             let sent = write.commit(payload, &self.table, |table| {
                 if admission.check().is_err() {
-                    return false;
+                    return Mapping::Conflict;
                 }
                 if let Some(current) = table.flows.get(&logical_key) {
-                    return *current == binding;
+                    return if *current == binding { Mapping::Existing } else { Mapping::Conflict };
                 }
-                !table.reverse.contains_key(&binding)
-                    && self.sockets_by_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&handle.id)
+                if !table.reverse.contains_key(&binding) && table.sockets_by_id.contains_key(&handle.id) {
+                    Mapping::New
+                } else {
+                    Mapping::Conflict
+                }
             }, |table| {
                 if !table.flows.contains_key(&logical_key) {
                     table.reverse.insert(binding, (logical_key.clone(), original_dest.clone(), disable_domain_unmapping));
@@ -669,23 +752,15 @@ impl DirectBucket {
             all.append(&mut pool.isolated_v6);
             all
         };
-        self.sockets_by_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        {
+        let _registered = {
             let mut table = self
                 .table
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.flows.clear();
-            table.reverse.clear();
-            table.allowed_endpoints.clear();
-            table.allowed_ips.clear();
-            table.active_sockets.clear();
-        }
+            std::mem::take(&mut *table)
+        };
         for mut bound in drained {
-            bound.cancel.cancel();
+            bound.lifetime.0.cancel();
             bound.reader_task.abort();
             let _ = (&mut bound.reader_task).await;
         }

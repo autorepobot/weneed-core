@@ -77,44 +77,7 @@ impl fmt::Display for CoreReloadBlock {
     }
 }
 
-/// Outcome of the most recent failed cutover, separate from the candidate failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoreReloadRecovery {
-    Unchanged,
-    ListenersResumed,
-    Rebuilt,
-    ChangesNotReproducible,
-    PreparationFailed,
-    RestartFailed,
-    /// Release or rollback was not fully confirmed; affected old listeners may be unavailable.
-    UncleanRollback,
-    BindingsChanged,
-    TimedOut,
-    Unavailable,
-    RebindFailed(io::ErrorKind),
-    Stopping,
-}
-
-impl CoreReloadRecovery {
-    /// Stable, non-sensitive host receipt.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unchanged => "unchanged",
-            Self::ListenersResumed => "listenersResumed",
-            Self::Rebuilt => "rebuilt",
-            Self::ChangesNotReproducible => "changesNotReproducible",
-            Self::PreparationFailed => "preparationFailed",
-            Self::RestartFailed => "restartFailed",
-            Self::UncleanRollback => "uncleanRollback",
-            Self::BindingsChanged => "bindingsChanged",
-            Self::TimedOut => "timedOut",
-            Self::Unavailable => "unavailable",
-            Self::RebindFailed(_) => "rebindFailed",
-            Self::Stopping => "stopping",
-        }
-    }
-}
+pub use crate::api_runtime::ApiReloadRecovery as CoreReloadRecovery;
 
 /// Immutable reload status snapshot exposed to management and CLI callers.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

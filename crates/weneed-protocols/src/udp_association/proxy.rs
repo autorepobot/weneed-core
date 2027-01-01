@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
@@ -13,7 +13,7 @@ use crate::udp_hooks::{
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, Network};
 
-use super::{AdaptiveDirectTable, DirectFullConeWriterState, MAX_FRAME, RuntimeFullConeWriter};
+use super::{DirectFullConeWriterState, MAX_FRAME, RuntimeFullConeWriter};
 use crate::udp_hooks::submission::{Completion, Submission};
 use crate::TcpDispatchError;
 
@@ -179,27 +179,6 @@ pub struct ProxyFullConeWriterState {
     pub reply_tx: tokio::sync::mpsc::Sender<UdpFullConePacket>,
     pub tasks: tokio::task::JoinSet<(ProxyAssocKey, u64)>,
     pub cancel: CancellationToken,
-}
-
-pub(super) fn full_cone_allows_source_adaptive(
-    filtering: NativeTunUdpNatPolicy,
-    table: &Mutex<AdaptiveDirectTable>,
-    socket_id: u64,
-    src: SocketAddr,
-) -> bool {
-    let guard = table
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match filtering {
-        NativeTunUdpNatPolicy::EndpointIndependent => !guard.allowed.is_empty(),
-        NativeTunUdpNatPolicy::AddressDependent => guard
-            .allowed
-            .iter()
-            .any(|(_, d)| d.ip().to_canonical() == src.ip()),
-        NativeTunUdpNatPolicy::AddressAndPortDependent => {
-            guard.allowed.contains(&(socket_id, src))
-        }
-    }
 }
 
 impl RuntimeFullConeWriter {

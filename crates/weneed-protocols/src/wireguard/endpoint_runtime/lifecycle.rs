@@ -98,6 +98,7 @@ impl WireguardEndpointRuntime {
             stats,
             ntp_clock,
             streams,
+            capacity_rejections: std::sync::atomic::AtomicU32::new(0),
             #[cfg(feature = "udp-relay")]
             udp_sessions,
             resource_budgets: weneed_platform_net::connection_budget::current_resource_budgets(),
@@ -109,7 +110,7 @@ impl WireguardEndpointRuntime {
             device_handle: Mutex::new(None),
             stack_handle: Mutex::new(None),
             endpoint_refresh_notify: Arc::new(tokio::sync::Notify::new()),
-            runtime_handle: Mutex::new(None),
+            edit_gate: Arc::new(tokio::sync::RwLock::new(())),
             has_v4_outer: AtomicBool::new(true),
             has_v6_outer: AtomicBool::new(false),
             bound_outer_addrs: Mutex::new(Vec::new()),
@@ -951,11 +952,15 @@ impl WireguardEndpointRuntime {
                 .peers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.by_peer_id.clear();
+            for entry in guard.by_account.values_mut() {
+                entry.attach(None);
+            }
             for snap in initial_snaps {
                 if let Some(entry) = guard.by_account.get_mut(&snap.account_id) {
-                    entry.peer_id = Some(snap.peer_id);
+                    entry.attach(Some(snap.peer_id));
+                    guard.by_peer_id.insert(snap.peer_id, snap.account_id);
                 }
-                guard.by_peer_id.insert(snap.peer_id, snap.account_id);
             }
         }
 
@@ -1015,11 +1020,6 @@ impl WireguardEndpointRuntime {
         // Publish only after the asynchronous setup is complete. If an initiating
         // request is dropped during setup, no later dial may observe a partial stack.
         *self
-            .runtime_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(tokio::runtime::Handle::current());
-        *self
             .device_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.clone());
@@ -1056,7 +1056,7 @@ impl WireguardEndpointRuntime {
         handle: &WgDeviceHandle,
         cancel: &CancellationToken,
     ) {
-        let to_resolve: Vec<([u8; 32], DomainName, u16)> = {
+        let to_resolve: Vec<_> = {
             let guard = self
                 .peers
                 .lock()
@@ -1067,9 +1067,10 @@ impl WireguardEndpointRuntime {
                 .filter_map(|entry| {
                     let ep = entry.plan.endpoint.as_ref()?;
                     match &ep.address {
-                        Host::Domain(domain) => {
-                            Some((entry.plan.public_key, domain.clone(), ep.port))
-                        }
+                        Host::Domain(domain) => Some((
+                            entry.lookup_ticket()?,
+                            entry.plan.public_key, domain.clone(), ep.port,
+                        )),
                         Host::Ip(_) => None,
                     }
                 })
@@ -1078,7 +1079,7 @@ impl WireguardEndpointRuntime {
         let has_detour = self.plan.dial.options.detour_index.is_some();
         let allow_v4 = self.allows_ipv4_peer_resolution();
         let allow_v6 = self.allows_ipv6_peer_resolution();
-        for (pk, domain, port) in to_resolve {
+        for (owner, pk, domain, port) in to_resolve {
             let timeout = Duration::from_secs(self.plan.dial.connect_timeout_secs.unwrap_or(10));
             let deadline = Instant::now() + timeout;
             if let Ok(ips) = self
@@ -1110,8 +1111,14 @@ impl WireguardEndpointRuntime {
                         candidates.push(addr);
                     }
                 }
-                if !candidates.is_empty() {
-                    handle.update_peer_endpoint_candidates(pk, candidates).await;
+                if !candidates.is_empty() && owner.strong_count() > 0 {
+                    // The device rechecks the weak owner in command order. Waiting
+                    // for queue space never reserves the endpoint's edit slot.
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = handle.queue_peer_endpoint_candidates(pk, candidates, Some(owner)) => {}
+                    }
                 }
             }
         }

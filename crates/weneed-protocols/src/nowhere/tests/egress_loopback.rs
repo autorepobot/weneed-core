@@ -249,6 +249,13 @@ fn prepare_node_with_handoff(
     forward_portal_egress: bool,
     previous: Option<&ActiveReversePools>,
 ) -> BuiltNode {
+    // Capture the same reserved view that a real startup worker receives.
+    let reserved = previous.map(|expected| {
+        let source = crate::reverse::current_reverse_handoff().expect("open reload scope");
+        assert!(source.ptr_eq(expected), "reload source identity");
+        source
+    });
+    let previous = reserved.as_ref();
     let parsed = Arc::new(
         parse_native_config_json(&config_json.to_string()).expect("parse nowhereEgress config"),
     );

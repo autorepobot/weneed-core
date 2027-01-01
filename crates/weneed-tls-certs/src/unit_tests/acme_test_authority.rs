@@ -64,8 +64,8 @@ impl Request {
             .map_or(0, |(_, n)| {
                 n.trim().parse::<usize>().expect("request length")
             });
-        if method == "HEAD" {
-            assert_eq!(path, "/nonce");
+        if method == "HEAD" || method == "GET" {
+            assert_eq!(path, if method == "GET" { "/dir" } else { "/nonce" });
             assert_eq!(len, 0);
             return Self {
                 path,
@@ -207,6 +207,10 @@ impl Reply {
 // Return a synthetic certificate for the public key in this test's CSR.
 // No external trusts, credentials or real CA endpoints participate.
 pub(super) fn issue_from_request(payload: &[u8]) -> Reply {
+    issue_for_review(payload, false)
+}
+
+fn issue_for_review(payload: &[u8], short_lifetime: bool) -> Reply {
     struct PublicKey<'a>(&'a [u8]);
     impl rcgen::PublicKeyData for PublicKey<'_> {
         fn der_bytes(&self) -> &[u8] {
@@ -233,8 +237,12 @@ pub(super) fn issue_from_request(payload: &[u8]) -> Reply {
         rcgen::CertificateParams::default(),
         rcgen::KeyPair::generate().expect("test issuer"),
     );
-    let params = rcgen::CertificateParams::new(vec!["mock.example.test".to_owned()])
+    let mut params = rcgen::CertificateParams::new(vec!["mock.example.test".to_owned()])
         .expect("leaf parameters");
+    if short_lifetime {
+        params.not_before = rcgen::date_time_ymd(2029, 12, 31);
+        params.not_after = rcgen::date_time_ymd(2030, 1, 2);
+    }
     let leaf = params.signed_by(&key, &issuer).expect("sign test CSR");
     Reply {
         status: 200,
@@ -416,9 +424,18 @@ impl LocalCa {
                         super::super::ensure_acme_account(&acme,&http,&http,directory.as_ref().expect("directory"),None,&self.stop).await?;
                         return Ok(None);
                     }
-                    run_single_acme_order(&ctx,&mut directory,&mut account).await.map(Some)
+                    let store = crate::cert_manager::generation::Store::acme(&acme.plan, ctx.fp);
+                    let lease = store.acquire(crate::cert_crypto::now_unix_secs(), &self.stop)
+                        .map_err(|error| error.to_string())?;
+                    Box::pin(run_single_acme_order(&ctx, &lease, &mut directory, &mut account)).await.map(Some)
                 }=>result,
             }
         }).await.expect("local ACME order exceeded guard")
     }
 }
+
+#[path = "acme_conflict_worker.rs"]
+mod conflict_worker;
+
+#[path = "origin_download_tests.rs"]
+mod origin_download_recovery;

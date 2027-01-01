@@ -5,6 +5,9 @@
 //! UDP sockets. No adapters, host routes or DNS are created by these fixtures.
 #[path = "tun_dns_integration_tests.rs"]
 mod dns;
+#[path = "tun_udp_tests/secondary_delivery.rs"]
+mod secondary_delivery;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;

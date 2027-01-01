@@ -14,7 +14,18 @@ use weneed_config_adapter::{
     NativeDnsQueryPolicy, NativeDnsResolverKind, NativeDnsResolverPath, NativeDnsSelection,
     is_ddr_query,
 };
-use weneed_routing_core::{DnsQueryOptions, DomainName, MatchTarget};
+use weneed_routing_core::{DnsQueryOptions, DomainName, HostNetworkSnapshot, MatchTarget};
+
+#[derive(Clone, Copy)]
+struct SelectionInput<'a> {
+    domain: &'a DomainName,
+    ingress: Option<&'a DnsIngress>,
+    is_external_client_query: bool,
+    query_type: Option<u16>,
+    sniff_protocol: Option<weneed_routing_core::SniffProtocol>,
+    options: DnsQueryOptions,
+    host: Option<&'a HostNetworkSnapshot>,
+}
 
 impl PreparedNativeDns {
     pub(in crate::config_driven_dns) fn preferred_resolvers(
@@ -49,27 +60,40 @@ impl PreparedNativeDns {
         preferred
     }
 
-    pub(super) fn selection(
-        &self,
-        domain: &DomainName,
-        ingress: Option<&DnsIngress>,
-        is_external_client_query: bool,
-        query_type: Option<u16>,
-        sniff_protocol: Option<weneed_routing_core::SniffProtocol>,
-        options: DnsQueryOptions,
-    ) -> NativeDnsSelection {
+    pub(super) fn selection(&self, request: &NativeRequest) -> NativeDnsSelection {
+        self.select_with(SelectionInput {
+            domain: &request.domain,
+            ingress: request.ingress.as_ref(),
+            is_external_client_query: request.is_external_client_query,
+            query_type: request.query_type,
+            sniff_protocol: request.sniff_protocol,
+            options: request.options,
+            host: request.host_view.as_deref(),
+        })
+    }
+
+    fn select_with(&self, input: SelectionInput<'_>) -> NativeDnsSelection {
+        let SelectionInput {
+            domain,
+            ingress,
+            is_external_client_query,
+            query_type,
+            sniff_protocol,
+            options,
+            host,
+        } = input;
         let preferred = self
             .plan
             .uses_dns_preferred_by()
             .then(|| self.preferred_resolvers(domain));
-        let (host_env, neighbor) = collect_target_env(ingress, self.plan.shared_route_env());
+        let neighbor = collect_neighbor(ingress, self.plan.shared_route_env());
         let mut target = rule_target(
             domain,
             ingress,
             query_type,
             self.plan.should_collect_process(),
             sniff_protocol,
-            host_env.as_deref(),
+            host,
             neighbor.as_ref(),
         );
         if let Some(preferred) = preferred.as_deref() {
@@ -102,14 +126,26 @@ impl PreparedNativeDns {
         if self.plan.evaluates_responses() && !is_ddr_query(domain.as_str(), query_type) {
             return FrontendDnsPolicy::EvaluateRules;
         }
-        match self.selection(
+        let host = self.plan.shared_route_env().dns_host_snapshot();
+        self.frontend_with_host(domain, ingress, query_type, host.as_deref())
+    }
+
+    pub(in crate::config_driven_dns) fn frontend_with_host(
+        &self,
+        domain: &DomainName,
+        ingress: &DnsIngress,
+        query_type: u16,
+        host: Option<&HostNetworkSnapshot>,
+    ) -> FrontendDnsPolicy<'_> {
+        match self.select_with(SelectionInput {
             domain,
-            Some(ingress),
-            true,
-            Some(query_type),
-            ingress.sniff_protocol,
-            DnsQueryOptions::default(),
-        ) {
+            ingress: Some(ingress),
+            is_external_client_query: true,
+            query_type: Some(query_type),
+            sniff_protocol: ingress.sniff_protocol,
+            options: DnsQueryOptions::default(),
+            host,
+        }) {
             NativeDnsSelection::Reject(code) => FrontendDnsPolicy::Rcode(code),
             NativeDnsSelection::Drop => FrontendDnsPolicy::Drop,
             NativeDnsSelection::Predefined(index, policy) => {
@@ -120,23 +156,18 @@ impl PreparedNativeDns {
     }
 }
 
-pub(super) fn collect_target_env(
+pub(super) fn collect_neighbor(
     ingress: Option<&DnsIngress>,
     shared_route_env: &weneed_routing_core::SharedRouteEnv,
-) -> (
-    Option<Arc<weneed_routing_core::HostNetworkSnapshot>>,
-    Option<weneed_routing_core::NeighborEntry>,
-) {
-    let host_env = shared_route_env.dns_host_snapshot();
-    let neighbor = if shared_route_env.is_neighbor_collection_active() {
+) -> Option<weneed_routing_core::NeighborEntry> {
+    if shared_route_env.is_neighbor_collection_active() {
         ingress
             .filter(|i| !i.source_rewritten)
             .and_then(|i| i.source)
             .map(|src| shared_route_env.neighbor_resolver().lookup_ip(src.ip()))
     } else {
         None
-    };
-    (host_env, neighbor)
+    }
 }
 
 pub(super) fn rule_target<'a>(

@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use weneed_config_adapter::{
@@ -12,15 +12,18 @@ use weneed_config_adapter::{
 };
 
 use crate::api_hooks::{ApiOutboundGroupController, ApiRouteModeController};
-use crate::event_bus::EventBus;
+use crate::event_bus::{CapabilityRefresh, EventBus};
 use crate::live_reload::LiveReloadRegistry;
 use crate::ntp_sync::NtpClock;
 use crate::stats_runtime::StatsCollector;
 
+use super::capabilities::Availability;
 use super::generation::{RuntimeGenerationState, RuntimeMutationError};
 use super::outbounds::ApiOutboundCatalog;
 use super::rule_sets::ApiRuleSetEntry;
 use super::ui_bundle::ApiUiNetworkContext;
+
+mod peer_change;
 
 /// Static leaf outbound projection exposed on Clash-compatible `/proxies`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,6 +193,8 @@ pub enum ApiReloadFailure {
     InvalidConfig(String),
     Prepare(String),
     Start(String),
+    /// A failed activation with a separately observed recovery outcome.
+    Cutover(super::ApiCutoverFailure),
     Unavailable,
 }
 
@@ -226,14 +231,43 @@ pub(super) enum SelectionJobError {
     WorkerUnavailable,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishedView {
+    Announced(Availability),
+    Pending,
+}
+
+struct Bindings {
+    handles: ApiBackendHandles,
+    availability: Availability,
+    callback: Option<Arc<dyn ApiReloadCallback>>,
+    publication: Weak<CapabilityRefresh>,
+}
+
+impl Bindings {
+    fn new(handles: ApiBackendHandles, callback: Option<Arc<dyn ApiReloadCallback>>) -> Self {
+        let availability = Availability::from_handles(&handles, callback.is_some());
+        Self {
+            handles,
+            availability,
+            callback,
+            publication: Weak::new(),
+        }
+    }
+
+    fn refresh(&self, changed: bool) -> Option<Arc<CapabilityRefresh>> {
+        self.publication.upgrade().filter(|owner| changed && owner.request())
+    }
+}
+
 /// Shared management-plane control bridge surviving Core hot reloads via [`EventBus`] inheritance.
 pub struct ApiControlBridge {
+    pub(super) catalog: Arc<super::capabilities::BuildCatalog>,
     selection_permit: Arc<tokio::sync::Semaphore>,
     pub(super) started_at: Instant,
     pub event_bus: Arc<EventBus>,
     gen_state: Arc<RuntimeGenerationState>,
-    handles: RwLock<ApiBackendHandles>,
-    reload_cb: RwLock<Option<Arc<dyn ApiReloadCallback>>>,
+    bindings: RwLock<Bindings>,
 }
 
 #[derive(Clone, Default)]
@@ -286,29 +320,54 @@ pub fn current_or_new_event_bus() -> Arc<EventBus> {
 
 impl ApiControlBridge {
     pub fn new(event_bus: Arc<EventBus>, handles: ApiBackendHandles) -> Arc<Self> {
-        Arc::new(Self {
-            selection_permit: Arc::new(tokio::sync::Semaphore::new(1)),
-            started_at: Instant::now(),
-            event_bus,
-            gen_state: Arc::new(RuntimeGenerationState::new()),
-            handles: RwLock::new(handles),
-            reload_cb: RwLock::new(None),
-        })
+        Self::create(event_bus, handles, None, None)
     }
 
     pub fn new_inheriting(event_bus: Arc<EventBus>, handles: ApiBackendHandles) -> Arc<Self> {
         let prev = RELOAD_PREPARE_STACK.with(|s| s.borrow().last().and_then(|c| c.prev_bridge.clone()));
+        Self::create(event_bus, handles, prev, None)
+    }
+
+    /// Evaluate build requirements once. No host callback is retained or
+    /// invoked while handling a capability request.
+    pub fn new_inheriting_with_support(
+        event_bus: Arc<EventBus>,
+        handles: ApiBackendHandles,
+        support: fn(weneed_config_adapter::creation::Requirement) -> bool,
+    ) -> Arc<Self> {
+        let prev = RELOAD_PREPARE_STACK.with(|s| s.borrow().last().and_then(|c| c.prev_bridge.clone()));
+        Self::create(event_bus, handles, prev, Some(support))
+    }
+
+    fn create(
+        event_bus: Arc<EventBus>,
+        handles: ApiBackendHandles,
+        prev: Option<Arc<Self>>,
+        support: Option<fn(weneed_config_adapter::creation::Requirement) -> bool>,
+    ) -> Arc<Self> {
+        use super::capabilities::BuildCatalog;
+
         if let Some(prev) = prev {
             Arc::new(Self {
+                catalog: support.map_or_else(
+                    || Arc::clone(&prev.catalog),
+                    |probe| Arc::new(BuildCatalog::new(Some(probe))),
+                ),
                 started_at: prev.started_at,
                 selection_permit: Arc::clone(&prev.selection_permit),
                 event_bus,
                 gen_state: Arc::clone(&prev.gen_state),
-                handles: RwLock::new(handles),
-                reload_cb: RwLock::new(prev.reload_callback()),
+                bindings: RwLock::new(Bindings::new(handles, prev.reload_callback())),
             })
         } else {
-            Self::new(event_bus, handles)
+            Arc::new(Self {
+                catalog: Arc::new(BuildCatalog::new(support)),
+                selection_permit: Arc::new(tokio::sync::Semaphore::new(1)),
+                started_at: Instant::now(),
+                event_bus,
+                gen_state: Arc::new(RuntimeGenerationState::new()),
+                bindings: RwLock::new(Bindings::new(handles, None)),
+            })
         }
     }
 
@@ -370,9 +429,9 @@ impl ApiControlBridge {
         apply: impl FnOnce() -> Result<T, E>,
     ) -> Result<(u64, T), RuntimeMutationError<E>> {
         self.gen_state.try_account_mutation(expected, || {
-            !revoked.is_cancelled() && self.handles
+            !revoked.is_cancelled() && self.bindings
                 .read().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .inbound_accounts.as_ref().is_some_and(|current| Arc::ptr_eq(current, accounts))
+                .handles.inbound_accounts.as_ref().is_some_and(|current| Arc::ptr_eq(current, accounts))
         }, |_| apply())
     }
 
@@ -382,25 +441,32 @@ impl ApiControlBridge {
     }
 
     pub(super) fn outbound_catalog(&self) -> ApiOutboundCatalog {
-        self.handles
+        self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handles
             .outbounds
             .clone()
     }
 
     pub fn handles(&self) -> ApiBackendHandles {
-        self.handles
+        self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handles
             .clone()
     }
 
     pub fn update_handles(&self, handles: ApiBackendHandles) {
-        *self
-            .handles
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = handles;
+        let mut next = Availability::from_handles(&handles, false);
+        let mut state = self.bindings.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        next.reload = state.callback.is_some().into();
+        let refresh = state.refresh(state.availability != next);
+        let prior = std::mem::replace(&mut state.handles, handles);
+        state.availability = next;
+        drop(state);
+        drop(prior);
+        self.notify_capabilities(refresh);
     }
 
     pub fn set_dns_observer(
@@ -408,31 +474,73 @@ impl ApiControlBridge {
         observer: crate::config_driven_dns::ConfiguredNetworkObserver,
     ) {
         let guard = self
-            .handles
+            .bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = guard.dns_observer.set(observer);
+        let _ = guard.handles.dns_observer.set(observer);
     }
 
     pub fn set_ui_network(&self, ctx: ApiUiNetworkContext) {
         let mut guard = self
-            .handles
+            .bindings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.ui_network = Some(ctx);
+        guard.handles.ui_network = Some(ctx);
+    }
+
+    pub(super) fn availability(&self) -> Availability {
+        self.bindings.read().unwrap_or_else(std::sync::PoisonError::into_inner).availability
+    }
+
+    // A cutover can reassign handles on the retiring bridge before installing
+    // listener policy. Defer notification until the authoritative publication.
+    pub(super) fn retire_capabilities(&self) -> PublishedView {
+        let mut state = self.bindings.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::mem::take(&mut state.publication);
+        if previous.upgrade().is_some_and(|owner| owner.retire()) {
+            PublishedView::Pending
+        } else {
+            PublishedView::Announced(state.availability)
+        }
+    }
+
+    pub(super) fn publish_capabilities(
+        &self,
+        token: Weak<CapabilityRefresh>,
+        previous: PublishedView,
+        policy_changed: bool,
+    ) {
+        let mut state = self.bindings.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.publication = token;
+        let refresh = state.refresh(policy_changed || previous != PublishedView::Announced(state.availability));
+        drop(state);
+        self.notify_capabilities(refresh);
+    }
+
+    fn notify_capabilities(&self, refresh: Option<Arc<CapabilityRefresh>>) {
+        if let Some(token) = refresh {
+            self.event_bus.publish_capabilities_changed(&token);
+        }
     }
 
     pub fn set_reload_callback(&self, cb: Arc<dyn ApiReloadCallback>) {
-        *self
-            .reload_cb
+        let mut binding = self
+            .bindings
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cb);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = binding.callback.replace(cb);
+        binding.availability.reload = true.into();
+        let refresh = binding.refresh(previous.is_none());
+        drop(binding);
+        drop(previous);
+        self.notify_capabilities(refresh);
     }
 
     pub fn reload_callback(&self) -> Option<Arc<dyn ApiReloadCallback>> {
-        self.reload_cb
+        self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .callback
             .clone()
     }
 

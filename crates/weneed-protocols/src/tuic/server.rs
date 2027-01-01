@@ -1377,7 +1377,7 @@ async fn handle_tuic_bi_connect(
         return;
     }
     let setup_deadline = Instant::now() + ctx.services.establishment_timeout;
-    match dispatcher.precheck_static_route(&pending, Some(peer_addr), &cancel) {
+    match dispatcher.precheck_static_route(&pending, Some(peer_addr), setup_deadline, &cancel).await {
         Ok(()) => {}
         Err(crate::TcpDispatchError::DnsIntercept) if dispatcher.dns_hijack().is_some() => {
             let _ = crate::native_socks_transport::serve_tcp_dns_hijack_split(

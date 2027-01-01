@@ -3,6 +3,17 @@
 
 //! Exercise the system TUN handoff without changing the host network.
 
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "ios"
+))]
+#[path = "tun_route_reload.rs"]
+mod tun_route_reload;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,4 +177,18 @@ fn verify_fake_ip_lease(
         next.lookup_ip(addresses[0], std::time::Instant::now()),
         FakeIpReverseLookup::Mapped(domain) if domain == name
     ));
+}
+
+impl PreparedCorePlan {
+    // Pair the in-memory system device's actual registry with the ordinary
+    // host owner. No privileged device or host route is installed.
+    pub(crate) fn stage_packet_issuer(
+        registry: Arc<crate::live_reload::LiveReloadRegistry>,
+    ) -> crate::core_host::StagedCore {
+        let shared = Arc::new(CoreShared::new());
+        shared.set_live_reload(registry);
+        Self::new_empty(platform(), policy(), shared)
+            .start_for_reload()
+            .expect("stage the packet issuer host")
+    }
 }

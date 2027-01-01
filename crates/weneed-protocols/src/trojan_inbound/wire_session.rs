@@ -979,7 +979,7 @@ pub(super) async fn serve_trojan_tcp_relay(
         return Ok(AsyncRawSocksSessionTermination::AddressRejected);
     }
     let mut precheck_hijack = false;
-    match dispatcher.precheck_static_route(&pending, verified_peer, session_cancel) {
+    match dispatcher.precheck_static_route(&pending, verified_peer, deadline, session_cancel).await {
         Ok(()) => {}
         Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
             return Ok(AsyncRawSocksSessionTermination::Blocked);

@@ -45,6 +45,8 @@ impl RuntimeTunOwnerServices {
     ) -> io::Result<Box<Self>> {
         let transports = bundle.take_transports()
             .ok_or_else(|| io::Error::other("missing primary TUN transport owner"))?;
+        #[cfg(feature = "quic")]
+        startup.observe_pools(transports.quic_idle_sweep())?;
         Ok(Box::new(Self {
             startup,
             bundle,

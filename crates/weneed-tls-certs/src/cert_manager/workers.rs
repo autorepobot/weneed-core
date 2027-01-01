@@ -8,8 +8,7 @@ use std::time::Duration;
 use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 use weneed_config_adapter::{
-    CloudflareAuthPlan, NativeCloudflareOriginCaPlan, NativeLogLevel, PersistedCertMetadataWire,
-    parse_cloudflare_origin_ca_json,
+    CloudflareAuthPlan, NativeLogLevel, PersistedCertMetadataWire, parse_cloudflare_origin_ca_json,
 };
 use weneed_platform_net::log_runtime::{LogRuntime, push_json_str};
 use weneed_reality_server_flight::CancellationToken;
@@ -25,8 +24,8 @@ use crate::raw_tls_config::certificates;
 
 use super::store::{
     CERT_HTTP_TIMEOUT, DynamicCertSlot, OCSP_DEFAULT_REFRESH_SECS, fingerprint_cf,
-    persist_issued_cert,
 };
+use super::generation::{Issuance, Publication, Store};
 use super::{PreparedCfMeta, emit_cert_log};
 
 // ---------- Cloudflare Origin CA Worker ----------
@@ -51,64 +50,103 @@ pub(super) async fn run_cloudflare_origin_ca_worker(
     stop: CancellationToken,
 ) {
     let fp = fingerprint_cf(&cf.plan);
+    let storage = Store::cloudflare(&cf.plan, &fp).for_registry(&live_reload);
     let mut backoff = Duration::from_secs(2);
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        let now = live_reload.ntp_clock().now_unix_secs();
-        let renew_at_opt = cf
-            .slot
-            .meta
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|m| cloudflare_origin_ca_renew_at(m.issued_at_unix, m.expires_at_unix));
-
-        if let Some(renew_at) = renew_at_opt
-            && now < renew_at
-        {
-            let wait_secs = (renew_at - now).min(3600);
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                () = tokio::time::sleep(Duration::from_secs(wait_secs)) => continue,
-            }
-        }
-
-        match issue_cloudflare_origin_ca(&cf.plan, &http, &fp, &stop).await {
-            Ok((ck, meta)) => {
+    while !stop.is_cancelled() && live_reload.issuance.permission().is_some() {
+        let result = refresh_cloudflare(&cf, &storage, &http, &fp, &live_reload, &stop).await;
+        let wait = match result {
+            Ok(action) => {
                 backoff = Duration::from_secs(2);
-                cf.slot.set_certified_key(ck, meta, &live_reload);
-                emit_cert_log(
-                    log.as_ref(),
-                    NativeLogLevel::Info,
-                    &format!("issued Cloudflare Origin CA certificate for provider '{}'", cf.tag),
-                );
+                match action {
+                    OriginAction::Wait(delay) => delay,
+                    OriginAction::Activated => {
+                        emit_cert_log(
+                            log.as_ref(),
+                            NativeLogLevel::Info,
+                            &format!(
+                                "activated Cloudflare Origin CA certificate for provider '{}'",
+                                cf.tag
+                            ),
+                        );
+                        Duration::ZERO
+                    }
+                }
             }
-            Err(err) => {
+            Err(error) => {
                 emit_cert_log(
                     log.as_ref(),
                     NativeLogLevel::Warn,
-                    &format!("Cloudflare Origin CA '{}' error: {err}", cf.tag),
+                    &format!("Cloudflare Origin CA '{}' error: {error}", cf.tag),
                 );
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(3600));
+                let delay = backoff;
+                backoff = (backoff * 2).min(Duration::from_hours(1));
+                delay
             }
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            () = live_reload.issuance.retired() => break,
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
 
-async fn issue_cloudflare_origin_ca(
-    plan: &NativeCloudflareOriginCaPlan,
+enum OriginAction {
+    Activated,
+    Wait(Duration),
+}
+
+fn origin_wait(slot: &DynamicCertSlot, now: u64) -> Option<Duration> {
+    let meta = slot.metadata()?;
+    let renew = cloudflare_origin_ca_renew_at(meta.issued_at_unix, meta.expires_at_unix);
+    (now < renew).then(|| Duration::from_secs((renew - now).min(3600)))
+}
+
+async fn refresh_cloudflare(
+    cf: &PreparedCfMeta,
+    store: &Store<'_>,
     http: &CertHttpClient,
     fp: &str,
+    live: &LiveReloadRegistry,
     stop: &CancellationToken,
-) -> Result<(CertifiedKey, PersistedCertMetadataWire), String> {
+) -> Result<OriginAction, String> {
+    let now = || live.ntp_clock().now_unix_secs();
+    let mut snapshot = store.reconcile(now(), stop).map_err(|e| e.to_string())?;
+    cf.slot
+        .adopt_snapshot(&mut snapshot, live, stop)
+        .map_err(|error| error.to_string())?;
+    if let Some(delay) = origin_wait(&cf.slot, now()) {
+        return Ok(OriginAction::Wait(delay));
+    }
+    let mut lease = store.acquire(now(), stop).map_err(|e| e.to_string())?;
+    if cf
+        .slot
+        .adopt_snapshot(&mut lease.snapshot, live, stop)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(OriginAction::Activated);
+    }
+    if let Some(delay) = origin_wait(&cf.slot, now()) {
+        return Ok(OriginAction::Wait(delay));
+    }
+    let Some(publication) = issue_cloudflare_origin_ca(cf, http, fp, &lease, stop).await? else {
+        return Ok(OriginAction::Wait(Duration::ZERO));
+    };
+    cf.slot
+        .publish(publication.active, live, stop)
+        .map_err(|error| error.to_string())?;
+    Ok(OriginAction::Activated)
+}
+
+async fn issue_cloudflare_origin_ca(
+    cf: &PreparedCfMeta,
+    http: &CertHttpClient,
+    fp: &str,
+    lease: &Issuance<'_>,
+    stop: &CancellationToken,
+) -> Result<Option<Publication>, String> {
+    let plan = &cf.plan;
     let key = ManagedSigningKey::generate(plan.key_type)?;
     let sans: Vec<SanEntry> = plan
         .domains
@@ -152,16 +190,19 @@ async fn issue_cloudflare_origin_ca(
         }
     }
     let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let resp = http
-        .request(
-            "POST",
+    let Some(resp) = http
+        .post_if(
             "https://api.cloudflare.com/client/v4/certificates",
             &header_refs,
-            Some(body.as_bytes()),
+            body.as_bytes(),
             CERT_HTTP_TIMEOUT,
             stop,
+            || lease.request_permit(stop, |now| origin_wait(&cf.slot, now).is_none()),
         )
-        .await?;
+        .await?
+    else {
+        return Ok(None);
+    };
     let text = resp.body_str()?;
     let parsed = parse_cloudflare_origin_ca_json(text)?;
     if !(200..300).contains(&resp.status) || !parsed.success {
@@ -199,8 +240,12 @@ async fn issue_cloudflare_origin_ca(
         ari_selected_renew_unix: None,
         ari_last_replaced_cert_id: None,
     };
-    persist_issued_cert(&plan.data_dir, &result.certificate, key.pem_str(), &meta)?;
-    Ok((ck, meta))
+    let now = now_unix_secs_with_clock(http.live_reload.as_ref().map(|r| r.ntp_clock()).as_ref());
+    lease
+        .commit_download(&result.certificate, key.pem_str(), &meta, now, stop)
+        .await
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 // ---------- OCSP Stapling Workers ----------

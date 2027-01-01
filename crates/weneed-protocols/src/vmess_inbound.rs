@@ -1025,7 +1025,7 @@ async fn dispatch_vmess_tcp(
         return Ok(AsyncRawSocksSessionTermination::AddressRejected);
     }
     let mut precheck_hijack = false;
-    match dispatcher.precheck_static_route(&pending, effective_peer, cancellation) {
+    match dispatcher.precheck_static_route(&pending, effective_peer, deadline, cancellation).await {
         Ok(()) => {}
         Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
             drop(handshake_guard);

@@ -43,8 +43,7 @@ impl UdpDispatcher for Direct {
                 effective_target: request.logical,
                 outbound_kind: ServerUdpOutboundKind::Direct {
                     real_remote: self.peer,
-                    resolved_bind_opt: None,
-                    route_network_selection: None,
+                    binding: weneed_protocols::udp_hooks::ServerDirectUdpBinding::default(),
                     route_udp_noise: None,
                     udp_connect: false,
                 },

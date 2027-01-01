@@ -18,12 +18,24 @@ use super::{
     test_state,
 };
 
+#[path = "capability_contract.rs"]
+mod capabilities;
+
 const BOUND: Duration = Duration::from_secs(30);
 const RPC: &str = "/weneed.api.v1.ManagementService/GetVersion";
 const HTTP: &str = "/api/v1/version";
 const AUTH: &str = "version-loopback-fixture";
 
 fn prepare(address: SocketAddr, allow_grpc: bool) -> PreparedApiServer {
+    let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
+    prepare_with_bridge(address, allow_grpc, bridge)
+}
+
+fn prepare_with_bridge(
+    address: SocketAddr,
+    allow_grpc: bool,
+    bridge: Arc<crate::api_runtime::ApiControlBridge>,
+) -> PreparedApiServer {
     let mut protocols = vec!["weneedHttp", "clashCompat"];
     if allow_grpc {
         protocols.push("grpc");
@@ -34,7 +46,6 @@ fn prepare(address: SocketAddr, allow_grpc: bool) -> PreparedApiServer {
             "listen":{"address":address.ip(),"port":address.port()}}
     }});
     let plan = load_core_config_json(&cfg.to_string()).expect("management listener");
-    let bridge = Arc::clone(&test_state(true, None, &[]).bridge);
     PreparedApiServer::prepare(&plan, bridge).expect("prepare API")
 }
 
@@ -101,7 +112,7 @@ async fn exchange(
     let (mut client, connection) = h2::client::handshake(stream).await.expect("handshake");
     let driver = tokio::spawn(connection);
     let uri = format!("http://{address}{path}");
-    let mut builder = if path == RPC {
+    let mut builder = if path.starts_with("/weneed.api.v1.ManagementService/") {
         Request::post(uri)
             .header("content-type", "application/grpc+proto")
             .header("te", "trailers")

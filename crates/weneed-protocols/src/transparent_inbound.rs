@@ -436,7 +436,13 @@ where
         return Ok(<ReportOf<D> as NativeUploadReady>::Report::blocked());
     };
     let mut precheck_hijack = None;
-    match dispatcher.precheck_static_route(&pending, Some(peer_addr), cancellation) {
+    let hs_timeout = dispatcher
+        .inbound_handshake_timeout(inbound_tag)
+        .unwrap_or_else(|| policy.handshake().timeout());
+    let deadline = admitted_at
+        .checked_add(policy.establishment_timeout().max(hs_timeout))
+        .ok_or(SocksSessionError::EstablishmentDeadlineOverflow)?;
+    match dispatcher.precheck_static_route(&pending, Some(peer_addr), deadline, cancellation).await {
         Ok(()) => {}
         Err(TcpDispatchError::RouteRejected) => {
             client.reset_tcp_with_linger();
@@ -467,12 +473,6 @@ where
             Err(_) => Err(SocksSessionError::Dispatch(TcpDispatchError::DnsIntercept).into()),
         };
     }
-    let hs_timeout = dispatcher
-        .inbound_handshake_timeout(inbound_tag)
-        .unwrap_or_else(|| policy.handshake().timeout());
-    let deadline = admitted_at
-        .checked_add(policy.establishment_timeout().max(hs_timeout))
-        .ok_or(SocksSessionError::EstablishmentDeadlineOverflow)?;
     let _stream_permit = streams
         .reserve()
         .map_err(|_| SocksSessionError::Dispatch(TcpDispatchError::LogicalStreamLimit))?;

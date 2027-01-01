@@ -926,7 +926,7 @@ async fn dynamic_live_peer_add_and_patch_resolve_domain_immediately_and_refresh_
         ep.address = Host::Domain(DomainName::new("peer-add.wg.test").unwrap());
         ep.port = 51821;
     }
-    rt.add_live_peer(added_peer).unwrap();
+    rt.add_live_peer(added_peer).await.expect("device added peer");
     wait_peer_endpoint(
         &rt,
         "peer-add",
@@ -952,11 +952,9 @@ async fn dynamic_live_peer_add_and_patch_resolve_domain_immediately_and_refresh_
         ep.address = Host::Domain(DomainName::new("peer-patch.wg.test").unwrap());
         ep.port = 51822;
     }
-    assert!(
-        rt.patch_live_peer(&initial_peer_account_id, patched_peer, false)
-            .unwrap()
-            .is_some()
-    );
+    rt.patch_live_peer(&initial_peer_account_id, patched_peer, false)
+        .await
+        .expect("device patched peer");
     wait_peer_endpoint(
         &rt,
         &initial_peer_account_id,

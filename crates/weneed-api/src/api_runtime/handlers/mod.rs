@@ -246,6 +246,16 @@ pub(super) async fn dispatch_request(
                 let body = renderers::render_version();
                 return DispatchOutcome::json(StatusCode::OK, body, cors_headers);
             }
+            (Method::GET | Method::HEAD, "/api/v1/capabilities") => {
+                let snapshot = super::capabilities::Snapshot::capture(&state);
+                let body = snapshot.json();
+                if state.auth_revoke.is_cancelled() {
+                    return DispatchOutcome::json_err(
+                        StatusCode::UNAUTHORIZED, "authentication session expired or revoked", Vec::new(),
+                    );
+                }
+                return DispatchOutcome::json(StatusCode::OK, body, cors_headers);
+            }
             (Method::GET | Method::HEAD, "/api/v1/stats") => {
                 return DispatchOutcome::json(
                     StatusCode::OK,
@@ -438,7 +448,7 @@ pub(super) async fn dispatch_request(
                 return handle_list_endpoints(&state, cors_headers);
             }
             (method, path) if path.starts_with("/api/v1/endpoints/") => {
-                return handle_endpoint_subroute(&method, path, &state, &req, cors_headers);
+                return handle_endpoint_subroute(&method, path, &state, &req, cors_headers).await;
             }
             (Method::GET, "/api/v1/events" | "/events") => {
                 let resume = parse_events_resume(&req);
@@ -1037,6 +1047,7 @@ pub(super) async fn handle_mode_select(
 
 mod endpoints_reload;
 mod inbounds;
+pub(super) mod peer_receipts;
 mod outbounds;
 mod rule_sets;
 mod renderers;

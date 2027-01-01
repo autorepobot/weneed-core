@@ -976,9 +976,11 @@ pub(super) fn parse_inbound(
             .raw_server()
             .is_none_or(|server| server.options().versions != TlsVersions::Tls12),
     };
+    let permits_vision = crate::creation::conditions::trojan_vision_transport(
+        stream.network(), stream.tcp_header().is_some(),
+    );
     let allows_vision = shadowsocks.is_none()
-        && stream.network() == StreamNetwork::Tcp
-        && stream.tcp_header().is_none()
+        && permits_vision
         && security_allows_tls13_or_reality;
 
     let vision_err_path = if default_flow == Some(VlessFlow::Vision) {
@@ -993,7 +995,7 @@ pub(super) fn parse_inbound(
                 "trojan flow \"vision\" cannot be combined with settings.shadowsocks",
             ));
         }
-        if stream.network() != StreamNetwork::Tcp || stream.tcp_header().is_some() {
+        if !permits_vision {
             return Err(invalid(
                 vision_path,
                 "trojan flow \"vision\" requires pure tcp transport",
@@ -1298,7 +1300,9 @@ pub(super) fn parse_outbound(
                 "trojan flow \"vision\" cannot be combined with settings.shadowsocks",
             ));
         }
-        if stream.network() != StreamNetwork::Tcp || stream.tcp_header().is_some() {
+        if !crate::creation::conditions::trojan_vision_transport(
+            stream.network(), stream.tcp_header().is_some(),
+        ) {
             return Err(invalid(
                 &settings.flow_path,
                 "trojan flow \"vision\" requires pure tcp transport",

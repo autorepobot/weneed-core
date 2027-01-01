@@ -34,6 +34,9 @@ use crate::{
     NetworkAuthority, PlatformNetworkError, ResolverScope, TcpDispatchError, TcpDispatcher,
 };
 
+mod host_read;
+pub(crate) use host_read::resolve_host_read;
+
 pub(crate) struct NativeRoutePlan {
     pub(crate) outbound_index: usize,
     pub(crate) target: Destination,
@@ -104,12 +107,13 @@ where
     R: Resolver,
     S: AddressSelector,
 {
-    pub(crate) fn try_plan_unaddressed_udp(
+    pub(crate) async fn try_plan_unaddressed_udp(
         &self,
         req: &weneed_protocols::udp_hooks::UnaddressedMultiTargetUdpRequest<'_>,
+        cancel: &CancellationToken,
         leaf_supports: impl Fn(usize) -> bool,
     ) -> Result<Option<crate::tcp_dispatcher::UnaddressedUdpRoutePlan>, TcpDispatchError> {
-        self.routes.try_plan_unaddressed_udp(req, leaf_supports)
+        self.routes.try_plan_unaddressed_udp(req, cancel, leaf_supports).await
     }
 }
 
@@ -793,6 +797,10 @@ where
         self.backend.fake_ip_registry()
     }
 
+    pub(crate) fn begin_static_host_read(&self) -> Option<weneed_routing_core::HostNetworkRead> {
+        self.routes.begin_static_host_read()
+    }
+
     pub(crate) fn precheck_static(
         &self,
         target: &Destination,
@@ -1290,13 +1298,15 @@ async fn drive_native_route_steps_borrowed<'a>(
         crate::process_info::ensure_shared_route_env_wired(env, ctx.ntp_clock);
         ingress.route_time.get_or_insert_with(|| env.route_time());
     }
-    let host_env_owned = shared_env.and_then(|env| {
-        ingress
-            .host_env
-            .is_none()
-            .then(|| env.route_host_snapshot())
-            .flatten()
-    });
+    let host_env_owned = if ingress.host_env.is_some() {
+        None
+    } else {
+        resolve_host_read(
+            shared_env.and_then(|env| env.begin_route_host_read()),
+            ctx.deadline,
+            ctx.cancellation,
+        ).await?
+    };
     let neighbor_owned = shared_env.and_then(|env| {
         (!ingress.source_rewritten
             && env.is_neighbor_collection_active()

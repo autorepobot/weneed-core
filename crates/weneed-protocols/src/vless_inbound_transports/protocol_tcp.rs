@@ -1167,7 +1167,7 @@ where
             AsyncRawSocksSessionTermination::AddressRejected,
         ));
     }
-    match dispatcher.precheck_static_route(&pending, peer_addr, cancellation) {
+    match dispatcher.precheck_static_route(&pending, peer_addr, deadline, cancellation).await {
         Ok(()) => {}
         Err(TcpDispatchError::RouteRejected | TcpDispatchError::RouteDropped) => {
             return Ok(VlessTcpDispatchOutcome::Terminated(

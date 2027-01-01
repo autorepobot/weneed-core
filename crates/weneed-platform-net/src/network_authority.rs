@@ -7,6 +7,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+pub(crate) mod source_families;
+
 use crate::network_causal::{
     NetworkCancellationCause, NetworkCausalEventBuilder, NetworkCausalEventKind,
     NetworkCausalExport, NetworkCausalRecorder, NetworkCausalSummary, NetworkOwnerKind,
@@ -344,6 +346,8 @@ struct LeaseInner {
     scope: ResolverScope,
     path: NetworkPath,
     requires_resolver_view: bool,
+    // A configured UDP source can remain selected as a secondary address.
+    udp_source_pinned: bool,
     // Decided under the registry lock. Signalling the token and running
     // physical abort callbacks must remain outside that lock.
     revoked: AtomicBool,
@@ -1329,6 +1333,14 @@ impl NetworkAuthority {
         &self,
         candidate: NetworkCandidate,
     ) -> Result<PathLease, NetworkAdmissionError> {
+        self.commit_binding(candidate, false)
+    }
+
+    fn commit_binding(
+        &self,
+        candidate: NetworkCandidate,
+        udp_source_pinned: bool,
+    ) -> Result<PathLease, NetworkAdmissionError> {
         let mut state = self
             .inner
             .state
@@ -1353,6 +1365,7 @@ impl NetworkAuthority {
                 scope: candidate.scope,
                 path: candidate.path,
                 requires_resolver_view: candidate.requires_resolver_view,
+                udp_source_pinned,
                 revoked: AtomicBool::new(false),
                 cancellation: CancellationToken::new(),
                 #[cfg(feature = "tun-tcp")]

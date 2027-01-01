@@ -75,6 +75,21 @@ fn udp_node_fault(error: &UdpDispatchError) -> bool {
 }
 
 #[test]
+fn a_withdrawn_destination_does_not_mark_its_shared_outbound_as_failed() {
+    for error in [
+        UdpDispatchError::MappingWithdrawn,
+        UdpDispatchError::Selected { index: 0, error: Box::new(UdpDispatchError::MappingWithdrawn) },
+    ] {
+        assert!(error.is_packet_rejection());
+        assert!(!error.revoked());
+        assert!(!udp_node_fault(&error));
+    }
+    let stopped = UdpDispatchError::Platform(PlatformNetworkError::Cancelled);
+    assert!(stopped.revoked());
+    assert!(!stopped.is_packet_rejection());
+}
+
+#[test]
 fn quic_memory_limits_are_neutral_for_udp_health_under_both_wrappers() {
     for limit in [PlatformNetworkError::QuicMemoryLimit, PlatformNetworkError::OutboundSocketLimit] {
         assert!(!udp_node_fault(&UdpDispatchError::Platform(limit)));

@@ -109,6 +109,7 @@ pub struct AntiDpiTcpStream {
 }
 
 impl AntiDpiTcpStream {
+    #[must_use]
     pub fn new(stream: TcpStream, mut cfg: AntiDpiTcpConfig) -> Self {
         #[cfg(target_os = "linux")]
         let mut netns_handle = None;
@@ -238,6 +239,7 @@ pub enum MaybeAntiDpiTcpStream {
 }
 
 impl MaybeAntiDpiTcpStream {
+    #[must_use]
     pub fn wrap(stream: TcpStream, cfg: Option<AntiDpiTcpConfig>) -> Self {
         match cfg {
             Some(cfg) => Self::AntiDpi(Box::new(AntiDpiTcpStream::new(stream, cfg))),

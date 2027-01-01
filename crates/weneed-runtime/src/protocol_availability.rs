@@ -4,8 +4,45 @@
 //! Runtime build gates independent of a node's configured relay networks.
 
 use weneed_config_adapter::{
-    CoreConfigPlan, InboundProtocolPlan, NowhereCarrier, OutboundProtocolPlan,
+    CoreConfigPlan, InboundProtocolPlan, NowhereCarrier, OutboundProtocolPlan, StreamNetwork,
+    TunHostPlatform, creation::Requirement,
 };
+
+/// Both management discovery and runtime admission evaluate the host's
+/// build. A library dependency by itself cannot infer the final feature set.
+pub(crate) fn supported(requirement: Requirement) -> bool {
+    match requirement {
+        Requirement::Base => true,
+        Requirement::Redirect | Requirement::Tproxy => {
+            requirement.allowed_on(TunHostPlatform::current())
+        }
+        Requirement::Tun => cfg!(feature = "tun-tcp"),
+        Requirement::AnyTls => cfg!(feature = "transport-anytls"),
+        Requirement::Hysteria2 => cfg!(feature = "transport-hysteria2"),
+        Requirement::Tuic => cfg!(feature = "transport-tuic"),
+        Requirement::Nowhere => cfg!(feature = "transport-nowhere"),
+        Requirement::NowhereQuic => cfg!(all(feature = "transport-nowhere", feature = "quic")),
+        Requirement::DnsQuic => cfg!(any(
+            feature = "transport-quic",
+            feature = "transport-xhttp-h3"
+        )),
+        Requirement::DnsHttp3 | Requirement::XhttpH3 => cfg!(feature = "transport-xhttp-h3"),
+        Requirement::Stream(network) => supports_stream(network),
+    }
+}
+
+pub(crate) const fn supports_stream(network: StreamNetwork) -> bool {
+    match network {
+        StreamNetwork::Tcp => true,
+        StreamNetwork::Ws => cfg!(feature = "transport-ws"),
+        StreamNetwork::HttpUpgrade => cfg!(feature = "transport-httpupgrade"),
+        StreamNetwork::Grpc => cfg!(feature = "transport-grpc"),
+        StreamNetwork::Http1 | StreamNetwork::H2 => cfg!(feature = "transport-legacy-http"),
+        StreamNetwork::Mkcp => cfg!(feature = "transport-mkcp"),
+        StreamNetwork::Quic => cfg!(feature = "transport-quic"),
+        StreamNetwork::Xhttp => cfg!(feature = "transport-xhttp"),
+    }
+}
 
 /// Order preserves the existing diagnostic priority for a mixed configuration.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -17,19 +54,26 @@ pub(crate) enum ProtocolFeature {
 }
 
 impl ProtocolFeature {
-    const fn missing(self) -> Option<Self> {
-        let compiled = match self {
-            Self::AnyTls => cfg!(feature = "transport-anytls"),
-            Self::Hysteria2 => cfg!(feature = "transport-hysteria2"),
-            Self::Tuic => cfg!(feature = "transport-tuic"),
-            Self::Nowhere => cfg!(feature = "transport-nowhere"),
+    fn missing(self) -> Option<Self> {
+        let requirement = match self {
+            Self::AnyTls => Requirement::AnyTls,
+            Self::Hysteria2 => Requirement::Hysteria2,
+            Self::Tuic => Requirement::Tuic,
+            Self::Nowhere => Requirement::Nowhere,
         };
-        if compiled { None } else { Some(self) }
+        if supported(requirement) {
+            None
+        } else {
+            Some(self)
+        }
     }
 
-    const fn missing_nowhere(needs_quic: bool) -> Option<Self> {
-        let compiled =
-            cfg!(feature = "transport-nowhere") && (!needs_quic || cfg!(feature = "quic"));
+    fn missing_nowhere(needs_quic: bool) -> Option<Self> {
+        let compiled = supported(if needs_quic {
+            Requirement::NowhereQuic
+        } else {
+            Requirement::Nowhere
+        });
         if compiled { None } else { Some(Self::Nowhere) }
     }
 
@@ -167,7 +211,7 @@ mod tests {
     #[test]
     fn nowhere_egress_roles_report_missing_transport_when_feature_disabled() {
         let expected = (!cfg!(feature = "transport-nowhere")).then_some(ProtocolFeature::Nowhere);
-        let portal_doc = json!({
+        let mut portal_doc = json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "inbound": [{
                 "tag": "nw-portal",
@@ -188,11 +232,25 @@ mod tests {
         });
         let portal_plan =
             parse_native_config_json(&portal_doc.to_string()).expect("valid portal egress plan");
-        assert_eq!(ProtocolFeature::first_missing(&portal_plan), expected);
+        // The portal defaults to both carriers. The paired egress has no
+        // carrier of its own and only depends on the protocol feature.
+        let InboundProtocolPlan::Nowhere(portal) = portal_plan.inbounds()[0].protocol() else {
+            panic!("expected a Nowhere portal")
+        };
+        assert_eq!(portal.carriers(), &[NowhereCarrier::Tls, NowhereCarrier::Quic]);
+        assert_eq!(
+            ProtocolFeature::first_missing(&portal_plan),
+            (!cfg!(all(feature = "transport-nowhere", feature = "quic")))
+                .then_some(ProtocolFeature::Nowhere)
+        );
         assert_eq!(
             ProtocolFeature::missing_outbound(portal_plan.outbounds()[0].protocol()),
             expected
         );
+        portal_doc["inbound"][0]["settings"]["carriers"] = json!(["tls"]);
+        let tls_only = parse_native_config_json(&portal_doc.to_string())
+            .expect("explicit TLS-only portal");
+        assert_eq!(ProtocolFeature::first_missing(&tls_only), expected);
 
         let responder_doc = json!({
             "general": {"schema": {"major": 1, "minor": 0}},

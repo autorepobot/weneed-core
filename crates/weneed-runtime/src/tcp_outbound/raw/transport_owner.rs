@@ -97,7 +97,53 @@ impl IdlePools {
     }
 }
 
+#[cfg(all(feature = "quic", feature = "tun-tcp"))]
+pub(crate) struct IdleQuicPools {
+    relays: weneed_quic_transport::runtime::IdleSweep,
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    clients: Option<crate::vless_quic::client::IdleClientMonitor>,
+}
+
+#[cfg(all(feature = "quic", feature = "tun-tcp"))]
+#[derive(Default)]
+pub(crate) struct IdleQuicRelease {
+    relays: weneed_quic_transport::runtime::IdleRetirement,
+    #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+    clients: crate::vless_quic::client::RetiringClients,
+}
+
+#[cfg(all(feature = "quic", feature = "tun-tcp"))]
+impl IdleQuicPools {
+    pub(crate) fn begin(&self) -> IdleQuicRelease {
+        IdleQuicRelease {
+            relays: self.relays.begin(),
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            clients: self.clients.as_ref().map_or_default(crate::vless_quic::client::IdleClientMonitor::begin),
+        }
+    }
+}
+
+#[cfg(all(feature = "quic", feature = "tun-tcp"))]
+impl IdleQuicRelease {
+    pub(crate) fn pending(&self) -> bool {
+        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        if self.clients.pending() {
+            return true;
+        }
+        self.relays.pending()
+    }
+}
+
 impl TransportOwner {
+    #[cfg(all(feature = "quic", feature = "tun-tcp"))]
+    pub(crate) fn quic_idle_sweep(&self) -> IdleQuicPools {
+        IdleQuicPools {
+            relays: self.relays.quic_idle_sweep(),
+            #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+            clients: self.quic.as_deref().map(crate::vless_quic::client::ClientRegistry::idle_monitor),
+        }
+    }
+
     pub(crate) fn idle_pools(&self) -> IdlePools {
         IdlePools {
             #[cfg(feature = "transport-xhttp")]

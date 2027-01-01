@@ -36,6 +36,12 @@ impl Drop for TestDirectory {
 }
 
 pub(super) fn registry() -> Arc<LiveReloadRegistry> {
+    let live = pending_registry();
+    live.activate_certificate_publication();
+    live
+}
+
+pub(super) fn pending_registry() -> Arc<LiveReloadRegistry> {
     let key = rcgen::KeyPair::generate().expect("test CA key");
     let mut params =
         rcgen::CertificateParams::new(Vec::<String>::new()).expect("test CA parameters");
@@ -61,9 +67,21 @@ pub(super) struct Identity {
 }
 
 pub(super) fn identity(name: &str) -> Identity {
-    let pair = rcgen::KeyPair::generate().expect("generate synthetic identity");
     let params =
         rcgen::CertificateParams::new(vec![name.to_owned()]).expect("test leaf parameters");
+    identity_with_dates(&params)
+}
+
+pub(super) fn short_identity() -> Identity {
+    let mut params =
+        rcgen::CertificateParams::new(vec!["shared.example.test".to_owned()]).expect("test names");
+    params.not_before = rcgen::date_time_ymd(2029, 12, 31);
+    params.not_after = rcgen::date_time_ymd(2030, 1, 2);
+    identity_with_dates(&params)
+}
+
+fn identity_with_dates(params: &rcgen::CertificateParams) -> Identity {
+    let pair = rcgen::KeyPair::generate().expect("generate synthetic identity");
     let leaf = params.self_signed(&pair).expect("test certificate");
     let (start, end) = cert_validity_unix(leaf.der()).expect("valid certificate dates");
     let key = pem_encode("PRIVATE KEY", &pair.serialize_der());
@@ -122,4 +140,60 @@ pub(super) fn warning_log(
     log.activate().expect("open isolated certificate log");
     log.commit_activated();
     log
+}
+
+/// Two calls can use identical names and dates while differing in both
+/// leaf identity and the issuer-specific renewal identifier.
+pub(super) fn renewal_identity(name: &str) -> Identity {
+    let issuer = rcgen::Issuer::new(
+        rcgen::CertificateParams::default(),
+        rcgen::KeyPair::generate().expect("synthetic issuer"),
+    );
+    issued_by(name, &issuer)
+}
+
+pub(super) fn issued_by(name: &str, issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> Identity {
+    let pair = rcgen::KeyPair::generate().expect("synthetic leaf key");
+    let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).expect("test names");
+    params.use_authority_key_identifier_extension = true;
+    let leaf = params.signed_by(&pair, issuer).expect("synthetic leaf");
+    let (issued_at_unix, expires_at_unix) = cert_validity_unix(leaf.der()).expect("dates");
+    let cert_id = crate::cert_crypto::compute_ari_cert_id(leaf.der()).expect("renewal identifier");
+    let key = pem_encode("PRIVATE KEY", &pair.serialize_der());
+    let signing_key = ManagedSigningKey::from_pem_str(&key).expect("synthetic key");
+    let certified = CertifiedKey::new(
+        vec![leaf.der().clone()],
+        signing_key.to_rustls_signing_key().expect("signer"),
+    );
+    let meta = PersistedCertMetadataWire {
+        provider_kind: "acme".to_owned(),
+        domains_fingerprint: "fixture".to_owned(),
+        issued_at_unix,
+        expires_at_unix,
+        ari_cert_id: Some(cert_id),
+        ari_next_check_unix: None,
+        ari_window_start_unix: None,
+        ari_window_end_unix: None,
+        ari_selected_renew_unix: None,
+        ari_last_replaced_cert_id: None,
+    };
+    Identity {
+        cert: pem_encode("CERTIFICATE", leaf.der()),
+        key,
+        certified,
+        meta,
+    }
+}
+
+pub(super) fn legacy_files(
+    dir: &std::path::Path,
+    leaf: &Identity,
+    meta: &PersistedCertMetadataWire,
+) {
+    std::fs::write(dir.join("cert.pem"), &leaf.cert).expect("legacy chain");
+    super::store::atomic_write_private_key(&dir.join("cert.key"), leaf.key.as_bytes())
+        .expect("legacy key");
+    let json = weneed_config_adapter::serialize_persisted_cert_metadata_json(meta)
+        .expect("legacy metadata");
+    std::fs::write(dir.join("cert.meta.json"), json).expect("legacy state");
 }

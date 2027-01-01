@@ -273,7 +273,7 @@ pub(super) async fn handle_trojan_go_mux_substream(
                 return;
             }
             let mut precheck_hijack = false;
-            match tcp_dispatcher.precheck_static_route(&pending, verified_peer, &cancel) {
+            match tcp_dispatcher.precheck_static_route(&pending, verified_peer, deadline, &cancel).await {
                 Ok(()) => {}
                 Err(crate::TcpDispatchError::DnsIntercept)
                     if tcp_dispatcher.dns_hijack().is_some() =>

@@ -40,7 +40,9 @@ use crate::raw_tls_config::{
 };
 use crate::tls_client_auth::ClientCertificateVerifier;
 
+mod issuance;
 mod key_pair;
+pub(crate) use issuance::{IssuanceLifecycle, Replaced, ReplacementScope};
 use key_pair::{ReloadableKeyPair, Role};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -174,6 +176,7 @@ pub trait DnsEchLookupBackend: Send + Sync {
 }
 
 pub struct LiveReloadRegistry {
+    pub(crate) issuance: IssuanceLifecycle,
     default_roots: RwLock<Arc<RootCertStore>>,
     has_custom_default_trust: bool,
     ntp_clock: Arc<weneed_platform_net::NtpClock>,
@@ -236,6 +239,7 @@ impl LiveReloadRegistry {
         let initial_hash = hash_files_and_dirs(trust.ca_cert_files(), trust.ca_cert_dirs());
         let (server_client_auth_watch, _) = tokio::sync::watch::channel(1u64);
         let registry = Arc::new(Self {
+            issuance: IssuanceLifecycle::new(),
             default_roots: RwLock::new(Arc::clone(&initial_roots)),
             has_custom_default_trust,
             ntp_clock: Arc::new(weneed_platform_net::NtpClock::new(false)),
@@ -269,6 +273,24 @@ impl LiveReloadRegistry {
             regs.push(Arc::downgrade(&registry));
         }
         Ok(registry)
+    }
+
+    /// Release automatic certificate providers after the host commits this generation.
+    pub fn activate_certificate_publication(&self) {
+        self.issuance.commit();
+    }
+
+    /// Stop issuing from a retired host without disrupting accepted sessions.
+    pub fn retire_certificate_publication(&self) {
+        self.issuance.retire();
+    }
+
+    /// After state promotion, retire this owner and hand off only unresolved
+    /// replacement receipts for providers configured by the staged successor.
+    /// This does not activate the successor or perform any filesystem writes.
+    #[doc(hidden)]
+    pub fn handoff_certificate_publication(&self, successor: &Self) {
+        self.issuance.retire_into(&successor.issuance);
     }
 
     pub fn set_event_bus(&self, bus: Arc<weneed_platform_net::EventBus>) {

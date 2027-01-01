@@ -232,69 +232,66 @@ pub(super) struct LinuxPolicyRouteCtx<'a> {
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) fn apply_linux_policy_rules(
+fn prepare_capture_family(
     ctx: LinuxPolicyRouteCtx<'_>,
-    filter: &NativeTunFilterPlan,
-    strict_route: bool,
+    tun: &NativeTunPlan,
+    family: &str,
+    has_address: bool,
     rollback_cmds: &mut Vec<RollbackCommand>,
-) -> io::Result<()> {
-    let LinuxPolicyRouteCtx {
-        netns_ref,
-        netns,
-        table_str,
-        rule_idx,
-        has_v4,
-        has_v6,
-    } = ctx;
-    let bypass_pref = rule_idx.saturating_sub(2).max(1).to_string();
-    let suppress_pref = rule_idx.saturating_sub(1).max(1).to_string();
-    let capture_pref = rule_idx.to_string();
-
-    for (enabled, family) in [(has_v4, "-4"), (has_v6, "-6")] {
-        if !enabled {
-            if strict_route {
-                apply_linux_bypass_rules_for_family(
-                    netns_ref,
-                    netns,
-                    family,
-                    &bypass_pref,
-                    filter,
-                    rollback_cmds,
-                )?;
-                push_ip_rule_checked(
-                    netns_ref,
-                    netns,
-                    family,
-                    &["pref".to_owned(), capture_pref.clone(), "unreachable".to_owned()],
-                    rollback_cmds,
-                )?;
-            }
-            continue;
-        }
+) -> io::Result<bool> {
+    let Some(rules) = tun.linux_rules(ctx.rule_idx, has_address) else {
+        return Ok(false);
+    };
+    if let Some(priority) = rules.bypass {
         apply_linux_bypass_rules_for_family(
-            netns_ref,
-            netns,
+            ctx.netns_ref,
+            ctx.netns,
             family,
-            &bypass_pref,
-            filter,
+            &priority.to_string(),
+            tun.filter(),
             rollback_cmds,
         )?;
+    }
+    if !has_address {
+        push_ip_rule_checked(
+            ctx.netns_ref,
+            ctx.netns,
+            family,
+            &["pref".to_owned(), rules.capture.to_string(), "unreachable".to_owned()],
+            rollback_cmds,
+        )?;
+        return Ok(false);
+    }
+    if let Some(priority) = rules.suppress {
+        push_ip_rule_checked(
+            ctx.netns_ref,
+            ctx.netns,
+            family,
+            &[
+                "pref".to_owned(),
+                priority.to_string(),
+                "lookup".to_owned(),
+                "main".to_owned(),
+                "suppress_prefixlength".to_owned(),
+                "0".to_owned(),
+            ],
+            rollback_cmds,
+        )?;
+    }
+    Ok(true)
+}
 
-        if rule_idx > 1 {
-            push_ip_rule_checked(
-                netns_ref,
-                netns,
-                family,
-                &[
-                    "pref".to_owned(),
-                    suppress_pref.clone(),
-                    "lookup".to_owned(),
-                    "main".to_owned(),
-                    "suppress_prefixlength".to_owned(),
-                    "0".to_owned(),
-                ],
-                rollback_cmds,
-            )?;
+#[cfg(not(target_os = "android"))]
+pub(super) fn apply_linux_policy_rules(
+    ctx: LinuxPolicyRouteCtx<'_>,
+    tun: &NativeTunPlan,
+    rollback_cmds: &mut Vec<RollbackCommand>,
+) -> io::Result<()> {
+    let filter = tun.filter();
+    let capture_pref = ctx.rule_idx.to_string();
+    for (enabled, family) in [(ctx.has_v4, "-4"), (ctx.has_v6, "-6")] {
+        if !prepare_capture_family(ctx, tun, family, enabled, rollback_cmds)? {
+            continue;
         }
 
         let ifaces: Vec<Option<&str>> = if filter.include_interfaces.is_empty() {
@@ -320,8 +317,8 @@ pub(super) fn apply_linux_policy_rules(
                     args.push(format_uid_range(uid));
                 }
                 args.push("lookup".to_owned());
-                args.push(table_str.to_owned());
-                push_ip_rule_checked(netns_ref, netns, family, &args, rollback_cmds)?;
+                args.push(ctx.table_str.to_owned());
+                push_ip_rule_checked(ctx.netns_ref, ctx.netns, family, &args, rollback_cmds)?;
             }
         }
     }
@@ -369,29 +366,9 @@ pub(super) fn apply_linux_auto_redirect(
         ],
     });
 
-    let bypass_pref = rule_idx.saturating_sub(2).max(1).to_string();
-    let rule_pref = rule_idx.to_string();
     let capture_rules = build_auto_redirect_ip_rule_args(rule_idx, table_str, ar);
-    let strict_route = tun.route().strict_route();
     for (enabled, family) in [(has_v4, "-4"), (has_v6, "-6")] {
-        if !enabled {
-            if strict_route {
-                apply_linux_bypass_rules_for_family(
-                    netns_ref,
-                    netns,
-                    family,
-                    &bypass_pref,
-                    tun.filter(),
-                    rollback_cmds,
-                )?;
-                push_ip_rule_checked(
-                    netns_ref,
-                    netns,
-                    family,
-                    &["pref".to_owned(), rule_pref.clone(), "unreachable".to_owned()],
-                    rollback_cmds,
-                )?;
-            }
+        if !prepare_capture_family(ctx, tun, family, enabled, rollback_cmds)? {
             continue;
         }
         for rule_args in &capture_rules {
@@ -405,6 +382,18 @@ pub(super) fn apply_linux_auto_redirect(
 pub(super) type ExistingTunInterfaceInfo = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>, u16, u32);
 
 #[cfg(not(target_os = "android"))]
+fn existing_interface_error(error: io::Error) -> io::Error {
+    // The address query requires strict netlink filtering. Older kernels
+    // can reject the socket option before sending the first request. Keep
+    // the native error and do not retry with an unfiltered address dump.
+    if error.raw_os_error() == Some(libc::ENOPROTOOPT) {
+        io::Error::new(io::ErrorKind::Unsupported, error)
+    } else {
+        error
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 #[allow(
     clippy::too_many_lines,
     reason = "verifies existing Linux TUN interface flags, IPv4/IPv6 addresses, FakeIP overlap, and MTU together"
@@ -416,7 +405,9 @@ pub(super) fn inspect_existing_tun_interface(
     fake_ip_ranges: &FakeIpRanges,
 ) -> io::Result<ExistingTunInterfaceInfo> {
     let name = ifname.to_owned();
-    let iface = in_tun_netns(netns, move || query_linux_interface(&name))?;
+    let iface = in_tun_netns(netns, move || {
+        query_linux_interface(&name).map_err(existing_interface_error)
+    })?;
     if !iface.is_up() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -624,6 +615,26 @@ fn run_cmd_in_netns_inner(
             err.trim()
         )))
     })
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod existing_interface_tests {
+    use super::{existing_interface_error, io};
+
+    #[test]
+    fn missing_query_option_is_distinct_from_a_failed_interface_lookup() {
+        let failure = existing_interface_error(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+        assert_eq!(failure.kind(), io::ErrorKind::Unsupported);
+        let kernel = failure
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .expect("netlink socket error");
+        assert_eq!(kernel.raw_os_error(), Some(libc::ENOPROTOOPT));
+        for code in [libc::EACCES, libc::EPERM, libc::ENODEV, libc::EINVAL, libc::EINTR] {
+            let error = existing_interface_error(io::Error::from_raw_os_error(code));
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+    }
 }
 
 #[cfg(all(test, not(target_os = "android")))]

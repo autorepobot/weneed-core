@@ -7,19 +7,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-#[cfg(feature = "experimental-vless-raw-async")]
 use weneed_config_adapter::{
-    ApiNullableUpdate, validate_wireguard_live_peer_create, validate_wireguard_live_peer_patch,
-};
-use weneed_config_adapter::{
-    ApiUserCreateRequest, ApiUserPatchRequest, InboundAccessControl, InboundHandlerPlan,
+    InboundAccessControl, InboundHandlerPlan,
     InboundListenPlan, NativeAccountControl, ProxyAccountError, VlessFlow,
 };
 
 use weneed_platform_net::log_runtime::{format_rfc3339_utc, push_json_str};
 
 use super::types::{
-    EndpointPeerDeleteResult, EndpointPeerMutationResult, EndpointSummaryView, InboundAccountError,
+    EndpointSummaryView, InboundAccountError,
     InboundAccountManager, InboundSnapshot, ManagedInbound, RedactedDigest, WireguardPeerView,
 };
 
@@ -72,7 +68,7 @@ impl InboundAccountManager {
         }
     }
 
-    /// Looks up one live `WireGuard` peer by account ID or name.
+    /// Looks up one live `WireGuard` peer by its exact endpoint-scoped account ID.
     ///
     /// # Errors
     ///
@@ -85,179 +81,9 @@ impl InboundAccountManager {
         #[cfg(feature = "experimental-vless-raw-async")]
         {
             let rt = self.get_endpoint(tag)?;
-            rt.find_peer_by_id_or_name(id)
+            rt.find_peer_by_account_id(id)
                 .map(|p| WireguardPeerView::from_plan(&p))
                 .ok_or(InboundAccountError::UserNotFound)
-        }
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        {
-            let _ = id;
-            Err(InboundAccountError::EndpointNotFound(tag.into()))
-        }
-    }
-
-    /// Adds a live peer to a `WireGuard` endpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InboundAccountError`] if the endpoint is missing or peer validation fails.
-    pub fn add_endpoint_peer(
-        &self,
-        tag: &str,
-        req: &ApiUserCreateRequest,
-    ) -> Result<EndpointPeerMutationResult, InboundAccountError> {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            let rt = self.get_endpoint(tag)?;
-            let existing = rt.list_live_peers();
-            let (peer, warnings) = validate_wireguard_live_peer_create(
-                req,
-                rt.plan(),
-                &existing,
-                &self.connection_policy,
-            )
-            .map_err(InboundAccountError::Validation)?;
-            rt.add_live_peer(peer.clone())
-                .map_err(InboundAccountError::Validation)?;
-            let view = WireguardPeerView::from_plan(&peer);
-            self.publish_endpoint_mutation("create", tag, "wireguard", Some(&view.account_id));
-            Ok(EndpointPeerMutationResult {
-                tag: tag.into(),
-                endpoint_type: "wireguard",
-                peer: view,
-                kicked_sessions: 0,
-                warnings,
-            })
-        }
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        {
-            let _ = req;
-            Err(InboundAccountError::EndpointNotFound(tag.into()))
-        }
-    }
-
-    /// Patches an existing live `WireGuard` peer and revokes sessions when security-sensitive fields change.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InboundAccountError`] if the endpoint/peer is missing or validation fails.
-    pub fn patch_endpoint_peer(
-        &self,
-        tag: &str,
-        id: &str,
-        req: &ApiUserPatchRequest,
-    ) -> Result<EndpointPeerMutationResult, InboundAccountError> {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            let rt = self.get_endpoint(tag)?;
-            let now_ms = self.now_ms();
-            let existing = rt.list_live_peers();
-            let idx = existing
-                .iter()
-                .position(|p| {
-                    p.account_id.as_ref() == id || (!p.name.is_empty() && p.name.as_ref() == id)
-                })
-                .ok_or(InboundAccountError::UserNotFound)?;
-            let (updated, warnings) = validate_wireguard_live_peer_patch(
-                req,
-                rt.plan(),
-                idx,
-                &existing,
-                &self.connection_policy,
-            )
-            .map_err(InboundAccountError::Validation)?;
-            let revoke_sessions = !matches!(req.pre_shared_key, ApiNullableUpdate::Omitted)
-                || !updated.control.is_active_at(now_ms)
-                || req.allowed_ips.is_some();
-            let Some(kicked_in_rt) = rt
-                .patch_live_peer(&updated.account_id, updated.clone(), revoke_sessions)
-                .map_err(InboundAccountError::Validation)?
-            else {
-                return Err(InboundAccountError::UserNotFound);
-            };
-            let kicked_sessions = if revoke_sessions {
-                kicked_in_rt.max(self.kick_account_sessions(tag, &updated.account_id))
-            } else {
-                0
-            };
-            let view = WireguardPeerView::from_plan(&updated);
-            self.publish_endpoint_mutation("update", tag, "wireguard", Some(&view.account_id));
-            Ok(EndpointPeerMutationResult {
-                tag: tag.into(),
-                endpoint_type: "wireguard",
-                peer: view,
-                kicked_sessions,
-                warnings,
-            })
-        }
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        {
-            let _ = (id, req);
-            Err(InboundAccountError::EndpointNotFound(tag.into()))
-        }
-    }
-
-    /// Deletes a live `WireGuard` peer and kicks its active sessions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InboundAccountError`] if the endpoint or peer does not exist.
-    pub fn delete_endpoint_peer(
-        &self,
-        tag: &str,
-        id: &str,
-    ) -> Result<EndpointPeerDeleteResult, InboundAccountError> {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            let rt = self.get_endpoint(tag)?;
-            let target = rt
-                .find_peer_by_id_or_name(id)
-                .ok_or(InboundAccountError::UserNotFound)?;
-            let Some(kicked_in_rt) = rt.remove_live_peer(&target.account_id) else {
-                return Err(InboundAccountError::UserNotFound);
-            };
-            let kicked_sessions =
-                kicked_in_rt.max(self.kick_account_sessions(tag, &target.account_id));
-            self.publish_endpoint_mutation(
-                "delete",
-                tag,
-                "wireguard",
-                Some(&target.account_id),
-            );
-            Ok(EndpointPeerDeleteResult {
-                tag: tag.into(),
-                endpoint_type: "wireguard",
-                account_id: target.account_id,
-                remaining_peers: rt.total_peer_count(),
-                kicked_sessions,
-            })
-        }
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        {
-            let _ = id;
-            Err(InboundAccountError::EndpointNotFound(tag.into()))
-        }
-    }
-
-    /// Kicks all active sessions for a live `WireGuard` peer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`InboundAccountError`] if the endpoint or peer does not exist.
-    pub fn kick_endpoint_peer(
-        &self,
-        tag: &str,
-        id: &str,
-    ) -> Result<(&'static str, Box<str>, usize), InboundAccountError> {
-        #[cfg(feature = "experimental-vless-raw-async")]
-        {
-            let rt = self.get_endpoint(tag)?;
-            let peer = rt
-                .find_peer_by_id_or_name(id)
-                .ok_or(InboundAccountError::UserNotFound)?;
-            let kicked = self.kick_account_sessions(tag, &peer.account_id);
-            self.publish_endpoint_mutation("kick", tag, "wireguard", Some(&peer.account_id));
-            Ok(("wireguard", peer.account_id, kicked))
         }
         #[cfg(not(feature = "experimental-vless-raw-async"))]
         {

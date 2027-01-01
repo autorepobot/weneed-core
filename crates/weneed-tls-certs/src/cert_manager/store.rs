@@ -10,13 +10,18 @@ use aws_lc_rs::digest::{self, SHA256};
 use rustls::sign::CertifiedKey;
 use weneed_config_adapter::{
     AcmeIdentifierPlan, DomainPatternPlan, NativeAcmePlan, NativeCloudflareOriginCaPlan,
-    PersistedCertMetadataWire, TlsMaterial, parse_persisted_cert_metadata_json,
-    serialize_persisted_cert_metadata_json,
+    PersistedCertMetadataWire, TlsMaterial,
 };
 
-use crate::cert_crypto::{ManagedSigningKey, cert_validity_unix, now_unix_secs_with_clock, sha256_hex};
+use super::generation::{Active, Fault, Snapshot, Store, usable};
+#[cfg(test)]
+use crate::cert_crypto::now_unix_secs_with_clock;
+use crate::cert_crypto::sha256_hex;
 use crate::live_reload::LiveReloadRegistry;
-use crate::raw_tls_config::{CERTIFICATE_FILE_LIMIT, PRIVATE_KEY_FILE_LIMIT, certificates, read_material};
+use crate::raw_tls_config::{CERTIFICATE_FILE_LIMIT, PRIVATE_KEY_FILE_LIMIT, read_material};
+#[cfg(test)]
+use weneed_config_adapter::serialize_persisted_cert_metadata_json;
+use weneed_reality_server_flight::CancellationToken;
 
 pub(super) const CERT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const ARI_DEFAULT_POLL_SECS: u64 = 6 * 3600;
@@ -148,7 +153,13 @@ pub(super) fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
 
     let (probe, mut file) = create_temporary(dir, false)?;
     // This disposable probe tests write access, not crash durability.
-    let result = file.write_all(b"ok");
+    let result = file
+        .write_all(b"ok")
+        .map_err(|e| format!("certificate dataDir is not writable: {e}"))
+        .and_then(|()| {
+            file.try_lock()
+                .map_err(|_| "certificate dataDir requires local file locking".to_owned())
+        });
     drop(file);
     if let Err(e) = std::fs::remove_file(probe)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -158,7 +169,7 @@ pub(super) fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
             "Could not remove the certificate directory write probe",
         );
     }
-    result.map_err(|e| format!("certificate dataDir is not writable: {e}"))
+    result
 }
 
 // ---------- Dynamic Issued Provider Slot (Cloudflare Origin CA / ACME) ----------
@@ -182,6 +193,72 @@ impl DynamicCertSlot {
         }
     }
 
+    pub(super) fn prepare(
+        &self,
+        store: &Store<'_>,
+        clock: &weneed_platform_net::NtpClock,
+    ) -> Result<(), String> {
+        match store.inspect(clock.now_unix_secs()) {
+            Ok(Some(active)) if usable(&active.meta, clock.now_unix_secs()) => {
+                *self
+                    .key
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(Arc::new(active.key));
+                self.update_metadata(active.meta);
+            }
+            Err(Fault::Lock) => return Err(Fault::Lock.to_string()),
+            // A transient error is not proof of absence. The activated
+            // worker must reconcile successfully before it can issue.
+            Ok(_) | Err(_) => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn metadata(&self) -> Option<PersistedCertMetadataWire> {
+        self.meta
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn update_metadata(&self, meta: PersistedCertMetadataWire) {
+        *self
+            .meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta);
+    }
+
+    pub(super) fn adopt_snapshot(
+        &self,
+        snapshot: &mut Snapshot,
+        live: &LiveReloadRegistry,
+        stop: &CancellationToken,
+    ) -> Result<bool, Fault> {
+        let Some(active) = snapshot.active.take() else {
+            return Ok(false);
+        };
+        if self
+            .current()
+            .is_some_and(|current| current.cert == active.key.cert)
+        {
+            // Do not discard an unsaved in-memory retry, or advance the
+            // session generation just because ARI state changed.
+            if let Some(id) = active.meta.ari_cert_id.as_ref()
+                && active.meta.ari_last_replaced_cert_id.as_ref() == Some(id)
+                && let Some(mut local) = self.metadata()
+                && local.ari_cert_id.as_ref() == Some(id)
+                && local.ari_last_replaced_cert_id.as_ref() != Some(id)
+            {
+                local.ari_last_replaced_cert_id = Some(id.clone());
+                self.update_metadata(local);
+            }
+            return Ok(false);
+        }
+        self.publish(active, live, stop)?;
+        Ok(true)
+    }
+
     pub(super) fn current(&self) -> Option<Arc<CertifiedKey>> {
         self.key
             .read()
@@ -189,17 +266,36 @@ impl DynamicCertSlot {
             .clone()
     }
 
+    #[cfg(test)]
     pub(super) fn set_certified_key(
         &self,
-        mut ck: CertifiedKey,
+        key: CertifiedKey,
         meta: PersistedCertMetadataWire,
         live_reload: &LiveReloadRegistry,
     ) {
+        self.publish(Active { key, meta }, live_reload, &CancellationToken::new())
+            .expect("publish a valid test identity");
+    }
+
+    pub(super) fn publish(
+        &self,
+        active: Active,
+        live_reload: &LiveReloadRegistry,
+        stop: &CancellationToken,
+    ) -> Result<(), Fault> {
+        let permission = live_reload.issuance.permission().ok_or(Fault::Cancelled)?;
+        let Active { key: mut ck, meta } = active;
         ck.ocsp = None;
         let mut key = self
             .key
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stop.is_cancelled() {
+            return Err(Fault::Cancelled);
+        }
+        if !usable(&meta, live_reload.ntp_clock().now_unix_secs()) {
+            return Err(Fault::ValidityChanged);
+        }
         *key = Some(Arc::new(ck));
         *self
             .meta
@@ -207,8 +303,10 @@ impl DynamicCertSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta);
         let generation = live_reload.advance_server_cert_generation();
         drop(key);
+        drop(permission);
         live_reload.emit_cert_reload(&self.tag, generation);
         self.notify_update.notify_waiters();
+        Ok(())
     }
 
     #[must_use]
@@ -267,37 +365,33 @@ pub(super) fn fingerprint_acme(plan: &NativeAcmePlan) -> String {
     sha256_hex(parts.join("|").as_bytes())
 }
 
+#[cfg(test)]
 pub(super) fn load_warm_cert(
     data_dir: &Path,
     expected_fp: &str,
     ntp_clock: Option<&Arc<weneed_platform_net::NtpClock>>,
 ) -> Option<(CertifiedKey, PersistedCertMetadataWire)> {
-    let cert_path = data_dir.join("cert.pem");
-    let key_path = data_dir.join("cert.key");
-    let meta_path = data_dir.join("cert.meta.json");
-
-    let cert_bytes = std::fs::read(&cert_path).ok()?;
-    let key_str = std::fs::read_to_string(&key_path).ok()?;
-    let meta_str = std::fs::read_to_string(&meta_path).ok()?;
-    let meta = parse_persisted_cert_metadata_json(&meta_str).ok()?;
-    if meta.domains_fingerprint != expected_fp {
-        return None;
-    }
-    let chain = certificates(&cert_bytes, 16).ok()?;
-    let leaf = chain.first()?;
-    let (_, na) = cert_validity_unix(leaf.as_ref())?;
-    let now = now_unix_secs_with_clock(ntp_clock);
-    if now + 60 >= na {
-        return None;
-    }
-    let key = ManagedSigningKey::from_pem_str(&key_str).ok()?;
-    let signing_key = key.to_rustls_signing_key().ok()?;
-    let ck = CertifiedKey::new(chain, signing_key);
-    ck.keys_match().ok()?;
-    Some((ck, meta))
+    let active = Store::fixture(data_dir, expected_fp)
+        .inspect(now_unix_secs_with_clock(ntp_clock))
+        .ok()??;
+    Some((active.key, active.meta))
 }
 
+#[cfg(test)]
 pub(super) fn persist_issued_cert(
+    data_dir: &Path,
+    chain_pem: &str,
+    key_pem: &str,
+    meta: &PersistedCertMetadataWire,
+) -> Result<(), String> {
+    Store::fixture(data_dir, &meta.domains_fingerprint)
+        .publish_peer(chain_pem, key_pem, meta)
+        .map_err(|error| error.to_string())
+}
+
+// Static file watchers and pre-upgrade layouts do not use the managed index.
+#[cfg(test)]
+pub(super) fn write_flat_fixture(
     data_dir: &Path,
     chain_pem: &str,
     key_pem: &str,

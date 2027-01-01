@@ -202,7 +202,9 @@ impl Cutover {
             host.last_recovery = Some(recovery);
             return Err(CoreReloadError::StatePromotion(error));
         }
-        let started = staged.commit_logging();
+        self.previous
+            .handoff_certificate_publication(&staged.instance.control());
+        let started = staged.commit_generation();
         let retiring_api = self.handoff.commit(&self.previous, &started, reservation, Some(options));
         host.retired_api.push(retiring_api);
         host.install(started, lifecycle, self.allow_interruption);
@@ -264,7 +266,9 @@ impl Cutover {
             self.defer_recovery_api(host);
             return Outcome::RestartFailed;
         }
-        let restored = restored.commit_logging();
+        self.previous
+            .handoff_certificate_publication(&restored.instance.control());
+        let restored = restored.commit_generation();
         let retiring_api = self.handoff.commit(&self.previous, &restored, reservation, None);
         host.retired_api.push(retiring_api);
         host.install(restored, host.active_lifecycle, self.allow_interruption);

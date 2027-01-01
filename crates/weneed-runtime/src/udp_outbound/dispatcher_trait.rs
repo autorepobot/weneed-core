@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::InboundAccessControl;
 use weneed_protocols::udp_hooks::{
-    BoundServerDirectUdpSocket, PreopenedMultiTargetUdp, ServerDirectUdpBindRequest,
+    BoundServerDirectUdpSocket, PreopenedMultiTargetUdp, ServerDirectUdpBinding, ServerDirectUdpBindRequest,
     ServerProxyUdpAssociation, ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
     IcmpEchoRequest, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpOpen,
     UdpDestinationOpenRequest, UdpDirectTargetsRequest, UdpFullConeOpenRequest,
@@ -92,51 +92,37 @@ pub(crate) fn resolve_direct_icmp_dial_params(
 }
 
 fn create_group_cancelled_direct_lease(
-    orig_lease: Option<crate::PathLease>,
+    physical: Option<(crate::NetworkAuthority, crate::PathLease)>,
     group_cancel: crate::outbound_group::GroupCancellation,
-    bucket_cancel: CancellationToken,
-) -> Option<(crate::NetworkAuthority, crate::PathLease)> {
-    let snapshot = crate::network_authority::NetworkSourceSnapshot {
-        source_epoch: 1,
-        accepted_sequence: 1,
-        default_ipv4: Some(crate::network_authority::PathId(1)),
-        paths: vec![crate::network_authority::NetworkPath::new(
-            crate::network_authority::PathId(1),
-            None,
-        )],
-        resolver_view: 1,
+    socket_cancel: CancellationToken,
+) -> Result<(crate::NetworkAuthority, crate::PathLease), crate::NetworkAdmissionError> {
+    // Preserve the actual binding for admission of later destinations.
+    // Only a socket with no physical lease needs a cancellation-only owner.
+    let (auth, lease) = if let Some(binding) = physical {
+        binding
+    } else {
+        let auth = crate::NetworkAuthority::default();
+        let lease = auth.commit_candidate(auth.begin_candidate()?)?;
+        (auth, lease)
     };
-    let auth = crate::NetworkAuthority::from_snapshot(snapshot).ok()?;
-    let candidate = auth.begin_candidate().ok()?;
-    let lease = auth.commit_candidate(candidate).ok()?;
-    if group_cancel.is_cancelled()
-        || bucket_cancel.is_cancelled()
-        || orig_lease
-            .as_ref()
-            .is_some_and(crate::PathLease::is_revoked)
-    {
-        auth.stop();
-        return Some((auth, lease));
+    // Revocation can precede the owner's cancellation signal. Reject the
+    // binding without racing that owner to publish the first cause.
+    if lease.is_revoked() {
+        return Ok((auth, lease));
     }
-    let watch_auth = auth.clone();
+    let token = lease.cancellation_token();
+    if socket_cancel.is_cancelled() || group_cancel.is_cancelled() {
+        token.cancel();
+        return Ok((auth, lease));
+    }
     tokio::spawn(async move {
-        let orig_tok = orig_lease
-            .as_ref()
-            .map(crate::PathLease::cancellation_token);
         tokio::select! {
-            () = bucket_cancel.cancelled() => watch_auth.stop(),
-            () = group_cancel.cancelled() => watch_auth.stop(),
-            () = async {
-                if let Some(tok) = orig_tok.as_ref() {
-                    tok.cancelled().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => watch_auth.stop(),
+            () = token.cancelled() => {}
+            () = socket_cancel.cancelled() => token.cancel(),
+            () = group_cancel.cancelled() => token.cancel(),
         }
-        drop(orig_lease);
     });
-    Some((auth, lease))
+    Ok((auth, lease))
 }
 
 #[cfg(test)]
@@ -150,16 +136,29 @@ mod direct_lease_tests {
             .commit_candidate(authority.begin_candidate().expect("initial selection"))
             .expect("initial lease");
         let (entered, release) = original.arm_cancellation_probe_for_test();
+        let owner = authority.clone();
         let worker = std::thread::spawn(move || authority.stop());
         entered.recv_timeout(std::time::Duration::from_secs(15)).expect("stop");
         assert!(!original.is_cancelled());
-        let (_auth, derived) = create_group_cancelled_direct_lease(
-            Some(original), crate::outbound_group::GroupCancellation::default(), CancellationToken::new(),
+        let (physical, derived) = create_group_cancelled_direct_lease(
+            Some((owner, original)), crate::outbound_group::GroupCancellation::default(), CancellationToken::new(),
         ).expect("derived lease");
         let rejected = derived.is_revoked();
+        let early_signal = derived.is_cancelled();
         release.send(()).expect("signal lease");
         worker.join().expect("join stop");
         assert!(rejected);
+        let history = physical.network_causal_events(0, crate::NETWORK_CAUSAL_EXPORT_LIMIT);
+        let signal = history.events.iter().find(|event| {
+            event.lease_id == Some(derived.id())
+                && event.kind == crate::NetworkCausalEventKind::CancellationSignalled
+        }).expect("authority cancellation event");
+        assert_eq!(signal.cause, Some(crate::NetworkCancellationCause::ScopeStop));
+        assert_eq!(
+            (early_signal, signal.first_effective, derived.is_cancelled()),
+            (false, Some(true), true),
+            "group attachment must not signal a revoked lease ahead of its owner"
+        );
 
         let bucket = CancellationToken::new();
         bucket.cancel();
@@ -538,17 +537,17 @@ where
             Endpoint::Blackhole => Ok(ServerUdpOutboundKind::Blackhole),
             Endpoint::Direct => {
                 let targets = plan.direct_targets.take().ok_or(UdpDispatchError::Unsupported)?;
-                let dial_sources = self.dial_sources.get(index).copied().unwrap_or_default();
-                let (real_remote, resolved_src) = self
-                    .select_direct_udp_target(index, targets, None, deadline, cancel)
+                let (real_remote, binding) = self
+                    .select_direct_udp_target(
+                        index, targets, None, &plan.options, deadline, cancel,
+                    )
                     .await?;
-                let resolved_bind_opt = dial_sources
-                    .for_address(real_remote.ip())
-                    .or(resolved_src);
                 Ok(ServerUdpOutboundKind::Direct {
                     real_remote,
-                    resolved_bind_opt,
-                    route_network_selection: plan.options.network_selection.take(),
+                    binding: ServerDirectUdpBinding {
+                        egress: binding,
+                        group_cancel: plan.group_cancel.take().map(Arc::new),
+                    },
                     route_udp_noise: plan.options.udp_noise.take(),
                     udp_connect: plan.options.udp_connect == Some(true),
                 })
@@ -923,7 +922,9 @@ where
                 .unwrap_or_default()
                 .resolve(request.base_mapping, request.base_filtering);
             let index = plan.outbound_index;
-            self.record_server_group_cancel(index, request.source, plan.group_cancel.take());
+            // Explicit outbound opens still use their short-lived lookup.
+            // A routed direct binding keeps the exact owner in its plan.
+            self.record_server_group_cancel(index, request.source, plan.group_cancel.clone());
             let bucket = UdpRouteBucket {
                 outbound_index: index,
                 mapping,
@@ -950,10 +951,8 @@ where
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<BoundServerDirectUdpSocket, UdpDispatchError>> {
         Box::pin(async move {
-            let group_cancel =
-                self.lookup_recent_server_group_cancel(request.outbound_index, request.source);
+            let group_cancel = request.binding.group_cancel.as_deref();
             if group_cancel
-                .as_ref()
                 .is_some_and(crate::outbound_group::GroupCancellation::is_cancelled)
             {
                 return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
@@ -966,17 +965,14 @@ where
             let permit = outbound_platform
                 .reserve_outbound_socket()
                 .map_err(UdpDispatchError::Platform)?;
-            let bind_ip = request.resolved_bind_opt.unwrap_or_else(|| {
+            let bind_ip = request.binding.egress.source().unwrap_or_else(|| {
                 if request.real_remote.is_ipv6() {
                     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
                 } else {
                     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
                 }
             });
-            let selected_udp_platform = outbound_platform.select_udp_outbound_platform(
-                request.route_network_selection.as_deref(),
-                request.real_remote.ip(),
-            );
+            let selected_udp_platform = request.binding.egress.platform(&outbound_platform);
             let inbound_ctx = crate::platform_network::InboundSourceContext {
                 client_peer_ip: request.source.map(|s| s.ip().to_canonical()),
                 inbound_local_ip: None,
@@ -1005,13 +1001,10 @@ where
                 .effective_udp_noise(true, request.route_udp_noise.as_deref())
                 .map(crate::anti_dpi::UdpNoiseSender::new);
             let (authority, lease) = if let Some(gc) = group_cancel {
-                if let Some((auth, gc_lease)) =
-                    create_group_cancelled_direct_lease(lease, gc, cancel.clone())
-                {
-                    (Some(auth), Some(gc_lease))
-                } else {
-                    (Some(outbound_platform.network_authority().clone()), None)
-                }
+                let physical = lease.map(|lease| (outbound_platform.network_authority().clone(), lease));
+                let (auth, linked) = create_group_cancelled_direct_lease(physical, gc.clone(), cancel.clone())
+                    .map_err(|e| UdpDispatchError::Platform(crate::PlatformNetworkError::NetworkAdmission(e)))?;
+                (Some(auth), Some(linked))
             } else {
                 (Some(outbound_platform.network_authority().clone()), lease)
             };

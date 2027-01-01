@@ -265,8 +265,8 @@ pub(super) fn http_outbound(
         .unwrap_or_else(|| empty_object(object.field_path("settings")));
     let version_path = settings.field_path("httpVersion");
     let http_version = match optional_string(&mut settings, "httpVersion")?.as_deref() {
-        None | Some("h1") => HttpProxyVersion::H1,
-        Some("h2") => HttpProxyVersion::H2,
+        None | Some(crate::creation::conditions::H1) => HttpProxyVersion::H1,
+        Some(crate::creation::conditions::H2) => HttpProxyVersion::H2,
         Some(_) => {
             return Err(invalid(version_path, "http outbound httpVersion must be h1 or h2"));
         }

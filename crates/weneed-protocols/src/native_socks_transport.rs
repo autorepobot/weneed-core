@@ -25,6 +25,34 @@ use crate::{PendingSocksConnect, SocksConnectHost, SocksSessionError, TcpDispatc
 pub type NativeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type NativeDispatchMemberResult<S> = Result<(NativeDispatch<S>, usize), TcpDispatchError>;
 
+/// A static route check needs a future only when native host data is outstanding.
+/// Cache hits and plans without interface predicates stay allocation-free.
+pub enum StaticRouteCheck<'a> {
+    Complete(std::future::Ready<Result<(), TcpDispatchError>>),
+    Waiting(NativeFuture<'a, Result<(), TcpDispatchError>>),
+}
+
+impl StaticRouteCheck<'_> {
+    #[must_use]
+    pub fn ready(outcome: Result<(), TcpDispatchError>) -> Self {
+        Self::Complete(std::future::ready(outcome))
+    }
+}
+
+impl Future for StaticRouteCheck<'_> {
+    type Output = Result<(), TcpDispatchError>;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match &mut *self {
+            Self::Complete(done) => Pin::new(done).poll(cx),
+            Self::Waiting(future) => future.as_mut().poll(cx),
+        }
+    }
+}
+
 pub enum NativeDispatch<S> {
     Blocked,
     UploadReady(S),
@@ -453,13 +481,14 @@ pub trait NativeTcpDispatcher: Send + Sync {
     /// # Errors
     ///
     /// Returns [`TcpDispatchError`] if the static route rejects, drops, or intercepts the flow.
-    fn precheck_static_route(
-        &self,
-        _pending: &PendingSocksConnect,
+    fn precheck_static_route<'a>(
+        &'a self,
+        _pending: &'a PendingSocksConnect,
         _source: Option<std::net::SocketAddr>,
-        _cancellation: &CancellationToken,
-    ) -> Result<(), TcpDispatchError> {
-        Ok(())
+        _deadline: Instant,
+        _cancellation: &'a CancellationToken,
+    ) -> StaticRouteCheck<'a> {
+        StaticRouteCheck::ready(Ok(()))
     }
 
     fn bind_wait_timeout(&self, _inbound_tag: Option<&str>, _user_policy: Option<&str>) -> Duration {
@@ -605,13 +634,14 @@ impl<D: NativeTcpDispatcher + ?Sized> NativeTcpDispatcher for &D {
     /// # Errors
     ///
     /// Returns [`TcpDispatchError`] if the static route rejects, drops, or intercepts the flow.
-    fn precheck_static_route(
-        &self,
-        pending: &PendingSocksConnect,
+    fn precheck_static_route<'a>(
+        &'a self,
+        pending: &'a PendingSocksConnect,
         source: Option<std::net::SocketAddr>,
-        cancellation: &CancellationToken,
-    ) -> Result<(), TcpDispatchError> {
-        (**self).precheck_static_route(pending, source, cancellation)
+        deadline: Instant,
+        cancellation: &'a CancellationToken,
+    ) -> StaticRouteCheck<'a> {
+        (**self).precheck_static_route(pending, source, deadline, cancellation)
     }
 
     fn bind_wait_timeout(&self, inbound_tag: Option<&str>, user_policy: Option<&str>) -> Duration {

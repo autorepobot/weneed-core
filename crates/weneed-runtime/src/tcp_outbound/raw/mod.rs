@@ -105,6 +105,8 @@ impl Drop for DetourBackendLease {
 pub(crate) use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 
 mod transport_owner;
+#[cfg(all(feature = "quic", feature = "tun-tcp"))]
+pub(crate) use transport_owner::{IdleQuicPools, IdleQuicRelease};
 pub(crate) use transport_owner::{IdlePools, TransportOwner, TransportShutdown};
 
 impl RawDispatchBundle {

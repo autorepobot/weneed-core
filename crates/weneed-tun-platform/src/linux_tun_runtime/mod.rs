@@ -6,7 +6,7 @@
 //! Safe Linux system-TUN lifecycle runtime (`IFF_TUN | IFF_NO_PI`, dual-stack IPv4/IPv6,
 //! `weneed`/`smoltcp` stacks, policy routing, live `ruleSets` sync, `filter`, `autoRedirect`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -237,50 +237,23 @@ where
     let netns_map = LinuxNetnsMap::from_config(&config).map_err(|_| {
         SystemTunPrepareError::NetworkNamespace("Linux network namespace preparation failed")
     })?;
+    netns_map
+        .validate_tun_domains(tuns)
+        .map_err(|error| SystemTunPrepareError::NetworkNamespace(error.0))?;
     let fake_ip_ranges = collect_fake_ip_ranges(&config);
     let has_dns = config.dns().is_some();
 
     let mut seen_fds = BTreeSet::new();
-    let mut seen_ifnames = BTreeMap::new();
-    let mut seen_auto_tables = BTreeSet::new();
-    let mut seen_auto_rules = BTreeSet::new();
     let mut devices = Vec::with_capacity(tuns.len());
 
-    for (dev_idx, tun) in tuns.iter().enumerate() {
-        let template =
-            validate_linux_tun_capabilities(tun).map_err(SystemTunPrepareError::Platform)?;
+    for tun in tuns {
+        validate_linux_tun_capabilities(tun).map_err(SystemTunPrepareError::Platform)?;
         if let Some(fd) = tun.file_descriptor()
             && !seen_fds.insert(fd)
         {
             return Err(SystemTunPrepareError::Platform(
                 "Linux TUN fileDescriptor cannot be reused across multiple TUN inbounds",
             ));
-        }
-        let ns_key = tun.netns().map(str::to_owned);
-        if let Some(ifname) = tun.interface_name()
-            && seen_ifnames
-                .insert((ns_key.clone(), ifname.to_owned()), template)
-                .is_some_and(|first| !(first && template))
-        {
-            return Err(SystemTunPrepareError::Platform(
-                "Linux TUN interfaceName must be unique within the same network namespace",
-            ));
-        }
-        if tun.route().auto_route() {
-            let table_idx = effective_linux_table_index_at(tun, dev_idx);
-            if !seen_auto_tables.insert((ns_key.clone(), table_idx)) {
-                return Err(SystemTunPrepareError::Platform(
-                    "Linux TUN route.tableIndex must be unique across autoRoute TUN inbounds in the same netns",
-                ));
-            }
-            if !tun.auto_redirect().enabled {
-                let rule_idx = effective_linux_rule_index_at(tun, dev_idx);
-                if !seen_auto_rules.insert((ns_key, rule_idx)) {
-                    return Err(SystemTunPrepareError::Platform(
-                        "Linux TUN route.ruleIndex must be unique across autoRoute TUN inbounds in the same netns",
-                    ));
-                }
-            }
         }
         for &(ip4, plen4) in tun.ipv4_addresses() {
             check_fake_ip_v4_overlap(ip4, plen4, &fake_ip_ranges.v4)
@@ -415,7 +388,7 @@ where
     })
 }
 
-fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<bool, &'static str> {
+fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static str> {
     if tun.ipv4_addresses().len() + tun.ipv6_addresses().len() > 8 {
         return Err("Linux TUN accepts at most 8 address prefixes per TUN inbound");
     }
@@ -447,16 +420,19 @@ fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<bool, &'static
         return Err("Linux TUN autoRedirect requires route.autoRoute true");
     }
     tun.linux_tun_name_template()
+        .map(|_| ())
         .ok_or("invalid Linux TUN interfaceName")
 }
 
 mod lifecycle;
 mod netlink_cli;
-use netlink_cli::{effective_linux_rule_index_at, effective_linux_table_index_at};
 
 #[cfg(test)]
 mod tests {
-    use super::netlink_cli::{build_auto_redirect_nft_script, has_default_capture_for_family};
+    use super::netlink_cli::{
+        build_auto_redirect_nft_script, effective_linux_rule_index_at,
+        effective_linux_table_index_at, has_default_capture_for_family,
+    };
     use super::*;
     use weneed_config_adapter::{
         NativeTunAutoRedirectPlan, TunHostPlatform, parse_native_config_json_for_platform,
@@ -622,6 +598,8 @@ mod tests {
                         "route": {
                             "autoRoute": true,
                             "autoDetectInterface": false,
+                            "tableIndex": 2022,
+                            "ruleIndex": 9000,
                             "strictRoute": true
                         },
                         "platform": {
@@ -647,6 +625,8 @@ mod tests {
                         "route": {
                             "autoRoute": true,
                             "autoDetectInterface": false,
+                            "tableIndex": 2023,
+                            "ruleIndex": 9010,
                             "strictRoute": true
                         }
                     }

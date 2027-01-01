@@ -1322,21 +1322,13 @@ fn validate_transparent_inbound_platform(
             },
         ));
     }
-    if is_tproxy && !matches!(tun_platform, TunHostPlatform::Linux | TunHostPlatform::Android) {
+    if is_tproxy && !crate::creation::Requirement::Tproxy.allowed_on(tun_platform) {
         return Err(invalid(
             protocol_path,
             "tproxy inbound is supported only on Linux and Android",
         ));
     }
-    if !is_tproxy
-        && !matches!(
-            tun_platform,
-            TunHostPlatform::Linux
-                | TunHostPlatform::Android
-                | TunHostPlatform::FreeBsd
-                | TunHostPlatform::MacOs
-        )
-    {
+    if !is_tproxy && !crate::creation::Requirement::Redirect.allowed_on(tun_platform) {
         return Err(invalid(
             protocol_path,
             "redirect inbound is supported only on Linux, Android, FreeBSD, and macOS",

@@ -995,8 +995,8 @@ impl PortalRegistry {
         config: &CoreConfigPlan,
         handoff: Option<&ActiveReversePools>,
     ) -> io::Result<(Self, Vec<PortalPool>)> {
-        if handoff.is_some_and(ActiveReversePools::is_retired) {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        if let Some(source) = handoff {
+            source.check_source()?;
         }
         let mut pools = Vec::new();
         let mut created = Vec::new();

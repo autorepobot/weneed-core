@@ -150,6 +150,44 @@ impl ConfiguredDnsResolver {
         Some(self.native.as_ref()?.frontend_policy(domain, ingress, query_type))
     }
 
+    pub(crate) async fn frontend_policy_before(
+        &self,
+        domain: &DomainName,
+        ingress: &DnsIngress,
+        query_type: u16,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Option<FrontendDnsPolicy<'_>>, LookupFailure> {
+        let Some(native) = &self.native else {
+            return Ok(None);
+        };
+        if native.plan.evaluates_responses()
+            && !weneed_config_adapter::is_ddr_query(domain.as_str(), query_type)
+        {
+            return Ok(Some(FrontendDnsPolicy::EvaluateRules));
+        }
+        if cancel.is_cancelled() {
+            return Err(LookupFailure::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(LookupFailure::DeadlineExceeded);
+        }
+        let host = match native.plan.shared_route_env().begin_dns_host_read() {
+            None => None,
+            Some(weneed_routing_core::HostNetworkRead::Ready(view)) => Some(view),
+            Some(weneed_routing_core::HostNetworkRead::Pending(wait)) => {
+                let value = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(LookupFailure::Cancelled),
+                    () = tokio::time::sleep_until(deadline.into()) => return Err(LookupFailure::DeadlineExceeded),
+                    value = wait => value,
+                };
+                Some(value)
+            }
+        };
+        Ok(Some(native.frontend_with_host(domain, ingress, query_type, host.as_deref())))
+    }
+
     /// Nonblocking DNS frontend request on the same bounded configured owner.
     /// Dropping this future abandons publication without detaching legacy work.
     ///

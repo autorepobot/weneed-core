@@ -1438,7 +1438,7 @@ async fn handle_anytls_substream(
     }
     let (mut cr, mut cw) = (reader, writer);
     let mut synack_sent = false;
-    match dispatcher.precheck_static_route(&pending, ctx.verified_peer, &cancel) {
+    match dispatcher.precheck_static_route(&pending, ctx.verified_peer, setup_deadline, &cancel).await {
         Ok(()) => {}
         Err(TcpDispatchError::DnsIntercept) if dispatcher.dns_hijack().is_some() => {
             if !ctx.send_synack(sid, peer_version, None).await {

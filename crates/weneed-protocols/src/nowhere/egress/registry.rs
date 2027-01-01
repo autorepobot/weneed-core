@@ -115,8 +115,8 @@ impl PortalEgressRegistry {
         config: &CoreConfigPlan,
         previous: Option<&ActiveReversePools>,
     ) -> io::Result<Self> {
-        if previous.is_some_and(ActiveReversePools::is_retired) {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        if let Some(source) = previous {
+            source.check_source()?;
         }
         let mut bindings = Vec::new();
         let mut executor =

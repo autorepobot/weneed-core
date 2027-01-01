@@ -89,19 +89,13 @@ pub(super) fn parse_with_default_tcp_client_alpn(
         )
     };
     let inbound = matches!(role, Role::Server);
-    let (network, legacy_http_versions) = match kind.as_str() {
-        "tcp" => (StreamNetwork::Tcp, None),
-        "ws" => (StreamNetwork::Ws, None),
-        "httpupgrade" => (StreamNetwork::HttpUpgrade, None),
-        "grpc" => (StreamNetwork::Grpc, None),
-        "http" => {
+    let (network, legacy_http_versions) = match crate::creation::stream_network(&kind) {
+        Some(StreamNetwork::Http1 | StreamNetwork::H2) => {
             let (network, versions) = http_network(object, &mut settings, inbound)?;
             (network, Some(versions))
         }
-        "mkcp" => (StreamNetwork::Mkcp, None),
-        "quic" => (StreamNetwork::Quic, None),
-        "xhttp" => (StreamNetwork::Xhttp, None),
-        _ => {
+        Some(network) => (network, None),
+        None => {
             return Err(invalid(
                 format!("{transport_path}.type"),
                 "unsupported native VLESS transport",
@@ -139,10 +133,10 @@ pub(super) fn parse_with_default_tcp_client_alpn(
     } else {
         None
     };
+    let has_h3 = xhttp_version
+        .is_some_and(|selection| selection.versions.includes(XhttpHttpVersion::H3));
     if matches!(role, Role::Client(endpoint) if endpoint.is_unix())
-        && (matches!(network, StreamNetwork::Mkcp | StreamNetwork::Quic)
-            || xhttp_version
-                .is_some_and(|selection| selection.versions.includes(XhttpHttpVersion::H3)))
+        && crate::creation::conditions::uses_datagrams(network, has_h3)
     {
         return Err(invalid(
             format!("{transport_path}.type"),
@@ -172,9 +166,7 @@ pub(super) fn parse_with_default_tcp_client_alpn(
             dial.as_mut().map(|d| &mut *d.dns),
             warnings,
         )?;
-    if (network == StreamNetwork::Quic
-        || xhttp_version
-            .is_some_and(|selection| selection.versions.includes(XhttpHttpVersion::H3)))
+    if !crate::creation::conditions::http_leg_security(network, has_h3).contains(&"none")
         && matches!(security, StreamSecurityPlan::None)
     {
         return Err(invalid(
@@ -192,7 +184,9 @@ pub(super) fn parse_with_default_tcp_client_alpn(
                 warnings,
             )?;
             settings.finish()?;
-            if hdr.is_some() && !matches!(security, StreamSecurityPlan::None) {
+            if hdr.is_some() && !crate::creation::conditions::HTTP_HEADER_SECURITY
+                .contains(&crate::creation::conditions::security_name(&security))
+            {
                 return Err(invalid(
                     object.field_path("security"),
                     "TCP HTTP header obfuscation cannot be combined with TLS or REALITY",
@@ -292,6 +286,7 @@ fn http_network(
     settings: &mut JsonObject,
     inbound: bool,
 ) -> Result<(StreamNetwork, LegacyHttpVersions), ConfigError> {
+    use crate::creation::conditions::{AUTO, H1, H2};
     let security = object
         .get_exact("security")
         .and_then(|value| value.get("type"))
@@ -318,13 +313,13 @@ fn http_network(
                     let ep = format!("{path}[{idx}]");
                     let tok = super::rules::string(item, &ep)?;
                     match tok.as_str() {
-                        "h1" => {
+                        H1 => {
                             if has_h1 {
                                 return Err(invalid(&ep, "duplicate HTTP version in httpVersions"));
                             }
                             has_h1 = true;
                         }
-                        "h2" => {
+                        H2 => {
                             if has_h2 {
                                 return Err(invalid(&ep, "duplicate HTTP version in httpVersions"));
                             }
@@ -347,13 +342,13 @@ fn http_network(
     }
     let explicit = optional_string(settings, field)?;
     match explicit.as_deref() {
-        None | Some("auto") => match security {
+        None | Some(AUTO) => match security {
             None | Some("none") => Ok((StreamNetwork::Http1, LegacyHttpVersions::H1Only)),
             Some("reality") => Ok((StreamNetwork::H2, LegacyHttpVersions::H2Only)),
             _ => Ok((StreamNetwork::H2, LegacyHttpVersions::H1AndH2)),
         },
-        Some("h1") => Ok((StreamNetwork::Http1, LegacyHttpVersions::H1Only)),
-        Some("h2") => Ok((StreamNetwork::H2, LegacyHttpVersions::H2Only)),
+        Some(H1) => Ok((StreamNetwork::Http1, LegacyHttpVersions::H1Only)),
+        Some(H2) => Ok((StreamNetwork::H2, LegacyHttpVersions::H2Only)),
         Some(_) => Err(invalid(
             &path,
             "httpVersion must be \"auto\", \"h1\", or \"h2\"",
@@ -587,6 +582,7 @@ fn parse_mkcp_obfs(settings: &mut JsonObject) -> Result<MkcpObfsPlan, ConfigErro
     reason = "mKCP transport parser validates encryption, seed, obfuscation, fake header, and MTU/window bounds in one pass"
 )]
 fn mkcp(mut settings: JsonObject) -> Result<NativeTransport, ConfigError> {
+    use crate::creation::conditions::{AES_GCM, LEGACY_XOR, NO_ENCRYPTION};
     let seed = optional_string(&mut settings, "seed")?.map(Zeroizing::new);
     let scheme = optional_string(&mut settings, "packetEncryption")?;
     let (mode, resolved_seed, enc_overhead) = match (scheme.as_deref(), seed) {
@@ -606,7 +602,7 @@ fn mkcp(mut settings: JsonObject) -> Result<NativeTransport, ConfigError> {
             }
             (MkcpMode::Legacy, Some(s), 28_usize)
         }
-        (Some("aes-128-gcm"), Some(s)) if !s.is_empty() => {
+        (Some(AES_GCM), Some(s)) if !s.is_empty() => {
             if s.len() > 1024 {
                 return Err(invalid(
                     settings.field_path("seed"),
@@ -615,13 +611,13 @@ fn mkcp(mut settings: JsonObject) -> Result<NativeTransport, ConfigError> {
             }
             (MkcpMode::Legacy, Some(s), 28_usize)
         }
-        (Some("aes-128-gcm"), _) => {
+        (Some(AES_GCM), _) => {
             return Err(invalid(
                 settings.field_path("seed"),
                 "mKCP aes-128-gcm requires a non-empty seed",
             ));
         }
-        (Some("legacyXor"), s) => {
+        (Some(LEGACY_XOR), s) => {
             if s.as_deref().is_some_and(|v| !v.is_empty()) {
                 return Err(invalid(
                     settings.field_path("seed"),
@@ -630,7 +626,7 @@ fn mkcp(mut settings: JsonObject) -> Result<NativeTransport, ConfigError> {
             }
             (MkcpMode::Legacy, None, 6_usize)
         }
-        (Some("none"), s) => {
+        (Some(NO_ENCRYPTION), s) => {
             if s.as_deref().is_some_and(|v| !v.is_empty()) {
                 return Err(invalid(
                     settings.field_path("seed"),
@@ -845,12 +841,13 @@ fn parse_quic_packet_security(
     settings: &mut JsonObject,
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<(QuicPacketSecurity, Option<Zeroizing<String>>), ConfigError> {
+    use crate::creation::conditions::{AES_GCM, CHACHA20, NO_ENCRYPTION, packet_key_required};
     let mode =
-        optional_string(settings, "packetEncryption")?.unwrap_or_else(|| "none".to_owned());
+        optional_string(settings, "packetEncryption")?.unwrap_or_else(|| NO_ENCRYPTION.to_owned());
     let security = match mode.as_str() {
-        "none" => QuicPacketSecurity::None,
-        "aes-128-gcm" => QuicPacketSecurity::Aes128Gcm,
-        "chacha20-poly1305" => QuicPacketSecurity::ChaCha20Poly1305,
+        NO_ENCRYPTION => QuicPacketSecurity::None,
+        AES_GCM => QuicPacketSecurity::Aes128Gcm,
+        CHACHA20 => QuicPacketSecurity::ChaCha20Poly1305,
         _ => {
             return Err(invalid(
                 settings.field_path("packetEncryption"),
@@ -859,14 +856,7 @@ fn parse_quic_packet_security(
         }
     };
     let key = optional_string(settings, "key")?.map(Zeroizing::new);
-    if security == QuicPacketSecurity::None {
-        if key.is_some() {
-            return Err(invalid(
-                settings.field_path("key"),
-                "QUIC key cannot be set when packetEncryption is none",
-            ));
-        }
-    } else {
+    if packet_key_required(&mode) {
         let Some(ref secret) = key else {
             return Err(invalid(
                 settings.field_path("key"),
@@ -887,6 +877,11 @@ fn parse_quic_packet_security(
                 ),
             });
         }
+    } else if key.is_some() {
+        return Err(invalid(
+            settings.field_path("key"),
+            "QUIC key cannot be set when packetEncryption is none",
+        ));
     }
     Ok((security, key))
 }

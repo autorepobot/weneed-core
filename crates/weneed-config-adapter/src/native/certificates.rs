@@ -904,7 +904,11 @@ fn check_l08_02_deadlock(
         return Ok(false);
     }
     let solely_self = leaves > 0 && dependent_leaves == leaves;
-    let has_cached = data_dir.join("cert.pem").is_file() && data_dir.join("cert.key").is_file();
+    // Only reject definite absence here. The runtime checks the actual
+    // selected receipt, ownership, validity and key before allowing a
+    // solely self-dependent detour to start.
+    let has_cached = (data_dir.join("cert.pem").is_file() && data_dir.join("cert.key").is_file())
+        || data_dir.join(crate::ISSUED_CERTIFICATE_DIRECTORY).join("current").is_file();
     if solely_self && !has_cached {
         return Err(invalid(
             detour_path,

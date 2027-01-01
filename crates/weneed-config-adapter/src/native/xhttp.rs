@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::transport::{NativeHttpFields, http_fields};
 use super::{integer, invalid, optional_bool, optional_string, required, take_object};
 use crate::config::GeneralLimits;
+use crate::creation::conditions::{AUTO, ONE_MODE, PACKET_MODE, STREAM_MODE};
 use crate::json::JsonObject;
 use crate::xhttp::RawXhttp;
 use crate::{ConfigError, ConfigWarning, Int32Range, XhttpPlan};
@@ -191,11 +192,11 @@ pub(super) fn take_version(
     let version = if let Some(value) = &value {
         value.as_str()
     } else {
-        Some("auto")
+        Some(AUTO)
     };
-    let auto = version == Some("auto");
+    let auto = version == Some(AUTO);
     match version {
-        Some("auto") => match security
+        Some(AUTO) => match security
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
         {
@@ -227,10 +228,7 @@ pub(super) fn take_version(
                 "XHTTP auto requires none, TLS or REALITY",
             )),
         },
-        Some("h1") => Ok(XhttpHttpVersion::H1),
-        Some("h2") => Ok(XhttpHttpVersion::H2),
-        Some("h3") if cfg!(feature = "experimental-h3") => Ok(XhttpHttpVersion::H3),
-        _ => Err(invalid(
+        _ => version.and_then(crate::creation::conditions::explicit_version).ok_or_else(|| invalid(
             settings.field_path(field),
             "expected one explicit supported XHTTP version",
         )),
@@ -251,11 +249,11 @@ fn take_listener_versions(settings: &mut JsonObject) -> Result<XhttpVersions, Co
     let mut enabled = [false; 3];
     for (index, version) in versions.iter().enumerate() {
         let field = format!("{path}[{index}]");
-        let slot = match version.as_str() {
-            Some("h1") => 0,
-            Some("h2") => 1,
-            Some("h3") if cfg!(feature = "experimental-h3") => 2,
-            _ => {
+        let slot = match version.as_str().and_then(crate::creation::conditions::explicit_version) {
+            Some(H1) => 0,
+            Some(H2) => 1,
+            Some(H3) => 2,
+            None => {
                 return Err(invalid(
                     &field,
                     "expected an HTTP version supported by this build",
@@ -319,12 +317,12 @@ pub(super) fn parse(
     } = *ctx;
     let settings_path = settings.path().to_owned();
     let mode = match optional_string(&mut settings, "mode")?.as_deref() {
-        None | Some("auto") if inbound => "auto",
-        None | Some("auto") if reality && leg == Leg::IndependentUpload => "stream-up",
-        None | Some("auto") if reality => "stream-one",
-        None | Some("auto" | "packet-up") => "packet-up",
-        Some("stream-one") => "stream-one",
-        Some("stream-up") => "stream-up",
+        None | Some(AUTO) if inbound => AUTO,
+        None | Some(AUTO) if reality && leg == Leg::IndependentUpload => STREAM_MODE,
+        None | Some(AUTO) if reality => ONE_MODE,
+        None | Some(AUTO | PACKET_MODE) => PACKET_MODE,
+        Some(ONE_MODE) => ONE_MODE,
+        Some(STREAM_MODE) => STREAM_MODE,
         _ => {
             return Err(invalid(
                 settings.field_path("mode"),
@@ -422,8 +420,7 @@ pub(super) fn parse(
     };
     let quic_path = settings.field_path("quic");
     let quic_obj = take_object(&mut settings, "quic")?;
-    let allows_quic = (inbound && versions.includes(XhttpHttpVersion::H3))
-        || (!inbound && versions == XhttpVersions::Single(XhttpHttpVersion::H3));
+    let allows_quic = crate::creation::conditions::allows_xhttp_quic(versions, inbound);
     let native_quic = if let Some(obj) = quic_obj {
         if !allows_quic {
             return Err(invalid(
@@ -463,7 +460,7 @@ pub(super) fn parse(
     } else {
         let mut interval = (30, 30);
         if let Some(mut packet_up) = take_object(&mut settings, "packetUp")? {
-            if mode != "packet-up" {
+            if mode != PACKET_MODE {
                 return Err(invalid(
                     packet_up.path(),
                     "packetUp requires packet-up mode",

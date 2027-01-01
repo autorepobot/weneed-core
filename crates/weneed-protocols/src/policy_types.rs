@@ -363,6 +363,13 @@ impl GroupCancellation {
         self.tokens.push(token);
     }
 
+    #[cfg(any(feature = "udp-relay", feature = "experimental-vless-raw-async"))]
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.tokens.len() == other.tokens.len()
+            && self.tokens.iter().zip(&other.tokens)
+                .all(|(left, right)| left.same_authority(right))
+    }
+
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.tokens.iter().any(CancellationToken::is_cancelled)

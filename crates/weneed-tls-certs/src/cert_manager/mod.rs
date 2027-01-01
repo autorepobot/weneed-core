@@ -6,6 +6,7 @@
 mod acme;
 mod challenges;
 mod dns01;
+mod generation;
 mod local_ca;
 mod store;
 mod workers;
@@ -48,7 +49,7 @@ use challenges::{
 };
 use local_ca::WatchedLocalCa;
 use store::{
-    ensure_writable_dir, fingerprint_acme, fingerprint_cf, hash_tls_material_pair, load_warm_cert,
+    ensure_writable_dir, fingerprint_acme, fingerprint_cf, hash_tls_material_pair,
     read_tls_material_text,
 };
 use workers::{run_cloudflare_origin_ca_worker, run_dynamic_ocsp_worker, run_static_ocsp_worker};
@@ -84,7 +85,7 @@ use dns01::build_alidns_signed_query;
 #[cfg(test)]
 use local_ca::LOCAL_CA_RATE_LIMIT_MAX_PER_IP;
 #[cfg(test)]
-use store::{ATOMIC_TMP_SEQ, atomic_write_private_key, persist_issued_cert};
+use store::{ATOMIC_TMP_SEQ, atomic_write_private_key, persist_issued_cert, write_flat_fixture};
 
 // ---------- PreparedCertificateManager & CertificateRuntimeManager ----------
 
@@ -94,6 +95,16 @@ struct PreparedAcmeMeta {
     slot: Arc<DynamicCertSlot>,
     trust: CertHttpTrust,
     initial_account_key: Option<ManagedSigningKey>,
+}
+
+impl PreparedAcmeMeta {
+    fn register_replacements(&self, live: &LiveReloadRegistry) {
+        let scope = crate::live_reload::ReplacementScope::new(
+            &self.plan.data_dir,
+            &fingerprint_acme(&self.plan),
+        );
+        live.issuance.register(scope);
+    }
 }
 
 struct PreparedCfMeta {
@@ -118,6 +129,7 @@ pub struct PreparedCertificateManager {
     live_reload: Arc<LiveReloadRegistry>,
     user_agent: Box<str>,
     acme_planned_challenge_addrs: Vec<SocketAddr>,
+    allow_unbound_warning: bool,
 }
 
 impl PreparedCertificateManager {
@@ -190,6 +202,7 @@ impl PreparedCertificateManager {
                         &ntp_clock,
                         &mut acme_planned_challenge_addrs,
                     )?;
+                    entry.register_replacements(live_reload);
                     backend_map.insert(
                         p.tag.clone(),
                         ProviderBackendEntry::Dynamic(Arc::clone(&entry.slot)),
@@ -206,6 +219,15 @@ impl PreparedCertificateManager {
         });
         live_reload.set_cert_backend(Arc::clone(&registry) as Arc<dyn CertProviderBackend>);
 
+        let runtime = &config.log().runtime;
+        let allow_unbound_warning = runtime.effective_level_for("certificates")
+            <= NativeLogLevel::Warn
+            && runtime.outputs.iter().any(|output| {
+                matches!(
+                    output.target,
+                    weneed_config_adapter::NativeLogOutputTarget::Stderr
+                )
+            });
         Ok(Self {
             registry,
             static_entries,
@@ -217,6 +239,7 @@ impl PreparedCertificateManager {
             live_reload: Arc::clone(live_reload),
             user_agent: config.user_agent().into(),
             acme_planned_challenge_addrs,
+            allow_unbound_warning,
         })
     }
 
@@ -276,6 +299,22 @@ impl PreparedCertificateManager {
         log_runtime: Option<Arc<LogRuntime>>,
         parent_cancel: CancellationToken,
     ) -> Result<CertificateRuntimeManager, String> {
+        let registry = Arc::clone(&self.live_reload);
+        let manager = self.start_staged(log_runtime, parent_cancel)?;
+        registry.activate_certificate_publication();
+        Ok(manager)
+    }
+
+    /// Bind a candidate without issuing, migrating or recovering certificates.
+    /// The owner must activate the registry only after successful promotion.
+    ///
+    /// # Errors
+    /// Returns the same binding and startup failures as the immediate start path.
+    pub fn start_staged(
+        self,
+        log_runtime: Option<Arc<LogRuntime>>,
+        parent_cancel: CancellationToken,
+    ) -> Result<CertificateRuntimeManager, String> {
         if !self.detour_groups.is_ready() {
             return Err("certificate provider detour group is unbound".to_owned());
         }
@@ -322,10 +361,12 @@ impl PreparedCertificateManager {
                     return false;
                 };
                 let transport = self.url_transport.clone();
+                let publication = Arc::clone(&self.live_reload);
                 rt.block_on(async move {
                     let cancel_link = tokio::spawn(async move {
                         tokio::select! {
                             () = parent_cancel.cancelled() => link_stop.cancel(),
+                            () = publication.issuance.retired() => link_stop.cancel(),
                             () = link_stop.cancelled() => {}
                         }
                     });
@@ -376,16 +417,8 @@ fn prepare_cf_provider(
     ensure_writable_dir(&cf.data_dir)?;
     let fp = fingerprint_cf(cf);
     let slot = Arc::new(DynamicCertSlot::new(Box::<str>::from(tag), false));
-    if let Some((ck, meta)) = load_warm_cert(&cf.data_dir, &fp, Some(ntp_clock)) {
-        *slot
-            .key
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ck));
-        *slot
-            .meta
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta);
-    }
+    let storage = generation::Store::cloudflare(cf, &fp);
+    slot.prepare(&storage, ntp_clock)?;
     if cf.detour_solely_self_dependent && slot.current().is_none() {
         return Err(format!(
             "cold-start certificate bootstrap deadlock for provider '{tag}': warm cache is missing, expired, or mismatched while detour relies solely on this provider"
@@ -405,6 +438,12 @@ fn prepare_acme_provider(
     acme_planned_challenge_addrs: &mut Vec<SocketAddr>,
 ) -> Result<PreparedAcmeMeta, String> {
     ensure_writable_dir(&acme.data_dir)?;
+    // An absent directory can have a different lexical form before the
+    // first start. Resolve it once after creation, outside the lifecycle
+    // locks. Preparation, the receipt scope and the worker use this plan.
+    let mut prepared = acme.clone();
+    prepared.data_dir = std::fs::canonicalize(&acme.data_dir)
+        .map_err(|_| "cannot resolve the prepared ACME provider directory".to_owned())?;
     let trust = CertHttpTrust::from_tls_material(acme.ca_cert.as_ref())?;
     let initial_account_key = if let Some(mat) = &acme.account_key {
         let pem = read_tls_material_text(mat, PRIVATE_KEY_FILE_LIMIT)?;
@@ -428,18 +467,10 @@ fn prepare_acme_provider(
         }
         AcmeChallengePlan::Dns01(_) => {}
     }
-    let fp = fingerprint_acme(acme);
+    let fp = fingerprint_acme(&prepared);
     let slot = Arc::new(DynamicCertSlot::new(Box::<str>::from(tag), acme.ocsp_stapling));
-    if let Some((ck, meta)) = load_warm_cert(&acme.data_dir, &fp, Some(ntp_clock)) {
-        *slot
-            .key
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ck));
-        *slot
-            .meta
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meta);
-    }
+    let storage = generation::Store::acme(&prepared, &fp);
+    slot.prepare(&storage, ntp_clock)?;
     if acme.detour_solely_self_dependent && slot.current().is_none() {
         return Err(format!(
             "cold-start certificate bootstrap deadlock for provider '{tag}': warm cache is missing, expired, or mismatched while detour relies solely on this provider"
@@ -447,7 +478,7 @@ fn prepare_acme_provider(
     }
     Ok(PreparedAcmeMeta {
         tag: Box::<str>::from(tag),
-        plan: acme.clone(),
+        plan: prepared,
         slot,
         trust,
         initial_account_key,
@@ -730,6 +761,9 @@ async fn run_certificate_manager_loop(
         let log_cloned = log.clone();
         let cancel = stop.clone();
         handles.push(tokio::spawn(async move {
+            if !live_reload.issuance.wait(&cancel).await {
+                return;
+            }
             Box::pin(run_cloudflare_origin_ca_worker(cf, http, live_reload, log_cloned, cancel))
                 .await;
         }));
@@ -761,9 +795,16 @@ async fn run_certificate_manager_loop(
         }
         let registry = Arc::clone(&prep.registry);
         let live_reload = Arc::clone(&prep.live_reload);
-        let log_cloned = log.clone();
+        // An optional embedding logger does not override an explicit choice
+        // to suppress warnings or to exclude the stderr destination.
+        let log_cloned = log
+            .clone()
+            .or_else(|| (!prep.allow_unbound_warning).then(LogRuntime::disabled));
         let cancel = stop.clone();
         handles.push(tokio::spawn(async move {
+            if !live_reload.issuance.wait(&cancel).await {
+                return;
+            }
             Box::pin(run_acme_provider_worker(
                 acme,
                 acme_ca_http,
@@ -814,6 +855,10 @@ async fn run_certificate_manager_loop(
 #[cfg(test)]
 #[path = "../unit_tests/inline/cert_manager_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../unit_tests/issued_activation_tests.rs"]
+mod issued_activation_tests;
 
 #[cfg(test)]
 #[path = "../unit_tests/certificate_fixtures.rs"]

@@ -53,6 +53,7 @@ pub(super) struct PeerRuntimeEntry {
 }
 
 mod peer_update;
+mod peer_removal;
 #[cfg(test)]
 mod update_tests;
 
@@ -894,6 +895,19 @@ impl DeviceEngine {
         outer_tx: &mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
     ) {
         match cmd {
+            #[cfg(all(feature = "test-support", feature = "experimental-vless-raw-async"))]
+            DeviceCmd::HoldForTest { ready, resume } => {
+                // Dropping either side of the fixture also releases the actor.
+                if ready.send(()).is_ok()
+                    && tokio::time::timeout(Duration::from_secs(45), resume).await.is_err()
+                {
+                    weneed_platform_net::log_runtime::emit_global_runtime_warn(
+                        "wireguard", "WireGuard test gate exceeded its release deadline",
+                    );
+                }
+            }
+            #[cfg(feature = "experimental-vless-raw-async")]
+            DeviceCmd::ManagePeer(work) => work(self),
             DeviceCmd::InitiateAllHandshakes {
                 only_keepalive,
                 reply,
@@ -945,8 +959,12 @@ impl DeviceEngine {
             DeviceCmd::UpdatePeerEndpointCandidates {
                 public_key,
                 candidates,
+                lookup_owner,
             } => {
-                if let Some(&slot) = self.pubkey_to_slot.get(&public_key)
+                // Only the device's serial management commands replace the live
+                // lookup owner. Untracked low-level updates keep their original contract.
+                if lookup_owner.is_none_or(|owner| owner.strong_count() > 0)
+                    && let Some(&slot) = self.pubkey_to_slot.get(&public_key)
                     && let Some(Some(entry)) = self.peers.get_mut(slot)
                 {
                     let has_valid_reply =
@@ -1032,48 +1050,21 @@ impl DeviceEngine {
                 let _ = reply.send(Ok(true));
             }
             DeviceCmd::RemovePeer { account_id, reply } => {
-                let slot_opt = self.peers.iter().position(|o| {
-                    o.as_ref()
-                        .is_some_and(|e| e.spec.account_id.as_ref() == account_id.as_ref())
-                });
-                let Some(slot) = slot_opt else {
-                    let _ = reply.send(Ok(false));
-                    return;
-                };
-                if let Some(mut entry) = self.peers.get_mut(slot).and_then(Option::take) {
-                    let idxs = entry.proto.revoke_sessions();
-                    for idx in idxs {
-                        self.local_index_to_slot.remove(&idx);
-                    }
-                    self.pubkey_to_slot.remove(&entry.spec.remote_public);
-                    self.id_to_slot.remove(&entry.peer_id);
-                    self.allowed_ips.remove_peer(entry.peer_id);
-                    self.stack.revoke_peer(entry.peer_id).await;
+                let removed = self.remove_account(&account_id);
+                if let Some(peer_id) = removed {
+                    self.stack.revoke_peer(peer_id).await;
                 }
-                let _ = reply.send(Ok(true));
+                if reply.send(Ok(removed.is_some())).is_err() {
+                    // A dropped caller does not undo the completed device operation.
+                }
             }
             DeviceCmd::KickAccount { account_id, reply } => {
-                let slot_opt = self.peers.iter().position(|o| {
-                    o.as_ref()
-                        .is_some_and(|e| e.spec.account_id.as_ref() == account_id.as_ref())
-                });
-                if let Some(slot) = slot_opt
-                    && let Some(entry) = self.peers.get_mut(slot).and_then(Option::as_mut)
-                {
-                    let idxs = entry.proto.revoke_sessions();
-                    for idx in idxs {
-                        self.local_index_to_slot.remove(&idx);
-                    }
-                    entry.staged_packets.clear();
-                    entry.next_handshake_deadline = None;
-                    entry.handshake_attempts = 0;
-                    entry.last_recv_auth_pkt = None;
-                    entry.endpoint_failover.reset_failure_streak();
-                    let peer_id = entry.peer_id;
+                let kicked = self.kick_account(&account_id);
+                if let Some(peer_id) = kicked {
                     self.stack.revoke_peer(peer_id).await;
-                    let _ = reply.send(true);
-                } else {
-                    let _ = reply.send(false);
+                }
+                if reply.send(kicked.is_some()).is_err() {
+                    // The local revocation is independent of caller lifetime.
                 }
             }
             DeviceCmd::ListPeers { reply } => {

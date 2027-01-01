@@ -144,7 +144,7 @@ impl RuntimeTunOwnerServices {
         self.checkpoint(StartupFault::Resources)?;
         let cert_manager = prepared
             .certificates
-            .start(
+            .start_staged(
                 Some(Arc::clone(&self.bundle.log_runtime)),
                 stop.cancellation.clone(),
             )

@@ -7,7 +7,6 @@
 //! it never loads `wintun.dll`, never creates a Wintun adapter, and never mutates
 //! addresses, routes, DNS, firewall, or registry state.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -404,9 +403,11 @@ where
             "Windows system TUN requires between 1 and 16 TUN inbounds",
         ));
     }
+    weneed_config_adapter::TunHostPlatform::Windows
+        .validate_tun_domain(tuns)
+        .map_err(SystemTunPrepareError::Platform)?;
 
     let has_dns = config.dns().is_some();
-    let mut seen_names: HashSet<String> = HashSet::new();
     let mut seen_subnets_v4: Vec<(u32, u8)> = Vec::with_capacity(tuns.len());
     let mut seen_subnets_v6: Vec<(u128, u8)> = Vec::with_capacity(tuns.len());
     let mut prepared_devices = Vec::with_capacity(tuns.len());
@@ -414,13 +415,6 @@ where
     for tun in tuns {
         let (tcp_config, wfp_rules) =
             validate_windows_tun_capabilities(tun).map_err(SystemTunPrepareError::Platform)?;
-        if let Some(custom_name) = tun.interface_name()
-            && !seen_names.insert(custom_name.to_ascii_lowercase())
-        {
-            return Err(SystemTunPrepareError::Platform(
-                "Windows Wintun interfaceName must be unique across TUN inbounds",
-            ));
-        }
         for &(iface_ip, iface_plen) in tun.ipv4_addresses() {
             let net = (u32::from(iface_ip) & prefix_mask(iface_plen), iface_plen);
             for &(prev_net, prev_len) in &seen_subnets_v4 {
@@ -767,6 +761,9 @@ pub use routes::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use routes::compute_windows_tun_ipv4_routes;
+
+#[cfg(test)]
+mod group_tests;
 
 #[cfg(test)]
 mod tests {

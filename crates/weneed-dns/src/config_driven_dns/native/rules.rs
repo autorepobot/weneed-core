@@ -14,7 +14,7 @@ use weneed_config_adapter::{
 use weneed_routing_core::{DnsResponseMatch, Truth};
 
 use super::executor::NativeExecutor;
-use super::selection::{collect_target_env, rule_target};
+use super::selection::{collect_neighbor, rule_target};
 use super::{NativeRequest, PreparedNativeDns};
 use crate::config_driven_dns::{BootstrapCacheAction, CacheAction, LookupFailure, LookupOutcome};
 
@@ -243,14 +243,14 @@ fn rule_truth(
         .and_then(|id| finished.get(&id))
         .and_then(Option::as_ref)
         .map(Evaluation::facts);
-    let (host_env, neighbor) = collect_target_env(request.ingress.as_ref(), prepared.plan.shared_route_env());
+    let neighbor = collect_neighbor(request.ingress.as_ref(), prepared.plan.shared_route_env());
     let mut target = rule_target(
         &request.domain,
         request.ingress.as_ref(),
         request.query_type,
         prepared.plan.should_collect_process(),
         request.sniff_protocol,
-        host_env.as_deref(),
+        request.host_view.as_deref(),
         neighbor.as_ref(),
     )
     .with_dns_response(response);
@@ -262,6 +262,9 @@ fn rule_truth(
 
 impl NativeExecutor {
     pub(super) async fn run_dns_program(self: &Arc<Self>, mut request: NativeRequest) -> LookupOutcome {
+        if let Err(reason) = request.observe_host(&self.prepared().plan).await {
+            return LookupOutcome::failure(reason);
+        }
         let mut jobs = EvaluationJobs::default();
         request.capture_response();
         let terminal = match self.choose_rule(&request, &mut jobs).await {

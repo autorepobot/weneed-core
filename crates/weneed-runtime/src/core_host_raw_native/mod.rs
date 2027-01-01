@@ -196,6 +196,8 @@ pub(crate) struct CoreNativeRawSocksObserver {
     mkcp: Option<crate::mkcp::client::ClientDriverMonitor>,
     #[cfg(feature = "quic")]
     quic: Option<weneed_quic_transport::runtime::Monitor>,
+    #[cfg(feature = "quic")]
+    transport_exit: transport_exit::TransportExit,
 }
 impl ObservationState {
     fn new(active_capacity: usize, handshake_capacity: usize) -> Self {
@@ -249,6 +251,8 @@ impl CoreNativeRawSocksObserver {
             quic: bundle
                 .transports()
                 .map(crate::tcp_outbound::raw::TransportOwner::quic_monitor),
+            #[cfg(feature = "quic")]
+            transport_exit: transport_exit::TransportExit::default(),
         }
     }
     fn update(&self, f: impl FnOnce(&mut CoreNativeRawSocksSnapshot)) {
@@ -557,6 +561,8 @@ mod owner;
 mod prepared;
 mod session_tasks;
 mod startup_io;
+#[cfg(feature = "quic")]
+mod transport_exit;
 #[cfg(feature = "transport-xhttp")]
 mod xhttp_listeners;
 pub(crate) use startup_io::StartupIo;

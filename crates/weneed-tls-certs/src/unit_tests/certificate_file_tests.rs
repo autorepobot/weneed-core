@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::*;
-use crate::cert_manager::fixtures::{TestDirectory, identity};
+use crate::cert_manager::fixtures::{TestDirectory, renewal_identity};
 use std::fs::{self, File};
 
 #[test]
 fn preflight_keeps_an_existing_probe_and_the_issued_bundle() {
     let root = TestDirectory::new("probe-ownership");
-    let prior = identity("prior.example.test");
-    persist_issued_cert(&root.0, &prior.cert, &prior.key, &prior.meta).expect("initial bundle");
+    let prior = renewal_identity("prior.example.test");
+    write_flat_fixture(&root.0, &prior.cert, &prior.key, &prior.meta).expect("initial bundle");
     let probe = root.0.join(format!(".write-probe-{}", std::process::id()));
     fs::write(&probe, b"unrelated file").expect("existing probe fixture");
     ensure_writable_dir(&root.0).expect("writable directory");
@@ -87,8 +87,8 @@ fn failed_sync_cannot_publish_a_temporary_file() {
 fn a_successful_replacement_leaves_a_loadable_bundle_and_no_sidecars() {
     let root = TestDirectory::new("issued-replacement");
     for name in ["prior.example.test", "replacement.example.test"] {
-        let new = identity(name);
-        persist_issued_cert(&root.0, &new.cert, &new.key, &new.meta)
+        let new = renewal_identity(name);
+        write_flat_fixture(&root.0, &new.cert, &new.key, &new.meta)
             .expect("persist issued bundle");
         let (active, meta) = load_warm_cert(&root.0, "fixture", None).expect("warm cache");
         assert_eq!(active.cert, new.certified.cert);

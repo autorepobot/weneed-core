@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeTunUdpNatPlan, NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, EgressFilter, Host, InboundPrincipal, NetworkSelectionPlan};
+use weneed_routing_core::{Destination, EgressFilter, Host, InboundPrincipal};
+use weneed_platform_net::platform_network::UdpEgressBinding;
 
 use weneed_platform_net::connection_budget::{
     ConnectionPermit, InboundUdpSessionPermit, StreamPermit,
@@ -48,6 +49,9 @@ pub enum UdpDispatchError {
     EmptyDatagramUnsupported,
     /// No per-request DNS capacity was acquired for this datagram.
     DnsCapacity,
+    /// This destination lost its binding. Its siblings can still exchange
+    /// packets. A fresh association is required to move the retired flow.
+    MappingWithdrawn,
     Wire,
     #[cfg(feature = "experimental-vless-raw-async")]
     Trojan(crate::trojan_udp::TrojanUdpError),
@@ -84,7 +88,8 @@ impl UdpDispatchError {
     #[must_use]
     pub fn is_packet_rejection(&self) -> bool {
         match self {
-            Self::EmptyDatagramUnsupported | Self::DatagramTooLarge { .. } | Self::DnsCapacity => true,
+            Self::EmptyDatagramUnsupported | Self::DatagramTooLarge { .. }
+            | Self::DnsCapacity | Self::MappingWithdrawn => true,
             Self::Selected { error, .. } => error.is_packet_rejection(),
             _ => false,
         }
@@ -166,14 +171,21 @@ pub struct ServerUdpRouteRequest {
     pub capture_domain: Option<Box<str>>,
 }
 
+/// Keep the physical choice and the route's interruption authority together.
+/// The route cache can outlive the hint for a later explicit outbound open.
+#[derive(Clone, Default)]
+pub struct ServerDirectUdpBinding {
+    pub egress: UdpEgressBinding,
+    pub group_cancel: Option<Arc<crate::policy_types::GroupCancellation>>,
+}
+
 /// Outbound execution mode selected for one routed server-side UDP datagram.
 #[derive(Clone)]
 pub enum ServerUdpOutboundKind {
     Blackhole,
     Direct {
         real_remote: SocketAddr,
-        resolved_bind_opt: Option<IpAddr>,
-        route_network_selection: Option<Arc<NetworkSelectionPlan>>,
+        binding: ServerDirectUdpBinding,
         route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
         udp_connect: bool,
     },
@@ -219,9 +231,8 @@ pub fn current_udp_inbound_local_addr() -> Option<SocketAddr> {
 pub struct ServerDirectUdpBindRequest {
     pub outbound_index: usize,
     pub real_remote: SocketAddr,
-    pub resolved_bind_opt: Option<IpAddr>,
+    pub binding: ServerDirectUdpBinding,
     pub source: Option<SocketAddr>,
-    pub route_network_selection: Option<Arc<NetworkSelectionPlan>>,
     pub route_udp_noise: Option<Arc<weneed_routing_core::UdpNoisePlan>>,
     pub deadline: Instant,
 }
@@ -481,6 +492,16 @@ pub struct UdpFullConePacket {
     pub source: SocketAddr,
     pub payload: Vec<u8>,
 }
+
+/// Physical admission for the final local delivery of a full-cone reply.
+/// A retired direct socket must never fall back to an unrelated first lease.
+pub enum FullConeReplyPath {
+    Association,
+    Bound(PathLease),
+    Withdrawn,
+}
+
+pub type FullConeDelivery = (UdpFullConePacket, FullConeReplyPath);
 
 /// Object-safe single-target UDP datagram reader seam.
 pub trait ProtocolUdpReader: Send {
@@ -850,7 +871,20 @@ pub trait ProtocolFullConeReader: Send {
     fn is_blackhole(&self) -> bool {
         false
     }
+
+    /// Readers carrying a separate binding for every reply can release
+    /// the opening lease after recording its initial identity.
+    fn per_socket_delivery(&self) -> bool {
+        false
+    }
+
     fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>>;
+
+    fn recv_for_delivery(&mut self) -> NativeFuture<'_, Result<FullConeDelivery, UdpDispatchError>> {
+        Box::pin(async move {
+            self.recv_from().await.map(|packet| (packet, FullConeReplyPath::Association))
+        })
+    }
 }
 
 /// Object-safe full-cone UDP writer seam.
@@ -881,6 +915,11 @@ impl UdpFullConeReader {
         self.inner.is_blackhole()
     }
 
+    #[must_use]
+    pub fn per_socket_delivery(&self) -> bool {
+        self.inner.per_socket_delivery()
+    }
+
     /// Receives one full-cone UDP datagram along with its remote source address.
     ///
     /// # Errors
@@ -888,6 +927,14 @@ impl UdpFullConeReader {
     /// Returns [`UdpDispatchError`] if the underlying transport closes or fails to read.
     pub async fn recv_from(&mut self) -> Result<UdpFullConePacket, UdpDispatchError> {
         self.inner.recv_from().await
+    }
+
+    /// Receive the response with the path required for its final delivery.
+    ///
+    /// # Errors
+    /// Propagates cancellation, closure and transport errors.
+    pub async fn recv_for_delivery(&mut self) -> Result<FullConeDelivery, UdpDispatchError> {
+        self.inner.recv_for_delivery().await
     }
 }
 

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{InboundAccessControl, NativeTunUdpNatPolicy};
+use weneed_platform_net::platform_network::UdpEgressBinding;
 use weneed_protocols::udp_hooks::{
     UdpConnection, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpFullConeReader,
     UdpFullConeWriter, UdpOpen, UdpDestinationOpenRequest, UdpFullConeOpenRequest,
@@ -20,7 +21,7 @@ use weneed_routing_core::{
 use weneed_protocols::udp_association::{
     AdaptiveDirectTable, AdaptiveSocketPool, BoundDirectSocket, DIRECT_RECV_CHANNEL_CAPACITY,
     DirectFullConeWriterState, ProxyFullConeWriterState, RuntimeFullConeReader,
-    RuntimeFullConeWriter, sleep_bounded_delay, spawn_direct_reader_pump,
+    DirectSocket, RuntimeFullConeWriter, sleep_bounded_delay,
 };
 use weneed_vless_wire::{Address, Destination as WireDestination};
 use weneed_vmess_wire::{
@@ -60,14 +61,14 @@ struct DirectFullConeContext<'a> {
 }
 
 struct BoundAdaptivePrimary {
-    socket: Arc<tokio::net::UdpSocket>,
+    socket: tokio::net::UdpSocket,
     lease: Option<crate::PathLease>,
     permit: Option<crate::connection_budget::ConnectionPermit>,
 }
 
 struct AdaptiveDirectSetup {
     initial_addr: SocketAddr,
-    resolved_bind_opt: Option<IpAddr>,
+    binding: UdpEgressBinding,
     inbound_ctx: crate::platform_network::InboundSourceContext,
     outbound_platform: crate::PlatformNetwork,
     selected_udp_platform: crate::PlatformNetwork,
@@ -260,11 +261,12 @@ where
         mut ctx: DirectFullConeContext<'_>,
     ) -> Result<UdpFullConeOpen, UdpDispatchError> {
         let targets = ctx.plan.direct_targets.take().ok_or(UdpDispatchError::Unsupported)?;
-        let (initial_addr, resolved_src) = self
+        let (initial_addr, binding) = self
             .select_direct_udp_target(
                 ctx.index,
                 targets,
                 ctx.dns.as_ref(),
+                &ctx.plan.options,
                 ctx.deadline,
                 ctx.cancel,
             )
@@ -281,18 +283,10 @@ where
             client_peer_ip: ctx.source.map(|s| s.ip().to_canonical()),
             inbound_local_ip: None,
         };
-        let resolved_bind_opt = dial_sources
-            .for_address(initial_addr.ip())
-            .or(resolved_src);
-        let selected_udp_platform = outbound_platform
-            .select_udp_outbound_platform(
-                ctx.plan.options.network_selection.as_deref(),
-                initial_addr.ip(),
-            )
-            .into_owned();
+        let selected_udp_platform = binding.platform(&outbound_platform).into_owned();
         let setup = AdaptiveDirectSetup {
             initial_addr,
-            resolved_bind_opt,
+            binding,
             inbound_ctx,
             outbound_platform,
             selected_udp_platform,
@@ -315,7 +309,7 @@ where
             setup.selected_udp_platform.connect_udp_with_lease(
                 crate::PlatformNetworkPurpose::FreedomUdp,
                 setup.initial_addr,
-                setup.resolved_bind_opt,
+                setup.binding.source(),
                 ctx.deadline,
                 ctx.cancel,
                 ctx.plan.resolver_scope,
@@ -368,7 +362,7 @@ where
             .outbound_platform
             .reserve_outbound_socket()
             .map_err(UdpDispatchError::Platform)?;
-        let bind_ip = setup.resolved_bind_opt.unwrap_or_else(|| {
+        let bind_ip = setup.binding.source().unwrap_or_else(|| {
             if setup.initial_addr.is_ipv6() {
                 IpAddr::V6(Ipv6Addr::UNSPECIFIED)
             } else {
@@ -394,7 +388,7 @@ where
             .await
             .map_err(UdpDispatchError::Platform)?;
         std_sock.set_nonblocking(true)?;
-        let socket = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
+        let socket = tokio::net::UdpSocket::from_std(std_sock)?;
         Ok(BoundAdaptivePrimary {
             socket,
             lease,
@@ -416,23 +410,21 @@ where
         let child_cancel = link_group_cancellation(ctx.cancel, ctx.plan.group_cancel.clone());
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel(DIRECT_RECV_CHANNEL_CAPACITY);
         let primary_id = 0u64;
-        let reader_task = spawn_direct_reader_pump(
+        let original = ctx.raw_target
+            .map(|raw| SocketAddr::new(raw.ip().to_canonical(), raw.port()))
+            .or_else(|| matches!(ctx.logical.host(), Host::Ip(_)).then_some(setup.initial_addr));
+        let table = Arc::new(Mutex::new(AdaptiveDirectTable::initial(
+            ctx.filtering, primary_id, setup.initial_addr, original,
+        )));
+        let bound_primary = BoundDirectSocket::register(
             primary_id,
-            Arc::clone(&tokio_sock),
-            lease.clone(),
+            setup.binding,
+            DirectSocket::new(tokio_sock, lease.clone(), permit),
+            &table,
             setup.outbound_platform.network_authority().clone(),
             recv_tx.clone(),
             child_cancel.clone(),
         );
-        let mut sockets_by_id = HashMap::new();
-        sockets_by_id.insert(primary_id, (Arc::clone(&tokio_sock), lease.clone()));
-        let bound_primary = BoundDirectSocket {
-            id: primary_id,
-            socket: tokio_sock,
-            lease: lease.clone(),
-            _permit: permit,
-            reader_task,
-        };
         let mut pool = AdaptiveSocketPool {
             next_id: 1,
             v4_primary: None,
@@ -445,12 +437,6 @@ where
         } else {
             pool.v4_primary = Some(bound_primary);
         }
-        let table = Arc::new(Mutex::new(build_initial_direct_table(
-            primary_id,
-            setup.initial_addr,
-            ctx.raw_target,
-            &ctx.logical,
-        )));
         let udp_noise = setup
             .outbound_platform
             .effective_udp_noise(true, ctx.plan.options.udp_noise.as_deref())
@@ -473,8 +459,7 @@ where
                     active_tun_subnets: self.active_tun_subnets.clone(),
                     netns: setup.outbound_netns.clone(),
                     egress_filter: setup.egress_filter.clone(),
-                    table: Arc::clone(&table),
-                    sockets_by_id: Mutex::new(sockets_by_id),
+                    table,
                     pool: tokio::sync::Mutex::new(pool),
                     recv_tx,
                     cancel: child_cancel.clone(),
@@ -482,8 +467,6 @@ where
             )))),
             reader: UdpFullConeReader::new(Box::new(RuntimeFullConeReader::Direct {
                 rx: recv_rx,
-                filtering: ctx.filtering,
-                table,
                 egress_filter: setup.egress_filter,
                 active_tun_subnets: self.active_tun_subnets.clone(),
                 netns: setup.outbound_netns,
@@ -552,36 +535,6 @@ where
     }
 }
 
-fn build_initial_direct_table(
-    primary_id: u64,
-    initial_addr: SocketAddr,
-    raw_target: Option<SocketAddr>,
-    logical: &Destination,
-) -> AdaptiveDirectTable {
-    let mut initial_table = AdaptiveDirectTable::default();
-    if let Some(raw) = raw_target {
-        let virtual_dst = SocketAddr::new(raw.ip().to_canonical(), raw.port());
-        initial_table
-            .flows
-            .insert(virtual_dst, (primary_id, initial_addr));
-        initial_table
-            .reverse
-            .insert((primary_id, initial_addr), virtual_dst);
-        initial_table.allowed.insert((primary_id, initial_addr));
-    } else if matches!(logical.host(), Host::Ip(_)) {
-        initial_table
-            .flows
-            .insert(initial_addr, (primary_id, initial_addr));
-        initial_table
-            .reverse
-            .insert((primary_id, initial_addr), initial_addr);
-        initial_table.allowed.insert((primary_id, initial_addr));
-    } else {
-        initial_table.allowed.insert((primary_id, initial_addr));
-    }
-    initial_table
-}
-
 impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
     fn is_fake_ip_for_dns(&self, dns: Option<&crate::tun_dns::TunDns>, ip: IpAddr) -> bool {
         if let Some(d) = dns {
@@ -599,12 +552,19 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         index: usize,
         targets: Vec<DirectSocketTarget>,
         dns: Option<&crate::tun_dns::TunDns>,
+        options: &weneed_routing_core::RouteOptions,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<(SocketAddr, Option<IpAddr>), UdpDispatchError> {
+    ) -> Result<(SocketAddr, UdpEgressBinding), UdpDispatchError> {
         let outbound_netns = self.outbound_netns.get(index).and_then(Option::as_deref);
         let egress_filter = self.egress_filters.get(index).and_then(Clone::clone);
-        let mut chosen = None;
+        let mut selector = self.outbound_platform(index)
+            .udp_egress_selector(options.network_selection.as_deref());
+        if options.udp_connect == Some(true) {
+            selector = selector.connected();
+        }
+        let sources = self.dial_sources.get(index).copied().unwrap_or_default();
+        let mut rejected = None;
         let mut max_delay = Duration::ZERO;
         let mut nat64_invalid = false;
         let mut self_loop = false;
@@ -635,11 +595,11 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                     }
                 }
             }
-            chosen = Some((addr, target.source));
-            break;
-        }
-        if let Some(found) = chosen {
-            return Ok(found);
+            let source = sources.for_address(addr.ip()).or(target.source);
+            match selector.select(addr.ip(), source) {
+                Ok(binding) => return Ok((addr, binding)),
+                Err(error) => rejected = Some(error),
+            }
         }
         if nat64_invalid {
             return Err(UdpDispatchError::Dispatch(TcpDispatchError::EgressNat64Format));
@@ -650,7 +610,10 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
             }));
         }
         sleep_bounded_delay(max_delay, Some(deadline), cancel).await;
-        Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected))
+        Err(rejected.map_or(
+            UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected),
+            UdpDispatchError::Platform,
+        ))
     }
 
     pub(super) async fn apply_egress_reject_delay(
@@ -1018,6 +981,10 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         let mut max_egress_delay = Duration::ZERO;
         let mut saw_nat64_err = false;
         let mut saw_egress_deny = false;
+        let mut selector = outbound_platform
+            .udp_egress_selector(ctx.plan.options.network_selection.as_deref())
+            .connected();
+        let mut rejected = None;
         for (idx, target) in targets.into_iter().enumerate() {
             let peer = SocketAddr::new(target.address.ip().to_canonical(), target.address.port());
             if self.active_tun_subnets.is_self_loop(outbound_netns, peer.ip()) {
@@ -1045,14 +1012,18 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                     }
                 }
             }
-            let selected_udp_platform = outbound_platform.select_udp_outbound_platform(
-                ctx.plan.options.network_selection.as_deref(),
-                peer.ip(),
-            );
+            let binding = match selector.select(peer.ip(), target.source) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    rejected = Some(error);
+                    continue;
+                }
+            };
+            let selected_udp_platform = binding.platform(outbound_platform);
             let socket = selected_udp_platform.connect_udp_with_lease(
                 crate::PlatformNetworkPurpose::FreedomUdp,
                 target.address,
-                target.source,
+                binding.source(),
                 crate::tcp_dispatcher::address_attempt_deadline(ctx.deadline, count - idx),
                 ctx.cancel,
                 ctx.plan.resolver_scope,
@@ -1077,7 +1048,9 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                     break;
                 }
                 Err(
-                    PlatformNetworkError::Connect { .. } | PlatformNetworkError::DeadlineExceeded,
+                    PlatformNetworkError::Connect { .. }
+                    | PlatformNetworkError::SourceFamilyMismatch
+                    | PlatformNetworkError::DeadlineExceeded,
                 ) if idx + 1 < count => {}
                 Err(error) => return Err(UdpDispatchError::Platform(error)),
             }
@@ -1089,6 +1062,8 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         } else if saw_egress_deny {
             sleep_bounded_delay(max_egress_delay, Some(ctx.deadline), ctx.cancel).await;
             Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected))
+        } else if let Some(error) = rejected {
+            Err(UdpDispatchError::Platform(error))
         } else {
             Err(UdpDispatchError::Unsupported)
         }

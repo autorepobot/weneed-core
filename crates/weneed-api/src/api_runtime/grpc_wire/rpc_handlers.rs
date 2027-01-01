@@ -6,7 +6,10 @@ use crate::api_runtime::handlers::DispatchOutcome;
 use crate::api_runtime::{ApiReloadFailure, ApiReloadInvoke};
 use std::borrow::Cow;
 
+mod capabilities;
 mod outbounds;
+#[cfg(test)]
+mod peer_receipt_tests;
 mod rule_sets;
 mod version;
 
@@ -84,6 +87,7 @@ async fn dispatch_unary_grpc_rpc(
             handle_grpc_users_stats(st, payload)
         }
         "/weneed.api.v1.ManagementService/GetVersion" => version::get(payload),
+        "/weneed.api.v1.ManagementService/GetCapabilities" => capabilities::get(st, payload),
         "/weneed.api.v1.ManagementService/GetStatus" => {
             Ok(encode_proto_string_msg(1, &render_weneed_status(st)))
         }
@@ -656,6 +660,7 @@ fn map_reload_failure(error: ReloadDispatchError) -> (&'static str, Cow<'static,
             ApiReloadFailure::InvalidConfig(_) => (GRPC_INVALID_ARGUMENT, Cow::Borrowed("invalid configuration")),
             ApiReloadFailure::Prepare(_) => (GRPC_FAILED_PRECONDITION, Cow::Borrowed("candidate preparation failed")),
             ApiReloadFailure::Start(_) => (GRPC_INTERNAL, Cow::Borrowed("candidate startup failed")),
+            ApiReloadFailure::Cutover(receipt) => (GRPC_INTERNAL, Cow::Owned(receipt.to_string())),
             ApiReloadFailure::Unavailable => (GRPC_UNAVAILABLE, Cow::Borrowed("service unavailable")),
         },
     }
@@ -714,6 +719,24 @@ fn reload_generation_presence_is_independent_of_wire_order() {
     }
     let request = decode_reload_fields(vec![(5, ProtoField::Varint(1))]).expect("interruption flag");
     assert!(request.allow_interruption);
+}
+
+#[test]
+fn cutover_receipts_do_not_expose_the_underlying_error() {
+    use crate::api_runtime::{ApiCutoverFailure as Phase, ApiReloadRecovery as ResultState};
+    for (receipt, expected) in [
+        (Phase::StatePublication(Some(ResultState::Rebuilt)), "candidate state publication failed (recovery=rebuilt)"),
+        (Phase::Startup(Some(ResultState::UncleanRollback)), "candidate startup failed (recovery=uncleanRollback)"),
+        (Phase::Startup(None), "candidate startup failed (recovery=unknown)"),
+    ] {
+        let error = ReloadDispatchError::Host(ApiReloadFailure::Cutover(receipt));
+        assert_eq!(map_reload_failure(error), (GRPC_INTERNAL, Cow::Borrowed(expected)));
+    }
+    let raw = ApiReloadFailure::Start("private detail (recovery=fake)".into());
+    assert_eq!(
+        map_reload_failure(ReloadDispatchError::Host(raw)),
+        (GRPC_INTERNAL, Cow::Borrowed("candidate startup failed")),
+    );
 }
 
 #[test]

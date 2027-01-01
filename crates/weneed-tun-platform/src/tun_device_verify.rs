@@ -17,6 +17,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use weneed_config_adapter::NativeTunPlan;
 use weneed_tun_tcp::PiHeaderFlavor;
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod linux;
+#[cfg(test)]
+mod linux_opened_tests;
+
 /// Snapshot of an existing OS TUN interface queried from the kernel (`getifaddrs` / ioctl).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservedTunInterface<'a> {

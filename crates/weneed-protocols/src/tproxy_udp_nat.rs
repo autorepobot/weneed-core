@@ -236,8 +236,7 @@ mod tests {
                         effective_target: request.logical,
                         outbound_kind: ServerUdpOutboundKind::Direct {
                             real_remote,
-                            resolved_bind_opt: None,
-                            route_network_selection: None,
+                            binding: crate::udp_hooks::ServerDirectUdpBinding::default(),
                             route_udp_noise: None,
                             udp_connect: false,
                         },

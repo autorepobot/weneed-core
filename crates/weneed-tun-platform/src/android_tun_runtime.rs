@@ -4,9 +4,8 @@
 
 
 //! Safe Android VPN TUN runtime (`fileDescriptor` from `VpnService.Builder.establish()` + `protectPath`,
-//! multi-TUN, multi-CIDR, unlimited `udpNat` / `udpTimeoutSecs`, `httpProxy` PAC & handoff metadata).
+//! one VPN interface with multiple CIDRs, unlimited `udpNat` / `udpTimeoutSecs`, PAC and handoff metadata).
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 #[cfg(test)]
@@ -153,7 +152,7 @@ struct PreparedAndroidTunDevice {
 }
 
 pub struct PreparedAndroidSystemTun<M> {
-    devices: Vec<PreparedAndroidTunDevice>,
+    device: Box<PreparedAndroidTunDevice>,
     platform: PlatformNetwork,
     pac_proxy: Option<ResolvedTunPacProxy>,
     builder: LazyAndroidTunBuilder<M>,
@@ -187,27 +186,18 @@ where
     M: Send + Sync + 'static,
     E: std::fmt::Display + 'static,
 {
-    let tuns = config.tuns();
-    if tuns.is_empty() || tuns.len() > 16 {
+    let [tun] = config.tuns() else {
         return Err(SystemTunPrepareError::Platform(
-            "Android TUN requires between 1 and 16 TUN inbounds",
+            "Android VpnService requires exactly one TUN inbound",
         ));
-    }
+    };
 
     let FakeIpRanges { v4: fk_v4, v6: fk_v6 } = collect_fake_ip_ranges(&config);
     let has_dns = config.dns().is_some();
-    let mut seen_fds = BTreeSet::new();
-    let mut devices = Vec::with_capacity(tuns.len());
-
-    for tun in tuns {
-        let Some(fd) = tun.file_descriptor() else {
+    let device = {
+        if tun.file_descriptor().is_none() {
             return Err(SystemTunPrepareError::Platform(
                 "Android TUN requires fileDescriptor from VpnService.Builder.establish()",
-            ));
-        };
-        if !seen_fds.insert(fd) {
-            return Err(SystemTunPrepareError::Platform(
-                "Android TUN fileDescriptor cannot be reused across multiple TUN inbounds",
             ));
         }
         if tun.external_device() {
@@ -244,22 +234,16 @@ where
                 "TUN DNS interception address or limit is invalid",
             ));
         }
-        devices.push(PreparedAndroidTunDevice {
+        Box::new(PreparedAndroidTunDevice {
             tun: tun.clone(),
             udp_config,
             tcp_config,
             dns_config,
-        });
-    }
+        })
+    };
 
     let config = Arc::new(config);
-    let primary_dns_config = devices
-        .first()
-        .ok_or(SystemTunPrepareError::Platform(
-            "Android TUN requires at least one prepared TUN inbound",
-        ))?
-        .dns_config
-        .clone();
+    let primary_dns_config = device.dns_config.clone();
     let mut dry_run = host
         .prepare_dry_run(&config, platform.clone())
         .map_err(SystemTunPrepareError::Host)?;
@@ -309,7 +293,7 @@ where
 
     Ok(PreparedAndroidSystemTunOutput {
         prepared: PreparedAndroidSystemTun {
-            devices,
+            device,
             platform,
             pac_proxy,
             builder,
@@ -338,7 +322,7 @@ type StartAndroidTunParts<M> = (
 );
 
 impl<M: Send + 'static> PreparedAndroidSystemTun<M> {
-    /// Starts the prepared Android TUN runtime on the caller-supplied `VpnService` file descriptors.
+    /// Starts the prepared Android TUN runtime on the caller-supplied `VpnService` file descriptor.
     ///
     /// # Errors
     ///
@@ -356,7 +340,7 @@ impl<M: Send + 'static> PreparedAndroidSystemTun<M> {
             return Err(SystemTunStartError::Cancelled.into());
         }
         let Self {
-            devices,
+            device,
             platform,
             pac_proxy,
             builder,
@@ -368,8 +352,8 @@ impl<M: Send + 'static> PreparedAndroidSystemTun<M> {
             pac_server: None,
         };
         let start_res: io::Result<StartAndroidTunParts<M>> = (|| {
-            let mut specs = Vec::with_capacity(devices.len());
-            for dev in devices {
+            let spec = {
+                let dev = *device;
                 if cancellation.is_cancelled() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
@@ -395,14 +379,14 @@ impl<M: Send + 'static> PreparedAndroidSystemTun<M> {
                 let mtu = tun.mtu();
                 let raw_io = FdPacketIo::new(tun_file, usize::from(mtu), "Android TUN");
                 let framed = PiFramedPacketIo::new(raw_io, PiHeaderFlavor::AutoDetect);
-                specs.push(TunDeviceRuntimeSpec {
+                TunDeviceRuntimeSpec {
                     io: Box::new(framed),
                     tun,
                     tcp_config: dev.tcp_config,
                     udp_config: dev.udp_config,
                     dns_config: dev.dns_config,
-                });
-            }
+                }
+            };
 
             if let Some((proxy_plan, match_domains, bypass_domains)) = pac_proxy {
                 let pac_script = build_tun_http_proxy_pac_script(
@@ -422,7 +406,7 @@ impl<M: Send + 'static> PreparedAndroidSystemTun<M> {
                 .enable_all()
                 .thread_name("weneed-android-tun")
                 .build()?;
-            let core = rt.block_on(prepared_tun.start_multi_tun(specs))?;
+            let core = rt.block_on(prepared_tun.start_multi_tun(vec![spec]))?;
             let bound_listener_addrs = core.listener_addrs().to_vec().into_boxed_slice();
             let bound_api_addrs = core.api_listener_addrs().to_vec().into_boxed_slice();
             Ok((
@@ -524,7 +508,7 @@ mod tests {
     use weneed_config_adapter::{TunHostPlatform, parse_native_config_json_for_platform};
 
     #[test]
-    fn android_multi_tun_multi_cidr_handoff_and_unlimited_udp_prepare_cleanly() {
+    fn android_vpn_multi_cidr_handoff_and_unlimited_udp_prepare_cleanly() {
         let cfg = serde_json::json!({
             "general": {"schema": {"major": 1, "minor": 0}},
             "dns": {
@@ -565,16 +549,6 @@ mod tests {
                             }
                         }
                     }
-                },
-                {
-                    "tag": "android-2",
-                    "protocol": "tun",
-                    "settings": {
-                        "fileDescriptor": 4,
-                        "address": ["172.20.0.1/30"],
-                        "mtu": 1400,
-                        "stack": "smoltcp"
-                    }
                 }
             ],
             "outbound": [{"tag": "d", "protocol": "direct"}],
@@ -586,7 +560,7 @@ mod tests {
             None,
             TunHostPlatform::Android,
         )
-        .expect("valid Android multi-TUN config");
+        .expect("single Android VPN with multiple CIDRs");
         let prep = prepare_android_tun_core_parts(
             plan,
             PlatformNetwork::default(),
@@ -596,11 +570,11 @@ mod tests {
         .expect("prepare_android_tun_core_parts should succeed");
         assert!(prep.system_proxy.is_none());
         assert!(prep.prepared.pac_proxy.is_some());
-        assert_eq!(prep.prepared.devices.len(), 2);
-        assert_eq!(prep.prepared.devices[0].udp_config.idle_timeout, Duration::ZERO);
-        assert_eq!(prep.prepared.devices[0].udp_config.max_sessions, 0);
+        assert_eq!(prep.prepared.device.tun.file_descriptor(), Some(3));
+        assert_eq!(prep.prepared.device.udp_config.idle_timeout, Duration::ZERO);
+        assert_eq!(prep.prepared.device.udp_config.max_sessions, 0);
 
-        let handoff = build_android_vpn_handoff_metadata(&prep.prepared.devices[0].tun);
+        let handoff = build_android_vpn_handoff_metadata(&prep.prepared.device.tun);
         assert_eq!(handoff.ipv4_addresses.len(), 2);
         assert_eq!(handoff.ipv6_addresses.len(), 2);
         assert!(!handoff.strict_route);
@@ -640,20 +614,13 @@ mod tests {
             "outbound": [{"tag": "d", "protocol": "direct"}],
             "route": {"final": "d"}
         });
-        let plan = parse_native_config_json_for_platform(
+        let err = parse_native_config_json_for_platform(
             &cfg.to_string(),
             None,
             TunHostPlatform::Android,
         )
-        .unwrap();
-        let err = prepare_android_tun_core_parts(
-            plan,
-            PlatformNetwork::default(),
-            &AndroidSystemTunOptions::new(),
-            Arc::new(crate::tun_hooks::mock_host::MockSystemTunHost),
-        )
-        .err()
-        .expect("duplicate Android FD must fail");
-        assert!(matches!(err, SystemTunPrepareError::Platform(_)));
+        .expect_err("duplicate Android FD must fail during configuration");
+        assert_eq!(err.path(), "$.inbound");
+        assert!(err.to_string().contains("fileDescriptor"), "{err}");
     }
 }

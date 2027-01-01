@@ -669,6 +669,45 @@ fn memory_packet_io_dns_disabled_udp_disabled_and_tcp_hijack() {
 
 #[cfg(windows)]
 #[test]
+fn windows_tun_aliases_fail_at_configuration_and_native_admission() {
+    let document = json!({
+        "general": {"schema": {"major": 1, "minor": 0}},
+        "inbound": [
+            {"tag": "tun-a", "protocol": "tun", "settings": {"interfaceName": "WeneedDup", "address": ["172.19.0.1/30"], "dns": {"mode": "disabled"}}},
+            {"tag": "tun-b", "protocol": "tun", "settings": {"interfaceName": "weneeddup", "address": ["172.19.1.1/30"], "dns": {"mode": "disabled"}}}
+        ],
+        "outbound": [{"tag": "direct", "protocol": "direct"}],
+        "route": {"final": "direct"}
+    });
+    let text = document.to_string();
+    let error = parse_native_config_json_for_platform(&text, None, TunHostPlatform::Windows)
+        .expect_err("case-insensitive aliases must fail at configuration time");
+    assert_eq!(error.path(), "$.inbound");
+    assert!(
+        matches!(error.kind(), weneed_config_adapter::ConfigErrorKind::InvalidValue { reason }
+            if reason.contains("duplicate TUN interfaceName")),
+        "{error:?}"
+    );
+
+    // A plan compiled under byte-sensitive naming can still reach a Windows host.
+    // The native preflight must reject the aliases independently of the parser.
+    let portable = parse_native_config_json_for_platform(&text, None, TunHostPlatform::Linux)
+        .expect("the two names are distinct under Linux rules");
+    let missing = std::env::current_exe()
+        .expect("running test binary")
+        .join("unreachable.dll");
+    let failure = CoreInstanceBuilder::new(portable, NoDns, FirstAddress, permissive_platform(), test_policy())
+        .with_windows_system_tun(crate::WindowsSystemTunOptions::new().with_wintun_dll_path(missing))
+        .prepare()
+        .expect_err("aliases must not reach DLL validation");
+    assert!(
+        matches!(failure, CorePrepareError::WindowsTun(reason) if reason.contains("interfaceName")),
+        "{failure:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 #[allow(
     clippy::too_many_lines,
     reason = "end-to-end Windows TUN prepare and fail-closed validation matrix test"
@@ -923,7 +962,7 @@ fn host_safe_windows_tun_prepare_and_fail_closed_matrix() {
 
     // 6. Dual-stack IPv6 features succeed inside prepare() (including co-hosted standalone inbounds),
     // retired stacks ("system", "mixed", "gvisor") fail closed at parse time, and
-    // mismatched family includeAddresses, duplicate names, and overlapping subnets fail closed.
+    // mismatched family includeAddresses and overlapping subnets fail during host preparation.
     for good_dual_cfg in [
         // Dual-stack IPv4 + IPv6 address
         json!({
@@ -1020,16 +1059,6 @@ fn host_safe_windows_tun_prepare_and_fail_closed_matrix() {
             "outbound": [{"tag": "direct", "protocol": "direct"}],
             "route": {"final": "direct"}
         }),
-        // duplicate interfaceName across TUNs
-        json!({
-            "general": {"schema": {"major": 1, "minor": 0}},
-            "inbound": [
-                {"tag": "tun-a", "protocol": "tun", "settings": {"interfaceName": "WeneedDup", "address": ["172.19.0.1/30"], "dns": {"mode": "disabled"}}},
-                {"tag": "tun-b", "protocol": "tun", "settings": {"interfaceName": "weneeddup", "address": ["172.19.1.1/30"], "dns": {"mode": "disabled"}}}
-            ],
-            "outbound": [{"tag": "direct", "protocol": "direct"}],
-            "route": {"final": "direct"}
-        }),
         // overlapping IPv4 subnets across TUNs
         json!({
             "general": {"schema": {"major": 1, "minor": 0}},
@@ -1046,7 +1075,7 @@ fn host_safe_windows_tun_prepare_and_fail_closed_matrix() {
             None,
             TunHostPlatform::Windows,
         )
-        .unwrap();
+        .expect("well-formed plan requiring Windows host validation");
         let has_dns = bad_plan.dns().is_some();
         let err = if has_dns {
             ConfiguredCoreInstanceBuilder::new(

@@ -5,6 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "wireguard_peer_counts.rs"]
+mod peer_counts;
+#[path = "wireguard_peer_receipts.rs"]
+mod peer_receipts;
+#[path = "wireguard_peer_publication.rs"]
+mod peer_publication;
+#[path = "wireguard_peer_reload.rs"]
+mod peer_reload;
+#[path = "wireguard_peer_identity.rs"]
+mod peer_identity;
+
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
@@ -1833,7 +1844,10 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
             "expected active Bob TCP stream in /api/v1/connections: {conns_live}"
         );
 
-        // Kick active session cleanly -> server closes active flow & clears Noise session immediately
+        let individually_closed = peer_counts::close_one_of_two(
+            &bob_dev.handle, api_port, secret, tcp_echo.port, &bob_id, &conns_live,
+        ).await;
+        // Revoke the remaining flow while the individually closed stream can still be unwinding.
         let (st_kick, kick_body) = http_api_request(
             api_port,
             "POST",
@@ -1843,7 +1857,13 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
             None,
         );
         assert_eq!(st_kick, 200, "kick failed: {kick_body}");
-        assert!(kick_body.contains("\"kickedSessions\":1"), "expected 1 kicked session: {kick_body}");
+        peer_counts::verify_kick(&kick_body, 1);
+        let (repeat_status, repeat_body) = http_api_request(
+            api_port, "POST", &format!("/api/v1/endpoints/wg-api/peers/{bob_id}/kick"),
+            secret, Some(2), None,
+        );
+        assert_eq!(repeat_status, 200, "second kick failed: {repeat_body}");
+        peer_counts::verify_kick(&repeat_body, 0);
 
         let kick_deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -1854,7 +1874,7 @@ fn wg_api_live_peer_crud_cas_revocation_and_redaction() {
             assert!(Instant::now() < kick_deadline, "expected kicked flow closed on server: {c}");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        drop(stream);
+        drop((stream, individually_closed));
 
         // Server kick cleared its Noise session; explicitly initiate a fresh client handshake so
         // reconnection does not depend on whether an in-flight server RST triggered a responder

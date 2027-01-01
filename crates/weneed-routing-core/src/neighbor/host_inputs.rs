@@ -3,7 +3,7 @@
 
 //! A compiled input requirement is scoped to the route environment. A
 //! lookup never scans the rule graph to decide whether to sample the OS.
-use super::{HostNetworkSnapshot, SharedRouteEnv};
+use super::{HostNetworkRead, HostNetworkSnapshot, SharedRouteEnv};
 use crate::{Condition, NativeRouteAction, NativeRouteRule};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -158,6 +158,25 @@ impl SharedRouteEnv {
     #[must_use]
     pub fn dns_host_snapshot(&self) -> Option<Arc<HostNetworkSnapshot>> {
         self.sample_for(&self.host_inputs.dns)
+    }
+
+    /// Start reading only the host inputs requested by the route plan.
+    #[must_use]
+    pub fn begin_route_host_read(&self) -> Option<HostNetworkRead> {
+        self.begin_host_read(&self.host_inputs.route)
+    }
+
+    /// Start reading only the host inputs requested by the DNS plan.
+    #[must_use]
+    pub fn begin_dns_host_read(&self) -> Option<HostNetworkRead> {
+        self.begin_host_read(&self.host_inputs.dns)
+    }
+
+    fn begin_host_read(&self, demand: &Demand) -> Option<HostNetworkRead> {
+        if !demand.requested() {
+            return None;
+        }
+        self.host_env_provider.get().map(|provider| provider.begin_read())
     }
 
     fn sample_for(&self, demand: &Demand) -> Option<Arc<HostNetworkSnapshot>> {

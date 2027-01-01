@@ -3,6 +3,10 @@
 
 mod file_registry;
 mod file_sink;
+mod notice;
+
+#[doc(hidden)]
+pub use notice::emit_owner_warning;
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -28,13 +32,16 @@ pub fn set_active_log_runtime(runtime: &Arc<LogRuntime>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(runtime));
 }
 
-pub fn emit_global_runtime_warn(module: &str, message: &str) {
-    let active = ACTIVE_LOG_RUNTIME
+fn active_logger() -> Option<Arc<LogRuntime>> {
+    ACTIVE_LOG_RUNTIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .and_then(Weak::upgrade);
-    if let Some(logger) = active {
+        .and_then(Weak::upgrade)
+}
+
+pub fn emit_global_runtime_warn(module: &str, message: &str) {
+    if let Some(logger) = active_logger() {
         logger.emit_runtime(NativeLogLevel::Warn, module, message);
     } else {
         let canonical = canonicalize_runtime_module(module);
@@ -47,6 +54,19 @@ fn report_stderr(message: &str) {
     if writeln!(io::stderr().lock(), "{message}").is_err() {
         STDERR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+fn write_stderr(line: &str) -> bool {
+    let mut err = io::stderr().lock();
+    if err
+        .write_all(line.as_bytes())
+        .and_then(|()| err.flush())
+        .is_err()
+    {
+        STDERR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 static STDERR_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -172,21 +192,35 @@ impl LogRuntime {
     }
 
     pub fn emit_runtime(&self, level: NativeLogLevel, module: &str, message: &str) {
+        self.write_runtime(level, module, message, false);
+    }
+
+    fn write_runtime(
+        &self,
+        level: NativeLogLevel,
+        module: &str,
+        message: &str,
+        require_receipt: bool,
+    ) -> bool {
         let module = canonicalize_runtime_module(module);
         if !self.runtime_enabled(module, level) {
-            return;
+            return false;
         }
+        let mut delivered = false;
         let cred_scrubbed = scrub_credentials_in_message(message);
         let ip_scrubbed = scrub_ips_in_message(cred_scrubbed.as_ref(), self.plan.runtime.ip_mask);
         let message = ip_scrubbed.as_ref();
         let mut ts_buf = None::<String>;
         for output in &self.plan.runtime.outputs {
+            if require_receipt && !notice::observable(&output.target) {
+                continue;
+            }
             let ts = output.timestamp.then(|| {
                 ts_buf
                     .get_or_insert_with(|| format_rfc3339_utc(SystemTime::now()))
                     .as_str()
             });
-            self.write_to_output(output, |format| match format {
+            delivered |= self.write_to_output(output, |format| match format {
                 NativeLogFormat::Text => {
                     let mut s = String::with_capacity(32 + module.len() + message.len());
                     if let Some(ts) = ts {
@@ -220,6 +254,7 @@ impl LogRuntime {
                 }
             });
         }
+        delivered
     }
 
     pub fn emit_access(&self, record: &AccessLogRecord<'_>) {
@@ -391,30 +426,29 @@ impl LogRuntime {
         &self,
         output: &NativeLogOutputPlan,
         render: impl FnOnce(NativeLogFormat) -> String,
-    ) {
+    ) -> bool {
         match &output.target {
-            NativeLogOutputTarget::Stderr => {
-                let line = render(output.format);
-                let mut err = io::stderr().lock();
-                if err.write_all(line.as_bytes()).and_then(|()| err.flush()).is_err() {
-                    STDERR_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            NativeLogOutputTarget::Stderr => write_stderr(&render(output.format)),
             NativeLogOutputTarget::Stdout => {
                 let line = render(output.format);
                 let mut out = io::stdout().lock();
                 if let Err(error) = out.write_all(line.as_bytes()).and_then(|()| out.flush()) {
                     drop(out);
                     report_stderr(&format!("WARN [core.log] stdout write failed: {error}"));
+                    return false;
                 }
+                true
             }
             NativeLogOutputTarget::File { canonical_key, .. } => {
-                if let Some(files) = self.active_files()
-                    && let Err(error) = files.write_formatted(canonical_key, render)
-                {
+                let Some(files) = self.active_files() else {
+                    return false;
+                };
+                if let Err(error) = files.write_formatted(canonical_key, render) {
                     // Logging errors must not recurse through the failing sink.
                     report_stderr(&format!("WARN [core.log] log write failed: {error}"));
+                    return false;
                 }
+                true
             }
         }
     }

@@ -50,6 +50,7 @@ struct NativeRequestMode {
 #[derive(Clone)]
 pub(in crate::config_driven_dns) struct NativeRequest {
     pub(in crate::config_driven_dns) domain: DomainName,
+    pub(super) host_view: Option<Arc<weneed_routing_core::HostNetworkSnapshot>>,
     pub(in crate::config_driven_dns) ingress: Option<DnsIngress>,
     pub(in crate::config_driven_dns) is_external_client_query: bool,
     pub(in crate::config_driven_dns) query: ResolveQuery,
@@ -172,6 +173,7 @@ impl NativeRequest {
         Ok((
             Self {
                 domain,
+                host_view: None,
                 ingress: route.ingress,
                 is_external_client_query: route.is_external_client_query,
                 query,
@@ -210,6 +212,34 @@ impl NativeRequest {
     }
     pub(super) fn recovering(&self) -> bool {
         self.probe == ProbeMode::Recovering
+    }
+
+    /// Pin one host view for both request predicates and response matching.
+    pub(super) async fn observe_host(&mut self, plan: &NativeDnsPlan) -> Result<(), LookupFailure> {
+        if self.host_view.is_some() {
+            return Ok(());
+        }
+        if *self.cancellation.borrow() {
+            return Err(LookupFailure::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(LookupFailure::DeadlineExceeded);
+        }
+        self.host_view = match plan.shared_route_env().begin_dns_host_read() {
+            None => None,
+            Some(weneed_routing_core::HostNetworkRead::Ready(view)) => Some(view),
+            Some(weneed_routing_core::HostNetworkRead::Pending(wait)) => {
+                let mut cancellation = self.cancellation.clone();
+                let view = tokio::select! {
+                    biased;
+                    _ = cancellation.changed() => return Err(LookupFailure::Cancelled),
+                    () = tokio::time::sleep_until(self.deadline.into()) => return Err(LookupFailure::DeadlineExceeded),
+                    view = wait => view,
+                };
+                Some(view)
+            }
+        };
+        Ok(())
     }
 
     pub(super) fn enter_step(&mut self) -> Result<(), LookupFailure> {
@@ -269,6 +299,7 @@ pub(super) fn bootstrap_native_request(
 ) -> NativeRequest {
     NativeRequest {
         domain,
+        host_view: None,
         ingress: None,
         is_external_client_query: false,
         query: ResolveQuery::BOTH,

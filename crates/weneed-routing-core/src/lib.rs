@@ -63,7 +63,7 @@ pub use native::{
     Truth, UdpNatOverride, UdpNatPolicy, UidRange, current_local_os,
 };
 pub use neighbor::{
-    FindNeighborMode, HostInterfaceSnapshot, HostNetworkEnvProvider, HostNetworkSnapshot,
+    FindNeighborMode, HostInterfaceSnapshot, HostNetworkEnvProvider, HostNetworkRead, HostNetworkSnapshot,
     NeighborEntry, NeighborResolver, SharedRouteEnv, StaticRouteEnvGates, canonicalize_ip,
     format_mac_address, parse_mac_address,
 };

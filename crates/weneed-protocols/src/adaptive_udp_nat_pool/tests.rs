@@ -41,6 +41,7 @@ struct RouteOverrideRule {
 
 struct LocalAdaptiveTestDispatcher {
     epoch: AtomicU64,
+    sources: Mutex<HashMap<SocketAddr, IpAddr>>,
     hosts: Mutex<HashMap<String, IpAddr>>,
     overrides: Mutex<HashMap<String, RouteOverrideRule>>,
     proxy_open_modes: Mutex<Vec<bool>>,
@@ -51,6 +52,7 @@ impl LocalAdaptiveTestDispatcher {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             epoch: AtomicU64::new(1),
+            sources: Mutex::new(HashMap::new()),
             hosts: Mutex::new(HashMap::new()),
             overrides: Mutex::new(HashMap::new()),
             proxy_open_modes: Mutex::new(Vec::new()),
@@ -193,6 +195,11 @@ impl UdpDispatcher for LocalAdaptiveTestDispatcher {
                     .ok_or(UdpDispatchError::Io(std::io::ErrorKind::AddrNotAvailable))?,
             };
             let real_remote = SocketAddr::new(resolved_ip, effective_target.port());
+            let source = self.sources.lock().expect("source policy").get(&real_remote).copied();
+            let binding = weneed_platform_net::PlatformNetwork::default()
+                .udp_egress_selector(None)
+                .select(resolved_ip, source)
+                .map_err(UdpDispatchError::Platform)?;
             Ok(Some(ServerUdpRoutePlan {
                 bucket: UdpRouteBucket {
                     outbound_index,
@@ -202,8 +209,10 @@ impl UdpDispatcher for LocalAdaptiveTestDispatcher {
                 effective_target,
                 outbound_kind: ServerUdpOutboundKind::Direct {
                     real_remote,
-                    resolved_bind_opt: None,
-                    route_network_selection: None,
+                    binding: crate::udp_hooks::ServerDirectUdpBinding {
+                        egress: binding,
+                        group_cancel: None,
+                    },
                     route_udp_noise: None,
                     udp_connect: false,
                 },
@@ -225,7 +234,7 @@ impl UdpDispatcher for LocalAdaptiveTestDispatcher {
             } else {
                 IpAddr::V4(Ipv4Addr::LOCALHOST)
             };
-            let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            let socket = UdpSocket::bind(SocketAddr::new(request.binding.egress.source().unwrap_or(bind_ip), 0)).await?;
             Ok(BoundServerDirectUdpSocket {
                 socket: Arc::new(socket),
                 lease: None,
@@ -376,6 +385,41 @@ async fn recv_reply_timeout(
     timeout: Duration,
 ) -> Option<AdaptiveUdpReply> {
     tokio::time::timeout(timeout, rx.recv()).await.ok().flatten()
+}
+
+#[tokio::test]
+async fn endpoint_independent_mapping_shares_only_an_equivalent_binding() {
+    let dispatcher = LocalAdaptiveTestDispatcher::new();
+    let mut listeners = Vec::new();
+    for _ in 0..3 {
+        listeners.push(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("receiver"));
+    }
+    let selected = listeners[1].local_addr().expect("selected receiver");
+    dispatcher.sources.lock().expect("source policy").insert(
+        selected, IpAddr::V4(Ipv4Addr::LOCALHOST),
+    );
+    let (pool, _rx) = AdaptiveUdpNatPool::new(AdaptiveUdpNatConfig::new(
+        dispatcher, None, None, None, None, InboundPrincipal::default(),
+        NativeTunUdpNatPlan::default(), CancellationToken::new(),
+    ));
+    let mut observed = Vec::new();
+    for (payload, index) in [0, 1, 2, 1].into_iter().enumerate() {
+        let listener = &listeners[index];
+        let addr = listener.local_addr().expect("destination");
+        let byte = u8::try_from(payload).expect("short sequence");
+        pool.send_to(ip_dest(addr.ip(), addr.port()), vec![byte]).await.expect("send");
+        let mut buf = [0; 2];
+        let (length, peer) = tokio::time::timeout(Duration::from_secs(30), listener.recv_from(&mut buf))
+            .await.expect("delivery bound").expect("datagram");
+        assert_eq!(&buf[..length], &[byte]);
+        observed.push(peer);
+    }
+    assert_eq!(observed[0], observed[2]);
+    assert_eq!(observed[1], observed[3]);
+    assert_ne!(observed[0], observed[1]);
+    assert_eq!(pool.stats_snapshot().active_direct_sockets, 2);
+    pool.close().await;
+    assert_eq!(pool.stats_snapshot().active_direct_sockets, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

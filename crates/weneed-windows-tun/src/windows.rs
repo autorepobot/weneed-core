@@ -256,15 +256,7 @@ impl Session {
 
     fn create_inner(dll: &Path, options: CreateOptions) -> io::Result<Self> {
         let before = adapter_snapshot()?;
-        if before
-            .iter()
-            .any(|item| item.name.eq_ignore_ascii_case(&options.name) || item.guid == options.guid)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "requested TUN identity already exists",
-            ));
-        }
+        crate::identity::require_available(&before, &options)?;
         let api = Api::load(dll)?;
         let name = wide_nul_checked(&options.name, "adapter name contains interior NUL")?;
         let kind: Vec<u16> = "WeneedTcp".encode_utf16().chain(Some(0)).collect();
@@ -482,12 +474,7 @@ impl AdapterHold {
     /// Returns inventory, identity, DLL, or adapter-open failures.
     pub fn open(dll: &Path, receipt: &CreationReceipt) -> io::Result<Self> {
         let current = adapter_snapshot()?;
-        if !current.iter().any(|item| {
-            item.guid == receipt.guid
-                && item.name == receipt.name
-                && item.luid == receipt.luid
-                && item.interface_index == receipt.interface_index
-        }) {
+        if !crate::identity::owned_adapter_present(&current, receipt)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "adapter hold requires the exact live creation identity",
@@ -536,28 +523,8 @@ pub fn close_recovered_adapter(
     before: &[AdapterIdentity],
 ) -> io::Result<CloseVerification> {
     let current = adapter_snapshot()?;
-    let matching: Vec<_> = current
-        .iter()
-        .filter(|item| item.guid == receipt.guid || item.name.eq_ignore_ascii_case(&receipt.name))
-        .collect();
-    if matching.is_empty() {
+    if !crate::identity::owned_adapter_present(&current, receipt)? {
         return Ok(verify_adapter_closed(receipt, before));
-    }
-    let [single] = matching.as_slice() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recovered adapter identity is ambiguous or changed",
-        ));
-    };
-    if single.guid != receipt.guid
-        || single.name != receipt.name
-        || single.luid != receipt.luid
-        || single.interface_index != receipt.interface_index
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recovered adapter identity is ambiguous or changed",
-        ));
     }
     let api = Api::load(dll)?;
     let name = wide_nul_checked(&receipt.name, "adapter receipt name contains interior NUL")?;

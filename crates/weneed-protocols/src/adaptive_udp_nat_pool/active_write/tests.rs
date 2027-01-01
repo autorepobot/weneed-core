@@ -133,8 +133,7 @@ impl crate::udp_hooks::UdpDispatcher for Routes {
                 },
                 outbound_kind: ServerUdpOutboundKind::Direct {
                     real_remote: self.peer,
-                    resolved_bind_opt: None,
-                    route_network_selection: None,
+                    binding: crate::udp_hooks::ServerDirectUdpBinding::default(),
                     route_udp_noise: None,
                     udp_connect: false,
                 },

@@ -10,7 +10,9 @@ use std::time::Instant;
 use socket2::{Protocol, SockAddr, Type};
 use weneed_reality_server_flight::CancellationToken;
 
-use super::connect_attempt::{check_lifetime, check_lifetime_counted, selected_lease_source};
+use super::connect_attempt::{
+    check_lifetime, check_lifetime_counted, selected_lease_source, selected_path_source,
+};
 #[cfg(any(
     feature = "udp-relay",
     feature = "transport-httpupgrade",
@@ -225,6 +227,20 @@ impl PlatformNetwork {
         )
     }
 
+    fn direct_udp_binding(
+        &self,
+        requested: Option<IpAddr>,
+        ipv4: bool,
+    ) -> Result<(Option<crate::PathLease>, Option<IpAddr>), PlatformNetworkError> {
+        let candidate = self.authority.begin_candidate()
+            .map_err(PlatformNetworkError::NetworkAdmission)?;
+        let source = selected_path_source(candidate.path(), requested, ipv4)?;
+        let lease = self.authority.commit_udp_binding(candidate, source, requested.is_some())
+            .map_err(PlatformNetworkError::NetworkAdmission)?;
+        // Apply the same per-instance path validation as for supplied leases.
+        Ok((self.socket_path_lease(Some(&lease))?, source))
+    }
+
     fn create_bound_udp_configured(
         &self,
         purpose: PlatformNetworkPurpose,
@@ -242,7 +258,6 @@ impl PlatformNetwork {
             self.check_tun_self_loop(ip)?;
         }
         self.ensure_covered(purpose)?;
-        let path_lease = self.socket_path_lease(supplied_lease)?;
         let mut needs_freebind = options.explicit_needs_freebind;
         let requested = (!bind_address.ip().is_unspecified()).then_some(bind_address.ip());
         let (requested, cfg_freebind) = if requested.is_none() && bind_address.port() == 0 {
@@ -251,9 +266,19 @@ impl PlatformNetwork {
             (requested, false)
         };
         needs_freebind |= cfg_freebind;
-        let source = path_lease.as_ref().map_or(Ok(requested), |lease| {
-            selected_lease_source(lease, requested, bind_address.is_ipv4())
-        })?;
+        let (path_lease, source) = if purpose == PlatformNetworkPurpose::FreedomUdp
+            && options.target_ip.is_some()
+            && supplied_lease.is_none()
+            && self.inner.policy.requires_network_path()
+        {
+            self.direct_udp_binding(requested, bind_address.is_ipv4())?
+        } else {
+            let lease = self.socket_path_lease(supplied_lease)?;
+            let source = lease.as_ref().map_or(Ok(requested), |lease| {
+                selected_lease_source(lease, requested, bind_address.is_ipv4())
+            })?;
+            (lease, source)
+        };
         if source.is_some_and(|source| source.is_ipv4() != bind_address.is_ipv4()) {
             return Err(PlatformNetworkError::SourceFamilyMismatch);
         }
@@ -504,7 +529,7 @@ impl PlatformNetwork {
                 std::borrow::Cow::Borrowed(self)
             }
         } else {
-            self.select_udp_outbound_platform(None, target.ip())
+            self.select_udp_outbound_platform(None, target.ip())?
         };
         let target_scope = match target {
             SocketAddr::V6(v6) if v6.scope_id() != 0 => Some(v6.scope_id()),

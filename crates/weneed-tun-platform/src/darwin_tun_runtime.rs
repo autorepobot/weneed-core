@@ -352,6 +352,9 @@ where
             "Darwin TUN requires between 1 and 16 TUN inbounds",
         ));
     }
+    weneed_config_adapter::TunHostPlatform::MacOs
+        .validate_tun_domain(tuns)
+        .map_err(SystemTunPrepareError::Platform)?;
 
     let fake_ip_ranges = collect_fake_ip_ranges(&config);
     let has_dns = config.dns().is_some();
@@ -1120,9 +1123,8 @@ mod tests {
                         "stack": "smoltcp",
                         "dns": {"mode": "disabled"},
                         "route": {
-                            "autoRoute": true,
-                            "autoDetectInterface": false,
-                            "strictRoute": true
+                            "autoRoute": false,
+                            "autoDetectInterface": false
                         }
                     }
                 }
@@ -1147,6 +1149,8 @@ mod tests {
         assert!(prep.system_proxy.is_none());
         assert!(prep.prepared.pac_proxy.is_some());
         assert_eq!(prep.prepared.devices.len(), 2);
+        assert!(prep.prepared.devices[0].tun.route().auto_route());
+        assert!(!prep.prepared.devices[1].tun.route().auto_route());
 
         let mut candidate = cfg;
         let range_error = "Darwin TUN interfaceName unit must be in 0..=32767";
@@ -1185,7 +1189,7 @@ mod tests {
             prep.prepared.devices[0].tun.ipv6_addresses(),
             true,
         )
-        .unwrap();
+        .expect("strict dual-stack route plan");
         assert!(d0_routes.v4_if.contains(&"0.0.0.0/2".to_owned()));
         assert!(d0_routes.v4_if.contains(&"192.0.0.0/2".to_owned()));
         assert!(d0_routes.v6_if.contains(&"::/2".to_owned()));
@@ -1199,8 +1203,8 @@ mod tests {
             prep.prepared.devices[1].tun.ipv6_addresses(),
             true,
         )
-        .unwrap();
-        assert_eq!(d1_routes.v6_reject, vec!["::/1".to_owned(), "8000::/1".to_owned()]);
+        .expect("manual device route plan");
+        assert_eq!(d1_routes, PlannedDarwinRoutes::default());
 
         let proxy_scutil = build_darwin_scutil_proxies_script(
             "utun10",
@@ -1217,6 +1221,38 @@ mod tests {
             &["corp.example".to_owned()],
         );
         assert!(dns_scutil.contains("SupplementalMatchDomains * corp.example"));
+    }
+
+    #[test]
+    fn darwin_strict_ipv4_owner_rejects_both_ipv6_halves() {
+        let cfg = serde_json::json!({
+            "general": {"schema": {"major": 1, "minor": 0}},
+            "inbound": [{
+                "tag": "v4-only",
+                "protocol": "tun",
+                "settings": {
+                    "interfaceName": "utun11",
+                    "address": ["172.20.0.1/30"],
+                    "stack": "smoltcp",
+                    "dns": {"mode": "disabled"},
+                    "route": {"autoRoute": true, "autoDetectInterface": false, "strictRoute": true}
+                }
+            }],
+            "outbound": [{"tag": "d", "protocol": "direct"}],
+            "route": {"final": "d"}
+        });
+        let plan = parse_native_config_json_for_platform(
+            &cfg.to_string(),
+            None,
+            TunHostPlatform::MacOs,
+        )
+        .expect("single strict IPv4 device");
+        let tun = plan.tun().expect("IPv4 route owner");
+        let routes = plan_darwin_routes(tun, tun.ipv4_addresses(), tun.ipv6_addresses(), true)
+            .expect("strict IPv4 route plan");
+        assert_eq!(routes.v4_reject, [] as [String; 0]);
+        assert_eq!(routes.v6_if, [] as [String; 0]);
+        assert_eq!(routes.v6_reject, ["::/1", "8000::/1"]);
     }
 
     #[test]

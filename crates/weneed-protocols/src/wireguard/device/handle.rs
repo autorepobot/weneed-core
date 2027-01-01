@@ -176,6 +176,10 @@ pub struct WgPeerSnapshot {
 }
 
 pub(super) enum DeviceCmd {
+    #[cfg(all(feature = "test-support", feature = "experimental-vless-raw-async"))]
+    HoldForTest { ready: oneshot::Sender<()>, resume: oneshot::Receiver<()> },
+    #[cfg(feature = "experimental-vless-raw-async")]
+    ManagePeer(super::management::PeerWork),
     InitiateAllHandshakes {
         only_keepalive: bool,
         reply: oneshot::Sender<()>,
@@ -192,6 +196,7 @@ pub(super) enum DeviceCmd {
     UpdatePeerEndpointCandidates {
         public_key: [u8; 32],
         candidates: Vec<SocketAddr>,
+        lookup_owner: Option<std::sync::Weak<()>>,
     },
     OuterSendUnreachable {
         endpoint: SocketAddr,
@@ -481,6 +486,15 @@ impl Drop for WgDevice {
 }
 
 impl WgDeviceHandle {
+    #[cfg(all(feature = "test-support", feature = "experimental-vless-raw-async"))]
+    pub(in crate::wireguard) async fn hold_for_test(&self) -> Option<oneshot::Sender<()>> {
+        let (ready, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.cmd_tx.send(DeviceCmd::HoldForTest { ready, resume }).await.ok()?;
+        entered.await.ok()?;
+        Some(release)
+    }
+
     #[must_use]
     pub fn counters(&self) -> WgDeviceCounters {
         self.shared_counters.snapshot()
@@ -569,11 +583,21 @@ impl WgDeviceHandle {
         public_key: [u8; 32],
         candidates: Vec<SocketAddr>,
     ) {
+        self.queue_peer_endpoint_candidates(public_key, candidates, None).await;
+    }
+
+    pub(in crate::wireguard) async fn queue_peer_endpoint_candidates(
+        &self,
+        public_key: [u8; 32],
+        candidates: Vec<SocketAddr>,
+        lookup_owner: Option<std::sync::Weak<()>>,
+    ) {
         if self
             .cmd_tx
             .send(DeviceCmd::UpdatePeerEndpointCandidates {
                 public_key,
                 candidates,
+                lookup_owner,
             })
             .await
             .is_err()

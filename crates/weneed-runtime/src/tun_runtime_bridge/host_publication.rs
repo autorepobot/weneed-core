@@ -7,6 +7,8 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+#[cfg(feature = "quic")]
+use crate::tcp_outbound::raw::{IdleQuicPools, IdleQuicRelease};
 use weneed_tun_platform::tun_core::CoreStop;
 use weneed_tun_platform::tun_hooks::SystemTunStartError;
 
@@ -39,6 +41,8 @@ impl Phase {
 #[derive(Default)]
 struct State {
     phase: Mutex<Phase>,
+    #[cfg(feature = "quic")]
+    idle: OnceLock<IdleQuicPools>,
     rollback: OnceLock<Instant>,
     auxiliary: OnceLock<Vec<&'static str>>,
     #[cfg(test)]
@@ -49,6 +53,19 @@ struct State {
 pub(crate) struct TunStartup(Arc<State>);
 
 impl TunStartup {
+    #[cfg(feature = "quic")]
+    pub(super) fn observe_pools(&self, sweep: IdleQuicPools) -> io::Result<()> {
+        self.0.idle.set(sweep).map_err(|_| io::Error::other("TUN pools already registered"))
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn retire_idle(&self) -> IdleQuicRelease {
+        if !matches!(*self.phase(), Phase::Published) {
+            return IdleQuicRelease::default();
+        }
+        self.0.idle.get().map_or_default(IdleQuicPools::begin)
+    }
+
     fn phase(&self) -> MutexGuard<'_, Phase> {
         self.0
             .phase

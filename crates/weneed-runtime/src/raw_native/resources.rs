@@ -19,6 +19,11 @@ pub(crate) struct RelayOwners {
 }
 
 impl RelayOwners {
+    #[cfg(all(feature = "quic", feature = "tun-tcp"))]
+    pub(crate) fn quic_idle_sweep(&self) -> weneed_quic_transport::runtime::IdleSweep {
+        self.quic.idle_sweep()
+    }
+
     #[cfg(feature = "transport-anytls")]
     pub(crate) fn idle_pools(&self) -> crate::anytls_client::IdleDrain {
         self.anytls.idle_drain()

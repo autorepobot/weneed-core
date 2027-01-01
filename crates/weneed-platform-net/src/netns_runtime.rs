@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(test, all(target_os = "linux", feature = "tun-tcp")))]
+mod tun_domains;
+
 static PID_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Host Linux capability class observed when evaluating `CLONE_NEWUSER` / `CLONE_NEWNET` eligibility.

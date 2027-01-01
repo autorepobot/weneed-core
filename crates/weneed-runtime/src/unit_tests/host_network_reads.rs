@@ -8,12 +8,23 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use weneed_config_adapter::parse_native_config_json;
-use weneed_routing_core::{FirstAddress, HostNetworkEnvProvider, HostNetworkSnapshot};
+use weneed_routing_core::{
+    FirstAddress, HostNetworkEnvProvider, HostNetworkRead, HostNetworkSnapshot,
+};
 
 #[derive(Debug, Default)]
-struct Observations(AtomicUsize);
+struct Observations(AtomicUsize, AtomicUsize);
 
 impl HostNetworkEnvProvider for Observations {
+    fn begin_read(&self) -> HostNetworkRead {
+        self.1.fetch_add(1, Ordering::AcqRel);
+        let view = self.shared_snapshot();
+        HostNetworkRead::Pending(Box::pin(async move {
+            tokio::task::yield_now().await;
+            view
+        }))
+    }
+
     fn snapshot(&self) -> HostNetworkSnapshot {
         self.0.fetch_add(1, Ordering::AcqRel);
         HostNetworkSnapshot {
@@ -169,8 +180,8 @@ fn static_precheck_preserves_explicit_attributes_and_skips_unneeded_observations
 }
 
 #[cfg(feature = "udp-relay")]
-#[test]
-fn unaddressed_datagram_precheck_observes_only_its_own_network_predicates() {
+#[tokio::test]
+async fn unaddressed_datagram_precheck_observes_only_its_own_network_predicates() {
     use weneed_protocols::udp_hooks::UnaddressedMultiTargetUdpRequest;
     use weneed_routing_core::InboundProtocol;
     for need in [true, false] {
@@ -196,11 +207,13 @@ fn unaddressed_datagram_precheck_observes_only_its_own_network_predicates() {
             scope: None,
         };
         let result = dispatcher
-            .try_plan_unaddressed_udp(&req, |_| true)
+            .try_plan_unaddressed_udp(&req, &CancellationToken::new(), |_| true)
+            .await
             .expect("prepare datagram route")
             .expect("unambiguous group");
         assert_eq!(result.outbound_index, 1);
         assert_eq!(reads.0.load(Ordering::Acquire), usize::from(need));
+        assert_eq!(reads.1.load(Ordering::Acquire), usize::from(need));
     }
 }
 
@@ -237,6 +250,7 @@ async fn asynchronous_routing_keeps_one_observation_for_all_subrule_predicates()
             "{outcome:?}"
         );
         assert_eq!(reads.0.load(Ordering::Acquire), usize::from(need));
+        assert_eq!(reads.1.load(Ordering::Acquire), usize::from(need));
     }
 }
 

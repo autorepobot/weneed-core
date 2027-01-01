@@ -26,12 +26,14 @@ use crate::tls_client_auth::ClientCertificateAdmission;
 
 mod bridge;
 mod events;
+mod capabilities;
 mod generation;
 mod grpc_wire;
 mod handlers;
 mod http_wire;
 mod listener_io;
 mod outbounds;
+mod reload_status;
 mod rule_sets;
 mod selection;
 mod server;
@@ -47,6 +49,7 @@ pub use bridge::{
 };
 pub use generation::{ReloadReservation, RuntimeGenerationState, RuntimeMutationError};
 pub use outbounds::ApiOutboundCatalog;
+pub use reload_status::{ApiCutoverFailure, ApiReloadRecovery};
 pub use rule_sets::{
     ApiRuleSetControl, ApiRuleSetEntry, RuleSetCheck, RuleSetConsumerStatus, RuleSetRefreshError,
     RuleSetRefreshFuture, RuleSetStatus,

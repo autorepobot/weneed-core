@@ -127,6 +127,7 @@ async fn directory_server(
     listener: TcpListener,
     base: String,
     reply: DirectoryReply,
+    blocked: Option<std::path::PathBuf>,
     stop: CancellationToken,
 ) -> io::Result<usize> {
     let mut count = 0;
@@ -137,6 +138,11 @@ async fn directory_server(
             incoming = listener.accept() => incoming?,
         };
         read_directory_request(&mut stream).await?;
+        if let Some(path) = &blocked {
+            // Block the exact destination only after a verified generation
+            // has initiated the ARI request.
+            std::fs::create_dir(path)?;
+        }
         let (status, body) = match reply {
             DirectoryReply::NoRenewalInfo => (
                 "200 OK",
@@ -182,7 +188,6 @@ fn run_backoff_case(reply: DirectoryReply, block_metadata: bool) {
     std::fs::create_dir(&data_dir).expect("create ACME directory");
     let warnings = data_root.join("warnings.log");
     let log = block_metadata.then(|| {
-        std::fs::create_dir(data_dir.join("cert.meta.json")).expect("block renewal metadata");
         super::super::fixtures::warning_log(&warnings)
     });
 
@@ -249,18 +254,24 @@ fn run_backoff_case(reply: DirectoryReply, block_metadata: bool) {
             detour_solely_self_dependent: false,
         };
         let fp = fingerprint_acme(&acme_plan);
+        let (issued_at_unix, expires_at_unix) =
+            cert_validity_unix(&cert_der).expect("issued leaf dates");
         let meta = PersistedCertMetadataWire {
             provider_kind: "acme".to_owned(),
-            issued_at_unix: now.saturating_sub(1000),
-            expires_at_unix: now + 86_400,
-            domains_fingerprint: fp,
-            ari_cert_id: Some("cid-1".to_owned()),
+            issued_at_unix,
+            expires_at_unix,
+            domains_fingerprint: fp.clone(),
+            ari_cert_id: Some(compute_ari_cert_id(&cert_der).expect("issued renewal id")),
             ari_next_check_unix: Some(1),
             ari_window_start_unix: None,
             ari_window_end_unix: None,
             ari_selected_renew_unix: Some(now + 20_000),
             ari_last_replaced_cert_id: None,
         };
+        let store = super::super::generation::Store::acme(&acme_plan, &fp);
+        store.publish_peer(&pem_encode("CERTIFICATE", &cert_der), key1.pem_str(), &meta)
+            .expect("initial generation");
+        let schedule = store.schedule_path_for_test().expect("selected schedule");
         let slot = Arc::new(DynamicCertSlot::new("ari-nori-slot".into(), false));
         slot.set_certified_key(
             CertifiedKey::new(
@@ -276,6 +287,7 @@ fn run_backoff_case(reply: DirectoryReply, block_metadata: bool) {
             listener,
             base.clone(),
             reply,
+            block_metadata.then(|| schedule.clone()),
             srv_stop.clone(),
         ));
 
@@ -357,11 +369,14 @@ fn run_backoff_case(reply: DirectoryReply, block_metadata: bool) {
         assert_eq!(meta.ari_next_check_unix, Some(poll_time + 60));
         assert_eq!(meta.ari_selected_renew_unix, Some(now + 20_000));
         if block_metadata {
+            assert!(schedule.is_dir(), "the server blocked this generation after lookup");
             let diagnostic = std::fs::read_to_string(warnings).expect("renewal warning");
             assert!(
                 diagnostic.trim() == "WARN [certificates] ACME renewal metadata could not be saved; keeping the in-memory schedule",
                 "expected only a fixed, non-sensitive renewal warning"
             );
+        } else {
+            assert!(schedule.is_file(), "the ARI update was not made durable");
         }
     });
     std::fs::remove_dir_all(&data_root).expect("remove isolated ACME fixture");

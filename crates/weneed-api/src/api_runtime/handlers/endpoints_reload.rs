@@ -5,7 +5,7 @@ use super::*;
 use crate::api_runtime::ApiReloadOutcome;
 use super::inbounds::{
     get_inbound_accounts_or_503, map_inbound_account_err, merge_expected_gen,
-    parse_if_match_gen, push_warnings_json,
+    parse_if_match_gen,
 };
 
 pub(super) fn handle_list_endpoints(
@@ -16,8 +16,12 @@ pub(super) fn handle_list_endpoints(
         Ok(m) => m,
         Err(unavailable) => return unavailable,
     };
-    let (config_gen, has_mut) = state.bridge.generation_state().snapshot();
-    let list = mgr.list_endpoints();
+    let (config_gen, has_mut, list) = match state.bridge.read_endpoint_view(
+        &mgr, &state.auth_revoke, |accounts| Ok(accounts.list_endpoints()),
+    ) {
+        Ok(view) => view,
+        Err(err) => return map_inbound_account_err(err, cors_headers),
+    };
     let mut s = String::with_capacity(256);
     let _ = write!(
         s,
@@ -41,8 +45,23 @@ pub(super) fn handle_list_endpoints(
     DispatchOutcome::json(StatusCode::OK, s, cors_headers)
 }
 
-#[allow(clippy::too_many_lines, reason = "central dispatcher for /api/v1/endpoints/* peer CRUD and session controls")]
-pub(super) fn handle_endpoint_subroute(
+// Only collection queries match a name. Single-object paths always carry
+// the opaque account ID returned by the collection or a confirmed mutation.
+fn exact_peer_name(query: Option<&str>) -> Result<Option<String>, &'static str> {
+    let mut names = query.unwrap_or_default().split('&').filter_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == "name").then_some(value)
+    });
+    let name = names.next();
+    if names.next().is_some() {
+        return Err("multiple peer name filters");
+    }
+    name.map(percent_decode)
+        .transpose()
+        .map_err(|()| "invalid percent-encoded peer name")
+}
+
+pub(super) async fn handle_endpoint_subroute(
     method: &Method,
     path: &str,
     state: &ApiEndpointState,
@@ -69,16 +88,21 @@ pub(super) fn handle_endpoint_subroute(
                 Err(unavailable) => return unavailable,
             };
             if matches!(*method, Method::GET | Method::HEAD) {
-                let (config_gen, has_mut) = state.bridge.generation_state().snapshot();
-                let (endpoint_type, peers) = match mgr.list_endpoint_peers(&tag) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return map_inbound_account_err(
-                            RuntimeMutationError::Inner(e),
-                            cors_headers,
-                        );
-                    }
+                let name = match exact_peer_name(req.query.as_deref()) {
+                    Ok(filter) => filter,
+                    Err(message) => return DispatchOutcome::json_err(
+                        StatusCode::BAD_REQUEST, message, cors_headers,
+                    ),
                 };
+                let (config_gen, has_mut, (endpoint_type, mut peers)) = match state.bridge.read_endpoint_view(
+                    &mgr, &state.auth_revoke, |accounts| accounts.list_endpoint_peers(&tag),
+                ) {
+                    Ok(view) => view,
+                    Err(err) => return map_inbound_account_err(err, cors_headers),
+                };
+                if let Some(name) = name.as_deref() {
+                    peers.retain(|peer| peer.name.as_ref() == name);
+                }
                 let mut s = String::with_capacity(256);
                 let _ = write!(
                     s,
@@ -131,32 +155,13 @@ pub(super) fn handle_endpoint_subroute(
             };
             let res = state
                 .bridge
-                .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.add_endpoint_peer(&tag, &parsed));
+                .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
+                    mgr.prepare_endpoint_create(&tag, &parsed)
+                }).await;
             match res {
-                Ok((
-                    new_gen,
-                    EndpointPeerMutationResult {
-                        tag,
-                        endpoint_type,
-                        peer,
-                        kicked_sessions,
-                        warnings,
-                    },
-                )) => {
-                    let mut s = String::with_capacity(256);
-                    let _ = write!(
-                        s,
-                        "{{\"ok\":true,\"configGen\":{new_gen},\"hasRuntimeMutations\":true,\"endpoint\":"
-                    );
-                    push_json_str(&mut s, &tag);
-                    s.push_str(",\"type\":");
-                    push_json_str(&mut s, endpoint_type);
-                    let _ = write!(s, ",\"kickedSessions\":{kicked_sessions},\"peer\":");
-                    peer.push_json(&mut s);
-                    push_warnings_json(&mut s, &warnings);
-                    s.push('}');
-                    DispatchOutcome::json(StatusCode::CREATED, s, cors_headers)
-                }
+                Ok((version, _, result)) => DispatchOutcome::json(
+                    StatusCode::CREATED, peer_receipts::mutation(version, &result), cors_headers,
+                ),
                 Err(err) => map_inbound_account_err(err, cors_headers),
             }
         }
@@ -180,15 +185,11 @@ pub(super) fn handle_endpoint_subroute(
                 Err(unavailable) => return unavailable,
             };
             if matches!(*method, Method::GET | Method::HEAD) {
-                let (config_gen, has_mut) = state.bridge.generation_state().snapshot();
-                let peer = match mgr.get_endpoint_peer(&tag, &id) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return map_inbound_account_err(
-                            RuntimeMutationError::Inner(e),
-                            cors_headers,
-                        );
-                    }
+                let (config_gen, has_mut, peer) = match state.bridge.read_endpoint_view(
+                    &mgr, &state.auth_revoke, |accounts| accounts.get_endpoint_peer(&tag, &id),
+                ) {
+                    Ok(view) => view,
+                    Err(err) => return map_inbound_account_err(err, cors_headers),
                 };
                 let mut s = String::with_capacity(256);
                 let _ = write!(
@@ -229,32 +230,13 @@ pub(super) fn handle_endpoint_subroute(
                 };
                 let res = state
                     .bridge
-                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.patch_endpoint_peer(&tag, &id, &parsed));
+                    .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
+                        mgr.prepare_endpoint_patch(&tag, &id, &parsed)
+                    }).await;
                 return match res {
-                    Ok((
-                        new_gen,
-                        EndpointPeerMutationResult {
-                            tag,
-                            endpoint_type,
-                            peer,
-                            kicked_sessions,
-                            warnings,
-                        },
-                    )) => {
-                        let mut s = String::with_capacity(256);
-                        let _ = write!(
-                            s,
-                            "{{\"ok\":true,\"configGen\":{new_gen},\"hasRuntimeMutations\":true,\"endpoint\":"
-                        );
-                        push_json_str(&mut s, &tag);
-                        s.push_str(",\"type\":");
-                        push_json_str(&mut s, endpoint_type);
-                        let _ = write!(s, ",\"kickedSessions\":{kicked_sessions},\"peer\":");
-                        peer.push_json(&mut s);
-                        push_warnings_json(&mut s, &warnings);
-                        s.push('}');
-                        DispatchOutcome::json(StatusCode::OK, s, cors_headers)
-                    }
+                    Ok((version, _, result)) => DispatchOutcome::json(
+                        StatusCode::OK, peer_receipts::mutation(version, &result), cors_headers,
+                    ),
                     Err(err) => map_inbound_account_err(err, cors_headers),
                 };
             }
@@ -286,34 +268,13 @@ pub(super) fn handle_endpoint_subroute(
                 };
                 let res = state
                     .bridge
-                    .mutate_accounts(expected, &mgr, &state.auth_revoke, || mgr.delete_endpoint_peer(&tag, &id));
+                    .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
+                        mgr.prepare_endpoint_delete(&tag, &id)
+                    }).await;
                 return match res {
-                    Ok((
-                        new_gen,
-                        EndpointPeerDeleteResult {
-                            tag,
-                            endpoint_type,
-                            account_id,
-                            remaining_peers,
-                            kicked_sessions,
-                        },
-                    )) => {
-                        let mut s = String::with_capacity(256);
-                        let _ = write!(
-                            s,
-                            "{{\"ok\":true,\"configGen\":{new_gen},\"hasRuntimeMutations\":true,\"endpoint\":"
-                        );
-                        push_json_str(&mut s, &tag);
-                        s.push_str(",\"type\":");
-                        push_json_str(&mut s, endpoint_type);
-                        s.push_str(",\"accountId\":");
-                        push_json_str(&mut s, &account_id);
-                        let _ = write!(
-                            s,
-                            ",\"remainingPeers\":{remaining_peers},\"kickedSessions\":{kicked_sessions}}}"
-                        );
-                        DispatchOutcome::json(StatusCode::OK, s, cors_headers)
-                    }
+                    Ok((version, _, result)) => DispatchOutcome::json(
+                        StatusCode::OK, peer_receipts::deletion(version, &result), cors_headers,
+                    ),
                     Err(err) => map_inbound_account_err(err, cors_headers),
                 };
             }
@@ -324,79 +285,58 @@ pub(super) fn handle_endpoint_subroute(
             )
         }
         [raw_tag, "peers" | "users", raw_id, "kick"] => {
-            if *method != Method::POST {
-                return DispatchOutcome::json_err(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "POST required",
-                    cors_headers,
-                );
-            }
-            if state.read_only {
-                return DispatchOutcome::json_err(
-                    StatusCode::FORBIDDEN,
-                    "endpoint is readOnly",
-                    cors_headers,
-                );
-            }
-            let Ok(tag) = percent_decode(raw_tag) else {
-                return DispatchOutcome::json_err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid percent-encoded endpoint tag",
-                    cors_headers,
-                );
-            };
-            let Ok(id) = percent_decode(raw_id) else {
-                return DispatchOutcome::json_err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid percent-encoded peer id",
-                    cors_headers,
-                );
-            };
-            let if_match_gen = match parse_if_match_gen(&req.headers) {
-                Ok(g) => g,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                }
-            };
-            let parsed = match parse_api_user_kick_request(&req.body) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers);
-                }
-            };
-            let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
-                Ok(e) => e,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                }
-            };
-            let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
-                Ok(m) => m,
-                Err(unavailable) => return unavailable,
-            };
-            let res = state
-                .bridge
-                .generation_state()
-                .try_checked(expected, |_, _| mgr.kick_endpoint_peer(&tag, &id));
-            match res {
-                Ok((config_gen, has_mut, (endpoint_type, account_id, kicked_sessions))) => {
-                    let mut s = String::with_capacity(192);
-                    let _ = write!(
-                        s,
-                        "{{\"ok\":true,\"configGen\":{config_gen},\"hasRuntimeMutations\":{has_mut},\"endpoint\":"
-                    );
-                    push_json_str(&mut s, &tag);
-                    s.push_str(",\"type\":");
-                    push_json_str(&mut s, endpoint_type);
-                    s.push_str(",\"accountId\":");
-                    push_json_str(&mut s, &account_id);
-                    let _ = write!(s, ",\"kickedSessions\":{kicked_sessions}}}");
-                    DispatchOutcome::json(StatusCode::OK, s, cors_headers)
-                }
-                Err(err) => map_inbound_account_err(err, cors_headers),
-            }
+            handle_peer_kick(method, raw_tag, raw_id, state, req, cors_headers).await
         }
         _ => DispatchOutcome::json_err(StatusCode::NOT_FOUND, "not found", cors_headers),
+    }
+}
+
+async fn handle_peer_kick(
+    method: &Method,
+    raw_tag: &str,
+    raw_id: &str,
+    state: &ApiEndpointState,
+    req: &ParsedHttpRequest,
+    cors_headers: Vec<(String, String)>,
+) -> DispatchOutcome {
+    if *method != Method::POST {
+        return DispatchOutcome::json_err(StatusCode::METHOD_NOT_ALLOWED, "POST required", cors_headers);
+    }
+    if state.read_only {
+        return DispatchOutcome::json_err(StatusCode::FORBIDDEN, "endpoint is readOnly", cors_headers);
+    }
+    let Ok(tag) = percent_decode(raw_tag) else {
+        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "invalid percent-encoded endpoint tag", cors_headers);
+    };
+    let Ok(id) = percent_decode(raw_id) else {
+        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "invalid percent-encoded peer id", cors_headers);
+    };
+    let if_match_gen = match parse_if_match_gen(&req.headers) {
+        Ok(g) => g,
+        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers),
+    };
+    let parsed = match parse_api_user_kick_request(&req.body) {
+        Ok(p) => p,
+        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers),
+    };
+    let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
+        Ok(e) => e,
+        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers),
+    };
+    let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
+        Ok(m) => m,
+        Err(unavailable) => return unavailable,
+    };
+    let result = state.bridge.submit_peer(expected, &mgr, &state.auth_revoke, false, || {
+        mgr.prepare_endpoint_kick(&tag, &id)
+    }).await;
+    match result {
+        Ok((version, dirty, (endpoint_type, account, count))) => DispatchOutcome::json(
+            StatusCode::OK,
+            peer_receipts::kick(version, dirty, &tag, endpoint_type, &account, count),
+            cors_headers,
+        ),
+        Err(err) => map_inbound_account_err(err, cors_headers),
     }
 }
 
@@ -511,10 +451,31 @@ fn render_reload_failure(
         ApiReloadFailure::Start(msg) => {
             DispatchOutcome::json_err(StatusCode::INTERNAL_SERVER_ERROR, &msg, cors_headers)
         }
+        ApiReloadFailure::Cutover(receipt) => DispatchOutcome::json_err(
+            StatusCode::INTERNAL_SERVER_ERROR, &receipt.to_string(), cors_headers,
+        ),
         ApiReloadFailure::Unavailable => DispatchOutcome::json_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "reload service unavailable",
             cors_headers,
         ),
+    }
+}
+
+#[test]
+fn cutover_failure_reports_the_confirmed_host_status() {
+    use crate::api_runtime::{ApiCutoverFailure as Phase, ApiReloadRecovery as ResultState};
+    for (receipt, expected) in [
+        (Phase::StatePublication(Some(ResultState::Rebuilt)), "candidate state publication failed (recovery=rebuilt)"),
+        (Phase::Startup(Some(ResultState::UncleanRollback)), "candidate startup failed (recovery=uncleanRollback)"),
+        (Phase::StatePublication(None), "candidate state publication failed (recovery=unknown)"),
+    ] {
+        let DispatchOutcome::Immediate(reply) =
+            render_reload_failure(ApiReloadFailure::Cutover(receipt), Vec::new())
+        else {
+            panic!("expected a synchronous failure");
+        };
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reply.body, format!(r#"{{"error":"{expected}"}}"#).as_bytes());
     }
 }

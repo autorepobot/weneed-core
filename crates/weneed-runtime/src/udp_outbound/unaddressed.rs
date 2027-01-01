@@ -139,7 +139,7 @@ where
             check_dispatch_lifetime(deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
             let Some(plan) = self
                 .routes
-                .try_plan_unaddressed_udp(&req, |leaf_idx| {
+                .try_plan_unaddressed_udp(&req, cancel, |leaf_idx| {
                     matches!(
                         self.udp_endpoint(leaf_idx),
                         Ok(Endpoint::Relay(adapter))
@@ -147,6 +147,7 @@ where
                                 && adapter.supports_unaddressed_preopen()
                     )
                 })
+                .await
                 .map_err(UdpDispatchError::Dispatch)?
             else {
                 return Ok(None);

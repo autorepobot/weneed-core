@@ -17,6 +17,7 @@ use crate::QuicTransportSnapshot;
 type Runtime = watch::Receiver<Option<Handle>>;
 
 trait Managed: Send + Sync {
+    fn release_unused(&self) -> Option<(Weak<Counters>, usize)>;
     fn bind(&self, runtime: &Runtime);
     fn signal(&self, deadline: Instant);
     fn finish(&self, deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
@@ -24,6 +25,10 @@ trait Managed: Send + Sync {
 }
 
 impl<S: Send + Sync + 'static> Managed for SessionPool<S> {
+    fn release_unused(&self) -> Option<(Weak<Counters>, usize)> {
+        self.release_parked()
+    }
+
     fn bind(&self, runtime: &Runtime) {
         self.bind_owner(runtime.clone());
     }
@@ -64,6 +69,40 @@ impl Monitor {
     }
 }
 
+/// A weak idle drain cannot close admission, abort work or wait for a
+/// supervisor to join. The transport owner retains exclusive shutdown rights.
+pub struct IdleSweep {
+    pools: Vec<Weak<dyn Managed>>,
+}
+
+impl IdleSweep {
+    #[must_use]
+    pub fn begin(&self) -> IdleRetirement {
+        IdleRetirement {
+            sources: self.pools.iter().filter_map(Weak::upgrade)
+                .filter_map(|pool| pool.release_unused()).collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct IdleRetirement {
+    sources: Vec<(Weak<Counters>, usize)>,
+}
+
+impl IdleRetirement {
+    /// Only a hint to keep the existing grace period open. A later dial must
+    /// not make this courtesy wait track a new generation of sockets.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.sources.iter().any(|(source, opened)| {
+            let Some(counters) = source.upgrade() else { return false; };
+            let view = counters.snapshot();
+            view.streams == 0 && view.sockets_opened == *opened && view.sockets_closed < *opened
+        })
+    }
+}
+
 /// Exclusive shutdown rights for the native QUIC pools in one generation.
 #[derive(Default)]
 pub struct SessionOwners {
@@ -72,6 +111,11 @@ pub struct SessionOwners {
 }
 
 impl SessionOwners {
+    #[must_use]
+    pub fn idle_sweep(&self) -> IdleSweep {
+        IdleSweep { pools: self.pools.iter().map(Arc::downgrade).collect() }
+    }
+
     /// A pool belongs to one generation for its entire lifetime.
     ///
     /// # Errors

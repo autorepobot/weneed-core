@@ -288,6 +288,7 @@ fn build_mux_cool_tcp_adapters(
 async fn precheck_mux_cool_tcp_route(
     sub_ctx: &InboundMuxDispatchContext,
     pending: &crate::socks_handshake::PendingSocksConnect,
+    deadline: Instant,
     cr: &mut MuxNatReadAdapter,
     cw: &mut MuxNatWriteAdapter,
     conn_cancel: &CancellationToken,
@@ -297,7 +298,7 @@ async fn precheck_mux_cool_tcp_route(
     }
     match sub_ctx
         .dispatcher
-        .precheck_static_route(pending, sub_ctx.peer_addr, conn_cancel)
+        .precheck_static_route(pending, sub_ctx.peer_addr, deadline, conn_cancel).await
     {
         Ok(()) => true,
         Err(crate::TcpDispatchError::DnsIntercept) if sub_ctx.dispatcher.dns_hijack().is_some() => {
@@ -335,7 +336,7 @@ async fn serve_mux_cool_tcp_substream(args: MuxCoolTcpSubstreamArgs) {
     let deadline = Instant::now() + sub_ctx.establishment_timeout;
     let (mut cr, mut cw) = build_mux_cool_tcp_adapters(sid, up_rx, &w_tx, &conn_cancel, ends);
 
-    if !precheck_mux_cool_tcp_route(&sub_ctx, &pending, &mut cr, &mut cw, &conn_cancel).await {
+    if !precheck_mux_cool_tcp_route(&sub_ctx, &pending, deadline, &mut cr, &mut cw, &conn_cancel).await {
         let _admitted = admitted_policy;
         cw.finish();
         return;

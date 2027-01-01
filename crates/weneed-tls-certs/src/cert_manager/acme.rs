@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use aws_lc_rs::{digest, rand::SecureRandom};
@@ -13,7 +14,7 @@ use weneed_config_adapter::{
     parse_acme_account_json, parse_acme_directory_json,
     parse_acme_renewal_info_json,
     parse_persisted_acme_account_json, parse_zerossl_eab_json,
-    serialize_persisted_acme_account_json, serialize_persisted_cert_metadata_json,
+    serialize_persisted_acme_account_json,
 };
 use weneed_platform_net::log_runtime::{LogRuntime, push_json_str};
 use weneed_reality_server_flight::CancellationToken;
@@ -28,14 +29,16 @@ use crate::live_reload::LiveReloadRegistry;
 use crate::raw_tls_config::certificates;
 
 use super::challenges::CertificateProviderRegistry;
+use super::generation::{Fault, Issuance, Publication};
 use super::store::{
     ARI_DEFAULT_POLL_SECS, CERT_HTTP_TIMEOUT, atomic_write_bytes, atomic_write_private_key,
-    fingerprint_acme, load_warm_cert, persist_issued_cert,
+    fingerprint_acme,
 };
 use super::{PreparedAcmeMeta, emit_cert_log};
 
 mod authorization;
 mod order;
+mod supervisor;
 
 // ---------- ACME + ARI Worker ----------
 
@@ -102,7 +105,29 @@ impl AcmeSession<'_> {
         payload_json: Option<&str>,
         accept: &str,
     ) -> Result<CertHttpResponse, String> {
+        self.post_when(
+            url,
+            use_kid,
+            payload_json,
+            accept,
+            None::<fn() -> Option<()>>,
+        )
+        .await?
+        .ok_or_else(|| "ACME request cancelled before dispatch".to_owned())
+    }
+
+    async fn post_when<P>(
+        &mut self,
+        url: &str,
+        use_kid: bool,
+        payload_json: Option<&str>,
+        accept: &str,
+        permit: Option<impl Fn() -> Option<P>>,
+    ) -> Result<Option<CertHttpResponse>, String> {
         for attempt in 0..3 {
+            if permit.as_ref().is_some_and(|check| check().is_none()) {
+                return Ok(None);
+            }
             let nonce = self.get_nonce().await?;
             let kid_ref = if use_kid {
                 Some(
@@ -116,20 +141,38 @@ impl AcmeSession<'_> {
             let jws = self
                 .account_key
                 .build_acme_jws(url, &nonce, kid_ref, payload_json)?;
-            let resp = self
-                .http
-                .request(
-                    "POST",
-                    url,
-                    &[
-                        ("Content-Type", "application/jose+json"),
-                        ("Accept", accept),
-                    ],
-                    Some(jws.as_bytes()),
-                    CERT_HTTP_TIMEOUT,
-                    self.stop,
-                )
-                .await?;
+            let headers = [
+                ("Content-Type", "application/jose+json"),
+                ("Accept", accept),
+            ];
+            let resp = if let Some(check) = &permit {
+                let Some(response) = self
+                    .http
+                    .post_if(
+                        url,
+                        &headers,
+                        jws.as_bytes(),
+                        CERT_HTTP_TIMEOUT,
+                        self.stop,
+                        check,
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                response
+            } else {
+                self.http
+                    .request(
+                        "POST",
+                        url,
+                        &headers,
+                        Some(jws.as_bytes()),
+                        CERT_HTTP_TIMEOUT,
+                        self.stop,
+                    )
+                    .await?
+            };
             self.nonce = replay_nonce(&resp).map(str::to_owned);
             if resp.status == 400
                 && attempt < 2
@@ -137,7 +180,7 @@ impl AcmeSession<'_> {
             {
                 continue;
             }
-            return Ok(resp);
+            return Ok(Some(resp));
         }
         Err("ACME request exceeded badNonce retries".to_owned())
     }
@@ -171,10 +214,6 @@ pub(super) fn ordered_acme_domains(plan: &NativeAcmePlan) -> Vec<AcmeIdentifierP
     out
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "ACME provider supervisor loop coordinates ARI polling, issuance, 409 alreadyReplaced recovery, and exponential backoff in one linear state machine"
-)]
 pub(super) async fn run_acme_provider_worker(
     acme: PreparedAcmeMeta,
     http: CertHttpClient,
@@ -185,242 +224,30 @@ pub(super) async fn run_acme_provider_worker(
     stop: CancellationToken,
 ) {
     let fp = fingerprint_acme(&acme.plan);
-    let mut backoff = Duration::from_secs(2);
-    let mut ari_backoff_secs = 60u64;
-    let mut cached_dir: Option<weneed_config_adapter::AcmeDirectoryWire> = None;
-    let mut cached_session_key: Option<(ManagedSigningKey, String)> = None;
+    let ctx = AcmeOrderContext {
+        acme: &acme,
+        http: &http,
+        ext_http: &ext_http,
+        registry: &registry,
+        fp: &fp,
+        replaces_cert_id: None,
+        log: log.as_ref(),
+        stop: &stop,
+    };
+    supervisor::run(ctx, &live_reload).await;
+}
 
-    loop {
-        if stop.is_cancelled() {
-            break;
-        }
-        let now = live_reload.ntp_clock().now_unix_secs();
-        let meta_snapshot = acme
-            .slot
-            .meta
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-
-        let (need_issue, replaces_id_opt) = match &meta_snapshot {
-            None => (true, None),
-            Some(m) => {
-                let life = m.expires_at_unix.saturating_sub(m.issued_at_unix);
-                let two_thirds = m.issued_at_unix.saturating_add(life * 2 / 3);
-                let rep = cached_dir
-                    .as_ref()
-                    .is_none_or(|d| d.renewal_info.is_some())
-                    .then(|| unreplaced_ari_cert_id(m))
-                    .flatten();
-                if let Some(ari_renew) = m.ari_selected_renew_unix {
-                    if now >= ari_renew || now >= two_thirds {
-                        (true, rep)
-                    } else {
-                        (false, None)
-                    }
-                } else if now >= two_thirds {
-                    (true, rep)
-                } else {
-                    (false, None)
-                }
-            }
-        };
-
-        if !need_issue {
-            // Check RFC 9773 ARI only for non-expired, non-replaced certificates
-            if let Some(mut m) = meta_snapshot {
-                let next_ari = m.ari_next_check_unix.unwrap_or(0);
-                if now < m.expires_at_unix
-                    && now >= next_ari
-                    && let Some(cid) = unreplaced_ari_cert_id(&m)
-                {
-                    if cached_dir.is_none()
-                        && let Ok(d) =
-                            fetch_acme_directory(&http, acme.plan.ca.directory_url(), &stop).await
-                    {
-                        cached_dir = Some(d);
-                    }
-                    let mut ari_poll_succeeded = false;
-                    if let Some(ari_base) =
-                        cached_dir.as_ref().and_then(|d| d.renewal_info.as_ref())
-                    {
-                        let ari_url = format!("{}/{}", ari_base.trim_end_matches('/'), cid);
-                        if let Ok(resp) = http
-                            .request(
-                                "GET",
-                                &ari_url,
-                                &[("Accept", "application/json")],
-                                None,
-                                CERT_HTTP_TIMEOUT,
-                                &stop,
-                            )
-                            .await
-                            && resp.status == 200
-                            && let Ok(body_str) = resp.body_str()
-                            && let Ok(ari) = parse_acme_renewal_info_json(body_str)
-                            && let (Ok(ws), Ok(we)) = (
-                                parse_rfc3339_secs(&ari.suggested_window.start),
-                                parse_rfc3339_secs(&ari.suggested_window.end),
-                            )
-                        {
-                            let chosen = pick_uniform_window(ws, we);
-                            let retry_secs = resp
-                                .header_first("retry-after")
-                                .and_then(|v| parse_retry_after_secs(v, now))
-                                .unwrap_or(ARI_DEFAULT_POLL_SECS)
-                                .clamp(5, 86_400);
-                            ari_backoff_secs = 60;
-                            ari_poll_succeeded = true;
-                            m.ari_window_start_unix = Some(ws);
-                            m.ari_window_end_unix = Some(we);
-                            m.ari_selected_renew_unix = Some(chosen);
-                            m.ari_next_check_unix = Some(now.saturating_add(retry_secs));
-                            save_renewal_state(&acme.plan.data_dir, &m, log.as_ref());
-                            *acme
-                                .slot
-                                .meta
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m.clone());
-                            if now >= chosen {
-                                continue;
-                            }
-                        }
-                    }
-                    // Apply bounded backoff on any non-progress path (directory fetch failed, ARI poll
-                    // failed, or directory omits renewalInfo) so an overdue next check never loops at 1s.
-                    if !ari_poll_succeeded {
-                        // Preserve any existing valid ARI schedule (`ari_selected_renew_unix`)
-                        m.ari_next_check_unix = Some(now.saturating_add(ari_backoff_secs));
-                        ari_backoff_secs = (ari_backoff_secs * 2).min(3600);
-                        save_renewal_state(&acme.plan.data_dir, &m, log.as_ref());
-                        *acme
-                            .slot
-                            .meta
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
-                        #[cfg(test)]
-                        acme_renewal_backoff_tests::observe_backoff(now, cached_dir.as_ref());
-                    }
-                }
-            }
-
-            let wake_in = acme
-                .slot
-                .meta
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map_or(60, |m| {
-                    let life = m.expires_at_unix.saturating_sub(m.issued_at_unix);
-                    let two_thirds = m.issued_at_unix.saturating_add(life * 2 / 3);
-                    let mut earliest = two_thirds.saturating_sub(now).max(1);
-                    if let Some(ari_renew) = m.ari_selected_renew_unix {
-                        earliest = earliest.min(ari_renew.saturating_sub(now).max(1));
-                    }
-                    if now < m.expires_at_unix
-                        && unreplaced_ari_cert_id(m).is_some()
-                        && let Some(ari_check) = m.ari_next_check_unix
-                    {
-                        earliest = earliest.min(ari_check.saturating_sub(now).max(1));
-                    }
-                    earliest.min(60)
-                });
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                () = tokio::time::sleep(Duration::from_secs(wake_in)) => continue,
-            }
-        }
-
-        // Perform ACME order/issuance
-        let order_ctx = AcmeOrderContext {
-            acme: &acme,
-            http: &http,
-            ext_http: &ext_http,
-            registry: &registry,
-            fp: &fp,
-            replaces_cert_id: replaces_id_opt.as_deref(),
-            log: log.as_ref(),
-            stop: &stop,
-        };
-        match run_single_acme_order(&order_ctx, &mut cached_dir, &mut cached_session_key).await {
-            Ok(AcmeOrderOutcome::Issued(issued)) => {
-                let (ck, meta) = *issued;
-                backoff = Duration::from_secs(2);
-                ari_backoff_secs = 60;
-                acme.slot.set_certified_key(ck, meta, &live_reload);
-                emit_cert_log(
-                    log.as_ref(),
-                    NativeLogLevel::Info,
-                    &format!("issued ACME certificate for provider '{}'", acme.tag),
-                );
-            }
-            Ok(AcmeOrderOutcome::AlreadyReplaced(replaced_cid)) => {
-                // First inspect local/shared storage to see if an updated cert already landed
-                if let Some((disk_ck, disk_meta)) =
-                    load_warm_cert(&acme.plan.data_dir, &fp, Some(&live_reload.ntp_clock()))
-                    && disk_meta.ari_cert_id.as_deref() != Some(replaced_cid.as_str())
-                {
-                    emit_cert_log(
-                        log.as_ref(),
-                        NativeLogLevel::Info,
-                        &format!(
-                            "ACME server returned 409 alreadyReplaced for provider '{}'; adopted newer certificate from shared dataDir",
-                            acme.tag
-                        ),
-                    );
-                    backoff = Duration::from_secs(2);
-                    ari_backoff_secs = 60;
-                    acme.slot.set_certified_key(disk_ck, disk_meta, &live_reload);
-                    continue;
-                }
-                emit_cert_log(
-                    log.as_ref(),
-                    NativeLogLevel::Warn,
-                    &format!(
-                        "ACME server returned 409 alreadyReplaced for provider '{}', certId='{}'; clearing replaces and backing off before retry",
-                        acme.tag, replaced_cid
-                    ),
-                );
-                {
-                    let mut mguard = acme
-                        .slot
-                        .meta
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(ref mut m) = *mguard {
-                        m.ari_last_replaced_cert_id = Some(replaced_cid);
-                        let updated = m.clone();
-                        drop(mguard);
-                        save_renewal_state(&acme.plan.data_dir, &updated, log.as_ref());
-                    }
-                }
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(300));
-            }
-            Err(err) => {
-                emit_cert_log(
-                    log.as_ref(),
-                    NativeLogLevel::Warn,
-                    &format!("ACME issuance failed for provider '{}': {err}", acme.tag),
-                );
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    () = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(Duration::from_secs(3600));
-            }
-        }
-    }
+fn order_due(provider: &PreparedAcmeMeta, now: u64) -> bool {
+    provider
+        .slot
+        .metadata()
+        .is_none_or(|meta| now >= supervisor::renew_at(&meta))
 }
 
 enum AcmeOrderOutcome {
-    Issued(Box<(CertifiedKey, PersistedCertMetadataWire)>),
+    Deferred,
+    Issued(Box<Publication>),
+    ConfirmationPending,
     AlreadyReplaced(String),
 }
 
@@ -462,6 +289,7 @@ fn pick_uniform_window(start: u64, end: u64) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
 struct AcmeOrderContext<'a> {
     acme: &'a PreparedAcmeMeta,
     http: &'a CertHttpClient,
@@ -475,6 +303,7 @@ struct AcmeOrderContext<'a> {
 
 async fn run_single_acme_order(
     ctx: &AcmeOrderContext<'_>,
+    lease: &Issuance<'_>,
     cached_dir: &mut Option<weneed_config_adapter::AcmeDirectoryWire>,
     cached_acc: &mut Option<(ManagedSigningKey, String)>,
 ) -> Result<AcmeOrderOutcome, String> {
@@ -526,9 +355,18 @@ async fn run_single_acme_order(
         effective_replaces,
     );
 
-    let response = session
-        .post_signed(&dir.new_order, true, Some(&order_req))
-        .await?;
+    let Some(response) = session
+        .post_when(
+            &dir.new_order,
+            true,
+            Some(&order_req),
+            "application/json",
+            Some(|| lease.request_permit(stop, |now| order_due(acme, now))),
+        )
+        .await?
+    else {
+        return Ok(AcmeOrderOutcome::Deferred);
+    };
     if response.status == 409
         && order::is_problem(&response, "urn:ietf:params:acme:error:alreadyReplaced")
         && let Some(replaces) = effective_replaces
@@ -601,8 +439,16 @@ async fn run_single_acme_order(
         ari_selected_renew_unix: None,
         ari_last_replaced_cert_id: None,
     };
-    persist_issued_cert(&acme.plan.data_dir, chain_pem, cert_key.pem_str(), &meta)?;
-    Ok(AcmeOrderOutcome::Issued(Box::new((ck, meta))))
+    let now = http.live_reload.as_ref()
+        .map_or_else(now_unix_secs, |live| live.ntp_clock().now_unix_secs());
+    match lease
+        .commit_download(chain_pem, cert_key.pem_str(), &meta, now, stop)
+        .await
+    {
+        Ok(result) => Ok(AcmeOrderOutcome::Issued(Box::new(result))),
+        Err(Fault::Unconfirmed) => Ok(AcmeOrderOutcome::ConfirmationPending),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Builds an RFC 8555 / RFC 9773 `newOrder` JSON payload.
@@ -702,23 +548,6 @@ async fn resolve_acme_eab_credentials(
     Ok(eab_opt)
 }
 
-fn save_renewal_state(
-    dir: &std::path::Path,
-    meta: &PersistedCertMetadataWire,
-    log: Option<&Arc<LogRuntime>>,
-) {
-    if serialize_persisted_cert_metadata_json(meta)
-        .and_then(|json| atomic_write_bytes(&dir.join("cert.meta.json"), json.as_bytes()))
-        .is_err()
-    {
-        emit_cert_log(
-            log,
-            NativeLogLevel::Warn,
-            "ACME renewal metadata could not be saved; keeping the in-memory schedule",
-        );
-    }
-}
-
 fn read_account_key(path: &std::path::Path) -> Result<Option<ManagedSigningKey>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => ManagedSigningKey::from_pem_str(&zeroize::Zeroizing::new(text))
@@ -762,6 +591,19 @@ fn publish_account_key(
     Ok(generated)
 }
 
+fn account_access<'a>(
+    http: &'a CertHttpClient,
+    stop: &CancellationToken,
+) -> Result<Option<std::sync::RwLockReadGuard<'a, ()>>, String> {
+    let guard = http.live_reload.as_ref()
+        .map(|live| live.issuance.permission().ok_or("inactive ACME provider"))
+        .transpose()?;
+    if stop.is_cancelled() {
+        return Err("cancelled ACME account publication".to_owned());
+    }
+    Ok(guard)
+}
+
 pub(super) async fn ensure_acme_account(
     acme: &PreparedAcmeMeta,
     http: &CertHttpClient,
@@ -776,6 +618,7 @@ pub(super) async fn ensure_acme_account(
     let key = if let Some(explicit) = &acme.initial_account_key {
         explicit.clone()
     } else {
+        let _access = account_access(http, stop)?;
         automatic_account_key(&acc_key_path)?
     };
 
@@ -835,10 +678,12 @@ pub(super) async fn ensure_acme_account(
         key_type: format!("{:?}", key.key_type()),
         key_thumbprint: Some(key_thumbprint),
     };
-    if serialize_persisted_acme_account_json(&meta)
-        .and_then(|json| atomic_write_bytes(&acc_meta_path, json.as_bytes()))
-        .is_err()
-    {
+    let saved = {
+        let _access = account_access(http, stop)?;
+        serialize_persisted_acme_account_json(&meta)
+            .and_then(|json| atomic_write_bytes(&acc_meta_path, json.as_bytes()))
+    };
+    if saved.is_err() {
         emit_cert_log(
             log,
             NativeLogLevel::Warn,
@@ -856,6 +701,9 @@ pub(super) fn can_reuse_persisted_acme_account(
     parsed.directory_url == new_account_url
         && parsed.key_thumbprint.as_deref() == Some(active_key_thumbprint)
 }
+
+#[cfg(test)]
+use super::store::{load_warm_cert, persist_issued_cert};
 
 #[cfg(test)]
 #[path = "../unit_tests/acme_renewal_backoff_tests.rs"]

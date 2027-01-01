@@ -393,8 +393,34 @@ fn to_wide_nul(text: &str) -> Option<Vec<u16>> {
 /// access is denied, or no Wi-Fi interface is connected. Never panics or fails hard.
 #[must_use]
 pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
+    observe_wifi_interfaces().connections
+}
+
+/// Describes the quality of this particular WLAN observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WifiObservationStatus {
+    Complete,
+    Unavailable,
+    Failed,
+}
+
+pub struct WifiObservation {
+    pub connections: Vec<WindowsWifiConnection>,
+    pub status: WifiObservationStatus,
+}
+
+impl WifiObservation {
+    fn empty(status: WifiObservationStatus) -> Self {
+        Self { connections: Vec::new(), status }
+    }
+}
+
+/// Preserve data from other interfaces if reading one connected network fails.
+#[must_use]
+pub fn observe_wifi_interfaces() -> WifiObservation {
+    use WifiObservationStatus::{Complete, Failed, Unavailable};
     let Some(api) = WlanApi::load() else {
-        return Vec::new();
+        return WifiObservation::empty(Unavailable);
     };
     let mut negotiated: u32 = 0;
     let mut raw_client: HANDLE = null_mut();
@@ -408,7 +434,7 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
         )
     };
     if rc != ERROR_SUCCESS || raw_client.is_null() {
-        return Vec::new();
+        return WifiObservation::empty(Failed);
     }
     let client = OwnedWlanClient {
         api: &api,
@@ -419,23 +445,26 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
     // SAFETY: `client.handle` is an open WLAN handle and `raw_list` is a writable out-pointer.
     let enum_rc = unsafe { (api.enum_interfaces)(client.handle, null_mut(), &raw mut raw_list) };
     if enum_rc != ERROR_SUCCESS || raw_list.is_null() {
-        return Vec::new();
+        return WifiObservation::empty(Failed);
     }
     let _list_guard = OwnedWlanMemory {
         api: &api,
         ptr: raw_list,
     };
     if !raw_list.cast::<WlanInterfaceInfoListHeader>().is_aligned() {
-        return Vec::new();
+        return WifiObservation::empty(Failed);
     }
     // SAFETY: `raw_list` is non-null, aligned, and initialized by `WlanEnumInterfaces` with at
     // least the 8-byte `WLAN_INTERFACE_INFO_LIST` header (`dwNumberOfItems`, `dwIndex`).
     let header = unsafe { *raw_list.cast::<WlanInterfaceInfoListHeader>() };
     let Ok(count) = usize::try_from(header.number_of_items) else {
-        return Vec::new();
+        return WifiObservation::empty(Failed);
     };
-    if count == 0 || count > MAX_WLAN_INTERFACES {
-        return Vec::new();
+    if count == 0 {
+        return WifiObservation::empty(Complete);
+    }
+    if count > MAX_WLAN_INTERFACES {
+        return WifiObservation::empty(Failed);
     }
     // SAFETY: `WlanEnumInterfaces` allocates `count` contiguous `WLAN_INTERFACE_INFO` entries
     // immediately following the 8-byte header (`align_of::<WlanInterfaceInfo>() == 4 <= 8`),
@@ -448,6 +477,7 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
     };
 
     let mut out = Vec::new();
+    let mut status = Complete;
     for entry in entries {
         if entry.is_state != WLAN_INTERFACE_STATE_CONNECTED {
             continue;
@@ -469,6 +499,7 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
             )
         };
         if qrc != ERROR_SUCCESS || raw_data.is_null() {
+            status = Failed;
             continue;
         }
         let _data_guard = OwnedWlanMemory {
@@ -479,6 +510,7 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
             .is_ok_and(|sz| sz >= size_of::<WlanConnectionAttributes>())
             || !raw_data.cast::<WlanConnectionAttributes>().is_aligned()
         {
+            status = Failed;
             continue;
         }
         // SAFETY: `raw_data` is non-null, aligned for `WlanConnectionAttributes`, verified to
@@ -495,7 +527,7 @@ pub fn query_connected_wifi_interfaces() -> Vec<WindowsWifiConnection> {
             bssid: format_dot11_bssid(assoc.dot11_bssid),
         });
     }
-    out
+    WifiObservation { connections: out, status }
 }
 
 fn open_hklm_subkey(subkey: &str) -> Option<OwnedRegKey> {

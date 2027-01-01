@@ -265,7 +265,7 @@ impl Flow<'_> {
         let source = self.endpoint.verified_client();
         if !dispatcher.accepts_target(pending.host())
             || dispatcher
-                .precheck_static_route(&pending, source, self.cancel)
+                .precheck_static_route(&pending, source, self.deadline, self.cancel).await
                 .is_err()
         {
             return self.reject(writer, SetupResult::DialFailed).await;

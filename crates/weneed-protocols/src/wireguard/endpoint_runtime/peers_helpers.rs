@@ -24,7 +24,7 @@ use super::super::device::{PreHandshakeIpFilter, WgPeerSpec};
 #[cfg(feature = "udp-relay")]
 use super::super::device::WgDeviceHandle;
 use super::super::protocol::{AmneziaWireConfig, CpsToken, InclusiveRange, SignaturePacketSpec};
-use super::types::{LivePeerEntry, WireguardEndpointRuntime, format_host, format_ip_prefix};
+use super::types::{WireguardEndpointRuntime, format_host, format_ip_prefix};
 #[cfg(feature = "udp-relay")]
 use crate::dial_detour_hooks::DetourDialer;
 #[cfg(feature = "udp-relay")]
@@ -112,19 +112,13 @@ impl WireguardEndpointRuntime {
     }
 
     #[must_use]
-    pub fn find_peer_by_id_or_name(&self, id: &str) -> Option<WireguardPeerPlan> {
-        let guard = self
-            .peers
+    pub fn find_peer_by_account_id(&self, id: &str) -> Option<WireguardPeerPlan> {
+        self.peers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.by_account.get(id) {
-            return Some(entry.plan.clone());
-        }
-        guard
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .by_account
-            .values()
-            .find(|e| !e.plan.name.is_empty() && e.plan.name.as_ref() == id)
-            .map(|e| e.plan.clone())
+            .get(id)
+            .map(|entry| entry.plan.clone())
     }
 
     pub fn validate_add_peer(&self, new_peer: &WireguardPeerPlan) -> Result<(), String> {
@@ -157,185 +151,6 @@ impl WireguardEndpointRuntime {
         Ok(())
     }
 
-    pub fn add_live_peer(&self, peer: WireguardPeerPlan) -> Result<(), String> {
-        self.validate_add_peer(&peer)?;
-        let has_domain_endpoint = peer
-            .endpoint
-            .as_ref()
-            .is_some_and(|e| matches!(e.address, Host::Domain(_)));
-        let mut spec = peer_plan_to_spec(&peer)?;
-        if self.plan.dial.options.detour_index.is_none()
-            && let Some(ep) = spec.endpoint
-        {
-            spec.endpoint = Some(
-                self.resolve_peer_endpoint_addr(ep)
-                    .map_err(|err| err.to_string())?,
-            );
-        }
-        {
-            let mut guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.by_account.insert(
-                peer.account_id.clone(),
-                LivePeerEntry {
-                    peer_id: None,
-                    plan: peer,
-                    cancels: Vec::new(),
-                },
-            );
-        }
-        if let Some(handle) = self
-            .device_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            handle.try_add_peer(spec);
-            if has_domain_endpoint {
-                self.endpoint_refresh_notify.notify_one();
-            }
-        }
-        Ok(())
-    }
-
-    pub fn patch_live_peer(
-        &self,
-        account_id: &str,
-        updated: WireguardPeerPlan,
-        revoke_sessions: bool,
-    ) -> Result<Option<usize>, String> {
-        if self.plan.settings.amnezia.mutates_wire_headers() && updated.reserved != [0, 0, 0] {
-            return Err("WARP reserved cannot coexist with AmneziaWG wire header mutations".to_owned());
-        }
-        let mut spec = peer_plan_to_spec(&updated)?;
-        if self.plan.dial.options.detour_index.is_none()
-            && let Some(ep) = spec.endpoint
-        {
-            spec.endpoint = Some(
-                self.resolve_peer_endpoint_addr(ep)
-                    .map_err(|err| err.to_string())?,
-            );
-        }
-        let has_domain_endpoint = updated
-            .endpoint
-            .as_ref()
-            .is_some_and(|e| matches!(e.address, Host::Domain(_)));
-        let resolved_ep = spec.endpoint;
-        let pk = updated.public_key;
-        let kicked = {
-            let mut guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (other_id, other_entry) in &guard.by_account {
-                if other_id.as_ref() == account_id {
-                    continue;
-                }
-                for cidr in &updated.allowed_ips {
-                    if other_entry.plan.allowed_ips.contains(cidr) {
-                        return Err(format!(
-                            "WireGuard peer allowedIps collides with another peer on {}",
-                            format_ip_prefix(cidr)
-                        ));
-                    }
-                }
-            }
-            let Some(entry) = guard.by_account.get_mut(account_id) else {
-                return Ok(None);
-            };
-            entry.plan = updated;
-            if revoke_sessions || !entry.plan.control.is_active_at(self.ntp_clock.now_unix_ms()) {
-                let count = entry.cancels.len();
-                for tok in entry.cancels.drain(..) {
-                    tok.cancel();
-                }
-                count
-            } else {
-                0
-            }
-        };
-        if let Some(handle) = self
-            .device_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            handle.try_update_peer(spec, revoke_sessions);
-            if let Some(addr) = resolved_ep {
-                let h = handle.clone();
-                let rt = tokio::runtime::Handle::try_current().ok().or_else(|| {
-                    self.runtime_handle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                });
-                if let Some(rt) = rt {
-                    rt.spawn(async move {
-                        h.update_peer_endpoint(pk, addr).await;
-                    });
-                }
-            } else if has_domain_endpoint {
-                self.endpoint_refresh_notify.notify_one();
-            }
-        }
-        Ok(Some(kicked))
-    }
-
-    pub fn remove_live_peer(&self, account_id: &str) -> Option<usize> {
-        let removed_kicked = {
-            let mut guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut entry = guard.by_account.remove(account_id)?;
-            let count = entry.cancels.len();
-            for tok in entry.cancels.drain(..) {
-                tok.cancel();
-            }
-            if let Some(pid) = entry.peer_id {
-                guard.by_peer_id.remove(&pid);
-            }
-            count
-        };
-        if let Some(handle) = self
-            .device_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            handle.try_remove_peer(account_id);
-        }
-        Some(removed_kicked)
-    }
-
-    pub fn kick_live_peer(&self, account_id: &str) -> usize {
-        let kicked = {
-            let mut guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = guard.by_account.get_mut(account_id) else {
-                return 0;
-            };
-            let count = entry.cancels.len();
-            for tok in entry.cancels.drain(..) {
-                tok.cancel();
-            }
-            count
-        };
-        if let Some(handle) = self
-            .device_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            handle.try_kick_account(account_id);
-        }
-        kicked
-    }
-
     /// Retire all endpoint resources. A dropped drain can be resumed by the owner.
     pub async fn stop_and_drain(&self, shutdown_timeout: Duration) -> bool {
         // Serialize start, shutdown and the final removal of the active state.
@@ -348,10 +163,6 @@ impl WireguardEndpointRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .stack_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .runtime_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.bound_outer_addrs
@@ -396,6 +207,13 @@ impl WireguardEndpointRuntime {
             Some(h) => h.list_peers().await,
             None => Vec::new(),
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn hold_device_for_test(&self) -> Option<tokio::sync::oneshot::Sender<()>> {
+        let handle = self.device_handle.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+        handle.hold_for_test().await
     }
 }
 

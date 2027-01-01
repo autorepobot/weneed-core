@@ -926,3 +926,72 @@ fn concurrent_registration_keeps_the_key_published_during_generation() {
     assert_eq!(first.jwk_thumbprint_b64url(), selected.jwk_thumbprint_b64url());
     assert_eq!(first.jwk_thumbprint_b64url(), disk.jwk_thumbprint_b64url());
 }
+
+#[tokio::test]
+async fn a_successful_acme_order_survives_a_blocked_retirement() {
+    use crate::cert_manager::fixtures::renewal_identity;
+    use crate::cert_manager::generation::Store;
+    use std::fs;
+
+    let ca = LocalCa::new().await;
+    let store = Store::fixture(&ca.dir.0, "fixture");
+    let publish = || {
+        let leaf = renewal_identity("mock.example.test");
+        store
+            .publish_peer(&leaf.cert, &leaf.key, &leaf.meta)
+            .expect("prepare shared history");
+    };
+    publish();
+    let root = ca
+        .dir
+        .0
+        .join(weneed_config_adapter::ISSUED_CERTIFICATE_DIRECTORY);
+    let key = fs::read_dir(&root)
+        .expect("managed storage")
+        .map(|e| e.expect("managed object").path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "key"))
+        .expect("first generation key");
+    publish();
+    let saved = ca.dir.0.join("saved");
+    fs::rename(&key, &saved).expect("retain key");
+    fs::create_dir(&key).expect("block retirement with a directory");
+
+    let mut orders = 0;
+    let mut chain = None;
+    let completed = ca
+        .order(|req| match req.path.as_str() {
+            "/nonce" => Reply::json(204, &json!({})),
+            "/new" => {
+                orders += 1;
+                Reply::order("ready")
+            }
+            "/finalize" => {
+                chain = Some(issue_from_request(&req.payload));
+                Reply::issued()
+            }
+            "/certificate" => chain.take().expect("single delivery"),
+            _ => panic!("unexpected local CA request"),
+        })
+        .await;
+    assert_eq!(orders, 1);
+    let selected = store
+        .inspect(crate::cert_crypto::now_unix_secs())
+        .expect("read committed selection")
+        .expect("issued leaf");
+    let AcmeOrderOutcome::Issued(receipt) = completed.expect("ordinary issuance succeeded") else {
+        panic!("unexpected replacement conflict");
+    };
+    assert!(!receipt.adopted);
+    assert_eq!(receipt.active.key.cert, selected.key.cert);
+    assert_eq!(receipt.active.meta, selected.meta);
+    assert!(key.is_dir());
+    fs::remove_dir(&key).expect("remove blocker");
+    fs::rename(&saved, &key).expect("restore key");
+    let reloaded = store
+        .reconcile(crate::cert_crypto::now_unix_secs(), &ca.stop)
+        .expect("resume cleanup")
+        .active
+        .expect("issued leaf");
+    assert_eq!(reloaded.key.cert, selected.key.cert);
+    assert!(!key.try_exists().expect("retired key"));
+}

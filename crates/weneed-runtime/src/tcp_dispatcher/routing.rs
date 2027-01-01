@@ -318,6 +318,13 @@ where
             .map(|(resolved, _)| resolved)
     }
 
+    pub(crate) fn begin_static_host_read(&self) -> Option<weneed_routing_core::HostNetworkRead> {
+        let (rules, _) = self.native_router_rules()?;
+        let env = weneed_routing_core::NativeRouteRule::find_shared_route_env(rules)?;
+        crate::process_info::ensure_shared_route_env_wired(env, self.ntp_clock.as_ref());
+        env.begin_route_host_read()
+    }
+
     fn precheck_native_static_route(
         &self,
         rules: &[weneed_routing_core::NativeRouteRule],
@@ -474,11 +481,13 @@ where
     }
 
     #[cfg(feature = "udp-relay")]
-    pub(crate) fn try_plan_unaddressed_udp(
+    pub(crate) async fn try_plan_unaddressed_udp(
         &self,
         req: &weneed_protocols::udp_hooks::UnaddressedMultiTargetUdpRequest<'_>,
+        cancel: &CancellationToken,
         leaf_supports: impl Fn(usize) -> bool,
     ) -> Result<Option<UnaddressedUdpRoutePlan>, TcpDispatchError> {
+        super::check_dispatch_lifetime(req.deadline, cancel)?;
         let mut ingress = IngressContext {
             source: req.source,
             local_addr: req
@@ -520,8 +529,11 @@ where
         if let Some(env) = shared_env {
             crate::process_info::ensure_shared_route_env_wired(env, self.ntp_clock.as_ref());
         }
-        let host_env_owned = shared_env
-            .and_then(|env| ingress.host_env.is_none().then(|| env.route_host_snapshot()).flatten());
+        let host_env_owned = crate::routing_resolution::resolve_host_read(
+            shared_env.and_then(|env| env.begin_route_host_read()),
+            req.deadline,
+            cancel,
+        ).await?;
         let neighbor_owned = shared_env.and_then(|env| {
             (!ingress.source_rewritten
                 && env.is_neighbor_collection_active()

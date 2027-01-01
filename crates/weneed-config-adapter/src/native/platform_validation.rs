@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-
 use crate::handler::OutboundDialOptions;
 use crate::{
-    ConfigError, ConfigWarning, InboundHandlerPlan, NativeTunAutoRedirectPlan, NativeTunDnsMode,
+    ConfigError, ConfigWarning, InboundHandlerPlan, NativeTunAutoRedirectPlan,
     OutboundHandlerPlan, OutboundProtocolPlan,
 };
 
@@ -43,82 +40,6 @@ pub(super) fn validate_freebsd_escape_routing_table(
             return Err(invalid(
                 "$.general.defaults.outbound.routingTable",
                 "FreeBSD TUN platform.freebsd.escapeRoutingTable conflicts with general.defaults.outbound.routingTable",
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn validate_tun_group(tuns: &[NativeTunPlan]) -> Result<(), ConfigError> {
-    if tuns.is_empty() {
-        return Ok(());
-    }
-    let mut seen_fds = HashSet::new();
-    let mut seen_ifaces = HashMap::new();
-    let mut seen_ips: HashSet<(Option<&str>, IpAddr)> = HashSet::new();
-    let mut http_proxy_count = 0usize;
-    let mut auto_redirect_netns = HashSet::new();
-    let mut system_dns_netns = HashSet::new();
-    for tun in tuns {
-        let ns = tun.netns();
-        if let Some(fd) = tun.file_descriptor()
-            && !seen_fds.insert(fd)
-        {
-            return Err(invalid(
-                "$.inbound",
-                "multiple TUN inbounds cannot share the same fileDescriptor",
-            ));
-        }
-        let template = tun.linux_tun_name_template() == Some(true);
-        if let Some(iface) = tun.interface_name()
-            && seen_ifaces
-                .insert((ns, iface), template)
-                .is_some_and(|first| !(first && template))
-        {
-            return Err(invalid(
-                "$.inbound",
-                "duplicate TUN interfaceName in the same network namespace",
-            ));
-        }
-        for &(v4, _) in tun.ipv4_addresses() {
-            if !seen_ips.insert((ns, IpAddr::V4(v4))) {
-                return Err(invalid(
-                    "$.inbound",
-                    "duplicate TUN IPv4 address in the same network namespace",
-                ));
-            }
-        }
-        for &(v6, _) in tun.ipv6_addresses() {
-            if !seen_ips.insert((ns, IpAddr::V6(v6))) {
-                return Err(invalid(
-                    "$.inbound",
-                    "duplicate TUN IPv6 address in the same network namespace",
-                ));
-            }
-        }
-        if tun.platform_http_proxy_enabled() {
-            http_proxy_count += 1;
-            if http_proxy_count > 1 {
-                return Err(invalid(
-                    "$.inbound",
-                    "only one TUN inbound may enable platform.httpProxy",
-                ));
-            }
-        }
-        if tun.auto_redirect().enabled && !auto_redirect_netns.insert(ns) {
-            return Err(invalid(
-                "$.inbound",
-                "only one TUN inbound per network namespace may enable autoRedirect",
-            ));
-        }
-        if matches!(
-            tun.dns_mode(),
-            NativeTunDnsMode::Native | NativeTunDnsMode::SystemAndHijack
-        ) && !system_dns_netns.insert(ns)
-        {
-            return Err(invalid(
-                "$.inbound",
-                "multiple TUN inbounds publishing system DNS conflict in the same network namespace",
             ));
         }
     }

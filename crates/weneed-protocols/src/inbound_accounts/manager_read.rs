@@ -28,6 +28,12 @@ use super::types::{
 };
 
 impl InboundAccountManager {
+    #[cfg(all(feature = "test-support", feature = "experimental-vless-raw-async"))]
+    #[must_use]
+    pub fn peer_owner_for_test(&self, tag: &str) -> Option<Arc<WireguardEndpointRuntime>> {
+        self.endpoints.get(tag).cloned()
+    }
+
     #[must_use]
     pub fn from_config(
         config: &CoreConfigPlan,
@@ -343,17 +349,9 @@ impl InboundAccountManager {
             Some(ManagedInbound::Tuic { runtime, .. }) => runtime.kick_account(account_id),
             _ => 0,
         };
-        #[cfg(feature = "experimental-vless-raw-async")]
-        let endpoint_kicked = self
-            .endpoints
-            .get(inbound_tag)
-            .map_or(0, |ep| ep.kick_live_peer(account_id));
-        #[cfg(not(feature = "experimental-vless-raw-async"))]
-        let endpoint_kicked = 0;
         stats_closed
             .max(policy_kicked)
             .max(inbound_kicked)
-            .max(endpoint_kicked)
     }
 
     #[must_use]

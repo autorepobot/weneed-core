@@ -23,6 +23,7 @@ mod tcp_connect;
 mod tfo_stream;
 mod types;
 mod udp_connect;
+mod udp_selection;
 
 pub use dial_selection::{
     ResolvedUdpClientBind, build_tcp_spoof_bind_context_from_snapshot,
@@ -33,6 +34,7 @@ pub use owned_socket::OutboundSocket;
 pub use purpose::{PlatformNetworkCoverage, PlatformNetworkPurpose};
 pub use tfo_stream::{DEFAULT_TFO_READ_GRACE, DeferredTfoTcpStream, PlatformTcpStream, TcpOpenReceipt};
 pub use types::*;
+pub use udp_selection::{UdpEgressBinding, UdpEgressSelector};
 
 #[cfg(any(
     feature = "udp-relay",
@@ -629,18 +631,7 @@ impl PlatformNetwork {
     /// address matching `target_is_ipv4`, or when no source-constrained active path is configured.
     #[must_use]
     pub fn default_path_supports_family(&self, target_is_ipv4: bool) -> bool {
-        let snapshot = self.authority.snapshot();
-        let Some(path) = snapshot.selected_path.filter(|path| path.available) else {
-            return true;
-        };
-        let Some(primary) = path.local_address else {
-            return true;
-        };
-        primary.is_ipv4() == target_is_ipv4
-            || path
-                .additional_local_addresses()
-                .iter()
-                .any(|ip| ip.is_ipv4() == target_is_ipv4)
+        self.authority.default_source_families().supports(target_is_ipv4)
     }
 
     /// Temporary capability boundary for server engines whose outbound socket

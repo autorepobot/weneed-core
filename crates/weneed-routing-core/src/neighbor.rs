@@ -111,6 +111,13 @@ pub struct HostNetworkSnapshot {
     pub interfaces: Box<[HostInterfaceSnapshot]>,
 }
 
+/// A ready host observation or a cancellable wait for one shared collection.
+/// Dropping an individual wait never owns the lifetime of the collector.
+pub enum HostNetworkRead {
+    Ready(Arc<HostNetworkSnapshot>),
+    Pending(std::pin::Pin<Box<dyn Future<Output = Arc<HostNetworkSnapshot>> + Send>>),
+}
+
 /// Runtime callback trait providing live host network interface / Wi-Fi state.
 pub trait HostNetworkEnvProvider: Send + Sync + std::fmt::Debug {
     /// Returns a fresh snapshot of host network environment metadata.
@@ -120,6 +127,12 @@ pub trait HostNetworkEnvProvider: Send + Sync + std::fmt::Debug {
     /// Caching providers may share an immutable generation with other readers.
     fn shared_snapshot(&self) -> Arc<HostNetworkSnapshot> {
         Arc::new(self.snapshot())
+    }
+
+    /// Providers doing blocking collection may defer a miss without involving
+    /// the runtime in cache hits. In-memory providers need no asynchronous work.
+    fn begin_read(&self) -> HostNetworkRead {
+        HostNetworkRead::Ready(self.shared_snapshot())
     }
 }
 
@@ -362,6 +375,11 @@ impl SharedRouteEnv {
     /// Registers the runtime host network interface provider (once).
     pub fn install_host_env_provider(&self, provider: Arc<dyn HostNetworkEnvProvider>) {
         let _ = self.host_env_provider.set(provider);
+    }
+
+    /// Install one lazy source per environment, preserving explicit host sources.
+    pub fn ensure_host_env_provider(&self, make: impl FnOnce() -> Arc<dyn HostNetworkEnvProvider>) {
+        self.host_env_provider.get_or_init(make);
     }
 
     /// Reads the latest host network snapshot if a provider has been installed.

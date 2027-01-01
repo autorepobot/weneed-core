@@ -565,7 +565,7 @@ where
                 let mut replied = false;
                 let mut precheck_hijack = None;
                 if plan.connect_reply() == ConnectReplyMode::OnRoute {
-                    match dispatcher.precheck_static_route(&pending, verified_client, cancellation) {
+                    match dispatcher.precheck_static_route(&pending, verified_client, deadline, cancellation).await {
                         Ok(()) => {
                             if write_connect_200(&mut client, cancellation, deadline).await.is_err() {
                                 return Ok(S::Report::cancelled());

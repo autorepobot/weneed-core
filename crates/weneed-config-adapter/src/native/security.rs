@@ -714,14 +714,10 @@ pub(super) fn parse_with_default_tcp_client_alpn_and_fingerprint(
     let plan = match kind.as_str() {
         "tls" => StreamSecurityPlan::Tls(tls(settings, role, ctx, certificates, dns, warnings)?),
         "reality"
-            if matches!(network, StreamNetwork::Mkcp | StreamNetwork::Quic)
+            if !crate::creation::stream_security(network).contains(&"reality")
                 || (network == StreamNetwork::Http1 && legacy_http_versions.is_none())
-                || xhttp_version.is_some_and(|versions| {
-                    match versions.versions {
-                        XhttpVersions::Single(XhttpHttpVersion::H2) | XhttpVersions::H1AndH2 => false,
-                        XhttpVersions::Single(XhttpHttpVersion::H1) => versions.auto,
-                        _ => true,
-                    }
+                || xhttp_version.is_some_and(|selection| {
+                    !crate::creation::conditions::permits_reality(selection.versions, selection.auto)
                 }) =>
         {
             return Err(invalid(
@@ -1522,7 +1518,7 @@ pub(super) fn tls_options(
             ));
         }
         match max.as_deref() {
-            None | Some("1.3") => {}
+            None | Some(crate::creation::conditions::QUIC_TLS_MAX) => {}
             Some("1.2") => {
                 return Err(invalid(
                     settings.field_path("maxVersion"),

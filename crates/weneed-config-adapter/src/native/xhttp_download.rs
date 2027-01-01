@@ -15,6 +15,7 @@ use super::xhttp::{self, XhttpHttpVersion, XhttpVersions};
 use super::OutboundDialExplicit;
 use super::{invalid, optional_string, wrong_type};
 use crate::config::GeneralLimits;
+use crate::creation::conditions::{AUTO, H1, H2, H3};
 use crate::json::JsonObject;
 use crate::{
     AddressPlan, ConfigError, ConfigWarning, DirectDialSources, OutboundDialOptions, RealityPlan,
@@ -89,32 +90,15 @@ pub(super) fn parse(
     warnings: &mut Vec<ConfigWarning>,
 ) -> Result<NativeXhttpDownloadPlan, ConfigError> {
     let path = download.path().to_owned();
-    let main_version = match (main.xhttp.native(), main.xhttp.mode()) {
-        (_, XhttpMode::StreamOne) => {
-            return Err(invalid(&path, "stream-one forbids an independent download"));
-        }
-        (
-            Some(xhttp::NativeXhttpPlan::Outbound {
-                version: XhttpHttpVersion::H1,
-                ..
-            }),
-            XhttpMode::StreamUp | XhttpMode::PacketUp,
-        ) => Some(XhttpHttpVersion::H1),
-        (
-            Some(xhttp::NativeXhttpPlan::Outbound {
-                version: XhttpHttpVersion::H2,
-                ..
-            }),
-            XhttpMode::StreamUp | XhttpMode::PacketUp,
-        ) => Some(XhttpHttpVersion::H2),
-        (
-            Some(xhttp::NativeXhttpPlan::Outbound {
-                version: XhttpHttpVersion::H3,
-                ..
-            }),
-            XhttpMode::StreamUp | XhttpMode::PacketUp,
-        ) => Some(XhttpHttpVersion::H3),
-        (Some(xhttp::NativeXhttpPlan::Negotiated { .. }), XhttpMode::StreamUp | XhttpMode::PacketUp) => None,
+    let mode = main.xhttp.mode();
+    if mode == XhttpMode::StreamOne {
+        return Err(invalid(&path, "stream-one forbids an independent download"));
+    }
+    let main_version = match main.xhttp.native() {
+        Some(xhttp::NativeXhttpPlan::Outbound { version, .. })
+            if crate::creation::conditions::allows_download(mode) => Some(version),
+        Some(xhttp::NativeXhttpPlan::Negotiated { .. })
+            if crate::creation::conditions::allows_download(mode) => None,
         _ => {
             return Err(invalid(
                 &path,
@@ -124,17 +108,17 @@ pub(super) fn parse(
     };
     let version = optional_string(&mut download, "httpVersion")?.unwrap_or_else(|| {
         match (main.version.auto, main_version) {
-            (true, _) | (_, None) => "auto",
-            (_, Some(XhttpHttpVersion::H1)) => "h1",
-            (_, Some(XhttpHttpVersion::H2)) => "h2",
-            (_, Some(XhttpHttpVersion::H3)) => "h3",
+            (true, _) | (_, None) => AUTO,
+            (_, Some(XhttpHttpVersion::H1)) => H1,
+            (_, Some(XhttpHttpVersion::H2)) => H2,
+            (_, Some(XhttpHttpVersion::H3)) => H3,
         }
         .to_owned()
     });
     let declared = match version.as_str() {
-        "h1" => Some(XhttpHttpVersion::H1),
-        "h2" => Some(XhttpHttpVersion::H2),
-        "h3" => Some(XhttpHttpVersion::H3),
+        H1 => Some(XhttpHttpVersion::H1),
+        H2 => Some(XhttpHttpVersion::H2),
+        H3 => Some(XhttpHttpVersion::H3),
         _ => None,
     };
     let endpoint_override = download.get_exact("server").is_some();
@@ -287,7 +271,8 @@ pub(super) fn parse(
             warnings,
         )?;
     security_object.finish()?;
-    if versions.includes(XhttpHttpVersion::H3) && endpoint.is_unix() {
+    let has_h3 = versions.includes(XhttpHttpVersion::H3);
+    if crate::creation::conditions::uses_datagrams(StreamNetwork::Xhttp, has_h3) && endpoint.is_unix() {
         return Err(invalid(
             download.field_path("httpVersion"),
             "XHTTP/H3 download does not support server.unixPath",
@@ -315,7 +300,9 @@ pub(super) fn parse(
         &mut dial_options,
         warnings,
     )?;
-    if versions.includes(XhttpHttpVersion::H3) && !matches!(security, StreamSecurityPlan::Tls(_)) {
+    if !crate::creation::conditions::xhttp_security(has_h3)
+        .contains(&crate::creation::conditions::security_name(&security))
+    {
         return Err(invalid(
             download.field_path("security"),
             "XHTTP/H3 requires ordinary TLS",
@@ -338,7 +325,7 @@ pub(super) fn parse(
 
     let headers_explicit = download.get_exact("headers").is_some();
     let explicit_quic = download.take_exact("quic");
-    if explicit_quic.is_some() && !versions.includes(XhttpHttpVersion::H3) {
+    if explicit_quic.is_some() && !has_h3 {
         return Err(invalid(
             download.field_path("quic"),
             "XHTTP download quic settings require httpVersion \"h3\"",

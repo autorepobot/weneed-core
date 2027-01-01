@@ -171,9 +171,9 @@ pub use stats::{NativeStatsPlan, NativeStatsScopePlan, NativeUserStatsPlan};
 pub use tun::{
     NativeTunAutoRedirectPlan, NativeTunDarwinPlan, NativeTunDnsMode, NativeTunDnsPlan,
     NativeTunFilterPlan, NativeTunFilterRange, NativeTunFreeBsdEscapeMode, NativeTunFreeBsdPlan,
-    NativeTunIcmpPlan, NativeTunPlan, NativeTunRoutePlan, NativeTunStack, NativeTunUdpNatPlan,
-    NativeTunUdpNatPolicy, NativeWfpBlockLeakRule, TunHostPlatform, UdpAssociationMode,
-    WfpBlockLeakProtocol,
+    NativeTunIcmpPlan, NativeTunLinuxRules, NativeTunPlan, NativeTunRoutePlan, NativeTunStack,
+    NativeTunUdpNatPlan, NativeTunUdpNatPolicy, NativeWfpBlockLeakRule, TunHostPlatform,
+    UdpAssociationMode, WfpBlockLeakProtocol,
 };
 pub use anytls::{
     ANYTLS_DEFAULT_PADDING_SCHEME, AnyTlsFallbackDest, AnyTlsFallbackPlan, AnyTlsLiveUserInput,
@@ -306,7 +306,7 @@ use outbounds::{
 };
 use platform_validation::{
     validate_freebsd_escape_routing_table, validate_override_android_vpn_global,
-    validate_tun_auto_redirect_marks, validate_tun_group,
+    validate_tun_auto_redirect_marks,
 };
 
 /// Current native configuration schema accepted by the version validator.
@@ -460,8 +460,9 @@ pub(crate) fn compile_for_platform(
             warnings: &mut warnings,
         },
     )?;
-    validate_tun_group(&tuns)?;
     validate_freebsd_escape_routing_table(&tuns, &general.default_outbound_dial_options, tun_platform)?;
+    tun::validate_group(&tuns, tun_platform, &general.network_namespaces)
+        .map_err(|reason| invalid("$.inbound", reason))?;
     let reverse_bound_outbound_tags: HashSet<String> = inbounds
         .iter()
         .filter_map(|inbound| inbound.vless_reverse().map(|rev| rev.outbound_tag().to_owned()))

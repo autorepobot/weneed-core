@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod peer_receipt_tests;
+
 pub(super) fn parse_if_match_gen(headers: &HeaderMap) -> Result<Option<u64>, &'static str> {
     let mut vals = headers.get_all(IF_MATCH).iter();
     let Some(first) = vals.next() else {
@@ -62,31 +65,9 @@ pub(super) fn map_inbound_account_err(
             ),
             cors_headers,
         ),
-        RuntimeMutationError::Inner(InboundAccountError::InboundNotFound(tag)) => {
-            DispatchOutcome::json_err(
-                StatusCode::NOT_FOUND,
-                &format!("inbound '{tag}' not found"),
-                cors_headers,
-            )
-        }
-        RuntimeMutationError::Inner(InboundAccountError::EndpointNotFound(tag)) => {
-            DispatchOutcome::json_err(
-                StatusCode::NOT_FOUND,
-                &format!("endpoint '{tag}' not found"),
-                cors_headers,
-            )
-        }
-        RuntimeMutationError::Inner(InboundAccountError::UserNotFound) => {
-            DispatchOutcome::json_err(StatusCode::NOT_FOUND, "user not found", cors_headers)
-        }
-        RuntimeMutationError::Inner(InboundAccountError::Validation(msg)) => {
-            DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers)
-        }
-        RuntimeMutationError::Inner(InboundAccountError::Conflict(msg)) => {
-            DispatchOutcome::json_err(StatusCode::CONFLICT, &msg, cors_headers)
-        }
-        RuntimeMutationError::Inner(InboundAccountError::Unsupported(msg)) => {
-            DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers)
+        RuntimeMutationError::Inner(error) => {
+            let (status, _, detail) = super::peer_receipts::failure(&error);
+            DispatchOutcome::json_err(status, &detail, cors_headers)
         }
     }
 }

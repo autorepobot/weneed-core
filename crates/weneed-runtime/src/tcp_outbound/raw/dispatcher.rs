@@ -198,34 +198,55 @@ where
         self.routes.is_http_attrs_enabled()
     }
 
-    fn precheck_static_route(
-        &self,
-        pending: &PendingSocksConnect,
+    fn precheck_static_route<'a>(
+        &'a self,
+        pending: &'a PendingSocksConnect,
         source: Option<SocketAddr>,
-        _cancellation: &CancellationToken,
-    ) -> Result<(), TcpDispatchError> {
-        let target = destination(pending.host().clone(), pending.port())?;
-        let ingress = weneed_routing_core::IngressContext {
-            source,
-            local_addr: pending
-                .endpoint_context()
-                .map(crate::proxy_protocol::InboundEndpointContext::socket_local),
-            source_rewritten: pending
-                .endpoint_context()
-                .is_some_and(crate::proxy_protocol::InboundEndpointContext::is_source_rewritten),
-            inbound: pending.inbound().map(Arc::as_ref),
-            inbound_domain: pending.inbound_domain(),
-            inbound_target_unknown: pending.has_unassigned_host(),
-            user: pending.routing_user(),
-            http_attrs: pending.http_attrs(),
-            dscp: pending.dscp(),
-            ..weneed_routing_core::IngressContext::default()
-        };
-        match self.routes.precheck_static(&target, &ingress)? {
-            Some(selected) if self.blackholes.contains(&selected) => {
-                Err(TcpDispatchError::RouteRejected)
+        deadline: Instant,
+        cancellation: &'a CancellationToken,
+    ) -> crate::native_socks_transport::StaticRouteCheck<'a> {
+        use crate::native_socks_transport::StaticRouteCheck;
+        use weneed_routing_core::HostNetworkRead;
+        if let Err(reason) = check_dispatch_lifetime(deadline, cancellation) {
+            return StaticRouteCheck::ready(Err(reason));
+        }
+        let check = move |host_env: Option<&weneed_routing_core::HostNetworkSnapshot>| {
+            let target = destination(pending.host().clone(), pending.port())?;
+            let ingress = weneed_routing_core::IngressContext {
+                source,
+                host_env,
+                local_addr: pending
+                    .endpoint_context()
+                    .map(crate::proxy_protocol::InboundEndpointContext::socket_local),
+                source_rewritten: pending
+                    .endpoint_context()
+                    .is_some_and(crate::proxy_protocol::InboundEndpointContext::is_source_rewritten),
+                inbound: pending.inbound().map(Arc::as_ref),
+                inbound_domain: pending.inbound_domain(),
+                inbound_target_unknown: pending.has_unassigned_host(),
+                user: pending.routing_user(),
+                http_attrs: pending.http_attrs(),
+                dscp: pending.dscp(),
+                ..weneed_routing_core::IngressContext::default()
+            };
+            match self.routes.precheck_static(&target, &ingress)? {
+                Some(selected) if self.blackholes.contains(&selected) => {
+                    Err(TcpDispatchError::RouteRejected)
+                }
+                _ => Ok(()),
             }
-            _ => Ok(()),
+        };
+        match self.routes.begin_static_host_read() {
+            None => StaticRouteCheck::ready(check(None)),
+            Some(HostNetworkRead::Ready(view)) => StaticRouteCheck::ready(check(Some(&view))),
+            pending @ Some(HostNetworkRead::Pending(_)) => {
+                StaticRouteCheck::Waiting(Box::pin(async move {
+                    let view = crate::routing_resolution::resolve_host_read(
+                        pending, deadline, cancellation,
+                    ).await?;
+                    check(view.as_deref())
+                }))
+            }
         }
     }
 
@@ -326,6 +347,7 @@ struct SelectedOutboundDial<'a> {
 
 struct RawDispatchStatsArgs<'a> {
     pending: &'a PendingSocksConnect,
+    flow_cancel: &'a CancellationToken,
     inbound_tag: Option<Box<str>>,
     outbound_tag: &'a str,
     source: Option<SocketAddr>,
@@ -334,6 +356,22 @@ struct RawDispatchStatsArgs<'a> {
     prepare_us: u128,
     routing_us: u128,
     dns_us: Option<u64>,
+}
+
+fn stats_cancellation(
+    tracking: bool,
+    protocol: Option<weneed_routing_core::InboundProtocol>,
+    flow: &CancellationToken,
+) -> (Option<CancellationToken>, Option<CancellationToken>) {
+    if !tracking {
+        return (None, None);
+    }
+    if protocol == Some(weneed_routing_core::InboundProtocol::Wireguard) {
+        // Peer admission already watches this token during dial and relay.
+        return (Some(flow.clone()), None);
+    }
+    let token = CancellationToken::new();
+    (Some(token.clone()), Some(token))
 }
 
 fn build_raw_ingress_request(
@@ -485,10 +523,11 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
             user,
             dispatch_ip,
         );
-        let kick = self
-            .stats
-            .connections_tracking_enabled()
-            .then(CancellationToken::new);
+        let (tracking, kick) = stats_cancellation(
+            self.stats.connections_tracking_enabled(),
+            args.pending.inbound().map(|identity| identity.protocol()),
+            args.flow_cancel,
+        );
         let mut meta = crate::stats_runtime::NewConnectionMetadata {
             inbound_tag: args.inbound_tag,
             outbound_tag: Some(args.outbound_tag.into()),
@@ -502,7 +541,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
         if let Some(user) = user {
             meta = meta.with_user(user);
         }
-        if let Some(guard) = self.stats.open_connection_with_cancel(meta, kick.clone()) {
+        if let Some(guard) = self.stats.open_connection_with_cancel(meta, tracking) {
             guard.note_stage("prepare", &format!("{}us", args.prepare_us));
             guard.note_stage(
                 "routing",
@@ -580,6 +619,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> RawDispatcher<R, S> {
             &facts,
             RawDispatchStatsArgs {
                 pending: req.pending,
+                flow_cancel: req.cancel,
                 inbound_tag,
                 outbound_tag,
                 source: req.source,
@@ -1008,6 +1048,9 @@ pub(super) fn effective_outbound_establishment_budget(
         connect_timeout.saturating_add(handshake_timeout)
     }
 }
+
+#[cfg(test)]
+mod peer_cancellation_tests;
 
 #[cfg(test)]
 mod connection_policy_budget_tests {

@@ -160,6 +160,13 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(windows)]
 mod control;
 #[cfg(windows)]
+mod identity;
+#[cfg(windows)]
+mod ordinal;
+#[cfg(windows)]
+#[doc(hidden)]
+pub use ordinal::AdapterNameSet;
+#[cfg(windows)]
 pub mod wfp;
 #[cfg(windows)]
 mod windows;

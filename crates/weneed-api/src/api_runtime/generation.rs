@@ -6,6 +6,10 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod peer_change;
+
+pub(super) type PeerCommit = Box<dyn Fn() -> (u64, bool) + Send>;
+
 /// Result of an optimistic-concurrency control transaction under [`RuntimeGenerationState`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeMutationError<E> {
@@ -24,19 +28,36 @@ enum Mutations {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reservation {
+    Open,
+    Reload,
+    PeerApplying,
+    PeerPublished,
+}
+
 struct Version {
     number: u64,
     mutations: Mutations,
-    reserved: bool,
+    reservation: Reservation,
 }
 
 impl Version {
+    fn record(&mut self, kind: Mutations) {
+        self.number = self.number.saturating_add(1);
+        if self.mutations != Mutations::Unknown {
+            self.mutations = kind;
+        }
+    }
+
     fn snapshot(&self) -> (u64, bool) {
         (self.number, self.mutations != Mutations::Clean)
     }
 
     fn check<E>(&self, expected: Option<u64>) -> Result<(), RuntimeMutationError<E>> {
-        if self.reserved || expected.is_some_and(|version| version != self.number) {
+        if self.reservation != Reservation::Open
+            || expected.is_some_and(|version| version != self.number)
+        {
             return Err(RuntimeMutationError::Conflict {
                 config_gen: self.number,
                 has_runtime_mutations: self.mutations != Mutations::Clean,
@@ -64,7 +85,7 @@ impl RuntimeGenerationState {
             state: Mutex::new(Version {
                 number: 1,
                 mutations: Mutations::Clean,
-                reserved: false,
+                reservation: Reservation::Open,
             }),
         }
     }
@@ -125,10 +146,7 @@ impl RuntimeGenerationState {
             });
         }
         let val = f(version.number).map_err(RuntimeMutationError::Inner)?;
-        version.number = version.number.saturating_add(1);
-        if version.mutations != Mutations::Unknown {
-            version.mutations = kind;
-        }
+        version.record(kind);
         Ok((version.number, val))
     }
 
@@ -150,7 +168,7 @@ impl RuntimeGenerationState {
     /// Returns the reserved generation if a cutover is already in progress.
     pub fn mark_manual_mutation(&self) -> Result<u64, (u64, bool)> {
         let mut version = self.lock();
-        if version.reserved {
+        if version.reservation != Reservation::Open {
             return Err(version.snapshot());
         }
         version.number = version.number.saturating_add(1);
@@ -161,7 +179,7 @@ impl RuntimeGenerationState {
     #[must_use]
     pub fn sync(&self, config_gen: u64, has_runtime_mutations: bool) -> bool {
         let mut version = self.lock();
-        if version.reserved {
+        if version.reservation != Reservation::Open {
             return false;
         }
         version.number = config_gen;
@@ -182,13 +200,13 @@ impl RuntimeGenerationState {
         discard: bool,
     ) -> Result<ReloadReservation, (u64, bool)> {
         let mut version = self.lock();
-        if version.reserved
+        if version.reservation != Reservation::Open
             || expected.is_some_and(|n| n != version.number)
             || (!discard && version.mutations == Mutations::Unknown)
         {
             return Err(version.snapshot());
         }
-        version.reserved = true;
+        version.reservation = Reservation::Reload;
         Ok(ReloadReservation {
             owner: Arc::clone(self),
             mutations: version.mutations,
@@ -231,7 +249,7 @@ impl ReloadReservation {
 
 impl Drop for ReloadReservation {
     fn drop(&mut self) {
-        self.owner.lock().reserved = false;
+        self.owner.lock().reservation = Reservation::Open;
     }
 }
 

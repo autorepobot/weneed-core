@@ -273,7 +273,7 @@ impl PreparedCorePlan {
         }
         if let Some(cert_manager) = self.cert_manager.take() {
             let started = cert_manager
-                .start(owned.log_runtime.clone(), self.shared.cancellation.clone())
+                .start_staged(owned.log_runtime.clone(), self.shared.cancellation.clone())
                 .map_err(|_| CoreStartFailure::CertificateProvider)?;
             self.acme_addrs = started.bound_challenge_addrs().to_vec().into_boxed_slice();
             self.shared.listeners.register(started.accept_stop_signal());
@@ -393,7 +393,7 @@ impl PreparedCorePlan {
     where
         SP: CoreSupervisorSpawner,
     {
-        self.start_staged(spawner).map(super::StagedCore::commit_logging)
+        self.start_staged(spawner).map(super::StagedCore::commit_generation)
     }
 
     pub(crate) fn start_for_reload(self) -> Result<super::StagedCore, CoreStartError> {

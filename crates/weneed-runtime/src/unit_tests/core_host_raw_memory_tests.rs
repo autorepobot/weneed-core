@@ -31,8 +31,10 @@ fn observer_for_capacity(active: usize, handshakes: usize) -> CoreNativeRawSocks
         grpc: None,
         #[cfg(feature = "transport-mkcp")]
         mkcp: None,
-        #[cfg(any(feature = "transport-quic", feature = "transport-xhttp-h3"))]
+        #[cfg(feature = "quic")]
         quic: None,
+        #[cfg(feature = "quic")]
+        transport_exit: transport_exit::TransportExit::default(),
     }
 }
 

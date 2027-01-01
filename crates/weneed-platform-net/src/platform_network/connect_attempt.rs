@@ -421,28 +421,28 @@ pub(super) fn selected_lease_source(
     configured: Option<IpAddr>,
     target_is_ipv4: bool,
 ) -> Result<Option<IpAddr>, PlatformNetworkError> {
-    let selected = lease.path().local_address;
-    let additional = lease.path().additional_local_addresses();
-    match (selected, configured) {
+    selected_path_source(lease.path(), configured, target_is_ipv4)
+}
+
+pub(super) fn selected_path_source(
+    path: &crate::NetworkPath,
+    configured: Option<IpAddr>,
+    target_is_ipv4: bool,
+) -> Result<Option<IpAddr>, PlatformNetworkError> {
+    match (path.local_address, configured) {
         (None, configured) => Ok(configured),
         (Some(primary), Some(cfg)) => {
             if cfg.is_ipv4() != target_is_ipv4 {
                 return Err(PlatformNetworkError::SourceFamilyMismatch);
             }
-            if cfg != primary && !additional.contains(&cfg) {
+            if cfg != primary && !path.additional_local_addresses().contains(&cfg) {
                 return Err(PlatformNetworkError::SourceSelectionConflict);
             }
             Ok(Some(cfg))
         }
-        (Some(primary), None) => {
-            if primary.is_ipv4() == target_is_ipv4 {
-                return Ok(Some(primary));
-            }
-            if let Some(&alt) = additional.iter().find(|addr| addr.is_ipv4() == target_is_ipv4) {
-                return Ok(Some(alt));
-            }
-            Err(PlatformNetworkError::SourceFamilyMismatch)
-        }
+        (Some(_), None) => path.first_source(target_is_ipv4)
+            .map(Some)
+            .ok_or(PlatformNetworkError::SourceFamilyMismatch),
     }
 }
 pub(super) fn check_lifetime(

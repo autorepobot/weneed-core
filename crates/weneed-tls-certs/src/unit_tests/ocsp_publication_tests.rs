@@ -72,7 +72,7 @@ fn stale_static_ocsp_update_does_not_evict_the_replacement_session() {
     let dir = TestDirectory::new("static-ocsp");
     let first = identity("earlier.example.test");
     let next = identity("later.example.test");
-    persist_issued_cert(&dir.0, &first.cert, &first.key, &first.meta).expect("first bundle");
+    write_flat_fixture(&dir.0, &first.cert, &first.key, &first.meta).expect("first bundle");
     let live = registry();
     let resolver = static_resolver(&dir, &live);
     let cache = GenerationSessionStorage::new(Some(live.server_cert_gen_handle()), None);
@@ -80,7 +80,7 @@ fn stale_static_ocsp_update_does_not_evict_the_replacement_session() {
     let generation = resolver.cert_reload_generation();
     assert!(cache.put(vec![1], vec![1]));
     assert!(seen.ocsp.is_none());
-    persist_issued_cert(&dir.0, &next.cert, &next.key, &next.meta).expect("replacement bundle");
+    write_flat_fixture(&dir.0, &next.cert, &next.key, &next.meta).expect("replacement bundle");
     live.poll_once();
     assert!(resolver.cert_reload_generation() > generation);
     assert_eq!(resolver.current_certified_key().cert, next.certified.cert);
@@ -100,7 +100,7 @@ fn stale_static_ocsp_update_does_not_evict_the_replacement_session() {
 fn identical_staples_do_not_advance_the_session_cache_epoch() {
     let dir = TestDirectory::new("ocsp-idempotence");
     let first = identity("same.example.test");
-    persist_issued_cert(&dir.0, &first.cert, &first.key, &first.meta).expect("initial bundle");
+    write_flat_fixture(&dir.0, &first.cert, &first.key, &first.meta).expect("initial bundle");
     let live = registry();
     let resolver = static_resolver(&dir, &live);
     let before = live.snapshot().server_cert_gen;
@@ -126,7 +126,7 @@ fn restoring_the_original_files_after_a_failed_reload_retains_sessions() {
     use rustls::server::StoresServerSessions;
     let dir = TestDirectory::new("failed-reload");
     let prior = identity("resident.example.test");
-    persist_issued_cert(&dir.0, &prior.cert, &prior.key, &prior.meta).expect("initial files");
+    write_flat_fixture(&dir.0, &prior.cert, &prior.key, &prior.meta).expect("initial files");
     let live = registry();
     let resolver = static_resolver(&dir, &live);
     let cache = GenerationSessionStorage::new(Some(live.server_cert_gen_handle()), None);

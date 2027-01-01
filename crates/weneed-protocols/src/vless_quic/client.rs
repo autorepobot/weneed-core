@@ -35,6 +35,8 @@ use super::Stream;
 #[cfg(all(test, feature = "transport-quic"))]
 use super::transport_config;
 
+mod idle;
+pub use idle::{IdleClientMonitor, RetiringClients};
 #[cfg(all(test, feature = "transport-quic"))]
 mod tests;
 #[cfg(all(test, feature = "transport-xhttp-h3"))]
@@ -271,6 +273,7 @@ type ParentList<'a> = tokio::sync::MutexGuard<'a, Vec<Weak<Parent>>>;
 
 pub struct ClientRegistry {
     tasks: Tasks,
+    idle_clients: OnceLock<Arc<idle::Directory>>,
     shutdown: Mutex<Option<RegistryDrain>>,
     stop: CancellationToken,
     shutdown_deadline: Arc<OnceLock<Instant>>,
@@ -358,6 +361,7 @@ impl ClientRegistry {
     pub fn new(max_connections: usize, max_preparing: usize) -> Self {
         Self {
             tasks: Tasks::new(Arc::new(Counters::default())),
+            idle_clients: OnceLock::new(),
             shutdown: Mutex::new(None),
             stop: CancellationToken::new(),
             shutdown_deadline: Arc::new(OnceLock::new()),
@@ -1907,6 +1911,7 @@ fn build_established_parent(
     };
     let parent = Arc::new(Parent {
         conn: connection.conn,
+        idle_entry: OnceLock::new(),
         tls_guard,
         remote: ctx.remote,
         detour_domain: ctx.detour_domain.take(),
@@ -2982,7 +2987,12 @@ impl Client {
                         denial, self.protocol.label(), "client", dial.platform.outbound_tag(),
                     );
                 }
-                return result.map(|slot| (slot, parents));
+                return result.map(|slot| {
+                    // Register only after a successful stream reservation. A dial
+                    // awaiting its first grant cannot be retired as an idle parent.
+                    registry.record_client(&slot.parent);
+                    (slot, parents)
+                });
             }
         }
     }
@@ -3385,6 +3395,7 @@ impl PreparedDnsQuic {
 
 struct Parent {
     conn: quinn::Connection,
+    idle_entry: OnceLock<idle::Entry<Parent>>,
     tls_guard: Option<weneed_tls_certs::raw_tls_config::ClientTlsSessionGuard>,
     remote: SocketAddr,
     detour_domain: Option<weneed_routing_core::DomainName>,

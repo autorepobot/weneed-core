@@ -196,16 +196,19 @@ impl LeasedUdpSocket {
     }
 
     #[cfg(any(feature = "transport-mkcp", feature = "quic"))]
+    #[must_use]
     pub fn into_parts(self) -> (OutboundSocket<tokio::net::UdpSocket>, PathLease) {
         (self.socket, self.lease)
     }
 
     #[cfg(any(feature = "transport-mkcp", feature = "quic", test))]
+    #[must_use]
     pub fn into_parts_with_udp_noise(self) -> LeasedUdpNoiseParts {
         (self.socket, self.lease, self.udp_noise, self.peer_ip)
     }
 
     #[cfg(any(feature = "quic", test))]
+    #[must_use]
     pub fn into_parts_with_sync_udp_noise(
         self,
     ) -> (
@@ -231,10 +234,12 @@ impl LeasedUdpSocket {
             feature = "transport-xhttp"
         )
     ))]
+    #[must_use]
     pub fn test_socket(&self) -> &tokio::net::UdpSocket {
         &self.socket
     }
 
+    #[must_use]
     pub const fn lease(&self) -> &PathLease {
         &self.lease
     }

@@ -1279,7 +1279,19 @@ impl TunDns {
         };
         ingress.client_subnet = question.edns.client_subnet;
         ingress.dnssec_requested = question.do_bit;
-        let (native, selected) = match self.resolver.frontend_policy(&domain, &ingress, question.kind) {
+        let deadline = Instant::now().checked_add(self.config.request_timeout)?;
+        let policy = self.resolver
+            .frontend_policy_before(&domain, &ingress, question.kind, deadline, cancel)
+            .await;
+        if self.authority.publish_resolution(scope, ()).is_err() {
+            self.stale_drop();
+            return None;
+        }
+        let policy = match policy {
+            Ok(selection) => selection,
+            Err(error) => return self.handle_lookup_error(&question, scope, error),
+        };
+        let (native, selected) = match policy {
             None => (false, None),
             Some(FrontendDnsPolicy::Resolver(path)) => (true, Some(path)),
             Some(FrontendDnsPolicy::EvaluateRules) => (true, None),
@@ -1303,7 +1315,6 @@ impl TunDns {
         if native {
             ingress.record = Some(question.record_question());
         }
-        let deadline = Instant::now().checked_add(self.config.request_timeout)?;
         let answer = self
             .resolver
             .lookup_frontend_external_with_context(&domain, query, deadline, cancel, scope, ingress, selected)

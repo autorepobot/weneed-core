@@ -16,7 +16,7 @@ pub use drivers::{
     ConnectionGuard, Counters, ListenerDrivers, RetiringConnection, SocketCloseGuard,
     SocketTracker, StreamGuard, Tasks,
 };
-pub use owners::{Monitor, SessionOwners};
+pub use owners::{IdleRetirement, IdleSweep, Monitor, SessionOwners};
 pub use keep_alive::{ActivityLease, OnDemandKeepAlive, automatic_interval};
 pub use pool::{
     STOP_BUDGET, SessionError, SessionIo, SessionPool, SessionResources, StreamLease,

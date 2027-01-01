@@ -174,7 +174,7 @@ fn cert_key_0600_and_runtime_expired_warm_cache_rejected() {
         ari_selected_renew_unix: None,
         ari_last_replaced_cert_id: None,
     };
-    persist_issued_cert(&data_dir, &chain_pem, leaf_key.pem_str(), &meta).unwrap();
+    write_flat_fixture(&data_dir, &chain_pem, leaf_key.pem_str(), &meta).expect("legacy fixture");
     atomic_write_private_key(&data_dir.join("account.key"), leaf_key.pem_str().as_bytes())
         .unwrap();
 
@@ -582,10 +582,12 @@ fn ari_409_shared_datadir_cutoff_and_poll_backoff() {
 
         let cert2_pem = pem_encode("CERTIFICATE", cert2_der.as_ref());
         let key2_pem = key2.pem_str().to_owned();
+        let (issued_at_unix, expires_at_unix) =
+            crate::cert_crypto::cert_validity_unix(&cert2_der).expect("issued leaf dates");
         let meta2 = PersistedCertMetadataWire {
             provider_kind: "acme".to_owned(),
-            issued_at_unix: now,
-            expires_at_unix: now + 86_400,
+            issued_at_unix,
+            expires_at_unix,
             domains_fingerprint: fp.clone(),
             ari_cert_id: Some(cid2.clone()),
             ari_next_check_unix: Some(now + 3600),

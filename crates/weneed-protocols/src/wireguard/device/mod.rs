@@ -7,6 +7,10 @@ mod crypto_actor;
 mod endpoint_failover;
 mod engine;
 mod handle;
+#[cfg(feature = "experimental-vless-raw-async")]
+pub(super) mod management;
+#[cfg(all(test, feature = "experimental-vless-raw-async"))]
+pub(super) mod peer_fixture;
 
 pub use crypto_actor::{compute_wire_mac1, verify_wire_mac1};
 #[cfg(test)]

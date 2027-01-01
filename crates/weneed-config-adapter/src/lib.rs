@@ -21,6 +21,7 @@
 //! reporting end here; later crates consume only validated typed plans.
 
 mod capabilities;
+pub mod creation;
 mod config;
 mod dns;
 mod error;
@@ -34,6 +35,11 @@ mod legacy_http;
 mod legacy_sha1;
 mod mkcp;
 mod native;
+
+/// Private on-disk layout shared by the bootstrap hint and provider store.
+/// A file's presence never establishes that its contents are usable.
+#[doc(hidden)]
+pub const ISSUED_CERTIFICATE_DIRECTORY: &str = ".weneed-issued";
 mod outbound_server;
 mod quic;
 mod quic_buffers;
@@ -86,8 +92,9 @@ pub use native::{
     NativeRuleRuntimePlan, NativeRuleSetFormatPlan, NativeStatePlan, NativeStatsPlan,
     NativeStatsScopePlan, NativeTunAutoRedirectPlan, NativeTunDarwinPlan, NativeTunDnsMode,
     NativeTunDnsPlan, NativeTunFilterPlan, NativeTunFilterRange, NativeTunFreeBsdEscapeMode,
-    NativeTunFreeBsdPlan, NativeTunIcmpPlan, NativeTunPlan, NativeTunRoutePlan, NativeTunStack,
-    NativeTunUdpNatPlan, NativeTunUdpNatPolicy, NativeUserStatsPlan, NativeWfpBlockLeakRule,
+    NativeTunFreeBsdPlan, NativeTunIcmpPlan, NativeTunLinuxRules, NativeTunPlan, NativeTunRoutePlan,
+    NativeTunStack, NativeTunUdpNatPlan, NativeTunUdpNatPolicy, NativeUserStatsPlan,
+    NativeWfpBlockLeakRule,
     ParsedRuleSetPayload, RedactedHeaders, RemoteOrigin, SourceList, TunHostPlatform,
     TunRouteRuleSetSource, UdpAssociationMode, WfpBlockLeakProtocol,
 };

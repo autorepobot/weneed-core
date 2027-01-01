@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #[cfg(feature = "udp-relay")]
+mod full_cone;
+
+#[cfg(feature = "udp-relay")]
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use weneed_config_adapter::NativeAccountControl;
 #[cfg(feature = "udp-relay")]
 use weneed_config_adapter::NativeTunUdpNatPolicy;
 use weneed_reality_server_flight::CancellationToken;
@@ -17,8 +19,9 @@ use weneed_routing_core::{Destination, Host, Network};
 use super::super::stack::{
     AcceptedWgIcmpEcho, AcceptedWgTcpFlow, AcceptedWgUdpFlow, WgStackAcceptedReceivers,
 };
+use super::admission::{AdmittedPeer, FlowKind};
 use super::types::{
-    DEFAULT_ICMP_TIMEOUT, MAX_ACTIVE_CANCELS_PER_PEER, WgIcmpRouteRequest, WgIcmpRouteTarget,
+    DEFAULT_ICMP_TIMEOUT, WgIcmpRouteRequest, WgIcmpRouteTarget,
     WireguardEndpointRuntime, WireguardStartServices,
 };
 use crate::native_socks_transport::{NativeDispatch, NativeFrontendReport, NativeUploadReady};
@@ -31,7 +34,9 @@ use crate::stats_hooks::{NewConnectionMetadata, StatsUserRef, format_destination
 use crate::udp_hooks::{
     IcmpEchoRequest, UdpDispatcher, UdpDispatchError, UdpFullConeOpen,
 };
-use crate::{AdmittedPolicySession, TcpDispatchError};
+#[cfg(feature = "udp-relay")]
+use crate::AdmittedPolicySession;
+use crate::TcpDispatchError;
 
 impl WireguardEndpointRuntime {
     /// Derives virtual-stack `(handshake_timeout, idle_timeout)` from `endpoints[].policy` /
@@ -158,76 +163,15 @@ impl WireguardEndpointRuntime {
         ));
     }
 
-    pub(super) async fn admit_inbound_peer(
-        &self,
-        peer_id: u32,
-        src_ip: IpAddr,
-        flow_cancel: CancellationToken,
-    ) -> Option<(Box<str>, Box<str>, NativeAccountControl, AdmittedPolicySession)> {
-        let now_ms = self.ntp_clock.now_unix_ms();
-        let mut resolved_account_id = {
-            let guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.by_peer_id.get(&peer_id).cloned()
-        };
-        if resolved_account_id.is_none() {
-            let handle = self
-                .device_handle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(handle) = handle
-                && let Some(snap) = handle.get_peer_snapshot(peer_id).await
-            {
-                let mut guard = self
-                    .peers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(entry) = guard.by_account.get_mut(&snap.account_id) {
-                    entry.peer_id = Some(peer_id);
-                    guard.by_peer_id.insert(peer_id, snap.account_id.clone());
-                    resolved_account_id = Some(snap.account_id);
-                }
-            }
-        }
-        let account_id = resolved_account_id?;
-        let (name, control) = {
-            let mut guard = self
-                .peers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = guard.by_account.get_mut(&account_id)?;
-            if !entry.plan.control.is_active_at(now_ms) {
-                return None;
-            }
-            entry.cancels.retain(|c| !c.is_cancelled());
-            if entry.cancels.len() < MAX_ACTIVE_CANCELS_PER_PEER {
-                entry.cancels.push(flow_cancel);
-            }
-            (entry.plan.name.clone(), entry.plan.control.clone())
-        };
-        let Ok(admitted) = self.policy_enforcer.admit_session(
-            &self.plan.tag,
-            self.plan.policy.as_deref(),
-            Some((account_id.as_ref(), &control)),
-            Some(src_ip),
-        ) else {
-            return None;
-        };
-        Some((account_id, name, control, admitted))
-    }
-
     pub(super) async fn handle_inbound_tcp(
         &self,
         flow: AcceptedWgTcpFlow,
         svc: Arc<WireguardStartServices>,
         flow_cancel: CancellationToken,
     ) {
-        let Some((account_id, peer_name, control, admitted)) = self
-            .admit_inbound_peer(flow.peer_id, flow.source.ip(), flow_cancel.clone())
-            .await
+        let Ok(AdmittedPeer {
+            account_id, name: peer_name, control, policy: admitted, capacity: _capacity,
+        }) = self.admit_inbound_peer(flow.peer_id, flow.source.ip(), flow_cancel.clone(), FlowKind::Tcp)
         else {
             return;
         };
@@ -253,10 +197,14 @@ impl WireguardEndpointRuntime {
             .dns_hijack
             .clone()
             .or_else(|| svc.tcp_dispatcher.dns_hijack());
+        let admitted_at = Instant::now();
+        let deadline =
+            admitted_at + self.effective_inbound_handshake_timeout(control.policy.as_deref());
         let (mut rd, mut wr) = tokio::io::split(flow.stream);
         match svc
             .tcp_dispatcher
-            .precheck_static_route(&pending, Some(flow.source), &flow_cancel)
+            .precheck_static_route(&pending, Some(flow.source), deadline, &flow_cancel)
+            .await
         {
             Ok(()) => {}
             Err(TcpDispatchError::DnsIntercept) => {
@@ -278,12 +226,6 @@ impl WireguardEndpointRuntime {
             Err(_) => return,
         }
 
-        let Ok(_stream_permit) = self.streams.reserve() else {
-            return;
-        };
-        let admitted_at = Instant::now();
-        let deadline =
-            admitted_at + self.effective_inbound_handshake_timeout(control.policy.as_deref());
         let reg_guard = svc
             .tcp_dispatcher
             .raw_registry()
@@ -376,25 +318,11 @@ impl WireguardEndpointRuntime {
         let Some(udp_dispatcher) = svc.udp_dispatcher.clone() else {
             return;
         };
-        let _core_udp_permit = match &self.resource_budgets {
-            Some(budgets) => match budgets.reserve_udp_session() {
-                Some(p) => Some(p),
-                None => return,
-            },
-            None => None,
-        };
-        let _session_permit = match &self.udp_sessions {
-            Some(budget) => match budget.reserve() {
-                Some(p) => Some(p),
-                None => return,
-            },
-            None => None,
-        };
         let peer_id = flow.peer_id;
         let flow_source = flow.source;
-        let Some((account_id, peer_name, control, admitted)) = self
-            .admit_inbound_peer(peer_id, flow_source.ip(), flow_cancel.clone())
-            .await
+        let Ok(AdmittedPeer {
+            account_id, name: peer_name, control, policy: admitted, capacity: _capacity,
+        }) = self.admit_inbound_peer(peer_id, flow_source.ip(), flow_cancel.clone(), FlowKind::Udp)
         else {
             return;
         };
@@ -625,8 +553,7 @@ impl WireguardEndpointRuntime {
     #[cfg(feature = "udp-relay")]
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "full-cone UDP relay coordinates flow, policy, stats, and fallback channels in one loop"
+        reason = "the association borrows its peer policy, counters and response channels"
     )]
     pub(super) async fn run_full_cone_relay(
         &self,
@@ -685,66 +612,16 @@ impl WireguardEndpointRuntime {
         } else {
             None
         };
-        let mut up_bytes = 0u64;
-        let mut down_bytes = 0u64;
-        let mut last_active = tokio::time::Instant::now();
-        let mut idle_expired = false;
-        loop {
-            let sleep_deadline = idle_timeout
-                .and_then(|d| last_active.checked_add(d))
-                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_hours(24));
-            tokio::select! {
-                biased;
-                () = flow_cancel.cancelled() => break,
-                () = tokio::time::sleep_until(sleep_deadline), if idle_timeout.is_some() => {
-                    idle_expired = true;
-                    break;
-                }
-                nxt = rx.recv() => {
-                    let Some((dst_addr, pkt)) = nxt else { break };
-                    if let Some(limiter) = admitted.rate_limiter()
-                        && limiter.try_consume_udp_upload(pkt.len()).is_err()
-                    {
-                        continue;
-                    }
-                    let pkt_len = pkt.len() as u64;
-                    match open.writer.send_to(&pkt, dst_addr).await {
-                        Ok(()) => {
-                            up_bytes = up_bytes.saturating_add(pkt_len);
-                            last_active = tokio::time::Instant::now();
-                        }
-                        Err(UdpDispatchError::Unsupported) => {
-                            // Single-target stream proxy cannot multiplex secondary destinations;
-                            // hand off cleanly to dedicated per-destination relay.
-                            let _ = fallback_tx.try_send((dst_addr, pkt));
-                        }
-                        Err(_) => break,
-                    }
-                }
-                res = open.reader.recv_from() => {
-                    match res {
-                        Ok(resp) => {
-                            if let Some(limiter) = admitted.rate_limiter()
-                                && limiter.try_consume_udp_download(resp.payload.len()).is_err()
-                            {
-                                continue;
-                            }
-                            let len = resp.payload.len() as u64;
-                            if reply_sink
-                                .send_reply(resp.source, flow_source, resp.payload)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            down_bytes = down_bytes.saturating_add(len);
-                            last_active = tokio::time::Instant::now();
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
+        let (up_bytes, down_bytes, idle_expired) = full_cone::transfer(
+            &mut open,
+            &mut rx,
+            fallback_tx,
+            flow_cancel,
+            idle_timeout,
+            admitted.rate_limiter().map(Arc::as_ref),
+            |reply| reply_sink.send_reply(reply.source, flow_source, reply.payload),
+        )
+        .await;
         self.stats.record_bytes(
             Some(&self.plan.tag),
             outbound_tag,
@@ -1041,9 +918,9 @@ impl WireguardEndpointRuntime {
         if !self.plan.settings.icmp_relay {
             return;
         }
-        let Some((account_id, peer_name, _control, _admitted)) = self
-            .admit_inbound_peer(echo.peer_id, echo.src_ip, flow_cancel.clone())
-            .await
+        let Ok(AdmittedPeer {
+            account_id, name: peer_name, control: _, policy: _admitted, capacity: _capacity,
+        }) = self.admit_inbound_peer(echo.peer_id, echo.src_ip, flow_cancel.clone(), FlowKind::Icmp)
         else {
             return;
         };

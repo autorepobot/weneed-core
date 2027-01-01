@@ -17,7 +17,7 @@ use super::{
     TunUdpEnd, UdpDispatchError, UdpFullConePacket, TunUdpNatRuntimeConfig, TunUdpRecord, update,
 };
 use weneed_protocols::udp_hooks::{
-    UdpFullConeOpen, UdpFullConeReader, UdpFullConeWriter, UdpOpen, UdpReader,
+    FullConeReplyPath, UdpFullConeOpen, UdpFullConeReader, UdpFullConeWriter, UdpOpen, UdpReader,
     UdpWriter,
 };
 
@@ -462,7 +462,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
             .and_then(weneed_protocols::udp_hooks::UdpConnection::mkcp_peer_close),
         Association::Mapped(_) => None,
     };
-    let (mut reader, mut writer, lease) = match open {
+    let (mut reader, mut writer, mut lease) = match open {
         Association::Connected(open) => {
             let Some(connection) = open.connection else {
                 return (nat_key, record);
@@ -478,6 +478,11 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         ),
     };
     record.network_lease_id = lease.as_ref().map(crate::PathLease::id);
+    if matches!(&reader, Reader::Mapped(mapped) if mapped.per_socket_delivery()) {
+        // The supervisor records the initial path. Each physical socket
+        // owns its own lease until retirement, including the first one.
+        drop(lease.take());
+    }
     let rate_limiter = dispatcher.new_unauth_inbound_udp_rate_limiter(inbound_tag);
     let last_active = Arc::new(Mutex::new((
         tokio::time::Instant::now(),
@@ -491,12 +496,12 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         let recv_limiter = rate_limiter.clone();
         let receive = async {
             loop {
-                let pkt = match &mut reader {
-                    Reader::Connected(reader) => UdpFullConePacket {
+                let (pkt, path) = match &mut reader {
+                    Reader::Connected(reader) => (UdpFullConePacket {
                         source: initial_target,
                         payload: reader.recv().await?,
-                    },
-                    Reader::Mapped(reader) => reader.recv_from().await?,
+                    }, FullConeReplyPath::Association),
+                    Reader::Mapped(reader) => reader.recv_for_delivery().await?,
                 };
                 if pkt.payload.len() > max_payload {
                     update(&state, |s| s.snapshot.oversized_responses += 1);
@@ -516,6 +521,14 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     a.3 += 1;
                     a.4 += pkt.payload.len() as u64;
                 }
+                let reply_lease = match path {
+                    FullConeReplyPath::Association => lease.clone(),
+                    FullConeReplyPath::Bound(owner) => Some(owner),
+                    FullConeReplyPath::Withdrawn => {
+                        update(&state, |s| s.snapshot.stale_replies += 1);
+                        continue;
+                    }
+                };
                 let payload = Payload::new(pkt.payload, &state);
                 let (delivered, received) = tokio::sync::oneshot::channel();
                 if replies
@@ -525,7 +538,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                         reply_source: pkt.source,
                         client_dest: client_source,
                         payload,
-                        lease: lease.clone(),
+                        lease: reply_lease,
                         delivered,
                     })
                     .is_err()

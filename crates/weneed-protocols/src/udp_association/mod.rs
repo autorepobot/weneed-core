@@ -4,17 +4,16 @@
 //! UDP associations for direct sockets and multiplexed proxy endpoints.
 //! Apply endpoint mapping, filtering and reverse `FakeIP` translation before delivery.
 
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use weneed_config_adapter::{InboundAccessControl, NativeTunUdpNatPolicy};
-use weneed_platform_net::connection_budget::ConnectionPermit;
+use weneed_config_adapter::InboundAccessControl;
 use weneed_platform_net::tun_subnets::ActiveTunSubnets;
 use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{
+    FullConeDelivery, FullConeReplyPath,
     ProtocolFullConeReader, ProtocolFullConeWriter, UdpDispatchError, UdpFullConePacket,
     UdpFullConeWriter, UdpReader, UdpWriter,
 };
@@ -25,7 +24,6 @@ use weneed_routing_core::{EgressDecision, EgressFilter};
 
 #[cfg(any(test, feature = "test-support"))]
 use weneed_platform_net::platform_network::LeasedUdpSocket;
-use crate::{NetworkAuthority, PathLease};
 
 pub const MAX_FRAME: usize = 65_535;
 
@@ -33,38 +31,11 @@ pub const MAX_ISOLATION_SOCKETS_PER_FAMILY: usize = 32;
 pub const DIRECT_RECV_CHANNEL_CAPACITY: usize = 256;
 
 pub struct DirectIncomingDatagram {
-    socket_id: u64,
+    restored_source: SocketAddr,
     source: SocketAddr,
     payload: Vec<u8>,
-}
-
-#[derive(Default)]
-pub struct AdaptiveDirectTable {
-    /// Active Flow bindings: `virtual_dst -> (socket_id, locked_real_remote_addr)`.
-    pub flows: HashMap<SocketAddr, (u64, SocketAddr)>,
-    /// Reverse restoration table: `(socket_id, real_remote_addr) -> virtual_dst`.
-    /// Visible to receivers only after a complete datagram was submitted.
-    pub reverse: HashMap<(u64, SocketAddr), SocketAddr>,
-    /// Contacted real remote endpoints per socket for EIF/ADF/APDF filtering.
-    pub allowed: HashSet<(u64, SocketAddr)>,
-}
-
-#[allow(
-    clippy::pub_underscore_fields,
-    reason = "RAII ConnectionPermit field held for BoundDirectSocket lifetime and constructed by weneed-runtime"
-)]
-pub struct BoundDirectSocket {
-    pub id: u64,
-    pub socket: Arc<tokio::net::UdpSocket>,
-    pub lease: Option<PathLease>,
-    pub _permit: Option<ConnectionPermit>,
-    pub reader_task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for BoundDirectSocket {
-    fn drop(&mut self) {
-        self.reader_task.abort();
-    }
+    // Queued replies retain their identity without owning a permit or lease.
+    path: Option<std::sync::Weak<DirectSocket>>,
 }
 
 pub struct AdaptiveSocketPool {
@@ -75,62 +46,6 @@ pub struct AdaptiveSocketPool {
     pub v6_isolated: Vec<BoundDirectSocket>,
 }
 
-pub fn spawn_direct_reader_pump(
-    socket_id: u64,
-    socket: Arc<tokio::net::UdpSocket>,
-    lease: Option<PathLease>,
-    authority: NetworkAuthority,
-    recv_tx: tokio::sync::mpsc::Sender<Result<DirectIncomingDatagram, io::ErrorKind>>,
-    cancel: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_FRAME + 1];
-        loop {
-            let recv_res = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                res = socket.recv_from(&mut buf) => res,
-            };
-            match recv_res {
-                Ok((n, raw_src)) => {
-                    if let Some(ref lease) = lease
-                        && authority.with_path_lease_admission(lease, || ()).is_err()
-                    {
-                        break;
-                    }
-                    let canonical_src =
-                        SocketAddr::new(raw_src.ip().to_canonical(), raw_src.port());
-                    let dgram = DirectIncomingDatagram {
-                        socket_id,
-                        source: canonical_src,
-                        payload: buf.get(..n).unwrap_or_default().to_vec(),
-                    };
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => break,
-                        send_res = recv_tx.send(Ok(dgram)) => {
-                            if send_res.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionReset
-                    ) => {}
-                Err(e) => {
-                    let _ = recv_tx.try_send(Err(e.kind()));
-                    break;
-                }
-            }
-        }
-    })
-}
-
 pub enum RuntimeFullConeReader {
     Blackhole,
     Single {
@@ -139,8 +54,6 @@ pub enum RuntimeFullConeReader {
     },
     Direct {
         rx: tokio::sync::mpsc::Receiver<Result<DirectIncomingDatagram, io::ErrorKind>>,
-        filtering: NativeTunUdpNatPolicy,
-        table: Arc<Mutex<AdaptiveDirectTable>>,
         egress_filter: Option<Arc<EgressFilter>>,
         active_tun_subnets: ActiveTunSubnets,
         netns: Option<Box<str>>,
@@ -158,19 +71,21 @@ impl RuntimeFullConeReader {
     ///
     /// Returns [`UdpDispatchError`] if the underlying reader closes, is cancelled, or reports an I/O error.
     pub async fn recv_from(&mut self) -> Result<UdpFullConePacket, UdpDispatchError> {
+        self.receive().await.map(|(packet, _)| packet)
+    }
+
+    async fn receive(&mut self) -> Result<FullConeDelivery, UdpDispatchError> {
         match self {
             Self::Blackhole => std::future::pending().await,
             Self::Single { target, reader } => {
                 let payload = reader.recv().await?;
-                Ok(UdpFullConePacket {
+                Ok((UdpFullConePacket {
                     source: *target,
                     payload,
-                })
+                }, FullConeReplyPath::Association))
             }
             Self::Direct {
                 rx,
-                filtering,
-                table,
                 egress_filter,
                 active_tun_subnets,
                 netns,
@@ -187,13 +102,11 @@ impl RuntimeFullConeReader {
                     },
                 };
                 let DirectIncomingDatagram {
-                    socket_id,
+                    restored_source,
                     source: src,
                     payload: buf,
+                    path,
                 } = msg.map_err(UdpDispatchError::Io)?;
-                if !full_cone_allows_source_adaptive(*filtering, table, socket_id, src) {
-                    continue;
-                }
                 if active_tun_subnets.is_self_loop(netns.as_deref(), src.ip()) {
                     continue;
                 }
@@ -203,24 +116,19 @@ impl RuntimeFullConeReader {
                 {
                     continue;
                 }
-                // Reverse restoration:
-                // - Mapped `(socket_id, real_remote)` -> restore exact virtual (FakeIP or real) dst.
-                // - Unmapped (`DATA_UNMAPPED` under EIF/ADF) -> preserve true peer address, never guess.
-                let restored_source = table
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reverse
-                    .get(&(socket_id, src))
-                    .copied()
-                    .unwrap_or(src);
-                return Ok(UdpFullConePacket {
+                let admission = path.map_or(FullConeReplyPath::Association, |socket| {
+                    socket.upgrade().and_then(|owner| owner.lease.clone())
+                        .map_or(FullConeReplyPath::Withdrawn, FullConeReplyPath::Bound)
+                });
+                return Ok((UdpFullConePacket {
                     source: restored_source,
                     payload: buf,
-                });
+                }, admission));
             },
             Self::Proxy { rx } => rx
                 .recv()
                 .await
+                .map(|packet| (packet, FullConeReplyPath::Association))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof).into()),
         }
     }
@@ -231,8 +139,16 @@ impl ProtocolFullConeReader for RuntimeFullConeReader {
         matches!(self, Self::Blackhole)
     }
 
+    fn per_socket_delivery(&self) -> bool {
+        matches!(self, Self::Direct { .. })
+    }
+
     fn recv_from(&mut self) -> NativeFuture<'_, Result<UdpFullConePacket, UdpDispatchError>> {
         Box::pin(Self::recv_from(self))
+    }
+
+    fn recv_for_delivery(&mut self) -> NativeFuture<'_, Result<FullConeDelivery, UdpDispatchError>> {
+        Box::pin(self.receive())
     }
 }
 
@@ -247,10 +163,11 @@ pub enum RuntimeFullConeWriter {
 }
 
 mod direct;
+mod physical;
 mod proxy;
 pub use direct::DirectFullConeWriterState;
 pub use proxy::{ProxyAssocDatagram, ProxyAssocKey, ProxyFullConeWriterState};
-use proxy::full_cone_allows_source_adaptive;
+pub use physical::{AdaptiveDirectTable, BoundDirectSocket, DirectSocket};
 
 #[must_use]
 pub fn link_child_cancellation(parent: &CancellationToken) -> CancellationToken {

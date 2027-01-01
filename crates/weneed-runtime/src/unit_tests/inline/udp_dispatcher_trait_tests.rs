@@ -13,6 +13,9 @@ use crate::platform_network::{InboundSourceContext, OutboundDialConfig, with_inb
 use crate::routing_resolution::NativeRoutePlanner;
 use crate::{AllowAllSocketPolicy, PlatformNetwork, PlatformNetworkCoverage};
 
+#[path = "udp_lease_continuity.rs"]
+mod udp_lease_continuity;
+
 struct NoDns;
 impl Resolver for NoDns {
     fn lookup(
@@ -105,6 +108,94 @@ fn build_group_udp_dispatcher_with_blackhole(
         dispatcher.endpoints[0] = Endpoint::Blackhole;
     }
     (Arc::new(dispatcher), reg)
+}
+
+#[tokio::test]
+async fn udp_respects_the_selected_path_family_when_the_policy_requires_a_lease() {
+    use weneed_platform_net::platform_network::{
+        PlatformPolicyError, PlatformSocketDescriptor, PlatformSocketPolicy, PlatformSocketRef,
+    };
+
+    struct WithPath;
+
+    impl PlatformSocketPolicy for WithPath {
+        fn requires_network_path(&self) -> bool {
+            true
+        }
+
+        fn protect(&self, _: PlatformSocketDescriptor, _: PlatformSocketRef<'_>) -> Result<(), PlatformPolicyError> {
+            Ok(())
+        }
+    }
+
+    let id = crate::PathId(9);
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let authority = crate::NetworkAuthority::from_snapshot(crate::NetworkSourceSnapshot {
+        source_epoch: 1, accepted_sequence: 1, default_ipv4: Some(id),
+        paths: vec![crate::NetworkPath::new(id, Some(v4))], resolver_view: 0,
+    }).expect("IPv4-only source");
+    let platform = PlatformNetwork::new(Arc::new(WithPath), PlatformNetworkCoverage::all())
+        .with_network_authority(authority);
+    let (mut dispatcher, _) = build_group_udp_dispatcher(false, false);
+    Arc::get_mut(&mut dispatcher).expect("fresh dispatcher").outbound_platforms =
+        Arc::from([platform.clone()]);
+    let receiver = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("receiver");
+    let good = receiver.local_addr().expect("IPv4 destination");
+    let bad = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), good.port());
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let purpose = crate::PlatformNetworkPurpose::FreedomUdp;
+    assert!(matches!(
+        platform.connect_udp_with_lease(purpose, bad, None, deadline, &cancel, None),
+        Err(crate::PlatformNetworkError::SourceFamilyMismatch)
+    ));
+    let targets = [bad, good].map(|address| crate::tcp_dispatcher::DirectSocketTarget {
+        address, source: None, verify_connected_peer: false,
+    });
+    let (chosen, binding) = dispatcher
+        .select_direct_udp_target(0, targets.into(), None, &weneed_routing_core::RouteOptions::default(), deadline, &cancel)
+        .await.expect("eligible target");
+    assert_eq!(chosen, good, "the first family cannot obtain a compatible source");
+    let socket = binding.platform(&platform)
+        .connect_udp_with_lease(purpose, chosen, binding.source(), deadline, &cancel, None)
+        .expect("admitted fallback socket");
+    let mut data=[0;4];
+    let (size, peer) = tokio::time::timeout(Duration::from_secs(30),async {
+        assert_eq!(socket.send(b"one").await.expect("single write"),3);
+        receiver.recv_from(&mut data).await.expect("delivery")
+    }).await.expect("bounded UDP loopback");
+    assert_eq!(peer.ip(), v4);
+    assert_eq!(&data[..size], b"one");
+    drop(socket);
+    assert_eq!(platform.network_authority().snapshot().active_leases, 0);
+}
+
+#[tokio::test]
+async fn direct_udp_uses_the_first_eligible_source_family() {
+    let (dispatcher, _) = build_group_udp_dispatcher(false, false);
+    let candidate = |address, source| crate::tcp_dispatcher::DirectSocketTarget {
+        address, source: Some(source), verify_connected_peer: false,
+    };
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let other = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let wrong = candidate(SocketAddr::new(other, 443), ip);
+    let usable = candidate(SocketAddr::new(ip, 443), ip);
+    let stop = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (peer, binding) = dispatcher
+        .select_direct_udp_target(0, vec![wrong, usable], None, &weneed_routing_core::RouteOptions::default(), deadline, &stop)
+        .await
+        .expect("second family remains usable");
+    assert_eq!(peer, usable.address);
+    assert_eq!(binding.source(), Some(ip));
+    let error = dispatcher
+        .select_direct_udp_target(0, vec![wrong], None, &weneed_routing_core::RouteOptions::default(), deadline, &stop)
+        .await
+        .expect_err("no compatible family");
+    assert!(matches!(
+        error,
+        UdpDispatchError::Platform(crate::PlatformNetworkError::SourceFamilyMismatch)
+    ));
 }
 
 #[test]
@@ -264,14 +355,17 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
         .unwrap()
         .unwrap();
     assert_eq!(srv_plan.bucket.outbound_index, 0);
+    let ServerUdpOutboundKind::Direct { binding, .. } = srv_plan.outbound_kind else {
+        panic!("expected a group-selected direct UDP route");
+    };
+    assert!(binding.group_cancel.is_some());
     let bound_srv = disp
         .bind_server_direct_udp_socket(
             ServerDirectUdpBindRequest {
                 outbound_index: srv_plan.bucket.outbound_index,
                 real_remote: echo_addr,
-                resolved_bind_opt: None,
+                binding,
                 source: Some(client_src),
-                route_network_selection: None,
                 route_udp_noise: None,
                 deadline: Instant::now() + Duration::from_secs(3),
             },

@@ -20,6 +20,8 @@ base64ct = { version = "=1.8.3", features = ["alloc"] }
 bytes.workspace = true
 http.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["std"] }
@@ -36,7 +38,6 @@ weneed-transport-core = { path = "../weneed-transport-core" }
 
 [dev-dependencies]
 rcgen.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 weneed-platform-net = { path = "../weneed-platform-net", features = ["test-support"] }
 

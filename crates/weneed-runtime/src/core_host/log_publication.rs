@@ -14,7 +14,7 @@ pub(crate) struct StagedCore {
 }
 
 impl StagedCore {
-    pub(crate) fn commit_logging(self) -> CoreInstance {
+    pub(crate) fn commit_generation(self) -> CoreInstance {
         let shared = &self.instance.shared;
         if let Some(log) = shared.log_runtime() {
             log.commit_activated();
@@ -27,6 +27,9 @@ impl StagedCore {
             for (level, message) in self.nowhere_diagnostics {
                 log.emit_runtime(level, "nowhere", &message);
             }
+        }
+        if let Some(registry) = shared.live_reload() {
+            registry.activate_certificate_publication();
         }
         self.instance
     }

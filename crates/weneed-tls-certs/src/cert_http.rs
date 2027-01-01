@@ -22,6 +22,8 @@ use crate::live_reload::{LiveReloadRegistry, build_trust_root_store};
 use crate::raw_tls_config::{CERTIFICATE_FILE_LIMIT, certificates, read_material};
 use crate::simple_tls::{CertAsyncStream, CertUrlTransport, SimpleClientTlsStream};
 
+mod dispatch;
+
 const MAX_CERT_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_CERT_HTTP_BODY_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -166,6 +168,15 @@ impl CertHttpClient {
         let mut carrier = self.open_carrier(url, &parsed, deadline, cancel).await?;
         let req = self.encode_http_request(method, &parsed, extra_headers, body);
         write_all_deadline(&mut carrier, &req, deadline, cancel).await?;
+        Self::finish_request(method, carrier, deadline, cancel).await
+    }
+
+    async fn finish_request(
+        method: &str,
+        mut carrier: Carrier,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<CertHttpResponse, String> {
         flush_deadline(&mut carrier, deadline, cancel).await?;
 
         let (header_buf, header_end) = read_http_headers(&mut carrier, deadline, cancel).await?;

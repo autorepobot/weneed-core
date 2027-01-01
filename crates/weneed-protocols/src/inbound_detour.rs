@@ -262,16 +262,6 @@ impl NativeTcpDispatcher for DetouringTcpDispatcher {
             .outbound_tag(outbound_index)
     }
 
-    /// Only the terminal inbound enters `route.rules`.
-    fn precheck_static_route(
-        &self,
-        _pending: &PendingSocksConnect,
-        _source: Option<SocketAddr>,
-        _cancellation: &CancellationToken,
-    ) -> Result<(), TcpDispatchError> {
-        Ok(())
-    }
-
     fn bind_wait_timeout(&self, inbound_tag: Option<&str>, user_policy: Option<&str>) -> Duration {
         self.root_services
             .tcp_dispatcher

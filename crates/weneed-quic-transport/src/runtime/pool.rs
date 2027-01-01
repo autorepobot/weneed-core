@@ -339,6 +339,24 @@ impl<S: Send + Sync + 'static> SessionPool<S> {
         self.supervisors.bind_owner(owner);
     }
 
+    // Use the same lock as selection and publication. An unclaimed grant
+    // already has a strong reference, as does each active stream or datagram
+    // association. The final Drop wakes the existing supervisor on its owner.
+    pub(super) fn release_parked(&self) -> Option<(Weak<Counters>, usize)> {
+        let mut sessions = self.lock();
+        if self.stop.is_cancelled() || sessions.is_empty()
+            || sessions.iter().any(|parent| Arc::strong_count(parent) != 1)
+        {
+            return None;
+        }
+        let counters = self.supervisors.counters();
+        let opened = counters.snapshot().sockets_opened;
+        let retired = std::mem::take(&mut *sessions);
+        drop(sessions);
+        drop(retired);
+        Some((Arc::downgrade(counters), opened))
+    }
+
     pub fn request_stop(&self, deadline: Instant) {
         // Publication and closing admission share this short critical section.
         let mut sessions = self.lock();

@@ -2232,25 +2232,24 @@ async fn direct_tcp_egress_filter_reject_delay_timing_and_cancellation() {
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
-    reason = "G-23 tests TUN UDP allow/reject access logs (legacy + full-cone + bucket reject) and matchedAsn across text & json"
+    reason = "Checks access logs for endpoint-dependent UDP, full-cone UDP, rejected buckets and TCP"
 )]
 async fn tun_udp_access_log_allow_reject_and_matched_asn() {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::rule_set_runtime_tests::TempDirGuard;
     use weneed_config_adapter::{NativeTunUdpNatPolicy, load_core_config_json_at};
     use weneed_routing_core::{InboundIdentity, InboundProtocol};
 
-    let uniq = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let temp_root = std::env::temp_dir().join(format!("weneed-g23-udp-{uniq}"));
-    std::fs::create_dir_all(&temp_root).unwrap();
+    // A successful UDP connect needs a kernel route even before any payload is sent.
+    let receiver = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("local UDP peer");
+    let asn_target = receiver.local_addr().expect("reserved ASN target");
+    let directory = TempDirGuard::new("udp-asn-access");
+    let temp_root = directory.path();
     let mmdb_path = temp_root.join("asn.mmdb");
     std::fs::write(
         &mmdb_path,
-        crate::mmdb_fixture::ipv4_asn(std::net::Ipv4Addr::new(203, 0, 113, 10), 13335, "Cloudflare, Inc."),
+        crate::mmdb_fixture::ipv4_asn(Ipv4Addr::LOCALHOST, 13335, "Cloudflare, Inc."),
     )
-    .unwrap();
+    .expect("write synthetic ASN record for the loopback address");
     let text_log = temp_root.join("access.log");
     let json_log = temp_root.join("access.jsonl");
 
@@ -2285,7 +2284,7 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
                     "defaultAction": "allow",
                     "rules": [{
                         "action": "deny",
-                        "ips": ["203.0.113.10/32"],
+                        "ips": ["127.0.0.1/32"],
                         "networks": ["tcp"]
                     }]
                 }
@@ -2321,7 +2320,7 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
             "final": "direct"
         }
     });
-    let config = load_core_config_json_at(&cfg_json.to_string(), &temp_root).unwrap();
+    let config = load_core_config_json_at(&cfg_json.to_string(), temp_root).expect("access logging");
     let dispatch = crate::tcp_outbound::raw::prepare_packet_frontend(
         &config,
         NoDns,
@@ -2341,7 +2340,6 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
     let deadline = Instant::now() + Duration::from_secs(5);
 
     // 1. Legacy TUN UDP allow with ASN match.
-    let asn_target: SocketAddr = "203.0.113.10:5353".parse().unwrap();
     let asn_dest = Destination::new(Network::Udp, Host::Ip(asn_target.ip()), asn_target.port());
     let opened = udp
         .open_destination(
@@ -2461,7 +2459,7 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
         Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected))
     ));
 
-    // 5. TCP route allow via `tcp_dispatcher.rs` with ASN match (routed to blackhole so zero network I/O).
+    // The TCP rule accepts the address before the egress filter blocks the dial.
     let tcp_pending = crate::PendingSocksConnect::new(
         crate::SocksConnectHost::Ip(asn_target.ip()),
         443,
@@ -2581,7 +2579,7 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
-    let cfg_off = load_core_config_json_at(&disabled_cfg.to_string(), &temp_root).unwrap();
+    let cfg_off = load_core_config_json_at(&disabled_cfg.to_string(), temp_root).expect("disabled access log");
     let disp_off = crate::tcp_outbound::raw::prepare_packet_frontend(
         &cfg_off,
         NoDns,
@@ -2617,8 +2615,6 @@ async fn tun_udp_access_log_allow_reject_and_matched_asn() {
         .unwrap();
     drop(disp_off);
     assert!(!disabled_log.exists());
-
-    let _ = std::fs::remove_dir_all(&temp_root);
 }
 
 #[tokio::test]
@@ -2642,7 +2638,7 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
         "route": {
             "rules": [
                 {
-                    "when": {"all": [{"localIp": ["127.0.0.1/32"]}, {"localPort": [28443]}]},
+                    "when": {"all": [{"localIp": ["192.0.2.9/32"]}, {"localPort": [28443]}]},
                     "action": {"type": "route", "outbound": "direct", "udpTimeoutSecs": 17}
                 },
                 {
@@ -2699,36 +2695,38 @@ async fn udp_timeout_local_addr_and_icmp_dscp_override_network_selection() {
     let wg_id = Arc::new(InboundIdentity::new("wg-in", InboundProtocol::Wireguard));
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let target_dest = Destination::new(Network::Udp, Host::Ip("203.0.113.5".parse().unwrap()), 5353);
+    let receiver = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("local timeout peer");
+    let peer = receiver.local_addr().expect("reserved timeout target");
+    let target_dest = Destination::new(Network::Udp, Host::Ip(peer.ip()), peer.port());
 
-    // 1. Positive: `when.{localIp, localPort}` matches and propagates `udpTimeoutSecs: 17` on UdpOpen.
-    let open_17 = with_udp_inbound_local_addr(
-        Some("127.0.0.1:28443".parse().unwrap()),
-        udp.open_destination(
-            weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
-                logical: target_dest.clone(),
-                deadline,
-                scope: None,
-                source: Some(
-                    "198.18.0.2:41001"
-                        .parse()
-                        .expect("valid test source address"),
-                ),
-                inbound: Some(Arc::clone(&direct_id)),
-                origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
-                    unassigned_host: false,
-                },
-                principal: weneed_routing_core::InboundPrincipal::default(),
-                initial_payload: None,
-                dscp: None,
+    // Only the destination needs a kernel route. Keep the synthetic local
+    // endpoint distinct from the destination and check each field separately.
+    for (local, expected) in [
+        ("192.0.2.9:28443", Some(17)),
+        ("127.0.0.1:28443", None),
+        ("192.0.2.9:28446", None),
+    ] {
+        let request = weneed_protocols::udp_hooks::UdpDestinationOpenRequest {
+            logical: target_dest.clone(),
+            deadline,
+            scope: None,
+            source: Some("198.18.0.2:41001".parse().expect("synthetic source")),
+            inbound: Some(Arc::clone(&direct_id)),
+            origin: weneed_protocols::udp_hooks::UdpDestinationOrigin::Inbound {
+                unassigned_host: false,
             },
-            &cancel,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(open_17.udp_timeout_secs_override, Some(17));
-    drop(open_17);
+            principal: weneed_routing_core::InboundPrincipal::default(),
+            initial_payload: None,
+            dscp: None,
+        };
+        let opened = with_udp_inbound_local_addr(
+            Some(local.parse().expect("synthetic inbound endpoint")),
+            udp.open_destination(request, &cancel),
+        )
+        .await
+        .expect("direct datagram to the reserved loopback peer");
+        assert_eq!(opened.udp_timeout_secs_override, expected, "local {local}");
+    }
 
     // 2. Positive: `udpTimeoutSecs: 0` (unlimited) propagates verbatim on UdpOpen.
     let open_0 = with_udp_inbound_local_addr(

@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use weneed_socks_wire::SocksReplyCode;
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(start_paused = true)]
 async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_it() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Wake, Waker};
@@ -31,7 +31,7 @@ async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_i
         }
     }
 
-    let mut policy = AsyncPolicyMonitor::new(
+    let policy = AsyncPolicyMonitor::new(
         None,
         Some(crate::connection_policy::EffectiveStreamTimeouts {
             conn_idle: Some(Duration::from_secs(5)),
@@ -43,7 +43,7 @@ async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_i
         }),
     );
     // A fresh read must keep the relay alive past the original idle deadline.
-    policy.started_at -= Duration::from_secs(10);
+    tokio::time::advance(Duration::from_secs(10)).await;
     policy.record_activity();
     let flag = Arc::new(WakeFlag::default());
     let waker = Waker::from(Arc::clone(&flag));
@@ -63,7 +63,7 @@ async fn ordinary_activity_extends_idle_without_waking_the_relay_but_eof_wakes_i
         .expect("zero uplink_only budget expires promptly");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn half_close_idle_timeouts_refresh_on_activity_and_expire_when_silent() {
     for (eof_dir, uplink_only, downlink_only) in [
         (
@@ -77,7 +77,7 @@ async fn half_close_idle_timeouts_refresh_on_activity_and_expire_when_silent() {
             Some(Duration::from_millis(120)),
         ),
     ] {
-        let mut policy = AsyncPolicyMonitor::new(
+        let policy = AsyncPolicyMonitor::new(
             None,
             Some(crate::connection_policy::EffectiveStreamTimeouts {
                 conn_idle: Some(Duration::from_secs(10)),
@@ -88,34 +88,43 @@ async fn half_close_idle_timeouts_refresh_on_activity_and_expire_when_silent() {
                 live_counters: None,
             }),
         );
-        // Pre-EOF silence must not consume the post-EOF idle window.
-        policy.started_at -= Duration::from_secs(2);
+        // Drive both directions on the timer's monotonic clock. A busy
+        // runner must not consume the idle budget between two test polls.
+        tokio::time::advance(Duration::from_secs(2)).await;
         let wait = policy.wait_cancelled_or_timed_out();
         tokio::pin!(wait);
-
         policy.record_eof(eof_dir);
-
-        // Ongoing activity in the surviving direction keeps resetting the 120 ms idle budget
-        // well past the initial 120 ms mark (~240 ms total active transfer).
-        for _ in 0..6 {
-            tokio::select! {
-                () = &mut wait => panic!("half-close idle timeout fired during active traffic ({eof_dir:?})"),
-                () = tokio::time::sleep(Duration::from_millis(40)) => {
-                    policy.record_activity();
-                }
+        for tick in 0..=6 {
+            if tick != 0 {
+                tokio::time::advance(Duration::from_millis(40)).await;
+            }
+            std::future::poll_fn(|cx| {
+                assert!(
+                    wait.as_mut().poll(cx).is_pending(),
+                    "active half closed early ({eof_dir:?}, tick {tick})",
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if tick != 0 {
+                policy.record_activity();
             }
         }
 
-        // Once activity stops, the timer expires after the idle budget.
-        let silent_started = Instant::now();
-        tokio::time::timeout(Duration::from_secs(2), &mut wait)
+        let silent_at = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_millis(119)).await;
+        std::future::poll_fn(|cx| {
+            assert!(
+                wait.as_mut().poll(cx).is_pending(),
+                "the full idle period must follow the last activity ({eof_dir:?})",
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::time::timeout_at(silent_at + Duration::from_secs(2), &mut wait)
             .await
-            .expect("half-close idle timeout must fire once surviving direction goes silent");
-        assert!(
-            silent_started.elapsed() >= Duration::from_millis(80),
-            "half-close timer expired too early after last activity ({eof_dir:?}): {:?}",
-            silent_started.elapsed()
-        );
+            .expect("the half-close timer must expire before the connection idle timer");
+        assert!(silent_at.elapsed() >= Duration::from_millis(120));
     }
 }
 

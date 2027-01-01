@@ -127,6 +127,10 @@ pub use windows::{
 #[cfg(all(windows, any(test, feature = "test-support")))]
 pub use windows::bind_windows_test_tcp_stream;
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod pinned_file;
+
 /// Cross-platform socket tuning options shared by inbound listeners and outbound dials.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[allow(

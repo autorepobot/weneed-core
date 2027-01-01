@@ -48,7 +48,6 @@ pub(super) fn format_ip_prefix(prefix: &IpPrefix) -> String {
 
 pub(super) const DEFAULT_MAX_FLOWS: usize = 4096;
 pub(super) const DEFAULT_ICMP_TIMEOUT: Duration = Duration::from_secs(4);
-pub(super) const MAX_ACTIVE_CANCELS_PER_PEER: usize = 4096;
 
 /// Target resolved by [`WgIcmpRouter`] for inbound WireGuard ICMP Echo Requests.
 pub enum WgIcmpRouteTarget {
@@ -291,7 +290,28 @@ impl WgMultiUdpWriter {
 pub(super) struct LivePeerEntry {
     pub(super) peer_id: Option<u32>,
     pub(super) plan: WireguardPeerPlan,
-    pub(super) cancels: Vec<CancellationToken>,
+    // Only the installed domain configuration owns a strong reference.
+    // Replacing it invalidates both outstanding and already queued answers.
+    lookup_owner: Option<Arc<()>>,
+}
+
+impl LivePeerEntry {
+    pub(super) fn new(plan: WireguardPeerPlan, peer_id: Option<u32>) -> Self {
+        let mut entry = Self { plan, peer_id: None, lookup_owner: None };
+        entry.attach(peer_id);
+        entry
+    }
+
+    pub(super) fn attach(&mut self, peer_id: Option<u32>) {
+        self.peer_id = peer_id;
+        self.lookup_owner = (peer_id.is_some()
+            && self.plan.endpoint.as_ref().is_some_and(|ep| matches!(ep.address, Host::Domain(_))))
+            .then(|| Arc::new(()));
+    }
+
+    pub(super) fn lookup_ticket(&self) -> Option<std::sync::Weak<()>> {
+        self.lookup_owner.as_ref().map(Arc::downgrade)
+    }
 }
 
 pub(super) struct LivePeersState {
@@ -304,14 +324,7 @@ impl LivePeersState {
         let mut by_account = HashMap::with_capacity(peers.len());
         let by_peer_id = HashMap::with_capacity(peers.len());
         for peer in peers {
-            by_account.insert(
-                peer.account_id.clone(),
-                LivePeerEntry {
-                    peer_id: None,
-                    plan: peer.clone(),
-                    cancels: Vec::new(),
-                },
-            );
+            by_account.insert(peer.account_id.clone(), LivePeerEntry::new(peer.clone(), None));
         }
         Self {
             by_account,
@@ -362,6 +375,7 @@ pub struct WireguardEndpointRuntime {
     pub(super) stats: DynStatsCollector,
     pub(super) ntp_clock: Arc<weneed_platform_net::ntp_clock::NtpClock>,
     pub(super) streams: StreamBudget,
+    pub(super) capacity_rejections: std::sync::atomic::AtomicU32,
     #[cfg(feature = "udp-relay")]
     pub(super) udp_sessions: Option<Arc<ConnectionBudget>>,
     pub(super) resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,
@@ -374,7 +388,7 @@ pub struct WireguardEndpointRuntime {
     pub(super) device_handle: Mutex<Option<WgDeviceHandle>>,
     pub(super) stack_handle: Mutex<Option<WgVirtualStackHandle>>,
     pub(super) endpoint_refresh_notify: Arc<tokio::sync::Notify>,
-    pub(super) runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
+    pub(super) edit_gate: Arc<tokio::sync::RwLock<()>>,
     pub(super) has_v4_outer: AtomicBool,
     pub(super) has_v6_outer: AtomicBool,
     pub(super) bound_outer_addrs: Mutex<Vec<SocketAddr>>,

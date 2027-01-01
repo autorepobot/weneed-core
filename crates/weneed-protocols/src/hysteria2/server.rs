@@ -1909,7 +1909,7 @@ async fn handle_hy2_tcp_stream(
         return;
     }
     let mut replied = false;
-    match dispatcher.precheck_static_route(&pending, Some(peer_addr), &cancel) {
+    match dispatcher.precheck_static_route(&pending, Some(peer_addr), setup_deadline, &cancel).await {
         Ok(()) => {}
         Err(crate::TcpDispatchError::DnsIntercept) if dispatcher.dns_hijack().is_some() => {
             if write_tcp_response(&mut send, true, "").await.is_err() {

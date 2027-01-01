@@ -11,7 +11,6 @@
 //! generation to drain cleanly.
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -22,6 +21,11 @@ use weneed_reality_server_flight::CancellationToken;
 use super::runtime::{CloseBudget, DrainTrigger, ReverseIoRuntime, ReverseShutdown};
 use crate::inbound::InboundServices;
 use crate::{CoreVlessClientConfig, PlatformNetwork, PolicyEnforcer, SocksSessionPolicy};
+
+mod scope;
+#[cfg(test)]
+mod tests;
+pub use scope::{ReverseReloadHandoffGuard, current_reverse_handoff, enter_reverse_reload_handoff};
 
 pub type ReversePoolDigest = [u8; 32];
 type PoolKey = (TypeId, ReversePoolDigest);
@@ -164,13 +168,20 @@ impl OwnedPools {
 
 #[derive(Default)]
 struct PendingCommit {
+    // A registration ends when the target is adopted or retired. An error
+    // observer may keep the failed target itself alive during recovery.
+    registration: Option<Arc<PendingTarget>>,
     reused: Vec<(PoolKey, Arc<dyn ReversePoolHandle>)>,
     actions: Vec<Box<dyn ReverseCommitAction>>,
 }
 
-#[derive(Default)]
+struct PendingTarget {
+    state: Weak<Mutex<State>>,
+}
+
 struct Transfer {
-    candidate: Weak<Mutex<State>>,
+    reservation: Arc<()>,
+    candidate: Weak<PendingTarget>,
     grace: Option<u64>,
 }
 
@@ -185,6 +196,10 @@ struct State {
 }
 
 impl State {
+    fn available(&self) -> bool {
+        self.retired.is_none() && self.transfer.is_none() && self.pending.registration.is_none()
+    }
+
     fn take_retired(&mut self) -> Option<(OwnedPools, CloseBudget)> {
         let (shutdown_drain_secs, limit) = self.retired?;
         let trigger = self.reload_secs.map_or(
@@ -223,6 +238,8 @@ impl State {
 #[derive(Clone, Default)]
 pub struct ActiveReversePools {
     state: Arc<Mutex<State>>,
+    // Only the scoped view of the source carries a reservation.
+    reservation: Option<Arc<()>>,
 }
 
 impl ActiveReversePools {
@@ -243,11 +260,70 @@ impl ActiveReversePools {
         self.lock().retired.is_some()
     }
 
+    fn reserve_transfer(&self) -> Self {
+        let reservation = Arc::new(());
+        let mut state = self.lock();
+        if self.reservation.is_none() && state.available() {
+            state.transfer = Some(Transfer {
+                reservation: Arc::clone(&reservation),
+                candidate: Weak::new(),
+                grace: None,
+            });
+        }
+        Self {
+            state: Arc::clone(&self.state),
+            reservation: Some(reservation),
+        }
+    }
+
+    fn owns_transfer(&self, transfer: &Transfer) -> bool {
+        self.reservation
+            .as_ref()
+            .is_some_and(|id| Arc::ptr_eq(id, &transfer.reservation))
+    }
+
+    fn eligible(&self, state: &State) -> bool {
+        if self.reservation.is_some() {
+            state
+                .transfer
+                .as_ref()
+                .is_some_and(|t| self.owns_transfer(t))
+        } else {
+            state.retired.is_none()
+        }
+    }
+
+    /// A full cutover stops the previous instance before the platform can
+    /// prepare a live device. Only the already reserved transfer can still
+    /// supply pools at this point. An ordinary retired handle stays closed.
+    pub(crate) fn check_source(&self) -> io::Result<()> {
+        if self.eligible(&self.lock()) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+
+    fn configure_transfer(&self, reload_drain_secs: u64) {
+        if let Some(transfer) = self
+            .lock()
+            .transfer
+            .as_mut()
+            .filter(|t| self.owns_transfer(t))
+        {
+            transfer.grace = Some(reload_drain_secs);
+        }
+    }
+
     /// Looks up an active pool or supervisor of concrete type `T` by its 32-byte `handoff_identity`.
     #[must_use]
     pub fn get<T: ReversePoolHandle + Clone>(&self, digest: &ReversePoolDigest) -> Option<T> {
         let key = (TypeId::of::<T>(), *digest);
-        self.lock()
+        let state = self.lock();
+        if !self.eligible(&state) {
+            return None;
+        }
+        state
             .owned
             .entries
             .get(&key)
@@ -265,6 +341,9 @@ impl ActiveReversePools {
     pub fn portal_executor_of<T: ReversePoolHandle>(&self) -> Option<Arc<ReverseIoRuntime>> {
         let wanted = TypeId::of::<T>();
         let state = self.lock();
+        if !self.eligible(&state) {
+            return None;
+        }
         let mut fallback = None;
         for ((tid, _), handle) in &state.owned.entries {
             if *tid == wanted
@@ -286,7 +365,9 @@ impl ActiveReversePools {
     /// transfers and updates until [`ReverseReloadHandoffGuard::mark_adopted`].
     ///
     /// # Errors
-    /// Rejects handing a pool container to itself or committing into an already-cancelled transfer.
+    /// For a reload, capture `previous` with [`current_reverse_handoff`] before
+    /// starting a worker. A plain generation handle cannot register a target.
+    /// Rejects stale, competing and self-referential registrations.
     pub fn commit_transaction(
         &self,
         tx: ReverseTransaction,
@@ -297,6 +378,13 @@ impl ActiveReversePools {
                 io::ErrorKind::InvalidInput,
                 "cannot hand reverse pools to the same generation",
             ));
+        }
+
+        // A source cannot be a target. Check before taking the source lock
+        // so even reciprocal registrations cannot form a lock cycle. Recheck
+        // eligibility at publication in case the target has since changed.
+        if self.reservation.is_some() || (previous.is_some() && !self.lock().available()) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
 
         let mut immediate_actions = Vec::new();
@@ -313,10 +401,31 @@ impl ActiveReversePools {
         let mut obsolete = Vec::new();
         {
             let mut source = previous.map(Self::lock);
+            let transfer = match (previous, source.as_mut()) {
+                (Some(owner), Some(parent)) => {
+                    // Recheck identity under the same lock as publication.
+                    let transfer = parent
+                        .transfer
+                        .as_mut()
+                        .filter(|t| owner.owns_transfer(t))
+                        .ok_or(io::ErrorKind::Interrupted)?;
+                    if transfer.candidate.upgrade().is_some() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    Some(transfer)
+                }
+                _ => None,
+            };
             let mut state = self.lock();
-            if let Some(parent) = source.as_mut() {
-                let transfer = parent.transfer.as_mut().ok_or(io::ErrorKind::Interrupted)?;
-                transfer.candidate = Arc::downgrade(&self.state);
+            if !state.available() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if let Some(transfer) = transfer {
+                let target = Arc::new(PendingTarget {
+                    state: Arc::downgrade(&self.state),
+                });
+                transfer.candidate = Arc::downgrade(&target);
+                state.pending.registration = Some(target);
             } else {
                 for action in immediate_actions {
                     if let Some(dropped) = action.commit() {
@@ -365,13 +474,22 @@ impl ActiveReversePools {
         let mut release_signals = Vec::new();
         let drain = {
             let mut previous = self.lock();
+            if !previous
+                .transfer
+                .as_ref()
+                .is_some_and(|t| self.owns_transfer(t))
+            {
+                return;
+            }
             let Some(transfer) = previous.transfer.take() else {
                 return;
             };
             if commit {
                 previous.reload_secs = transfer.grace;
                 release_signals = std::mem::take(&mut previous.release_signals);
-                if let Some(candidate) = transfer.candidate.upgrade() {
+                if let Some(candidate) =
+                    transfer.candidate.upgrade().and_then(|t| t.state.upgrade())
+                {
                     let mut current = candidate
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -404,59 +522,4 @@ impl ActiveReversePools {
 #[derive(Clone, Default)]
 pub struct ReverseReloadHandoffHandle {
     pub pools: ActiveReversePools,
-}
-
-thread_local! {
-    static REVERSE_HANDOFF_STACK: RefCell<Vec<ActiveReversePools>> = const { RefCell::new(Vec::new()) };
-}
-
-/// RAII scope guard opening a reload transfer window on `previous` and rolling back automatically
-/// if dropped before [`Self::mark_adopted`].
-pub struct ReverseReloadHandoffGuard {
-    previous: ActiveReversePools,
-    adopted: bool,
-}
-
-impl ReverseReloadHandoffGuard {
-    pub fn configure_candidate(&self, reload_drain_secs: u64) {
-        if let Some(transfer) = &mut self.previous.lock().transfer {
-            transfer.grace = Some(reload_drain_secs);
-        }
-    }
-
-    pub fn mark_adopted(&mut self) {
-        self.previous.complete_transfer(true);
-        self.adopted = true;
-    }
-}
-
-impl Drop for ReverseReloadHandoffGuard {
-    fn drop(&mut self) {
-        REVERSE_HANDOFF_STACK.with(|stack| {
-            stack.borrow_mut().pop();
-        });
-        if !self.adopted {
-            self.previous.complete_transfer(false);
-        }
-    }
-}
-
-#[must_use]
-pub fn enter_reverse_reload_handoff(
-    handle: Option<&ReverseReloadHandoffHandle>,
-) -> ReverseReloadHandoffGuard {
-    let previous = handle.map_or_default(|h| h.pools.clone());
-    previous.lock().transfer = Some(Transfer::default());
-    REVERSE_HANDOFF_STACK.with(|stack| {
-        stack.borrow_mut().push(previous.clone());
-    });
-    ReverseReloadHandoffGuard {
-        previous,
-        adopted: false,
-    }
-}
-
-#[must_use]
-pub fn current_reverse_handoff() -> Option<ActiveReversePools> {
-    REVERSE_HANDOFF_STACK.with(|stack| stack.borrow().last().cloned())
 }

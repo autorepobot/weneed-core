@@ -437,6 +437,10 @@ impl PreparedApiServer {
         let mut bound_addrs = Vec::new();
         let mut fresh_to_bind = Vec::new();
         let mut pending_swaps = Vec::new();
+        let capability_owner = self.staged.iter().any(|item| {
+            item.endpoint_plan.protocols.iter().any(|protocol| matches!(protocol,
+                super::NativeApiProtocol::WeneedHttp | super::NativeApiProtocol::Grpc))
+        }).then(|| Arc::new(crate::event_bus::CapabilityRefresh::default()));
 
         for item in self.staged {
             let auth_fp = ctx.build_auth_fingerprint(&item);
@@ -482,6 +486,7 @@ impl PreparedApiServer {
         handoff::stage(handoff::Publication {
             replacements: pending_swaps,
             bridge: Arc::clone(&self.bridge),
+            capability_owner: capability_owner.as_ref().map_or_else(Weak::new, Arc::downgrade),
             activate,
         })?;
         let (ui_dl_stop, ui_dl_join) =
@@ -494,6 +499,7 @@ impl PreparedApiServer {
             };
         Ok(ApiServerOwner {
             bindings,
+            capability_owner,
             addrs: bound_addrs.into_boxed_slice(),
             _ui_bundle: effective_ui_bundle,
             ui_dl_stop,
@@ -856,6 +862,7 @@ impl Drop for ReloadReply<'_> {
 /// Active ownership handle for all physical listeners started by one Core generation.
 pub struct ApiServerOwner {
     bindings: ApiHandoffSet,
+    capability_owner: Option<Arc<crate::event_bus::CapabilityRefresh>>,
     addrs: Box<[SocketAddr]>,
     _ui_bundle: Option<Arc<UiBundleManager>>,
     ui_dl_stop: CancellationToken,
@@ -872,6 +879,7 @@ impl ApiServerOwner {
     pub fn disabled() -> Self {
         Self {
             bindings: ApiHandoffSet { listeners: Vec::new() },
+            capability_owner: None,
             addrs: Box::new([]),
             _ui_bundle: None,
             ui_dl_stop: CancellationToken::new(),
@@ -917,6 +925,9 @@ impl ApiServerOwner {
     }
 
     fn shutdown_inner(&mut self) -> bool {
+        if let Some(token) = self.capability_owner.take() {
+            token.retire();
+        }
         self.ui_dl_stop.cancel();
         let joined = self.ui_dl_join.take()
             .is_none_or(|handle| handle.join().is_ok_and(std::convert::identity));

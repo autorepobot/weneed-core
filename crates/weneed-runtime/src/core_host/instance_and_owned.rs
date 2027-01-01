@@ -345,6 +345,8 @@ impl CoreOwned {
                 if let Some(pools) = idle {
                     pools.begin();
                 }
+                #[cfg(all(feature = "tun-tcp", feature = "quic"))]
+                let mut retired = None;
                 loop {
                     let has_active = shared.is_some_and(CoreShared::has_active_sessions)
                         || self
@@ -352,6 +354,16 @@ impl CoreOwned {
                             .as_ref()
                             .is_some_and(crate::api_runtime::ApiServerOwner::has_active_sessions);
                     let has_active = has_active || idle.is_some_and(crate::tcp_outbound::raw::IdlePools::pending);
+                    // A system device fences the authority before sending its
+                    // stop signal. Release parked parents inside the original
+                    // drain, preserving that hard stop and its wakeup order.
+                    #[cfg(all(feature = "tun-tcp", feature = "quic"))]
+                    let has_active = has_active || (runtime_failure.is_none()
+                        && shutdown_started_at.elapsed() < drain.min(self.shutdown_timeout)
+                        && shared.is_some_and(|host| {
+                            !host.skip_shutdown_drain.load(std::sync::atomic::Ordering::Acquire)
+                                && retired.get_or_insert_with(|| host.retire_idle_tun()).pending()
+                        }));
                     if !has_active
                         || shared.is_some_and(|s| {
                             s.skip_shutdown_drain
@@ -394,7 +406,20 @@ impl CoreOwned {
         if let Some(shared) = shared {
             shared.cancel_services();
         }
-        self.signal_primary_owners();
+        self.cancel_primary_services();
+        #[cfg(feature = "quic")]
+        if start_failure.is_none()
+            && runtime_failure.is_none()
+            && let (Some(shared), Some(service), Some(grace)) =
+                (shared, self.native_raw_socks.as_ref(), self.shutdown_drain)
+            && let Some(deadline) = shutdown_started_at.checked_add(grace.min(self.shutdown_timeout))
+            && deadline > Instant::now()
+            && !shared.skip_shutdown_drain.load(std::sync::atomic::Ordering::Acquire)
+            && !shared.has_active_sessions()
+        {
+            service.wait_for_idle_quic(deadline, &shared.skip_shutdown_drain);
+        }
+        self.platform.network_authority().stop();
         if let Some(failure) = self.stop_network_notifications() {
             push_cleanup_failure(
                 &mut cleanup_failures,
@@ -534,14 +559,13 @@ impl CoreOwned {
         failures
     }
 
-    fn signal_primary_owners(&self) {
+    fn cancel_primary_services(&self) {
         self.request_native_shutdown();
         #[cfg(all(
             feature = "tun-tcp",
             any(windows, target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")
         ))]
         self.system_tun.request_stop();
-        self.platform.network_authority().stop();
     }
 
     pub(super) fn cleanup_without_report(&mut self) {
@@ -552,7 +576,8 @@ impl CoreOwned {
             eprintln!("Core background shutdown failed during rollback: {failure:?}");
         }
         drop(self.dns_ingress.take());
-        self.signal_primary_owners();
+        self.cancel_primary_services();
+        self.platform.network_authority().stop();
         if let Some(failure) = self.stop_network_notifications() {
             eprintln!("Network shutdown failed during rollback: {failure:?}");
         }

@@ -12,6 +12,8 @@ use weneed_config_adapter::load_core_config_json_at;
 use weneed_routing_core::FirstAddress;
 
 use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions};
+#[path = "certificate_commit_tests.rs"]
+mod certificate_commit_tests;
 #[path = "reload_log_format_tests.rs"]
 mod reload_log_format_tests;
 use crate::{

@@ -6,7 +6,10 @@
 mod endpoints_diff;
 mod manager_read;
 mod manager_write;
+mod peer_commands;
 mod types;
+
+pub use peer_commands::EndpointPeerCommand;
 
 pub use types::{
     AnyTlsCredentialView, AuthModeResult, EndpointPeerDeleteResult, EndpointPeerMutationResult,

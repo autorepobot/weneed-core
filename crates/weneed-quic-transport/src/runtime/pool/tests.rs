@@ -54,6 +54,90 @@ fn datagram_budget_counts_both_queues_and_enforces_the_exact_limit() {
     }
 }
 
+#[test]
+fn parked_release_keeps_borrowed_and_unclaimed_grants_alive() {
+    let mut owner = super::super::SessionOwners::default();
+    let pool = SessionPool::<usize>::new();
+    owner.register(&pool).expect("registered owner");
+    let sweep = owner.idle_sweep();
+    let parent = Arc::new(7);
+    let observer = Arc::downgrade(&parent);
+    pool.lock().push(Arc::clone(&parent));
+    let queued = Arc::clone(&parent);
+    let stream = pool.retain_stream(parent);
+    let socket = pool.supervisors.socket_tracker().guard();
+    assert!(!sweep.begin().pending());
+    assert_eq!(pool.lock().len(), 1);
+    drop(stream);
+    assert!(!sweep.begin().pending());
+    assert_eq!(pool.lock().len(), 1);
+    drop(queued);
+    let retirement = sweep.begin();
+    assert!(observer.upgrade().is_none());
+    assert!(retirement.pending());
+    assert!(pool.lock().is_empty());
+    assert!(!pool.stop_signal().is_cancelled());
+    drop(socket);
+    assert!(!retirement.pending());
+    assert!(!sweep.begin().pending());
+    let watcher = Arc::downgrade(&pool);
+    drop((owner, pool));
+    assert!(watcher.upgrade().is_none());
+    assert!(!sweep.begin().pending());
+}
+
+#[tokio::test]
+async fn parked_release_does_not_follow_later_sessions_or_close_dial_admission() {
+    let mut owner = super::super::SessionOwners::default();
+    let pool = SessionPool::<usize>::new();
+    owner.register(&pool).expect("registered owner");
+    let sweep = owner.idle_sweep();
+    let mut earlier = Vec::new();
+    for id in 0..2 {
+        pool.lock().push(Arc::new(id));
+        earlier.push(pool.supervisors.socket_tracker().guard());
+    }
+    let retirement = sweep.begin();
+    assert!(retirement.pending());
+    assert!(pool.lock().is_empty());
+    drop(earlier.pop());
+    assert!(retirement.pending());
+    let later = pool.supervisors.socket_tracker().guard();
+    pool.lock().push(Arc::new(3));
+    assert!(!retirement.pending());
+    let selected = pool.acquire(
+        Instant::now() + Duration::from_secs(30),
+        &CancellationToken::new(),
+        |sessions| sessions.first().cloned(),
+        |_, _| std::future::ready(Err(DialError::Protocol)),
+    ).await.expect("another admitted request can still borrow");
+    assert_eq!(*selected, 3);
+    let unrelated = SessionPool::<usize>::new();
+    unrelated.lock().push(Arc::new(4));
+    drop((later, earlier));
+    pool.request_stop(Instant::now());
+    assert!(!sweep.begin().pending());
+    assert!(pool.stop_signal().is_cancelled());
+    assert!(!unrelated.stop_signal().is_cancelled());
+    assert_eq!(unrelated.lock().len(), 1);
+}
+
+#[test]
+fn parked_release_runs_parent_drop_outside_the_admission_lock() {
+    struct CheckDrop(Weak<SessionPool<Self>>);
+    impl Drop for CheckDrop {
+        fn drop(&mut self) {
+            if let Some(pool) = self.0.upgrade() {
+                assert!(pool.sessions.try_lock().is_ok());
+            }
+        }
+    }
+    let pool = SessionPool::new();
+    pool.lock().push(Arc::new(CheckDrop(Arc::downgrade(&pool))));
+    assert!(pool.release_parked().is_some());
+    assert!(pool.lock().is_empty());
+}
+
 #[tokio::test]
 async fn a_reused_session_and_its_grant_have_one_return_path() {
     use std::sync::atomic::AtomicUsize;

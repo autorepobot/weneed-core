@@ -47,7 +47,8 @@ pub struct AsyncPolicyMonitor {
     pub(super) admitted: Option<crate::AdmittedPolicySession>,
     pub(super) rate_limiter: Option<Arc<PolicyRateLimiter>>,
     pub(super) timeouts: Option<EffectiveStreamTimeouts>,
-    pub(super) started_at: Instant,
+    // Activity and the timer waiting for it must use the same clock.
+    pub(super) started_at: tokio::time::Instant,
     pub(super) last_activity_ns: AtomicU64,
     pub(super) uplink_eof_ns: AtomicU64,
     pub(super) downlink_eof_ns: AtomicU64,
@@ -69,7 +70,7 @@ impl AsyncPolicyMonitor {
             admitted,
             rate_limiter,
             timeouts,
-            started_at: Instant::now(),
+            started_at: tokio::time::Instant::now(),
             last_activity_ns: AtomicU64::new(0),
             uplink_eof_ns: AtomicU64::new(Self::EOF_NONE),
             downlink_eof_ns: AtomicU64::new(Self::EOF_NONE),
@@ -654,7 +655,7 @@ where
     let mut replied = false;
     let mut precheck_hijack = None;
     if plan.connect_reply() == ConnectReplyMode::OnRoute {
-        match dispatcher.precheck_static_route(&pending, verified_client, cancellation) {
+        match dispatcher.precheck_static_route(&pending, verified_client, deadline, cancellation).await {
             Ok(()) => {
                 if !commit_reply_io_dyn(
                     client,

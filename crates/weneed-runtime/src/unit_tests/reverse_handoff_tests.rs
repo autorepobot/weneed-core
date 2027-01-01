@@ -170,17 +170,31 @@ fn documents(port: u16, client: u16) -> (Value, Value) {
 #[cfg(feature = "tun-tcp")]
 #[test]
 fn cohosted_tun_bridge_drains_old_streams_and_keeps_the_worker() {
-    transfer_to_packet_bridge(false);
+    transfer_to_packet_bridge(StopOrder::Drain);
 }
 
 #[cfg(feature = "tun-tcp")]
 #[test]
 fn cohosted_tun_bridge_immediate_stop_only_ends_retiring_streams() {
-    transfer_to_packet_bridge(true);
+    transfer_to_packet_bridge(StopOrder::AfterAdoption);
 }
 
 #[cfg(feature = "tun-tcp")]
-fn transfer_to_packet_bridge(immediate: bool) {
+#[test]
+fn cohosted_tun_bridge_can_start_after_the_predecessor_has_exited() {
+    transfer_to_packet_bridge(StopOrder::BeforePreparation);
+}
+
+#[cfg(feature = "tun-tcp")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopOrder {
+    BeforePreparation,
+    AfterAdoption,
+    Drain,
+}
+
+#[cfg(feature = "tun-tcp")]
+fn transfer_to_packet_bridge(order: StopOrder) {
     use std::sync::Arc;
     use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
     use weneed_tun_tcp::{MemoryPacketIo, TunTcpConfig};
@@ -218,6 +232,19 @@ fn transfer_to_packet_bridge(immediate: bool) {
         .expect("original pools");
     let mut handoff = crate::vless_reverse::enter_reverse_reload_handoff(Some(&handle));
     handoff.configure_candidate(2);
+    let control = original.control();
+    if order == StopOrder::BeforePreparation {
+        assert!(control.has_active_sessions());
+        control.skip_shutdown_drain();
+        let report = control.shutdown_and_wait().expect("full device handoff");
+        let reverse = report
+            .native_raw_socks()
+            .expect("bridge owner")
+            .listener_tasks
+            .reverse;
+        assert!(reverse.deferred, "{reverse:?}");
+        assert!(handle.pools.is_retired());
+    }
     bridge["inbound"]
         .as_array_mut()
         .expect("inbounds")
@@ -251,17 +278,28 @@ fn transfer_to_packet_bridge(immediate: bool) {
         .expect("start packet and bridge");
     handoff.mark_adopted();
     drop(handoff);
-    let control = original.control();
-    assert!(
-        control.has_active_sessions(),
-        "old reverse stream is absent from drain accounting"
-    );
-    control.stop_accepting_listeners();
+    if order != StopOrder::BeforePreparation {
+        assert!(
+            control.has_active_sessions(),
+            "old reverse stream is absent from drain accounting"
+        );
+        control.stop_accepting_listeners();
+    }
     let mut fresh = open(socks, &target);
     exchange(&mut fresh, 2);
-    exchange(&mut established, 3);
+    if order != StopOrder::BeforePreparation {
+        exchange(&mut established, 3);
+    }
 
-    let retired = if immediate {
+    let retired = if order == StopOrder::Drain {
+        control.retire_after_drain(Some(BOUND));
+        exchange(&mut established, 4);
+        exchange(&mut fresh, 5);
+        drop(established);
+        original
+            .wait()
+            .expect("retire the old dispatcher after its streams drain")
+    } else {
         let report = original
             .shutdown()
             .expect("stop the old dispatcher immediately");
@@ -270,14 +308,6 @@ fn transfer_to_packet_bridge(immediate: bool) {
         assert_eq!(count, 0);
         drop(established);
         report
-    } else {
-        control.retire_after_drain(Some(BOUND));
-        exchange(&mut established, 4);
-        exchange(&mut fresh, 5);
-        drop(established);
-        original
-            .wait()
-            .expect("retire the old dispatcher after its streams drain")
     };
     exchange(&mut fresh, 6);
     drop(fresh);

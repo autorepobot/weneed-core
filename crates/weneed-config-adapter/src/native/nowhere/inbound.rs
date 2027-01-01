@@ -371,7 +371,7 @@ fn parse_inbound_carriers(
 ) -> Result<Box<[NowhereCarrier]>, ConfigError> {
     let path = settings.field_path("carriers");
     let Some(raw) = settings.take_exact("carriers") else {
-        return Ok(Box::new([NowhereCarrier::Tls, NowhereCarrier::Quic]));
+        return Ok(Box::new(crate::creation::DEFAULT_NOWHERE_CARRIERS));
     };
     if matches!(&raw, Value::Array(items) if items.is_empty()) {
         return Err(invalid(&path, "carriers must be a non-empty array"));

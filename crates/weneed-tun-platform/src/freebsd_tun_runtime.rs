@@ -277,6 +277,9 @@ where
             "FreeBSD TUN requires between 1 and 16 TUN inbounds",
         ));
     }
+    weneed_config_adapter::TunHostPlatform::FreeBsd
+        .validate_tun_domain(tuns)
+        .map_err(SystemTunPrepareError::Platform)?;
 
     let fake_ip_ranges = collect_fake_ip_ranges(&config);
     let has_dns = config.dns().is_some();
@@ -1161,7 +1164,7 @@ mod tests {
                         "stack": "smoltcp",
                         "dns": {"mode": "disabled"},
                         "route": {
-                            "autoRoute": true,
+                            "autoRoute": false,
                             "autoDetectInterface": false
                         },
                         "platform": {
@@ -1192,6 +1195,8 @@ mod tests {
         assert!(prep.system_proxy.is_none());
         assert!(prep.prepared.pac_proxy.is_some());
         assert_eq!(prep.prepared.devices.len(), 2);
+        assert!(prep.prepared.devices[0].tun.route().auto_route());
+        assert!(!prep.prepared.devices[1].tun.route().auto_route());
         assert_eq!(prep.prepared.devices[0].udp_config.idle_timeout, Duration::ZERO);
         assert_eq!(prep.prepared.devices[0].udp_config.max_sessions, 0);
 

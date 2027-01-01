@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use weneed_config_adapter::{CoreConfigPlan, StreamNetwork};
 use weneed_routing_core::{DomainName, ResolveError, ResolveQuery, Resolver};
 
-use crate::protocol_availability::ProtocolFeature;
+use crate::protocol_availability::{ProtocolFeature, supports_stream};
 use crate::{ConfiguredDnsResolver, CoreHostPolicy, CoreVlessClientConfig, PlatformNetwork};
 
 use super::plan_raw_and_dispatch::validate_inbound_tags;
@@ -33,7 +33,7 @@ pub(super) fn validate_transports(
         inbound_streams().chain(config.outbounds().iter().filter_map(|node| node.stream()))
     };
     if streams().any(|stream| stream.network() == StreamNetwork::Grpc) {
-        if !cfg!(feature = "transport-grpc") {
+        if !supports_stream(StreamNetwork::Grpc) {
             return Err(CorePrepareError::GrpcFeatureUnavailable);
         }
         if !policy.grpc().valid() {
@@ -57,28 +57,28 @@ pub(super) fn validate_transports(
             ));
         }
     }
-    if !cfg!(feature = "transport-httpupgrade")
+    if !supports_stream(StreamNetwork::HttpUpgrade)
         && streams().any(|stream| stream.network() == StreamNetwork::HttpUpgrade)
     {
         return Err(CorePrepareError::HttpUpgradeFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-legacy-http")
+    if !supports_stream(StreamNetwork::Http1)
         && streams().any(|stream| stream.network().is_legacy_http())
     {
         return Err(CorePrepareError::LegacyHttpFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-mkcp") && streams().any(|stream| stream.mkcp().is_some()) {
+    if !supports_stream(StreamNetwork::Mkcp) && streams().any(|stream| stream.mkcp().is_some()) {
         return Err(CorePrepareError::MkcpFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-xhttp")
+    if !supports_stream(StreamNetwork::Xhttp)
         && inbound_streams().any(|stream| stream.xhttp().is_some())
     {
         return Err(CorePrepareError::XhttpInboundFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-quic") && streams().any(|stream| stream.quic().is_some()) {
+    if !supports_stream(StreamNetwork::Quic) && streams().any(|stream| stream.quic().is_some()) {
         return Err(CorePrepareError::QuicFeatureUnavailable);
     }
-    if !cfg!(feature = "transport-ws")
+    if !supports_stream(StreamNetwork::Ws)
         && streams().any(|stream| stream.network() == StreamNetwork::Ws)
     {
         return Err(CorePrepareError::WebSocketFeatureUnavailable);
@@ -167,9 +167,10 @@ pub(super) fn prepare_core_api_plane(
         ui_network: None,
         resource_budgets: crate::connection_budget::current_resource_budgets(),
     };
-    let bridge = crate::api_runtime::ApiControlBridge::new_inheriting(
+    let bridge = crate::api_runtime::ApiControlBridge::new_inheriting_with_support(
         Arc::clone(&inputs.event_bus),
         handles,
+        crate::protocol_availability::supported,
     );
     let server =
         crate::api_runtime::PreparedApiServer::prepare(inputs.config, Arc::clone(&bridge))

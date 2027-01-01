@@ -169,7 +169,7 @@ pub(in crate::native) fn parse_endpoints_prelim(
         let name = optional_name(&mut obj)?;
         let kind_path = obj.field_path("type");
         let kind = required_string(&mut obj, "type")?;
-        if kind != "wireguard" {
+        if kind != crate::creation::WIREGUARD {
             return Err(invalid(
                 &kind_path,
                 "unsupported endpoint type (expected \"wireguard\")",

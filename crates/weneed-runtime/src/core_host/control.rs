@@ -114,6 +114,16 @@ impl CoreControl {
             .and_then(|observer| observer.admission())
     }
 
+    pub(crate) fn handoff_certificate_publication(&self, successor: &Self) {
+        if let Some(previous) = self.shared.live_reload() {
+            if let Some(next) = successor.shared.live_reload() {
+                previous.handoff_certificate_publication(&next);
+            } else {
+                previous.retire_certificate_publication();
+            }
+        }
+    }
+
     pub(crate) fn stop_accepting_listeners(&self) {
         self.shared.stop_accepting_listeners();
     }

@@ -419,6 +419,11 @@ impl CoreShared {
         }));
     }
 
+    #[cfg(all(feature = "tun-tcp", feature = "quic"))]
+    pub(super) fn retire_idle_tun(&self) -> crate::tcp_outbound::raw::IdleQuicRelease {
+        self.tun_startup.as_ref().map_or_default(crate::tun_runtime_bridge::TunStartup::retire_idle)
+    }
+
     pub(super) fn has_active_sessions(&self) -> bool {
         if self.listeners.busy() || self.stats.active_connection_count() > 0 {
             return true;
@@ -429,6 +434,9 @@ impl CoreShared {
     }
 
     pub(super) fn request_shutdown(&self) {
+        if let Some(registry) = self.live_reload() {
+            registry.retire_certificate_publication();
+        }
         let now = Instant::now();
         #[cfg(feature = "tun-tcp")]
         let pending = self.tun_startup.as_ref().and_then(|startup| startup.cancel_pending(now));

@@ -4,7 +4,6 @@
 //! Outbound bind-source selection, fine-grained host routing (on-link / static LPM / IPv6 Zone),
 //! interface auto-detection, and anti-DPI policy resolution.
 
-use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::{Arc, OnceLock};
@@ -637,7 +636,7 @@ impl PlatformNetwork {
             .collect()
     }
 
-    fn resolve_network_selection_interfaces_cached(
+    pub(super) fn resolve_network_selection_interfaces_cached(
         &self,
         override_plan: Option<&weneed_routing_core::NetworkSelectionPlan>,
         target_ip: IpAddr,
@@ -874,20 +873,6 @@ impl PlatformNetwork {
             slot.store(fallback_deadline_ms(fallback_elapsed()), Ordering::Release);
         } else {
             slot.store(0, Ordering::Release);
-        }
-    }
-
-    #[must_use]
-    pub fn select_udp_outbound_platform<'a>(
-        &'a self,
-        route_ns: Option<&weneed_routing_core::NetworkSelectionPlan>,
-        target_ip: IpAddr,
-    ) -> Cow<'a, PlatformNetwork> {
-        let selection = self.resolve_network_selection_interfaces(route_ns, target_ip);
-        if let Some(ifname) = selection.single_best_interface() {
-            Cow::Owned(self.with_interface_override(ifname))
-        } else {
-            Cow::Borrowed(self)
         }
     }
 

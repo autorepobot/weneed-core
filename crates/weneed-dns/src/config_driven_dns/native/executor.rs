@@ -279,16 +279,14 @@ impl NativeExecutor {
             if let Err(reason) = request.enter_step() {
                 return NativeStep::Complete(LookupOutcome::failure(reason));
             }
-            let selection = next_selection.take().unwrap_or_else(|| {
-                prepared.selection(
-                    &request.domain,
-                    request.ingress.as_ref(),
-                    request.is_external_client_query,
-                    request.query_type,
-                    request.sniff_protocol,
-                    request.options,
-                )
-            });
+            let selection = if let Some(provided) = next_selection.take() {
+                provided
+            } else {
+                if let Err(reason) = request.observe_host(&prepared.plan).await {
+                    return NativeStep::Complete(LookupOutcome::failure(reason));
+                }
+                prepared.selection(&request)
+            };
             let path = match extract_resolver_path(prepared, selection, &request, &mut aliases) {
                 Ok(path) => path,
                 Err(outcome) => return NativeStep::Complete(*outcome),

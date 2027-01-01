@@ -846,7 +846,7 @@ fn local_ip_local_port_and_time_window_ntp_wiring() {
         assert_eq!(
             bundle
                 .dispatcher
-                .precheck_static_route(&pending_hit, Some(peer), &cancel),
+                .precheck_static_route(&pending_hit, Some(peer), Instant::now() + Duration::from_secs(30), &cancel).await,
             Err(TcpDispatchError::RouteRejected),
             "RawDispatcher must pass socket_local() so localIp+localPort matches local-hit blackhole"
         );
@@ -862,7 +862,7 @@ fn local_ip_local_port_and_time_window_ntp_wiring() {
         assert!(
             bundle
                 .dispatcher
-                .precheck_static_route(&pending_miss, Some(peer), &cancel)
+                .precheck_static_route(&pending_miss, Some(peer), Instant::now() + Duration::from_secs(30), &cancel).await
                 .is_ok(),
             "RawDispatcher with non-matching localPort must not match local-hit"
         );
@@ -1471,7 +1471,7 @@ fn routing_inbound_semantics_http_attrs_unknown_target_audit_and_reject_drop() {
         assert!(
             bundle
                 .dispatcher
-                .precheck_static_route(&pending_unknown, Some(peer), &cancel)
+                .precheck_static_route(&pending_unknown, Some(peer), Instant::now() + Duration::from_secs(30), &cancel).await
                 .is_ok(),
             "precheck_static_route with unassigned_host must not trip negated inboundTargetType reject rule"
         );

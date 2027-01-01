@@ -113,7 +113,15 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
         let start_res: io::Result<LinuxStartParts<M>> = (|| {
             use crate::netns_runtime::LinuxTunExclusions;
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let mut dup_tracker = crate::tun_device_verify::TunDuplicateDeviceTracker::default();
+            // Recheck the final namespace handles before opening the first
+            // device. On failure the owner releases newly acquired holders.
+            owner
+                .netns_map
+                .validate_tun_domains(devices.iter().map(|device| &device.tun))
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            let mut dup_tracker = crate::tun_device_verify::linux::LinuxTunDeviceTracker::new(
+                devices.iter().map(|device| device.tun.netns()),
+            );
             let mut opened = Vec::with_capacity(devices.len());
             let mut specs = Vec::with_capacity(devices.len());
             let mut exclusions = LinuxTunExclusions::default();
@@ -267,22 +275,21 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     ));
                 }
 
-                if tun.file_descriptor().is_some() {
-                    set_fd_nonblocking(fd.as_raw_fd(), true)?;
-                }
-                let hold_raw = dup_fd_cloexec(fd.as_raw_fd(), 3)?;
-                owner.hold_files.push(File::from(hold_raw));
                 let tun_file = File::from(fd);
                 // Linux `/dev/net/tun` is a single shared `S_IFCHR` char device (10:200), so every
                 // distinct `open("/dev/net/tun")` shares `(st_dev, st_ino)`; rely on kernel
                 // `actual_ifname` (`TUNGETIFF`) for char-device TUN FDs and only track `(dev, ino)`
                 // for non-char-device descriptors.
-                let dev_ino = tun_file
-                    .metadata()
-                    .ok()
-                    .filter(|m| !m.file_type().is_char_device())
-                    .map(|m| (m.dev(), m.ino()));
-                dup_tracker.register("Linux", tun.netns(), &actual_ifname, dev_ino)?;
+                let meta = tun_file.metadata()?;
+                let dev_ino = (!meta.file_type().is_char_device()).then(|| (meta.dev(), meta.ino()));
+                dup_tracker.register(&actual_ifname, dev_ino, || {
+                    LinuxNetnsHandle::opened_tun_namespace(tun_netns.as_deref())
+                })?;
+                if tun.file_descriptor().is_some() {
+                    set_fd_nonblocking(tun_file.as_raw_fd(), true)?;
+                }
+                let hold_raw = dup_fd_cloexec(tun_file.as_raw_fd(), 3)?;
+                owner.hold_files.push(File::from(hold_raw));
                 exclusions.register(tun_netns.as_ref(), &actual_ifname);
 
                 if is_self_built {
@@ -421,12 +428,7 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                             &mut owner.rollback_cmds,
                         )?;
                     } else {
-                        apply_linux_policy_rules(
-                            policy_ctx,
-                            tun.filter(),
-                            tun.route().strict_route(),
-                            &mut owner.rollback_cmds,
-                        )?;
+                        apply_linux_policy_rules(policy_ctx, &tun, &mut owner.rollback_cmds)?;
                     }
 
                     if tun
