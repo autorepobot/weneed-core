@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use weneed_config_adapter::{NativeLogLevel, NativeSystemProxyPlan, NativeSystemProxyTargetKind};
 
 use crate::LogRuntime;
+#[cfg(target_os = "macos")]
+use weneed_network_source::macos_proxy;
 
 /// Default Windows `WinINet` per-user proxy registry key.
 pub const DEFAULT_WINDOWS_INTERNET_SETTINGS_KEY: &str =
@@ -166,6 +168,23 @@ impl WindowsRegistryProxyBackend {
         cmd
     }
 
+    fn query_key(&self) -> io::Result<Option<Vec<u8>>> {
+        let query = |key: &str| Self::reg_command().args(["query", key]).output();
+        let out = query(&self.reg_key)?;
+        if out.status.success() {
+            let valid = out.stderr.trim_ascii().is_empty() && valid_listing(&out.stdout, &self.reg_key, None);
+            return valid.then_some(Some(out.stdout)).ok_or_else(|| io::Error::other("unrecognized reg query output"));
+        }
+        let absent = registry_key_absent(&self.reg_key, |key| {
+            let row = query(key)?;
+            if !row.status.success() { return Ok(None) }
+            if !row.stderr.trim_ascii().is_empty() { return Err(io::Error::other("unexpected reg query diagnostics")) }
+            Ok(Some(row.stdout))
+        });
+        require_absence("query", &self.reg_key, &out.stderr, absent)?;
+        Ok(None)
+    }
+
     /// Deletes the entire custom test registry key (refuses to delete the real Windows key).
     ///
     /// # Errors
@@ -200,15 +219,29 @@ impl WindowsRegistryProxyBackend {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+// Stop at the first readable ancestor. A failed query alone never proves absence.
+fn registry_key_absent(mut key: &str, mut query: impl FnMut(&str) -> io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
+    while let Some((parent, leaf)) = key.rsplit_once('\\') {
+        key = parent;
+        let Some(listing) = query(parent)? else { continue };
+        return Ok(listing.trim_ascii().is_empty() || test_subkey_absent(&listing, parent, leaf));
+    }
+    Ok(false)
+}
+
 fn test_subkey_absent(listing: &[u8], parent: &str, leaf: &str) -> bool {
+    !leaf.is_empty() && leaf.is_ascii() && parent.is_ascii() && !listing.trim_ascii().is_empty()
+        && valid_listing(listing, parent, Some(leaf))
+}
+
+// Only headers in the requested scope and their indented value rows prove absence.
+fn valid_listing(listing: &[u8], parent: &str, absent: Option<&str>) -> bool {
+    let leaf = absent.unwrap_or_default();
     let Some(path) = parent.strip_prefix("HKCU") else {
         return false;
     };
     if (!path.is_empty() && !path.starts_with('\\'))
-        || leaf.is_empty()
-        || !path.is_ascii()
-        || !leaf.is_ascii()
+        || listing.contains(&0)
     {
         return false;
     }
@@ -221,7 +254,8 @@ fn test_subkey_absent(listing: &[u8], parent: &str, leaf: &str) -> bool {
 
     let mut saw_parent_scope = false;
     for raw_line in listing.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let line = raw_line.trim_ascii_end();
+        if line.is_empty() || (saw_parent_scope && line[0].is_ascii_whitespace()) { continue }
         if line.eq_ignore_ascii_case(target) {
             return false;
         }
@@ -232,9 +266,11 @@ fn test_subkey_absent(listing: &[u8], parent: &str, leaf: &str) -> bool {
                     .is_some_and(|head| head.eq_ignore_ascii_case(parent_prefix)))
         {
             saw_parent_scope = true;
+        } else {
+            return false;
         }
     }
-    saw_parent_scope
+    true
 }
 
 #[test]
@@ -268,21 +304,66 @@ fn registry_absence_requires_an_unambiguous_parent_listing() {
     // Empty or malformed listings cannot prove absence.
     assert!(!test_subkey_absent(b"", parent, "child"));
     assert!(!test_subkey_absent(b"\xff", parent, "child"));
+    assert!(!test_subkey_absent(b"HKEY_CURRENT_USER\\Software\r\nbad data\r\n", parent, "child"));
     assert!(!test_subkey_absent(b"HKEY_CURRENT_USER\\Software\\\r\n", parent, "child"));
+}
+
+fn require_absence(action: &str, name: &str, stderr: &[u8], absent: io::Result<bool>) -> io::Result<()> {
+    if matches!(absent, Ok(true)) { return Ok(()) }
+    let msg = format!("reg {action} {name} failed: {}", String::from_utf8_lossy(stderr).trim());
+    if let Err(err) = absent { return Err(io::Error::other(format!("{msg}; absence check failed: {err}"))) }
+    Err(io::Error::other(msg))
+}
+
+// Even an unexpected type counts as present. Compare the first token as raw bytes.
+fn verify_delete(attr: ProxyAttr, stderr: &[u8], query: io::Result<Option<Vec<u8>>>) -> io::Result<()> {
+    let name = attr.registry_name();
+    let present = |line: &[u8]| line.trim_ascii_start().split(u8::is_ascii_whitespace)
+        .next().is_some_and(|token| token.eq_ignore_ascii_case(name.as_bytes()));
+    let absent = query.map(|bytes| !bytes.unwrap_or_default().split(|&b| b == b'\n').any(present));
+    require_absence("delete", name, stderr, absent)
+}
+
+#[test] fn registry_key_absence_walks_only_to_a_successful_ancestor() {
+    let key = r"HKCU\Software\WeneedTest\Child";
+    for (sibling, missing) in [("Other", true), ("WeneedTest", false)] {
+        let listing = format!("HKEY_CURRENT_USER\\Software\\{sibling}\r\n").into_bytes();
+        let mut parents = [r"HKCU\Software\WeneedTest", r"HKCU\Software"].into_iter();
+        let found = registry_key_absent(key, |parent| {
+            assert_eq!(parents.next(), Some(parent));
+            Ok((parent == r"HKCU\Software").then(|| listing.clone()))
+        }).unwrap();
+        assert_eq!((found, parents.len()), (missing, 0));
+    }
+    let absent = |row: &str| registry_key_absent(key, |_| Ok(Some(row.as_bytes().to_vec()))).unwrap();
+    assert!(absent("\r\n") && !absent("unrecognized output"));
+    assert!(!registry_key_absent(key, |_| Ok(None)).unwrap());
+    assert!(registry_key_absent(key, |_| Err(io::Error::other("query failed"))).is_err());
+}
+
+#[test] fn failed_registry_delete_requires_proven_absence() {
+    let check = |query| verify_delete(ProxyAttr::ProxyServer, b"delete failed", query);
+    let listing = |row: &[u8]| check(Ok(Some(row.into())));
+    assert!(check(Ok(None)).is_ok() && listing(b"").is_ok());
+    assert!(listing(b"HKEY_CURRENT_USER\\Test\r\n    ProxyServerExtra REG_SZ other\r\n").is_ok());
+    assert!(listing(b"HKEY_CURRENT_USER\\Test\r\n    PROXYSERVER REG_BINARY \xff\r\n").is_err());
+    let msg = check(Err(io::Error::other("query denied"))).unwrap_err().to_string();
+    assert!(msg.contains("delete failed") && msg.contains("query denied"));
+}
+
+#[test] fn reg_query_only_accepts_the_requested_key_or_its_children() {
+    let valid = |bytes: &[u8]| valid_listing(bytes, r"HKCU\Software\Test", None);
+    assert!(valid(b"\r\n") && !valid(b"unrecognized output"));
+    assert!(valid(b"HKEY_CURRENT_USER\\Software\\TEST\r\n    Other    REG_SZ    \xff\r\n"));
+    assert!(valid(b"HKEY_CURRENT_USER\\Software\\Test\\Child\r\n"));
+    assert!(!valid(b"HKEY_CURRENT_USER\\Software\\Test2\r\n"));
+    assert!(!valid(b"HKEY_CURRENT_USER\\Software\\Test\r\n\0"));
 }
 
 impl SystemProxyBackend for WindowsRegistryProxyBackend {
     fn read_state(&self) -> io::Result<WinInetProxyState> {
-        let output = Self::reg_command()
-            .arg("query")
-            .arg(&self.reg_key)
-            .output()?;
-        if !output.status.success() {
-            // Absent key on first setup yields empty baseline state; genuine permission
-            // failures will immediately fail in subsequent `reg add`.
-            return Ok(WinInetProxyState::default());
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let listing = self.query_key()?.unwrap_or_default();
+        let text = String::from_utf8_lossy(&listing);
         Ok(parse_reg_query_output(&text))
     }
 
@@ -299,8 +380,7 @@ impl SystemProxyBackend for WindowsRegistryProxyBackend {
                 if output.status.success() {
                     Ok(())
                 } else {
-                    // `reg delete` returns exit code 1 when the value is already absent.
-                    Ok(())
+                    verify_delete(attr, &output.stderr, self.query_key())
                 }
             }
             Some(ProxyValue::Dword(num)) => {
@@ -432,6 +512,15 @@ pub struct ManagedValues {
 }
 
 impl ManagedValues {
+    // Every plan writes all three attributes, including the default or empty bypass list.
+    fn fields(&self) -> [(ProxyAttr, Option<ProxyValue<'_>>); 3] {
+        [
+            (ProxyAttr::ProxyServer, self.server.as_deref().map(ProxyValue::String)),
+            (ProxyAttr::ProxyOverride, self.bypass_override.as_deref().map(ProxyValue::String)),
+            (ProxyAttr::ProxyEnable, self.enable.map(ProxyValue::Dword)),
+        ]
+    }
+
     fn from_plan(plan: &NativeSystemProxyPlan) -> Self {
         let bypass_override = match plan.bypass() {
             Some(list) => list.join(";"),
@@ -447,6 +536,8 @@ impl ManagedValues {
 
 #[derive(Clone)]
 pub enum HandoffSlotKind {
+    #[cfg(target_os = "macos")]
+    MacOs(macos_proxy::Changes),
     WinInet {
         backend: Arc<dyn SystemProxyBackend>,
         baseline: WinInetProxyState,
@@ -469,36 +560,12 @@ pub struct HandoffSlotState {
     takeover: Option<PendingTakeover>,
 }
 
-/// Owned typed registry value recorded so a candidate can undo its own writes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum OwnedProxyValue {
-    Dword(u32),
-    Text(String),
-}
-
-impl OwnedProxyValue {
-    fn as_proxy_value(&self) -> ProxyValue<'_> {
-        match self {
-            Self::Dword(value) => ProxyValue::Dword(*value),
-            Self::Text(value) => ProxyValue::String(value),
-        }
-    }
-}
-
-fn wininet_attr_value(state: &WinInetProxyState, attr: ProxyAttr) -> Option<OwnedProxyValue> {
+fn wininet_attr_value(state: &WinInetProxyState, attr: ProxyAttr) -> Option<ProxyValue<'_>> {
     match attr {
-        ProxyAttr::ProxyEnable => state.proxy_enable.map(OwnedProxyValue::Dword),
-        ProxyAttr::ProxyServer => state.proxy_server.clone().map(OwnedProxyValue::Text),
-        ProxyAttr::ProxyOverride => state.proxy_override.clone().map(OwnedProxyValue::Text),
+        ProxyAttr::ProxyEnable => state.proxy_enable.map(ProxyValue::Dword),
+        ProxyAttr::ProxyServer => state.proxy_server.as_deref().map(ProxyValue::String),
+        ProxyAttr::ProxyOverride => state.proxy_override.as_deref().map(ProxyValue::String),
     }
-}
-
-/// One `WinINet` attribute written by `apply_with_backend` and the value it replaced.
-#[derive(Clone, Debug)]
-struct WinInetWrite {
-    attr: ProxyAttr,
-    written: Option<OwnedProxyValue>,
-    previous: Option<OwnedProxyValue>,
 }
 
 /// One desktop entry written by `apply_with_kv_backend` and the value it replaced.
@@ -510,7 +577,9 @@ struct DesktopWrite {
 }
 
 enum TakeoverWrites {
-    WinInet(Vec<WinInetWrite>),
+    #[cfg(target_os = "macos")]
+    MacOs(macos_proxy::Changes),
+    WinInet(WinInetProxyState),
     Desktop(Vec<DesktopWrite>),
 }
 
@@ -638,6 +707,15 @@ pub struct SystemProxyGuard {
 }
 
 impl SystemProxyGuard {
+    fn installed(
+        kind: HandoffSlotKind, log: Option<Arc<LogRuntime>>,
+        predecessor: Option<Arc<Mutex<HandoffSlotState>>>, writes: TakeoverWrites,
+    ) -> Self {
+        let takeover = predecessor.map(|predecessor| PendingTakeover { predecessor, writes });
+        let slot = HandoffSlotState { kind, log, adopted: false, restored: false, takeover };
+        Self { slot: Some(Arc::new(Mutex::new(slot))) }
+    }
+
     /// Applies OS system proxy settings using the active platform's native backend.
     ///
     /// # Errors
@@ -654,19 +732,20 @@ impl SystemProxyGuard {
         }
         #[cfg(target_os = "macos")]
         {
+            let (predecessor, prior) = current_handoff_prev().and_then(|slot| {
+                let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let HandoffSlotKind::MacOs(changes) = &state.kind else { return None };
+                (!state.restored && !state.adopted).then(|| (Arc::clone(&slot), changes.clone()))
+            }).unzip();
             let runner = Arc::new(SystemCommandRunner);
-            if let Some(backend) = MacOsNetworkSetupBackend::discover(runner)? {
-                Self::apply_with_kv_backend(plan, Arc::new(backend), log)
-            } else {
-                if let Some(log) = log {
-                    log.emit_runtime(
-                        NativeLogLevel::Warn,
-                        "core.systemProxy",
-                        "no active macOS network services found; skipping general.systemProxy without error",
-                    );
-                }
-                Ok(Self { slot: None })
+            if prior.is_none() && MacOsNetworkSetupBackend::discover(runner)?.is_none() {
+                emit_system_proxy_warning(log.as_deref(), "no active macOS network services found; skipping general.systemProxy");
+                return Ok(Self { slot: None });
             }
+            let socks = plan.target_kind() == NativeSystemProxyTargetKind::Socks;
+            let bypass = resolved_bypass_list(plan, DEFAULT_MACOS_BYPASS_DOMAINS);
+            let (changes, undo) = macos_proxy::apply(plan.endpoint(), socks, bypass, prior.as_ref())?;
+            Ok(Self::installed(HandoffSlotKind::MacOs(changes), log, predecessor, TakeoverWrites::MacOs(undo)))
         }
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         {
@@ -723,126 +802,35 @@ impl SystemProxyGuard {
         log: Option<Arc<LogRuntime>>,
     ) -> io::Result<Self> {
         let target = ManagedValues::from_plan(plan);
-        let handoff_prev = current_handoff_prev();
-
-        let (active_prev, baseline, rollback_target, prev_bypass_written, prev_bypass_baseline) =
-            if let Some(prev_arc) = handoff_prev {
-                let prev = prev_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !prev.restored
-                    && !prev.adopted
-                    && let HandoffSlotKind::WinInet {
-                        baseline: prev_base,
-                        written: prev_written,
-                        ..
-                    } = &prev.kind
-                {
-                    let prev_state = WinInetProxyState {
-                        proxy_enable: prev_written.enable.or(prev_base.proxy_enable),
-                        proxy_server: prev_written
-                            .server
-                            .clone()
-                            .or_else(|| prev_base.proxy_server.clone()),
-                        proxy_override: prev_written
-                            .bypass_override
-                            .clone()
-                            .or_else(|| prev_base.proxy_override.clone()),
-                    };
-                    let info = (
-                        prev_base.clone(),
-                        prev_state,
-                        prev_written.bypass_override.clone(),
-                        prev_base.proxy_override.clone(),
-                    );
-                    drop(prev);
-                    (Some(prev_arc), info.0, info.1, info.2, info.3)
-                } else {
-                    drop(prev);
-                    let initial = backend.read_state()?;
-                    (None, initial.clone(), initial, None, None)
-                }
-            } else {
-                let initial = backend.read_state()?;
-                (None, initial.clone(), initial, None, None)
+        let prior = current_handoff_prev().and_then(|slot| {
+            let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let HandoffSlotKind::WinInet { baseline, written, .. } = &state.kind else { return None };
+            if state.restored || state.adopted { return None }
+            let previous = WinInetProxyState {
+                proxy_enable: written.enable.or(baseline.proxy_enable),
+                proxy_server: written.server.as_ref().or(baseline.proxy_server.as_ref()).cloned(),
+                proxy_override: written.bypass_override.as_ref().or(baseline.proxy_override.as_ref()).cloned(),
             };
-
-        let mut applied: Vec<WinInetWrite> = Vec::new();
-        let current = backend.read_state()?;
-
-        let write_result: io::Result<()> = (|| {
-            if let Some(server) = &target.server {
-                backend.write_attr(ProxyAttr::ProxyServer, Some(ProxyValue::String(server)))?;
-                applied.push(WinInetWrite {
-                    attr: ProxyAttr::ProxyServer,
-                    written: Some(OwnedProxyValue::Text(server.clone())),
-                    previous: rollback_target.proxy_server.clone().map(OwnedProxyValue::Text),
-                });
-            }
-            if let Some(override_val) = &target.bypass_override {
-                backend.write_attr(
-                    ProxyAttr::ProxyOverride,
-                    Some(ProxyValue::String(override_val)),
-                )?;
-                applied.push(WinInetWrite {
-                    attr: ProxyAttr::ProxyOverride,
-                    written: Some(OwnedProxyValue::Text(override_val.clone())),
-                    previous: rollback_target.proxy_override.clone().map(OwnedProxyValue::Text),
-                });
-            } else if let Some(old_written_bypass) = &prev_bypass_written {
-                // Gen N managed ProxyOverride, Gen N+1 omitted bypass: restore baseline if untouched.
-                if current.proxy_override.as_deref() == Some(old_written_bypass.as_str()) {
-                    let val = prev_bypass_baseline
-                        .as_deref()
-                        .map(ProxyValue::String);
-                    backend.write_attr(ProxyAttr::ProxyOverride, val)?;
-                    applied.push(WinInetWrite {
-                        attr: ProxyAttr::ProxyOverride,
-                        written: prev_bypass_baseline.clone().map(OwnedProxyValue::Text),
-                        previous: rollback_target.proxy_override.clone().map(OwnedProxyValue::Text),
-                    });
-                } else {
-                    emit_external_change_warning(log.as_deref(), ProxyAttr::ProxyOverride);
-                }
-            }
-            if let Some(enable) = target.enable {
-                backend.write_attr(ProxyAttr::ProxyEnable, Some(ProxyValue::Dword(enable)))?;
-                applied.push(WinInetWrite {
-                    attr: ProxyAttr::ProxyEnable,
-                    written: Some(OwnedProxyValue::Dword(enable)),
-                    previous: rollback_target.proxy_enable.map(OwnedProxyValue::Dword),
-                });
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            rollback_wininet_writes(backend.as_ref(), applied, log.as_deref());
-            return Err(err);
-        }
-
-        if !applied.is_empty() && let Err(refresh_err) = backend.finish_mutation() {
-            emit_refresh_failure_warning(log.as_deref(), "apply", &refresh_err);
-        }
-
-        // The predecessor keeps restore ownership until the reload commits.
-        let takeover = active_prev.map(|predecessor| PendingTakeover {
-            predecessor,
-            writes: TakeoverWrites::WinInet(applied),
+            Some((Some(Arc::clone(&slot)), baseline.clone(), previous))
         });
+        let (active_prev, baseline, previous) = if let Some(info) = prior { info } else {
+            let initial = backend.read_state()?;
+            (None, initial.clone(), initial)
+        };
 
-        let slot = Arc::new(Mutex::new(HandoffSlotState {
-            kind: HandoffSlotKind::WinInet {
-                backend,
-                baseline,
-                written: target,
-            },
-            log,
-            adopted: false,
-            restored: false,
-            takeover,
-        }));
-        Ok(Self { slot: Some(slot) })
+        // Preserve the pre-write read: a failed query must abort even during handoff.
+        backend.read_state()?;
+        let fields = target.fields();
+        for (index, &(attr, value)) in fields.iter().enumerate() {
+            let Err(err) = backend.write_attr(attr, value) else { continue };
+            return Err(rollback_wininet_writes(backend.as_ref(), &fields[..index], &previous, log.as_deref(), err));
+        }
+        if let Err(err) = backend.finish_mutation() {
+            emit_refresh_failure_warning(log.as_deref(), "apply", &err);
+        }
+
+        let kind = HandoffSlotKind::WinInet { backend, baseline, written: target };
+        Ok(Self::installed(kind, log, active_prev, TakeoverWrites::WinInet(previous)))
     }
 
     /// Applies `plan` against a key/value desktop proxy backend with rollback and reload handoff.
@@ -885,9 +873,7 @@ impl SystemProxyGuard {
                 return None;
             }
             if current.get(key) != Some(written) {
-                emit_system_proxy_warning(log.as_deref(), &format!(
-                    "systemProxy attribute {key} was modified externally; preserving external value instead of overwriting"
-                ));
+                warn_external_change(log.as_deref(), key);
                 return None;
             }
             Some((key, baseline.get(key).and_then(Option::as_deref)))
@@ -908,24 +894,8 @@ impl SystemProxyGuard {
         let written = applied.iter().filter(|write| target.contains_key(&write.key))
             .map(|write| (write.key.clone(), write.written.clone())).collect();
 
-        // The predecessor keeps restore ownership until the reload commits.
-        let takeover = active_prev.map(|predecessor| PendingTakeover {
-            predecessor,
-            writes: TakeoverWrites::Desktop(applied),
-        });
-
-        let slot = Arc::new(Mutex::new(HandoffSlotState {
-            kind: HandoffSlotKind::Desktop {
-                backend,
-                baseline,
-                written,
-            },
-            log,
-            adopted: false,
-            restored: false,
-            takeover,
-        }));
-        Ok(Self { slot: Some(slot) })
+        let kind = HandoffSlotKind::Desktop { backend, baseline, written };
+        Ok(Self::installed(kind, log, active_prev, TakeoverWrites::Desktop(applied)))
     }
 
     #[must_use]
@@ -953,134 +923,70 @@ impl Drop for SystemProxyGuard {
     }
 }
 
-fn emit_external_change_warning(log: Option<&LogRuntime>, attr: ProxyAttr) {
-    if let Some(log) = log {
-        log.emit_runtime(
-            NativeLogLevel::Warn,
-            "core.systemProxy",
-            &format!(
-                "systemProxy attribute {} was modified externally; preserving external value instead of overwriting",
-                attr.registry_name()
-            ),
-        );
-    }
-}
-
 fn rollback_wininet_writes(
     backend: &dyn SystemProxyBackend,
-    applied: Vec<WinInetWrite>,
+    applied: &[(ProxyAttr, Option<ProxyValue<'_>>)],
+    previous: &WinInetProxyState,
     log: Option<&LogRuntime>,
-) {
-    let had_writes = !applied.is_empty();
-    for write in applied.into_iter().rev() {
-        let _ = backend.write_attr(
-            write.attr,
-            write.previous.as_ref().map(OwnedProxyValue::as_proxy_value),
-        );
+    cause: io::Error,
+) -> io::Error {
+    let mut failures = Vec::new();
+    for &(attr, _) in applied.iter().rev() {
+        if let Err(err) = backend.write_attr(attr, wininet_attr_value(previous, attr)) {
+            failures.push(format!("{}: {err}", attr.registry_name()));
+        }
     }
-    if had_writes && let Err(refresh_err) = backend.finish_mutation() {
+    if !applied.is_empty() && let Err(refresh_err) = backend.finish_mutation() {
         emit_refresh_failure_warning(log, "rollback", &refresh_err);
     }
+    if failures.is_empty() { return cause }
+    let msg = format!("systemProxy rollback failed: {}", failures.join("; "));
+    warn_or_global(log, &msg);
+    io::Error::new(cause.kind(), format!("{cause}; {msg}"))
 }
 
 fn emit_refresh_failure_warning(log: Option<&LogRuntime>, phase: &str, err: &io::Error) {
     let msg = format!(
         "WinINet systemProxy refresh notification failed after {phase} (registry writes preserved): {err}"
     );
-    if let Some(log) = log {
-        log.emit_runtime(NativeLogLevel::Warn, "core.systemProxy", &msg);
-    } else {
-        crate::log_runtime::emit_global_runtime_warn("core.systemProxy", &msg);
-    }
+    warn_or_global(log, &msg);
 }
 
+fn warn_or_global(log: Option<&LogRuntime>, msg: &str) {
+    if log.is_some() { return emit_system_proxy_warning(log, msg) }
+    crate::log_runtime::emit_global_runtime_warn("core.systemProxy", msg);
+}
+
+// Shutdown restores the baseline. A rejected candidate undoes its writes in reverse order.
 fn restore_wininet_slot(
     backend: &dyn SystemProxyBackend,
-    baseline: &WinInetProxyState,
+    previous: &WinInetProxyState,
     written: &ManagedValues,
+    candidate: bool,
     log: Option<&LogRuntime>,
 ) {
-    let Ok(current) = backend.read_state() else {
-        if let Some(log) = log {
-            log.emit_runtime(
-                NativeLogLevel::Warn,
-                "core.systemProxy",
-                "failed to query system proxy state during shutdown restore",
-            );
-        }
-        return;
+    let phase = if candidate { "candidate rollback" } else { "shutdown restore" };
+    let current = match backend.read_state() {
+        Ok(state) => state,
+        Err(err) => return warn_or_global(log, &format!("failed to query system proxy state during {phase}: {err}")),
     };
-
+    let [server, bypass, enable] = written.fields();
+    let fields = if candidate { [enable, bypass, server] } else { [enable, server, bypass] };
     let mut mutated = false;
-
-    if let Some(written_enable) = written.enable {
-        if current.proxy_enable == Some(written_enable) {
-            match backend.write_attr(
-                ProxyAttr::ProxyEnable,
-                baseline.proxy_enable.map(ProxyValue::Dword),
-            ) {
-                Ok(()) => mutated = true,
-                Err(err) => {
-                    if let Some(log) = log {
-                        log.emit_runtime(
-                            NativeLogLevel::Warn,
-                            "core.systemProxy",
-                            &format!("failed to restore ProxyEnable: {err}"),
-                        );
-                    }
-                }
-            }
-        } else {
-            emit_external_change_warning(log, ProxyAttr::ProxyEnable);
+    for (attr, expected) in fields {
+        let name = attr.registry_name();
+        if wininet_attr_value(&current, attr) != expected {
+            warn_external_change(log, name);
+            continue;
+        }
+        match backend.write_attr(attr, wininet_attr_value(previous, attr)) {
+            Ok(()) => mutated = true,
+            Err(err) if candidate => warn_or_global(log, &format!("failed to revert {name} during candidate rollback: {err}")),
+            Err(err) => warn_or_global(log, &format!("failed to restore {name}: {err}")),
         }
     }
-
-    if let Some(written_server) = &written.server {
-        if current.proxy_server.as_deref() == Some(written_server.as_str()) {
-            match backend.write_attr(
-                ProxyAttr::ProxyServer,
-                baseline.proxy_server.as_deref().map(ProxyValue::String),
-            ) {
-                Ok(()) => mutated = true,
-                Err(err) => {
-                    if let Some(log) = log {
-                        log.emit_runtime(
-                            NativeLogLevel::Warn,
-                            "core.systemProxy",
-                            &format!("failed to restore ProxyServer: {err}"),
-                        );
-                    }
-                }
-            }
-        } else {
-            emit_external_change_warning(log, ProxyAttr::ProxyServer);
-        }
-    }
-
-    if let Some(written_override) = &written.bypass_override {
-        if current.proxy_override.as_deref() == Some(written_override.as_str()) {
-            match backend.write_attr(
-                ProxyAttr::ProxyOverride,
-                baseline.proxy_override.as_deref().map(ProxyValue::String),
-            ) {
-                Ok(()) => mutated = true,
-                Err(err) => {
-                    if let Some(log) = log {
-                        log.emit_runtime(
-                            NativeLogLevel::Warn,
-                            "core.systemProxy",
-                            &format!("failed to restore ProxyOverride: {err}"),
-                        );
-                    }
-                }
-            }
-        } else {
-            emit_external_change_warning(log, ProxyAttr::ProxyOverride);
-        }
-    }
-
     if mutated && let Err(refresh_err) = backend.finish_mutation() {
-        emit_refresh_failure_warning(log, "restore", &refresh_err);
+        emit_refresh_failure_warning(log, if candidate { phase } else { "restore" }, &refresh_err);
     }
 }
 
@@ -1123,36 +1029,8 @@ fn restore_desktop_slot(
     written: &BTreeMap<String, Option<String>>,
     log: Option<&LogRuntime>,
 ) {
-    for (k, written_val) in written {
-        let current = match read_desktop_entry(backend, k, written_val.as_deref()) {
-            Ok(value) => value,
-            Err(err) => {
-                emit_system_proxy_warning(log, &format!("failed to read systemProxy attribute {k}: {err}"));
-                continue;
-            }
-        };
-        if &current == written_val {
-            let base_val = baseline.get(k).cloned().flatten();
-            if let Err(err) = backend.write_entry(k, base_val.as_deref())
-                && let Some(log) = log
-            {
-                log.emit_runtime(
-                    NativeLogLevel::Warn,
-                    "core.systemProxy",
-                    &format!("failed to restore systemProxy attribute {k}: {err}"),
-                );
-            }
-        } else if let Some(log) = log {
-            log.emit_runtime(
-                NativeLogLevel::Warn,
-                "core.systemProxy",
-                &format!(
-                    "systemProxy attribute {k} was modified externally; preserving external value instead of overwriting"
-                ),
-            );
-        }
-    }
-    backend.finish_mutation();
+    let entries = written.iter().map(|(key, value)| (key.as_str(), value.as_deref(), baseline.get(key).and_then(Option::as_deref)));
+    restore_desktop_entries(backend, entries, false, log);
 }
 
 fn emit_system_proxy_warning(log: Option<&LogRuntime>, message: &str) {
@@ -1161,84 +1039,55 @@ fn emit_system_proxy_warning(log: Option<&LogRuntime>, message: &str) {
     }
 }
 
-/// Reverts a rolled-back candidate's own `WinINet` writes to the values of the still-active
-/// predecessor, preserving attributes modified externally since the candidate wrote them.
-fn revert_wininet_takeover(
-    backend: &dyn SystemProxyBackend,
-    writes: &[WinInetWrite],
-    log: Option<&LogRuntime>,
-) {
-    let Ok(current) = backend.read_state() else {
-        emit_system_proxy_warning(
-            log,
-            "failed to query system proxy state during candidate rollback",
-        );
-        return;
-    };
-    let mut mutated = false;
-    for write in writes.iter().rev() {
-        if wininet_attr_value(&current, write.attr) != write.written {
-            emit_external_change_warning(log, write.attr);
-            continue;
-        }
-        match backend.write_attr(
-            write.attr,
-            write.previous.as_ref().map(OwnedProxyValue::as_proxy_value),
-        ) {
-            Ok(()) => mutated = true,
-            Err(err) => emit_system_proxy_warning(
-                log,
-                &format!(
-                    "failed to revert {} during candidate rollback: {err}",
-                    write.attr.registry_name()
-                ),
-            ),
-        }
-    }
-    if mutated && let Err(refresh_err) = backend.finish_mutation() {
-        emit_refresh_failure_warning(log, "candidate rollback", &refresh_err);
-    }
-}
-
-/// Desktop counterpart of [`revert_wininet_takeover`].
+/// Revert a candidate's desktop writes while preserving external edits.
 fn revert_desktop_takeover(
     backend: &dyn DesktopKvBackend,
     writes: &[DesktopWrite],
     log: Option<&LogRuntime>,
 ) {
+    let entries = writes.iter().rev().map(|w| (w.key.as_str(), w.written.as_deref(), w.previous.as_deref()));
+    restore_desktop_entries(backend, entries, true, log);
+}
+
+fn restore_desktop_entries<'a>(
+    backend: &dyn DesktopKvBackend,
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
+    candidate: bool,
+    log: Option<&LogRuntime>,
+) {
     let mut mutated = false;
-    for write in writes.iter().rev() {
-        let current = match read_desktop_entry(backend, &write.key, write.written.as_deref()) {
+    for (key, written, previous) in entries {
+        let current = match read_desktop_entry(backend, key, written) {
             Ok(value) => value,
             Err(err) => {
-                emit_system_proxy_warning(log, &format!("failed to read systemProxy attribute {}: {err}", write.key));
+                emit_system_proxy_warning(log, &format!("failed to read systemProxy attribute {key}: {err}"));
                 continue;
             }
         };
-        if current != write.written {
-            emit_system_proxy_warning(
-                log,
-                &format!(
-                    "systemProxy attribute {} was modified externally; preserving external value instead of overwriting",
-                    write.key
-                ),
-            );
+        if current.as_deref() != written {
+            warn_external_change(log, key);
             continue;
         }
-        match backend.write_entry(&write.key, write.previous.as_deref()) {
+        match backend.write_entry(key, previous) {
             Ok(()) => mutated = true,
-            Err(err) => emit_system_proxy_warning(
-                log,
-                &format!(
-                    "failed to revert systemProxy attribute {} during candidate rollback: {err}",
-                    write.key
-                ),
-            ),
+            Err(err) if candidate => emit_system_proxy_warning(log, &format!("failed to revert systemProxy attribute {key} during candidate rollback: {err}")),
+            Err(err) => emit_system_proxy_warning(log, &format!("failed to restore systemProxy attribute {key}: {err}")),
         }
     }
-    if mutated {
-        backend.finish_mutation();
-    }
+    // Shutdown always refreshes. Rollback refreshes only after a successful write.
+    if !candidate || mutated { backend.finish_mutation(); }
+}
+
+fn warn_external_change(log: Option<&LogRuntime>, key: &str) {
+    emit_system_proxy_warning(log, &format!(
+        "systemProxy attribute {key} was modified externally; preserving external value instead of overwriting"
+    ));
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos(changes: &macos_proxy::Changes, log: Option<&LogRuntime>) {
+    let Err(e) = macos_proxy::restore(changes) else { return };
+    warn_or_global(log, &format!("failed to restore macOS system proxy: {e}"));
 }
 
 fn restore_slot(slot_arc: &Arc<Mutex<HandoffSlotState>>) {
@@ -1249,45 +1098,25 @@ fn restore_slot(slot_arc: &Arc<Mutex<HandoffSlotState>>) {
         return;
     }
     slot.restored = true;
-    let log = slot.log.clone();
-    if let Some(takeover) = slot.takeover.take() {
-        // Lock order: candidate slot, then its strictly older predecessor.
-        let predecessor_active = {
-            let predecessor = takeover
-                .predecessor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            !predecessor.adopted && !predecessor.restored
-        };
-        if predecessor_active {
-            // The kind and the takeover writes are recorded together by the same `apply_*`.
-            let reverted = match (&slot.kind, &takeover.writes) {
-                (HandoffSlotKind::WinInet { backend, .. }, TakeoverWrites::WinInet(writes)) => {
-                    revert_wininet_takeover(backend.as_ref(), writes, log.as_deref());
-                    true
-                }
-                (HandoffSlotKind::Desktop { backend, .. }, TakeoverWrites::Desktop(writes)) => {
-                    revert_desktop_takeover(backend.as_ref(), writes, log.as_deref());
-                    true
-                }
-                _ => false,
-            };
-            if reverted {
-                return;
-            }
-        }
-    }
-    match &slot.kind {
-        HandoffSlotKind::WinInet {
-            backend,
-            baseline,
-            written,
-        } => restore_wininet_slot(backend.as_ref(), baseline, written, log.as_deref()),
-        HandoffSlotKind::Desktop {
-            backend,
-            baseline,
-            written,
-        } => restore_desktop_slot(backend.as_ref(), baseline, written, log.as_deref()),
+    // Lock order: candidate slot, then its strictly older predecessor.
+    let takeover = slot.takeover.take().filter(|t| {
+        let prev = t.predecessor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !prev.adopted && !prev.restored
+    });
+    let log = slot.log.as_deref();
+    match (&slot.kind, takeover.as_ref().map(|t| &t.writes)) {
+        #[cfg(target_os = "macos")]
+        (HandoffSlotKind::MacOs(_), Some(TakeoverWrites::MacOs(undo))) => restore_macos(undo, log),
+        #[cfg(target_os = "macos")]
+        (HandoffSlotKind::MacOs(changes), _) => restore_macos(changes, log),
+        (HandoffSlotKind::WinInet { backend, written, .. }, Some(TakeoverWrites::WinInet(previous))) =>
+            restore_wininet_slot(backend.as_ref(), previous, written, true, log),
+        (HandoffSlotKind::WinInet { backend, baseline, written }, _) =>
+            restore_wininet_slot(backend.as_ref(), baseline, written, false, log),
+        (HandoffSlotKind::Desktop { backend, .. }, Some(TakeoverWrites::Desktop(writes))) =>
+            revert_desktop_takeover(backend.as_ref(), writes, log),
+        (HandoffSlotKind::Desktop { backend, baseline, written }, _) =>
+            restore_desktop_slot(backend.as_ref(), baseline, written, log),
     }
 }
 
@@ -1315,7 +1144,14 @@ struct SystemCommandRunner;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
+        #[cfg(target_os = "macos")]
+        let program = match (program, args) {
+            ("networksetup", ["-listallnetworkservices"]) => "/usr/sbin/networksetup",
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
         let mut cmd = Command::new(program);
+        #[cfg(target_os = "macos")]
+        cmd.env("LC_ALL", "C");
         cmd.args(args);
         let out = cmd.output()?;
         Ok(CmdOutput {
@@ -1387,7 +1223,7 @@ fn resolved_bypass_list(
     }
 }
 
-/// macOS `networksetup` backend managing all enabled system network services.
+/// The macOS guard uses this command backend for discovery only.
 pub struct MacOsNetworkSetupBackend {
     runner: Arc<dyn CommandRunner>,
     services: Vec<String>,
@@ -1399,28 +1235,12 @@ impl MacOsNetworkSetupBackend {
     /// # Errors
     /// Returns an `io::Error` if running `networksetup` fails or returns non-zero status.
     pub fn discover(runner: Arc<dyn CommandRunner>) -> io::Result<Option<Self>> {
-        let out = runner.run("networksetup", &["-listallnetworkservices"])?;
-        if !out.success {
-            return Err(io::Error::other(format!(
-                "networksetup -listallnetworkservices failed: {}",
-                out.stderr.trim()
-            )));
-        }
-        let mut services = Vec::new();
-        for raw_line in out.stdout.lines() {
-            let line = raw_line.trim();
-            if line.is_empty()
-                || line.starts_with("An asterisk")
-                || line.starts_with('*')
-            {
-                continue;
-            }
-            services.push(line.to_owned());
-        }
-        if services.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self { runner, services }))
+        let mut backend = Self { runner, services: Vec::new() };
+        let list = backend.proxy_command(&["-listallnetworkservices"])?;
+        backend.services = list.lines().map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("An asterisk") && !s.starts_with('*'))
+            .map(str::to_owned).collect();
+        Ok((!backend.services.is_empty()).then_some(backend))
     }
 
     fn key(service: &str, attr: &str) -> String {
@@ -1429,6 +1249,15 @@ impl MacOsNetworkSetupBackend {
 
     fn parse_key(key: &str) -> Option<(&str, &str)> {
         key.strip_prefix("svc:")?.rsplit_once(':')
+    }
+
+    fn proxy_flags(attr: &str) -> Option<[&'static str; 3]> {
+        match attr {
+            "web" => Some(["-getwebproxy", "-setwebproxy", "-setwebproxystate"]),
+            "secureweb" => Some(["-getsecurewebproxy", "-setsecurewebproxy", "-setsecurewebproxystate"]),
+            "socks" => Some(["-getsocksfirewallproxy", "-setsocksfirewallproxy", "-setsocksfirewallproxystate"]),
+            _ => None,
+        }
     }
 
     fn read_proxy_triplet(&self, svc: &str, get_flag: &str) -> io::Result<String> {
@@ -1459,12 +1288,9 @@ impl MacOsNetworkSetupBackend {
 
     fn proxy_command(&self, args: &[&str]) -> io::Result<String> {
         let out = self.runner.run("networksetup", args)?;
-        if !out.success {
-            return Err(io::Error::other(format!(
-                "networksetup {} {} failed: {}", args[0], args[1], out.stderr.trim()
-            )));
-        }
-        Ok(out.stdout)
+        if out.success { return Ok(out.stdout) }
+        let command = args[..args.len().min(2)].join(" ");
+        Err(io::Error::other(format!("networksetup {command} failed: {}", out.stderr.trim())))
     }
 
     // Each failed command returns the states immediately before and after that
@@ -1490,37 +1316,28 @@ impl MacOsNetworkSetupBackend {
         self.proxy_command(&[state_flag, svc, toggle]).map(|_| ()).map_err(|err| (err, stage, expected))
     }
 
-    fn write_proxy_triplet(
-        &self, svc: &str, get_flag: &str, set_flag: &str, state_flag: &str, encoded: Option<&str>,
-    ) -> io::Result<()> {
-        let before = self.read_proxy_triplet(svc, get_flag)?;
+    fn write_proxy_triplet(&self, svc: &str, flags: [&str; 3], encoded: Option<&str>) -> io::Result<()> {
+        let [get, set, state] = flags;
+        let before = self.read_proxy_triplet(svc, get)?;
         let desired = encoded.unwrap_or("0\n\n0");
-        let Err((err, prior, attempted)) =
-            self.write_triplet_commands(svc, set_flag, state_flag, &before, desired)
-        else {
-            return Ok(());
-        };
+        let Err((err, prior, attempted)) = self.write_triplet_commands(svc, set, state, &before, desired)
+            else { return Ok(()) };
+        match self.compensate(svc, flags, &before, &prior, &attempted) {
+            Ok(()) => Err(err),
+            Err(rollback) => Err(io::Error::other(format!("{err}; local compensation failed: {rollback}"))),
+        }
+    }
 
-        let compensate = || -> io::Result<()> {
-            let observed = self.read_proxy_triplet(svc, get_flag)?;
-            if observed == before {
-                return Ok(());
-            }
-            if observed != prior && observed != attempted {
-                return Err(io::Error::other("proxy changed externally; skipping local compensation"));
-            }
-            self.write_triplet_commands(svc, set_flag, state_flag, &observed, &before)
-                .map_err(|(err, _, _)| err)?;
-            let restored = self.read_proxy_triplet(svc, get_flag)?;
-            if restored != before && restored != Self::expected_triplet(&observed, &before) {
-                return Err(io::Error::other("networksetup compensation verification mismatch"));
-            }
-            Ok(())
-        };
-        Err(match compensate() {
-            Ok(()) => err,
-            Err(rollback) => io::Error::other(format!("{err}; local compensation failed: {rollback}")),
-        })
+    fn compensate(&self, svc: &str, [get, set, state]: [&str; 3], before: &str, prior: &str, attempted: &str) -> io::Result<()> {
+        let observed = self.read_proxy_triplet(svc, get)?;
+        if observed == before { return Ok(()) }
+        if observed != prior && observed != attempted {
+            return Err(io::Error::other("proxy changed externally; skipping local compensation"));
+        }
+        self.write_triplet_commands(svc, set, state, &observed, before).map_err(|(err, ..)| err)?;
+        let restored = self.read_proxy_triplet(svc, get)?;
+        if restored == before || restored == Self::expected_triplet(&observed, before) { return Ok(()) }
+        Err(io::Error::other("networksetup compensation verification mismatch"))
     }
 }
 
@@ -1535,16 +1352,12 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
         let port = plan.endpoint().port();
         let val = format!("1\n{host}\n{port}");
         let bypass = resolved_bypass_list(plan, DEFAULT_MACOS_BYPASS_DOMAINS).join("\n");
+        let attrs: &[&str] = match plan.target_kind() {
+            NativeSystemProxyTargetKind::Http => &["web", "secureweb"],
+            NativeSystemProxyTargetKind::Socks => &["socks"],
+        };
         for service in &self.services {
-            match plan.target_kind() {
-                NativeSystemProxyTargetKind::Http => {
-                    map.insert(Self::key(service, "web"), Some(val.clone()));
-                    map.insert(Self::key(service, "secureweb"), Some(val.clone()));
-                }
-                NativeSystemProxyTargetKind::Socks => {
-                    map.insert(Self::key(service, "socks"), Some(val.clone()));
-                }
-            }
+            map.extend(attrs.iter().map(|attr| (Self::key(service, attr), Some(val.clone()))));
             map.insert(Self::key(service, "bypass"), Some(bypass.clone()));
         }
         map
@@ -1559,29 +1372,12 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
             let Some((svc, attr)) = Self::parse_key(key) else {
                 continue;
             };
-            let val = match attr {
-                "web" => Some(self.read_proxy_triplet(svc, "-getwebproxy")?),
-                "secureweb" => Some(self.read_proxy_triplet(svc, "-getsecurewebproxy")?),
-                "socks" => Some(self.read_proxy_triplet(svc, "-getsocksfirewallproxy")?),
-                "bypass" => {
-                    let res = self
-                        .runner
-                        .run("networksetup", &["-getproxybypassdomains", svc])?;
-                    if !res.success {
-                        return Err(io::Error::other(format!(
-                            "networksetup -getproxybypassdomains {svc} failed: {}",
-                            res.stderr.trim()
-                        )));
-                    }
-                    let domains: Vec<&str> = res
-                        .stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with("There aren't any"))
-                        .collect();
-                    Some(domains.join("\n"))
-                }
-                _ => None,
+            let val = if attr == "bypass" {
+                let list = self.proxy_command(&["-getproxybypassdomains", svc])?;
+                let domains = list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("There aren't any"));
+                Some(domains.collect::<Vec<_>>().join("\n"))
+            } else {
+                Self::proxy_flags(attr).map(|[get, ..]| self.read_proxy_triplet(svc, get)).transpose()?
             };
             out.insert(key.clone(), val);
         }
@@ -1591,7 +1387,7 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
     fn expected_after_write(
         &self, key: &str, previous: Option<&str>, desired: Option<&str>,
     ) -> Option<String> {
-        if Self::parse_key(key).is_some_and(|(_, attr)| matches!(attr, "web" | "secureweb" | "socks"))
+        if Self::parse_key(key).is_some_and(|(_, attr)| Self::proxy_flags(attr).is_some())
             && let Some(previous) = previous
         {
             return Some(Self::expected_triplet(previous, desired.unwrap_or("0\n\n0")));
@@ -1600,48 +1396,13 @@ impl DesktopKvBackend for MacOsNetworkSetupBackend {
     }
 
     fn write_entry(&self, key: &str, value: Option<&str>) -> io::Result<()> {
-        let Some((svc, attr)) = Self::parse_key(key) else {
-            return Ok(());
-        };
-        match attr {
-            "web" => self.write_proxy_triplet(svc, "-getwebproxy", "-setwebproxy", "-setwebproxystate", value),
-            "secureweb" => self.write_proxy_triplet(
-                svc,
-                "-getsecurewebproxy",
-                "-setsecurewebproxy",
-                "-setsecurewebproxystate",
-                value,
-            ),
-            "socks" => self.write_proxy_triplet(
-                svc,
-                "-getsocksfirewallproxy",
-                "-setsocksfirewallproxy",
-                "-setsocksfirewallproxystate",
-                value,
-            ),
-            "bypass" => {
-                let items: Vec<&str> = match value {
-                    None | Some("") => vec!["-setproxybypassdomains", svc, "Empty"],
-                    Some(s) => {
-                        let mut v = vec!["-setproxybypassdomains", svc];
-                        v.extend(s.lines().map(str::trim).filter(|l| !l.is_empty()));
-                        if v.len() == 2 {
-                            v.push("Empty");
-                        }
-                        v
-                    }
-                };
-                let res = self.runner.run("networksetup", &items)?;
-                if !res.success {
-                    return Err(io::Error::other(format!(
-                        "networksetup -setproxybypassdomains {svc} failed: {}",
-                        res.stderr.trim()
-                    )));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        let Some((svc, attr)) = Self::parse_key(key) else { return Ok(()) };
+        if let Some(flags) = Self::proxy_flags(attr) { return self.write_proxy_triplet(svc, flags, value) }
+        if attr != "bypass" { return Ok(()) }
+        let mut args = vec!["-setproxybypassdomains", svc];
+        args.extend(value.unwrap_or_default().lines().map(str::trim).filter(|line| !line.is_empty()));
+        if args.len() == 2 { args.push("Empty"); }
+        self.proxy_command(&args).map(drop)
     }
 }
 
@@ -1966,6 +1727,7 @@ mod wininet_refresh_tests {
     struct MockWinInetBackend {
         state: Mutex<WinInetProxyState>,
         fail_write_attr: Mutex<Option<ProxyAttr>>,
+        fail_delete_attr: Mutex<Option<ProxyAttr>>,
         fail_refresh: AtomicBool,
         refresh_calls: AtomicUsize,
     }
@@ -1975,6 +1737,7 @@ mod wininet_refresh_tests {
             Self {
                 state: Mutex::new(initial),
                 fail_write_attr: Mutex::new(None),
+                fail_delete_attr: Mutex::new(None),
                 fail_refresh: AtomicBool::new(false),
                 refresh_calls: AtomicUsize::new(0),
             }
@@ -1989,6 +1752,9 @@ mod wininet_refresh_tests {
         fn write_attr(&self, attr: ProxyAttr, value: Option<ProxyValue<'_>>) -> io::Result<()> {
             if *self.fail_write_attr.lock().unwrap() == Some(attr) {
                 return Err(io::Error::other(format!("injected write failure on {attr:?}")));
+            }
+            if value.is_none() && *self.fail_delete_attr.lock().unwrap() == Some(attr) {
+                return Err(io::Error::other(format!("injected delete failure on {attr:?}")));
             }
             let mut st = self.state.lock().unwrap();
             match (attr, value) {
@@ -2317,6 +2083,18 @@ mod wininet_refresh_tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
+    #[test] fn partial_apply_reports_rollback_delete_failure_and_continues_restoring() {
+        let mock = Arc::new(MockWinInetBackend::new(pre_core_state()));
+        *mock.fail_write_attr.lock().unwrap() = Some(ProxyAttr::ProxyEnable);
+        *mock.fail_delete_attr.lock().unwrap() = Some(ProxyAttr::ProxyOverride);
+        let err = SystemProxyGuard::apply_with_backend(&sample_system_proxy_plan(), mock.clone(), None).map(drop).unwrap_err();
+        let msg = err.to_string();
+        assert!(["ProxyEnable", "rollback failed", "ProxyOverride"].iter().all(|s| msg.contains(s)), "{msg}");
+        let expected = WinInetProxyState { proxy_override: Some("localhost;127.*".into()), ..pre_core_state() };
+        assert_eq!(mock.read_state().unwrap(), expected);
+        assert_eq!(mock.refresh_calls.load(Ordering::Acquire), 1);
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_registry_proxy_backend_live_wininet_refresh_succeeds() {
@@ -2349,10 +2127,13 @@ mod wininet_refresh_tests {
         assert_eq!(restored.proxy_enable, None);
         assert_eq!(restored.proxy_server, None);
         assert_eq!(restored.proxy_override, None);
+        backend.write_attr(ProxyAttr::ProxyServer, None).unwrap();
 
         backend
             .delete_test_key()
             .expect("cleanup isolated HKCU test key");
+        assert_eq!(backend.read_state().unwrap(), WinInetProxyState::default());
+        backend.write_attr(ProxyAttr::ProxyServer, None).unwrap();
     }
 }
 

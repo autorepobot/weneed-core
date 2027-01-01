@@ -12,6 +12,12 @@ rust-version.workspace = true
 [features]
 test-support = []
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFString", "CFArray", "CFDictionary", "CFNumber"] }
+objc2-security = { version = "=0.3.2", default-features = false, features = ["Authorization"] }
+objc2-system-configuration = { version = "=0.3.2", default-features = false, features = ["SCNetworkConfiguration", "SCPreferences", "objc2-security"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 netlink-packet-core = { version = "0.9", default-features = false }
