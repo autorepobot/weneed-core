@@ -171,7 +171,7 @@ fn ntp_live_udp_loop_fail_open() {
     });
 }
 
-fn build_ntp_reply(req: &[u8], server_unix_ms: i64) -> [u8; 48] {
+pub(super) fn build_ntp_reply(req: &[u8], server_unix_ms: i64) -> [u8; 48] {
     let ts = encode_ntp_ts(server_unix_ms);
     let mut rep = [0u8; 48];
     rep[0] = 0x24;
@@ -418,6 +418,7 @@ fn proxy_udp_detour_domain_skips_local_dns() {
         platform: PlatformNetwork,
         server_addr: SocketAddr,
         stalled: Mutex<Vec<(Instant, CancellationToken)>>,
+        fallback: Mutex<Option<weneed_protocols::udp_hooks::UdpConnection>>,
         seen: Mutex<Vec<(usize, weneed_routing_core::Destination)>>,
     }
 
@@ -456,11 +457,23 @@ fn proxy_udp_detour_domain_skips_local_dns() {
             >,
         > {
             Box::pin(async move {
-                if matches!(target.host(), Host::Ip(_)) {
+                if let Host::Ip(ip) = target.host() {
                     assert!(!cancel.is_cancelled());
-                    self.stalled.lock().unwrap().push((deadline, cancel));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    return Err(crate::PlatformNetworkError::DeadlineExceeded);
+                    self.stalled
+                        .lock()
+                        .expect("detour attempts")
+                        .push((deadline, cancel));
+                    if ip.is_ipv4()
+                        && let Some(connection) = self.fallback.lock().expect("second candidate").take()
+                    {
+                        return Ok(weneed_protocols::udp_hooks::UdpOpen {
+                            outbound_index,
+                            connection: Some(connection),
+                            stream: None,
+                            udp_timeout_secs_override: None,
+                        });
+                    }
+                    return std::future::pending().await;
                 }
                 self.seen
                     .lock()
@@ -508,6 +521,7 @@ fn proxy_udp_detour_domain_skips_local_dns() {
             platform: PlatformNetwork::default(),
             server_addr: srv_addr,
             stalled: Mutex::new(Vec::new()),
+            fallback: Mutex::new(None),
             seen: Mutex::new(Vec::new()),
         });
         let backend_trait: Arc<dyn crate::dial_detour::DetourBackend> = backend.clone();
@@ -564,14 +578,46 @@ fn proxy_udp_detour_domain_skips_local_dns() {
         tokio::time::pause();
         prepared.plan.domain_resolver = Some(DnsResolverId::from_index(0));
         let start = tokio::time::Instant::now().into_std();
-        let err = sync_once(&prepared, &cancel).await.unwrap_err();
+        let err = tokio::time::timeout(Duration::from_secs(8), sync_once(&prepared, &cancel))
+            .await
+            .expect("silent detours must honor the round deadline")
+            .expect_err("neither candidate answered");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        let stalled = backend.stalled.lock().unwrap();
-        assert_eq!(stalled.len(), 2);
-        assert!(!stalled[0].1.same_authority(&stalled[1].1));
-        assert_eq!(stalled[0].0, start + Duration::from_secs(1));
-        assert_eq!(stalled[1].0, start + Duration::from_secs(2));
-        assert!(stalled.iter().all(|(_, token)| token.is_cancelled()));
+        {
+            let mut stalled = backend.stalled.lock().expect("attempts");
+            assert_eq!(stalled.len(), 2);
+            assert!(!stalled[0].1.same_authority(&stalled[1].1));
+            assert_eq!(stalled[0].0, start + Duration::from_secs(1));
+            assert_eq!(stalled[1].0, start + Duration::from_secs(2));
+            assert!(stalled.iter().all(|(_, token)| token.is_cancelled()));
+            stalled.clear();
+        }
+        assert!(!cancel.is_cancelled());
+
+        // A silent first address must not prevent an actual second exchange.
+        let (request_tx, mut requests) = tokio::sync::mpsc::channel(1);
+        let (replies, response_rx) = tokio::sync::mpsc::channel(1);
+        *backend.fallback.lock().expect("install second candidate") =
+            Some(weneed_protocols::udp_hooks::UdpConnection::from_channel(response_rx, request_tx));
+        let serve = async {
+            let request = requests.recv().await.expect("fallback request");
+            assert_eq!(request.len(), NTP_PACKET_BYTES);
+            let answer = build_ntp_reply(&request, system_now_unix_ms());
+            replies.send(answer.to_vec()).await.expect("fallback response");
+            assert_eq!(requests.recv().await, None, "the attempt must close its writer");
+        };
+        let begin = tokio::time::Instant::now().into_std();
+        let (sample, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(sync_once(&prepared, &cancel), serve)
+        })
+        .await
+        .expect("fallback dispatch and cleanup");
+        sample.expect("the second candidate should succeed");
+        let calls = backend.stalled.lock().expect("fallback calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, begin + Duration::from_secs(1));
+        assert_eq!(calls[1].0, begin + Duration::from_secs(2));
+        assert!(calls.iter().all(|(_, token)| token.is_cancelled()));
         assert!(!cancel.is_cancelled());
     });
 }

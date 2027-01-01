@@ -488,8 +488,14 @@ async fn sync_once(
     prepared: &PreparedNtpSync,
     cancel: &CancellationToken,
 ) -> io::Result<(i64, u64)> {
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let timeout = Duration::from_secs(prepared.plan.timeout_secs.max(1));
-    let deadline = tokio::time::Instant::now().into_std() + timeout;
+    let deadline = tokio::time::Instant::now()
+        .into_std()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "NTP deadline overflow"))?;
     let target = resolve_detour_target(prepared)?;
     let configured = prepared.plan.domain_resolver;
     let (resolver, filter) = match &target {
@@ -511,6 +517,16 @@ async fn sync_once(
         addrs.retain(|remote| filter.allows(Network::Udp, *remote));
     }
 
+    exchange_candidates(prepared, &target, &addrs, deadline, cancel).await
+}
+
+async fn exchange_candidates(
+    prepared: &PreparedNtpSync,
+    target: &ResolvedDetourTarget,
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> io::Result<(i64, u64)> {
     for (index, &remote) in addrs.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -522,7 +538,7 @@ async fn sync_once(
         // Share the remaining time after DNS, filtering and previous attempts.
         let remaining = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
         let until = now + (deadline - now) / remaining;
-        let result = match &target {
+        let result = match target {
             ResolvedDetourTarget::Direct(direct) => {
                 exchange_sntp_udp(prepared, direct, remote, until, cancel).await
             }
@@ -542,6 +558,14 @@ async fn sync_once(
         io::ErrorKind::PermissionDenied,
         "NTP target blocked by direct egress filter",
     ))
+}
+
+fn ntp_open_error(context: &'static str, error: crate::PlatformNetworkError) -> io::Error {
+    match error {
+        crate::PlatformNetworkError::DeadlineExceeded => io::ErrorKind::TimedOut.into(),
+        crate::PlatformNetworkError::Cancelled => io::ErrorKind::Interrupted.into(),
+        other => io::Error::other(format!("{context}: {other:?}")),
+    }
 }
 
 #[cfg(feature = "udp-relay")]
@@ -569,7 +593,10 @@ async fn exchange_sntp_detour_udp(
         () = tokio::time::sleep_until(deadline.into()) => return Err(io::ErrorKind::TimedOut.into()),
         result = dialer.open_udp(dest, deadline, attempt.0.clone()) => result,
     }
-    .map_err(|err| io::Error::other(format!("NTP proxy UDP detour failed: {err:?}")))?;
+    .map_err(|err| ntp_open_error("NTP proxy UDP detour failed", err))?;
+    if cancel.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if tokio::time::Instant::now().into_std() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -646,13 +673,13 @@ async fn exchange_sntp_udp(
     let std_sock = direct
         .platform
         .create_bound_udp(PlatformNetworkPurpose::FreedomUdp, bind_addr, deadline, cancel)
-        .map_err(|err| io::Error::other(format!("NTP UDP bind failed: {err:?}")))?;
+        .map_err(|err| ntp_open_error("NTP UDP bind failed", err))?;
     std_sock.set_nonblocking(true)?;
     let sock = UdpSocket::from_std(std_sock)?;
 
     let (req, cookie) = build_sntp_request();
     let t1_ms = prepared.host_now_unix_ms();
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
@@ -671,61 +698,12 @@ async fn exchange_sntp_udp(
         .map_err(io::Error::other)
 }
 
-async fn resolve_ntp_addrs(
-    prepared: &PreparedNtpSync,
-    domain_resolver: Option<DnsResolverId>,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> io::Result<Vec<SocketAddr>> {
-    let host: &str = &prepared.plan.server;
-    let port = prepared.plan.port;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip.to_canonical(), port)]);
-    }
-    let dom = DomainName::from_hostname(host).map_err(io::Error::other)?;
-    if let Some(slot) = &prepared.dns_slot
-        && let Some(dns) = slot.get().cloned()
-    {
-        let dom_c = dom.clone();
-        let cancel_c = cancel.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            dns.lookup_bootstrap(&dom_c, ResolveQuery::BOTH, domain_resolver, deadline, &cancel_c)
-        })
-        .await
-        .map_err(io::Error::other)?;
-        if let Ok(ips) = res
-            && !ips.is_empty()
-        {
-            return Ok(ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip.to_canonical(), port))
-                .collect());
-        }
-    }
-    if let Some(resolver) = &prepared.fallback_resolver {
-        let r = Arc::clone(resolver);
-        let dom_c = dom.clone();
-        if let Ok(Ok(ips)) = tokio::task::spawn_blocking(move || match domain_resolver {
-            Some(id) => r.lookup_named(id, &dom_c, ResolveQuery::BOTH),
-            None => r.lookup(&dom_c, ResolveQuery::BOTH),
-        })
-        .await
-            && !ips.is_empty()
-        {
-            return Ok(ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip.to_canonical(), port))
-                .collect());
-        }
-    }
-    let lookup_host = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(lookup_host).await?.collect();
-    if addrs.is_empty() {
-        Err(io::Error::other("NTP hostname resolved to no addresses"))
-    } else {
-        Ok(addrs)
-    }
-}
+mod resolution;
+use resolution::resolve_ntp_addrs;
+
+#[cfg(test)]
+#[path = "unit_tests/ntp_resolution.rs"]
+mod resolution_tests;
 
 #[cfg(test)]
 #[path = "unit_tests/inline/ntp_sync_tests.rs"]
