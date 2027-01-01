@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Windows dynamic `wininet.dll` system-proxy refresh notification.
+//! Typed per-user proxy settings and dynamic `wininet.dll` refresh notifications.
 //!
 //! `wininet.dll` is NEVER statically linked; it is loaded dynamically via `LoadLibraryExW`
 //! with `LOAD_LIBRARY_SEARCH_SYSTEM32` (matching `windows_wlan.rs` DLL-hijack defense) and
@@ -10,6 +10,10 @@
 use std::ffi::c_void;
 use std::io;
 use std::ptr::null_mut;
+
+mod registry;
+#[doc(hidden)]
+pub use registry::{ProxySettings, ProxyText, read_proxy_settings, write_proxy_text};
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 

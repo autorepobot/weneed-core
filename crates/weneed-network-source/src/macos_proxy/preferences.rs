@@ -1,228 +1,417 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Resolve new targets in the current location. Restore by global service ID.
+//! Resolve the current location once, then restore by global service ID.
+//! All reads, writes, verification and compensation share one preferences lock.
 
-use objc2_core_foundation::{CFArray, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType};
-use objc2_security::{AuthorizationCreate, AuthorizationFlags, AuthorizationFree, AuthorizationRef};
-use objc2_system_configuration::{SCError, SCNetworkProtocol, SCNetworkService, SCNetworkSet, SCPreferences, kSCStatusPrefsBusy};
-use std::{io::{self, Result}, net::SocketAddr, ptr};
-use super::{Changes, Failures, Value, Values, lock_with_retry, publish, stage_services, targets, update_services};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::io::{self, Result};
+use std::net::SocketAddr;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-type Properties = CFDictionary<CFString, CFType>;
-type Dict = CFRetained<Properties>;
-type Config = CFMutableDictionary<CFString, CFType>;
-fn cf(s: &str) -> CFRetained<CFString> { CFString::from_str(s) }
-fn failure() -> io::Error { io::Error::other(format!("SystemConfiguration error {}", SCError())) }
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid macOS proxy attribute") }
+use objc2_core_foundation::CFRetained;
+use objc2_security::{
+    AuthorizationCreate, AuthorizationFlags, AuthorizationFree, AuthorizationRef,
+};
+use objc2_system_configuration::{
+    SCError, SCNetworkProtocol, SCNetworkService, SCNetworkSet, SCPreferences, kSCStatusNoKey,
+    kSCStatusPrefsBusy,
+};
 
-struct Authorization(AuthorizationRef);
-impl Drop for Authorization {
+use super::properties::{
+    Dict, Properties, cf, child, config, copy_dictionary, failure, invalid, proxies, replace, root,
+    snapshot, string,
+};
+use super::publication::{Intent, Store, Update, publish};
+use super::{
+    Changes, Failures, Key, Undo, Values, lock_with_retry, selected_services, stage_services,
+    targets, update_services, valid_id,
+};
+
+#[derive(Default)]
+struct Cleanup {
+    unlock: Cell<Option<i32>>,
+    free: Cell<Option<i32>>,
+}
+
+struct Authorization<'a>(AuthorizationRef, &'a Cleanup);
+
+impl Drop for Authorization<'_> {
     fn drop(&mut self) {
-        // SAFETY: only constructed for a successful AuthorizationCreate.
-        unsafe { AuthorizationFree(self.0, AuthorizationFlags::Defaults) };
-    }
-}
-
-fn authorization() -> Result<Option<Authorization>> {
-    // SAFETY: geteuid takes no arguments.
-    if unsafe { libc::geteuid() } == 0 { return Ok(None) }
-    let mut auth = ptr::null();
-    // SAFETY: empty rights and environment, valid out pointer.
-    let status = unsafe { AuthorizationCreate(ptr::null(), ptr::null(), AuthorizationFlags::Defaults, &raw mut auth) };
-    if status != 0 || auth.is_null() { return Err(io::ErrorKind::PermissionDenied.into()) }
-    Ok(Some(Authorization(auth)))
-}
-
-// Read the plist directly. A NULL protocol configuration can also mean an empty dictionary.
-fn dictionary(value: CFRetained<CFType>) -> Result<Dict> {
-    let dict = value.downcast::<CFDictionary>().map_err(|_| invalid())?;
-    // SAFETY: preferences property lists have CFString keys and CFType values.
-    let dict: Dict = unsafe { CFRetained::cast_unchecked(dict) };
-    if dict.contains_key(&cf("__LINK__")) { return Err(invalid()); }
-    Ok(dict)
-}
-
-fn root(prefs: &SCPreferences, key: &str) -> Result<Dict> {
-    dictionary(prefs.value(&cf(key)).ok_or_else(failure)?)
-}
-fn child(parent: &Properties, key: &str) -> Result<Option<Dict>> {
-    parent.get(&cf(key)).map(dictionary).transpose()
-}
-
-fn enabled_services(prefs: &SCPreferences) -> Result<Vec<String>> {
-    let set = SCNetworkSet::current(prefs).ok_or_else(failure)?;
-    let id = set.set_id().ok_or_else(invalid)?.to_string();
-    let location = child(root(prefs, "Sets")?.as_ref(), &id)?.ok_or_else(invalid)?;
-    let members = child(&location, "Network")?.map_or(Ok(None), |n| child(&n, "Service"))?.unwrap_or_else(Properties::empty);
-    let services = set.services().ok_or_else(failure)?;
-    // CopyServices may silently omit broken links. Reject partial sets.
-    if services.len() != members.len() { return Err(invalid()) }
-    if services.is_empty() { return Ok(Vec::new()) }
-    let all = root(prefs, "NetworkServices")?;
-    // SAFETY: SCNetworkSetCopyServices returns an array of SCNetworkService.
-    let services = unsafe { services.cast_unchecked::<SCNetworkService>() };
-    let mut ids = Vec::new();
-    let inactive = cf("__INACTIVE__");
-    for service in services.iter() {
-        let id = service.service_id().ok_or_else(invalid)?;
-        if !members.contains_key(&id) { return Err(invalid()); }
-        let id = id.to_string();
-        if id.is_empty() || id.contains('/') || ids.contains(&id) { return Err(invalid()); }
-        let entry = child(&all, &id)?.ok_or_else(invalid)?;
-        let Some(proxy) = child(&entry, "Proxies")? else { continue };
-        if !entry.contains_key(&inactive) && !proxy.contains_key(&inactive) { ids.push(id); }
-    }
-    Ok(ids)
-}
-
-fn config(source: &CFDictionary) -> Result<CFRetained<Config>> {
-    // SAFETY: copy a checked property-list dictionary with its original callbacks.
-    unsafe { CFMutableDictionary::new_copy(None, 0, Some(source)).map(|d| CFRetained::cast_unchecked(d)) }
-        .ok_or_else(failure)
-}
-
-fn proxies(all: &Properties, id: &str) -> Result<Option<Dict>> {
-    // A missing protocol does not mean the service was deleted.
-    child(all, id)?.map(|service| child(&service, "Proxies")?.ok_or_else(invalid)).transpose()
-}
-
-fn snapshot(dict: &Properties, group: &str) -> Result<Value> {
-    let text = |v: &CFType| v.downcast_ref::<CFString>().map(ToString::to_string).ok_or_else(invalid);
-    if group == "ExceptionsList" {
-        let Some(value) = dict.get(&cf(group)) else { return Ok(Value::Bypass(None)) };
-        let array = value.downcast_ref::<CFArray>().ok_or_else(invalid)?;
-        // SAFETY: elements of a property-list array are CF objects.
-        let items = unsafe { array.cast_unchecked::<CFType>() };
-        return items.iter().map(|v| text(&v)).collect::<Result<_>>().map(Some).map(Value::Bypass);
-    }
-    let field = |suffix: &str| dict.get(&cf(&format!("{group}{suffix}")));
-    if field("User").is_some() || field("Password").is_some() {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to redirect an authenticated proxy"));
-    }
-    let integer = |v: &CFType| v.downcast_ref::<CFNumber>().and_then(CFNumber::as_i32).ok_or_else(invalid);
-    let number = |key| field(key).as_deref().map(integer).transpose();
-    Ok(Value::Endpoint(number("Enable")?, field("Proxy").as_deref().map(text).transpose()?, number("Port")?))
-}
-
-fn replace(dict: &Config, group: &str, value: &Value) {
-    let set = |suffix: &str, field: Option<CFRetained<CFType>>| {
-        let key = cf(&format!("{group}{suffix}"));
-        match field { Some(v) => dict.set(&key, &v), None => dict.remove(&key) }
-    };
-    let array = |list: &[String]| {
-        let entries: Vec<_> = list.iter().map(|s| cf(s)).collect();
-        CFArray::from_retained_objects(&entries).as_opaque().into()
-    };
-    let number = |n| CFNumber::new_i32(n).into();
-    match value {
-        Value::Bypass(list) => set("", list.as_deref().map(array)),
-        Value::Endpoint(enable, host, port) => {
-            set("Enable", enable.map(number));
-            set("Proxy", host.as_deref().map(cf).map(Into::into));
-            set("Port", port.map(number));
+        // SAFETY: a successful create returns one owned reference. The
+        // preferences session is released before this local guard.
+        let code = unsafe { AuthorizationFree(self.0, AuthorizationFlags::Defaults) };
+        if code != 0 {
+            self.1.free.set(Some(code));
         }
     }
 }
 
-fn stage(protocol: &SCNetworkProtocol, data: &Properties) -> Result<()> {
-    // SAFETY: data is a property list for the same service's Proxies protocol.
-    unsafe { protocol.set_configuration(Some(data.as_opaque())) }.then_some(()).ok_or_else(failure)
+fn authorization(cleanup: &Cleanup) -> Result<Option<Authorization<'_>>> {
+    // SAFETY: geteuid takes no arguments and has no pointer preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(None);
+    }
+    let mut auth = ptr::null();
+    // SAFETY: empty rights and environment with a valid out pointer.
+    let status = unsafe {
+        AuthorizationCreate(
+            ptr::null(),
+            ptr::null(),
+            AuthorizationFlags::Defaults,
+            &raw mut auth,
+        )
+    };
+    if status != 0 || auth.is_null() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Some(Authorization(auth, cleanup)))
 }
 
-fn write(prefs: &SCPreferences, all: &Properties, changes: &Changes, failures: Failures<'_>) -> Result<()> {
-    let originals = stage_services(changes, failures, |id, groups| {
-        let before = proxies(all, id)?.ok_or(io::ErrorKind::NotFound)?;
-        let copy = config(before.as_opaque())?;
-        for field in groups { replace(&copy, field.group, field.value); }
-        let service = SCNetworkService::copy(prefs, &cf(id)).ok_or_else(failure)?;
-        let protocol = service.protocol(&cf("Proxies")).ok_or_else(failure)?;
-        stage(&protocol, &copy)?;
-        Ok((protocol, before))
-    })?;
-    if originals.is_empty() { return Ok(()) }
-    let check = |ok: bool, phase| ok.then_some(()).ok_or_else(|| io::Error::other(format!("{phase}: {}", failure())));
-    let save = || check(prefs.commit_changes(), "commit").and_then(|()| check(prefs.apply_changes(), "apply"));
-    publish(save, || originals.iter().try_for_each(|(protocol, before)| stage(protocol, before)))
+struct Unlock<'a>(&'a SCPreferences, &'a Cleanup);
+
+impl Drop for Unlock<'_> {
+    fn drop(&mut self) {
+        if !self.0.unlock() {
+            self.1.unlock.set(Some(SCError()));
+        }
+    }
 }
 
-struct Unlock<'a>(&'a SCPreferences);
-impl Drop for Unlock<'_> { fn drop(&mut self) { self.0.unlock(); } }
-
-fn transaction(previous: &Changes, resolve: impl FnOnce(&SCPreferences) -> Result<Option<Values>>) -> Result<(Changes, Changes)> {
-    let auth = authorization()?;
+fn locked<T>(cleanup: &Cleanup, run: impl FnOnce(&SCPreferences) -> Result<T>) -> Result<T> {
+    let auth = authorization(cleanup)?;
     let name = cf("weneed-core");
     let prefs = match &auth {
         None => SCPreferences::new(None, &name, None),
         // SAFETY: auth outlives prefs, including on lock or read failure.
         Some(a) => unsafe { SCPreferences::with_authorization(None, &name, None, a.0) },
-    }.ok_or_else(failure)?;
-    lock_with_retry(|| {
-        if prefs.lock(false) { return Ok(()) }
-        let code = SCError();
-        if u32::try_from(code) == Ok(kSCStatusPrefsBusy) { return Err(io::ErrorKind::WouldBlock.into()) }
-        Err(io::Error::other(format!("SCPreferencesLock failed: {code}")))
-    })?;
-    let _lock = Unlock(&prefs);
-    let target = resolve(&prefs)?;
-    if target.as_ref().is_none_or(Values::is_empty) && previous.edits.is_empty() { return Ok(Default::default()) }
-    let all = root(&prefs, "NetworkServices")?;
-    update_services(
-        previous, target,
-        |(id, group)| proxies(&all, id)?.map(|dict| snapshot(&dict, group)).transpose(),
-        |changes, failures| write(&prefs, &all, changes, failures),
+    }
+    .ok_or_else(failure)?;
+    lock_with_retry(
+        || {
+            if prefs.lock(false) {
+                return Ok(());
+            }
+            let code = SCError();
+            if u32::try_from(code) == Ok(kSCStatusPrefsBusy) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Err(io::Error::other(format!(
+                "SCPreferencesLock failed: {code}"
+            )))
+        },
+        std::thread::sleep,
+    )?;
+    let _lock = Unlock(&prefs, cleanup);
+    run(&prefs)
+}
+
+fn enabled_services(prefs: &SCPreferences) -> Result<Vec<String>> {
+    let Some(set) = SCNetworkSet::current(prefs) else {
+        return if u32::try_from(SCError()) == Ok(kSCStatusNoKey) {
+            Ok(Vec::new())
+        } else {
+            Err(failure())
+        };
+    };
+    let id = string(set.set_id().ok_or_else(invalid)?.as_ref())?;
+    if !valid_id(&id) {
+        return Err(invalid());
+    }
+    let location = child(root(prefs, "Sets")?.as_ref(), &id)?.ok_or_else(invalid)?;
+    let members = child(&location, "Network")?
+        .map_or(Ok(None), |network| child(&network, "Service"))?
+        .unwrap_or_else(Properties::empty);
+    let services = set.services().ok_or_else(failure)?;
+    // CopyServices may silently omit a broken link. Never accept a partial set.
+    if services.len() != members.len() {
+        return Err(invalid());
+    }
+    if services.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = root(prefs, "NetworkServices")?;
+    // SAFETY: SCNetworkSetCopyServices returns an array of SCNetworkService objects.
+    let services = unsafe { services.cast_unchecked::<SCNetworkService>() };
+    let inactive = cf("__INACTIVE__");
+    selected_services(
+        members.len(),
+        services.iter().map(|service| {
+            let id = service.service_id().ok_or_else(invalid)?;
+            if !members.contains_key(&id) {
+                return Err(invalid());
+            }
+            let id = string(&id)?;
+            let entry = child(&all, &id)?.ok_or_else(invalid)?;
+            if entry.contains_key(&inactive) || !service.enabled() {
+                return Ok((id, false));
+            }
+            let Some(proxy) = child(&entry, "Proxies")? else {
+                return Ok((id, false));
+            };
+            let enabled = !proxy.contains_key(&inactive)
+                && service
+                    .protocol(&cf("Proxies"))
+                    .ok_or_else(failure)?
+                    .enabled();
+            Ok((id, enabled))
+        }),
     )
 }
 
-/// Apply under one lock and return separate shutdown and rollback receipts.
-///
-/// # Errors
-/// Fails on authorization, lock, read, staging or publication errors.
-pub fn apply(endpoint: SocketAddr, socks: bool, bypass: Vec<String>, previous: Option<&Changes>) -> Result<(Changes, Changes)> {
-    transaction(previous.unwrap_or(&Changes::default()), |prefs| {
-        Ok(Some(targets(enabled_services(prefs)?, endpoint, socks, bypass)))
-    })
-}
-
-/// Restore unchanged groups from the candidate undo or shutdown receipt.
-///
-/// # Errors
-/// Reports failures after trying all readable groups.
-pub fn restore(changes: &Changes) -> Result<()> {
-    if changes.edits.is_empty() { return Ok(()) }
-    transaction(changes, |_| Ok(None)).map(drop)
-}
-
-#[test] fn proxy_values_round_trip_preserving_empty_fields_and_unrelated_keys() -> Result<()> {
-    let dict = Config::empty();
-    dict.set(&cf("ProxyAutoConfigEnable"), &CFNumber::new_i32(1));
-    for (group, value) in [
-        ("HTTP", Value::Endpoint(None, Some(String::new()), Some(0))),
-        ("HTTPS", Value::Endpoint(Some(1), Some("::1".into()), Some(443))),
-        ("SOCKS", Value::Endpoint(Some(0), None, None)),
-        ("ExceptionsList", Value::Bypass(Some(vec!["*.corp".into(), "本地".into()]))),
-        ("ExceptionsList", Value::Bypass(Some(Vec::new()))),
-    ] {
-        let before = snapshot(&dict, group)?;
-        replace(&dict, group, &value);
-        assert_eq!(snapshot(config(dict.as_opaque())?.as_ref(), group)?, value);
-        replace(&dict, group, &before);
-        assert_eq!(dict.len(), 1);
+fn protocol(prefs: &SCPreferences, id: &str) -> Result<CFRetained<SCNetworkProtocol>> {
+    let service = SCNetworkService::copy(prefs, &cf(id)).ok_or_else(failure)?;
+    if string(service.service_id().ok_or_else(invalid)?.as_ref())? != id {
+        return Err(invalid());
     }
-    dict.set(&cf("HTTPUser"), &cf("admin"));
-    assert!(snapshot(&dict, "HTTP").is_err());
-    Ok(())
+    service.protocol(&cf("Proxies")).ok_or_else(failure)
 }
 
-#[test] fn missing_service_invalid_protocol_and_empty_protocol_are_distinct() -> Result<()> {
-    let (all, service) = (Config::empty(), Config::empty());
-    let key = cf("Proxies");
-    assert!(proxies(&all, "wifi")?.is_none());
-    all.set(&cf("wifi"), &service);
-    assert!(proxies(&all, "wifi").is_err());
-    service.set(&key, &CFNumber::new_i32(1));
-    assert!(proxies(&all, "wifi").is_err());
-    service.set(&key, &Config::empty());
-    assert!(proxies(&all, "wifi")?.is_some_and(|p| p.is_empty()));
-    Ok(())
+struct ServiceStore<'a> {
+    prefs: &'a SCPreferences,
+    previous: Option<(&'a Changes, &'a AtomicBool)>,
+    confirmed: RefCell<BTreeSet<Key>>,
+    settled: RefCell<BTreeSet<Key>>,
+}
+
+impl Store for ServiceStore<'_> {
+    type Image = Dict;
+    type Group = super::Value;
+
+    fn group(image: &Dict, name: &str) -> Result<Self::Group> {
+        snapshot(image, name)
+    }
+
+    fn merge(image: &Dict, edits: &[(&str, Self::Group)]) -> Result<Dict> {
+        let copy = config(image)?;
+        for (group, value) in edits {
+            replace(&copy, group, value);
+        }
+        copy_dictionary(&copy)
+    }
+
+    fn rollback_target(&self, id: &str, group: &'static str, before: Self::Group) -> Self::Group {
+        super::rollback_target(self.previous, id, group, before)
+    }
+
+    fn retiring(&self) -> bool {
+        self.previous
+            .is_some_and(|(_, flag)| flag.load(Ordering::Acquire))
+    }
+
+    fn confirmed(&self, id: &str, group: &'static str) {
+        self.confirmed.borrow_mut().insert((id.to_owned(), group));
+    }
+
+    fn released(&self, id: &str, group: &'static str) {
+        self.settled.borrow_mut().insert((id.to_owned(), group));
+    }
+
+    fn current(&self, id: &str) -> Result<Dict> {
+        let all = root(self.prefs, "NetworkServices")?;
+        proxies(&all, id)?.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    fn stage(&self, id: &str, image: &Dict) -> Result<()> {
+        let protocol = protocol(self.prefs, id)?;
+        // SAFETY: the dictionary is a copy of the same service's Proxies
+        // property list with only typed string, integer and array edits.
+        unsafe { protocol.set_configuration(Some(image.as_opaque())) }
+            .then_some(())
+            .ok_or_else(failure)
+    }
+
+    fn commit(&self) -> Result<()> {
+        self.prefs
+            .commit_changes()
+            .then_some(())
+            .ok_or_else(|| io::Error::other(format!("commit: {}", failure())))
+    }
+
+    fn synchronize(&self) {
+        self.prefs.synchronize();
+    }
+
+    fn apply(&self) -> Result<()> {
+        self.prefs
+            .apply_changes()
+            .then_some(())
+            .ok_or_else(|| io::Error::other(format!("apply: {}", failure())))
+    }
+}
+
+fn write(
+    store: &ServiceStore<'_>,
+    all: &Properties,
+    changes: &Changes,
+    failures: Failures<'_>,
+) -> Result<()> {
+    let intent = if failures.is_some() {
+        Intent::Release
+    } else {
+        Intent::Install
+    };
+    let updates = stage_services(changes, failures, |id, groups| {
+        let raw = proxies(all, id)?.ok_or(io::ErrorKind::NotFound)?;
+        let before = copy_dictionary(&raw)?;
+        let copy = config(&before)?;
+        for field in groups {
+            replace(&copy, field.group, field.value);
+        }
+        let update = Update {
+            id: id.to_owned(),
+            before,
+            requested: copy_dictionary(&copy)?,
+            groups: groups.iter().map(|field| field.group).collect(),
+        };
+        store.stage(id, &update.requested)?;
+        Ok(update)
+    })?;
+    publish(store, updates, intent)
+}
+
+fn transaction(
+    previous: &Changes,
+    owner: Option<(&Changes, &AtomicBool)>,
+    recovery: &mut Undo,
+    resolve: impl FnOnce(&SCPreferences) -> Result<Option<Values>>,
+) -> Result<(Changes, Changes)> {
+    let cleanup = Cleanup::default();
+    let result = locked(&cleanup, |prefs| {
+        let target = resolve(prefs)?;
+        if target.as_ref().is_none_or(Values::is_empty) && previous.is_empty() {
+            return Ok(Default::default());
+        }
+        let all = root(prefs, "NetworkServices")?;
+        let store = ServiceStore {
+            prefs,
+            previous: owner,
+            confirmed: RefCell::default(),
+            settled: RefCell::default(),
+        };
+        let installing = target.is_some();
+        let observe = |(id, group): &Key| snapshot(store.current(id)?.as_ref(), group);
+        let outcome = update_services(
+            previous,
+            target,
+            |key @ (id, group)| {
+                let observed = proxies(&all, id)?
+                    .map(|dict| snapshot(&dict, group))
+                    .transpose()?;
+                if !installing
+                    && previous
+                        .edits
+                        .get(key)
+                        .is_some_and(|edit| observed.as_ref() != Some(&edit.written))
+                {
+                    // A removed or externally changed group permanently leaves
+                    // our receipt even if a later read happens to match again.
+                    store.released(id, group);
+                }
+                Ok(observed)
+            },
+            |changes, failures| {
+                let result = write(&store, &all, changes, failures);
+                if installing && result.is_err() && !store.confirmed.borrow().is_empty() {
+                    store.synchronize();
+                    *recovery = Undo::failed(previous, changes, store.confirmed.take(), observe);
+                }
+                result
+            },
+        );
+        if !installing && !recovery.is_empty() {
+            if outcome.is_ok() {
+                *recovery = Undo::default();
+            } else {
+                let settled = store.settled.take();
+                recovery.retire(|key| settled.contains(key));
+                store.synchronize();
+                recovery.retain_matching(observe);
+            }
+        }
+        outcome
+    });
+    let mut warnings = Vec::new();
+    if let Some(code) = cleanup.unlock.get() {
+        warnings.push(format!("SCPreferencesUnlock failed: {code}"));
+    }
+    if let Some(code) = cleanup.free.get() {
+        warnings.push(format!("AuthorizationFree failed: {code}"));
+    }
+    match result {
+        Ok((mut current, undo)) => {
+            current.warnings = warnings;
+            Ok((current, undo))
+        }
+        Err(error) if warnings.is_empty() => Err(error),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; {}", warnings.join("; ")),
+        )),
+    }
+}
+
+/// Apply under one lock. Keep confirmed rollback obligations even when the
+/// operation fails before returning a shutdown receipt.
+///
+/// # Errors
+/// Fails on authorization, lock, discovery, read, staging or publication errors.
+pub fn apply(
+    endpoint: SocketAddr,
+    socks: bool,
+    bypass: Vec<String>,
+    previous: Option<(&Changes, &AtomicBool)>,
+    undo: &mut Undo,
+) -> Result<Changes> {
+    let empty = Changes::default();
+    let prior = previous.map_or(&empty, |(changes, _)| changes);
+    let (changes, immediate) = transaction(prior, previous, undo, |prefs| {
+        Ok(Some(targets(
+            enabled_services(prefs)?,
+            endpoint,
+            socks,
+            bypass,
+        )))
+    })?;
+    *undo = Undo::installed(prior, immediate);
+    Ok(changes)
+}
+
+/// Undo provisional groups under the same lock and respect retirement
+/// through the final publication check.
+///
+/// # Errors
+/// Returns any native failure and keeps only unsettled, confirmed groups.
+pub fn rollback(undo: &mut Undo, stopped: Option<&AtomicBool>) -> Result<()> {
+    if undo.is_empty() {
+        return Ok(());
+    }
+    let retired = AtomicBool::new(true);
+    let current = undo.clone();
+    let owner = (!current.inherited.is_empty())
+        .then_some((&current.inherited, stopped.unwrap_or(&retired)));
+    let (released, _) = transaction(&current.writes, owner, undo, |_| Ok(None))?;
+    release_status(&released)
+}
+
+/// Restore only groups that still match the exact committed value.
+/// Keep only unresolved groups in the caller's receipt for a later retry.
+///
+/// # Errors
+/// Reports failures after visiting all readable groups.
+pub fn restore(changes: &mut Changes) -> Result<()> {
+    let mut pending = Undo::terminal(std::mem::take(changes));
+    let result = rollback(&mut pending, None);
+    *changes = pending.writes;
+    result
+}
+
+fn release_status(current: &Changes) -> Result<()> {
+    if current.warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(current.warnings.join("; ")))
+    }
 }
