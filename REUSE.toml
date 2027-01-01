@@ -16,6 +16,7 @@ SPDX-License-Identifier = "CC0-1.0"
 path = [
     ".gitattributes",
     ".github/ISSUE_TEMPLATE/01_bug_report.yml",
+    ".github/ISSUE_TEMPLATE/02_feature_request.yml",
     ".github/ISSUE_TEMPLATE/config.yml",
     ".github/workflows/build-beta.ymll",
     ".github/workflows/issue-review.yml",
