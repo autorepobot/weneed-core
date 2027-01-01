@@ -17,21 +17,36 @@ use crate::host_workers::{HostWorkers, Worker};
 use crate::native_socks_transport::NativeFuture;
 use crate::tcp_outbound::raw::{RawDispatchBundle, TransportOwner};
 use crate::{CancellationToken, CoreHostPolicy};
+#[cfg(test)]
+use super::StartupFault;
+
+mod bootstrap;
+mod devices;
+pub(super) use bootstrap::{HostServices, NetworkSetup};
 
 pub(super) struct RuntimeTunOwnerServices {
-    pub(super) bundle: RawDispatchBundle,
-    pub(super) transports: TransportOwner,
-    pub(super) configured_owner: Option<crate::config_driven_dns::ConfiguredNetworkOwner>,
-    pub(super) state_store: Option<Arc<crate::config_driven_dns::state_store::StateStore>>,
-    pub(super) workers: HostWorkers,
-    pub(super) dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
-    pub(super) api_server: Option<crate::api_runtime::ApiServerOwner>,
+    startup: super::TunStartup,
+    bundle: RawDispatchBundle,
+    transports: TransportOwner,
+    configured_owner: Option<crate::config_driven_dns::ConfiguredNetworkOwner>,
+    state_store: Option<Arc<crate::config_driven_dns::state_store::StateStore>>,
+    workers: HostWorkers,
+    dns_ingress: Option<crate::dns_inbound::DnsIngressOwner>,
+    api_server: Option<crate::api_runtime::ApiServerOwner>,
     cohosted_service: Option<NativeRawCoreService>,
+    #[cfg(test)]
+    pub(super) startup_fault: Option<StartupFault>,
 }
 
 impl RuntimeTunOwnerServices {
-    pub(super) fn new(bundle: RawDispatchBundle, transports: TransportOwner) -> Self {
-        Self {
+    pub(super) fn prepare(
+        mut bundle: RawDispatchBundle,
+        startup: super::TunStartup,
+    ) -> io::Result<Box<Self>> {
+        let transports = bundle.take_transports()
+            .ok_or_else(|| io::Error::other("missing primary TUN transport owner"))?;
+        Ok(Box::new(Self {
+            startup,
             bundle,
             transports,
             configured_owner: None,
@@ -40,38 +55,28 @@ impl RuntimeTunOwnerServices {
             dns_ingress: None,
             api_server: None,
             cohosted_service: None,
-        }
+            #[cfg(test)]
+            startup_fault: None,
+        }))
     }
 
-    pub(super) async fn rollback_start(
-        self: Box<Self>,
-        monitor: Option<crate::NetworkMonitor>,
-        policy: CoreHostPolicy,
-        error: io::Error,
-    ) -> io::Error {
-        let started = Instant::now();
+    pub(super) fn startup_log(&self) -> Arc<crate::LogRuntime> {
+        Arc::clone(&self.bundle.log_runtime)
+    }
+
+    pub(super) fn retire_before_packets(&self, deadline: Option<Instant>) {
         if let Some(store) = &self.state_store {
             store.retire_selections();
         }
-        self.cancel_auxiliary_with_deadline(started.checked_add(policy.shutdown_timeout()));
-        let report = self.finish_auxiliary(started, policy).await;
-        let monitor_clean = if let Some(mut monitor) = monitor {
-            tokio::task::spawn_blocking(move || monitor.stop()).await.is_ok()
-        } else {
-            true
-        };
-        if monitor_clean && report.background_clean && report.cohosted_clean
-            && report.configured_dns_joined && report.dns_ingress_clean
-        {
-            error
-        } else {
-            io::Error::new(error.kind(), format!("{error}; TUN startup rollback was not clean"))
-        }
+        self.cancel_auxiliary_with_deadline(deadline);
     }
 
     #[cfg(test)]
-    pub(super) fn has_time_zone(&self) -> bool {
-        self.workers.has_time_zone()
+    pub(super) fn checkpoint(&self, point: StartupFault) -> io::Result<()> {
+        if self.startup_fault == Some(point) {
+            return Err(io::Error::other(point.message()));
+        }
+        Ok(())
     }
 
     pub(super) async fn activate(
@@ -102,6 +107,8 @@ impl RuntimeTunOwnerServices {
                 })?;
             addresses.extend_from_slice(service.local_addrs());
             self.cohosted_service = Some(service);
+            #[cfg(test)]
+            self.checkpoint(StartupFault::Listeners)?;
         }
         if let Some(ingress) = &self.dns_ingress {
             addresses.extend_from_slice(ingress.local_addrs());
@@ -119,6 +126,8 @@ impl RuntimeTunOwnerServices {
             .await
             .map_err(io::Error::other)??;
             self.workers.adopt(Worker::Probes(manager));
+            #[cfg(test)]
+            self.checkpoint(StartupFault::HealthChecks)?;
         }
         if let Some(prepared) = local_time {
             let clock = Arc::clone(&self.bundle.ntp_clock);
@@ -129,6 +138,10 @@ impl RuntimeTunOwnerServices {
                     .await
                     .map_err(io::Error::other)??;
             self.workers.adopt(Worker::TimeZone(worker));
+            #[cfg(test)]
+            if self.workers.has_time_zone() {
+                self.checkpoint(StartupFault::TimeZone)?;
+            }
         }
         if parent.is_cancelled() {
             return Err(io::Error::new(
@@ -186,6 +199,7 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
     ) -> NativeFuture<'static, TunAuxiliaryShutdownReport> {
         Box::pin(async move {
             let Self {
+                startup,
                 bundle,
                 transports,
                 configured_owner,
@@ -194,6 +208,8 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
                 dns_ingress,
                 api_server,
                 cohosted_service,
+                #[cfg(test)]
+                startup_fault: _,
             } = *self;
 
             let workers_clean = workers.finish_async().await;
@@ -254,7 +270,7 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
                 "core",
                 "tun core stopped",
             );
-            TunAuxiliaryShutdownReport {
+            let report = TunAuxiliaryShutdownReport {
                 background_clean: workers_clean && api_clean && closed.tasks_clean()
                     && configured_dns.as_ref().is_none_or(|r| !r.detour_cleanup_failed()),
                 cohosted_clean,
@@ -276,7 +292,11 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
                 anytls_pool: closed.anytls,
                 #[cfg(feature = "transport-xhttp")]
                 xhttp_tcp_clean: closed.xhttp.is_none_or(crate::xhttp_tcp_tasks::XhttpTcpTaskSnapshot::clean),
+            };
+            if let Err(failed) = report.audit_cleanup(None) {
+                startup.record_auxiliary(failed);
             }
+            report
         })
     }
 }

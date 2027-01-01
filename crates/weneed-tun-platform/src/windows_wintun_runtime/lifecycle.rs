@@ -369,9 +369,12 @@ impl<M: Send + 'static> PreparedWindowsSystemTun<M> {
                 })
             }
             Err(error) => {
-                eprintln!("error: windows TUN start failed: {error}");
-                Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
-                    error.kind(),
+                weneed_platform_net::log_runtime::emit_global_runtime_warn(
+                    "tun.windows",
+                    &format!("Windows TUN startup failed: {error}"),
+                );
+                Err(crate::tun_hooks::SystemTunStartFailure::roll_back_io(
+                    &error,
                     cancellation.is_cancelled(),
                     || owner.shutdown(),
                 ))

@@ -97,6 +97,8 @@ pub(super) struct CoreSharedState {
 }
 
 pub(super) struct CoreShared {
+    #[cfg(feature = "tun-tcp")]
+    tun_startup: Option<crate::tun_runtime_bridge::TunStartup>,
     pub(super) cancellation: CancellationToken,
     pub(super) service_cancellation: CancellationToken,
     pub(super) skip_shutdown_drain: std::sync::atomic::AtomicBool,
@@ -127,6 +129,8 @@ pub(super) struct CoreShared {
 impl CoreShared {
     pub(super) fn new() -> Self {
         Self {
+            #[cfg(feature = "tun-tcp")]
+            tun_startup: None,
             cancellation: CancellationToken::new(),
             service_cancellation: CancellationToken::new(),
             skip_shutdown_drain: std::sync::atomic::AtomicBool::new(false),
@@ -167,6 +171,12 @@ impl CoreShared {
             }),
             changed: Condvar::new(),
         }
+    }
+
+    #[cfg(all(feature = "tun-tcp", any(windows, unix)))]
+    pub(super) fn with_tun_startup(mut self, startup: crate::tun_runtime_bridge::TunStartup) -> Self {
+        self.tun_startup = Some(startup);
+        self
     }
 
     pub(super) fn with_stats(mut self, stats: Arc<crate::stats_runtime::StatsCollector>) -> Self {
@@ -420,6 +430,8 @@ impl CoreShared {
 
     pub(super) fn request_shutdown(&self) {
         let now = Instant::now();
+        #[cfg(feature = "tun-tcp")]
+        let pending = self.tun_startup.as_ref().and_then(|startup| startup.cancel_pending(now));
         let (network_cancellation, cancel_services_now) = {
             let mut state = lock_recover(&self.state);
             let cancel_network_now = state.lifecycle == CoreLifecycleState::Starting;
@@ -455,6 +467,10 @@ impl CoreShared {
                 cancel_services_now,
             )
         };
+        #[cfg(feature = "tun-tcp")]
+        if let Some(stop) = pending {
+            stop.request();
+        }
         self.cancellation.cancel();
         if cancel_services_now {
             self.cancel_services();

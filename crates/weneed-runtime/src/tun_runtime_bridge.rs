@@ -13,21 +13,17 @@ use tokio::task::JoinHandle;
 use weneed_config_adapter::CoreConfigPlan;
 use weneed_routing_core::{AddressSelector, DomainName, ResolveError, ResolveQuery, Resolver};
 use weneed_tun_platform::tun_core::{
-    CorePacketIo, CoreStop, PreparedDeviceInput, SpawnedTunStacks,
+    CorePacketIo, CoreStop, PreparedDeviceInput,
     TunCoreReport, TunCoreSnapshot, TunCoreState, TunDeviceRuntimeOverrides, TunDeviceRuntimeSpec,
-    TunDeviceDispatchOverride, TunFlowRecord, TunNativeResources, TunOwnerDispatchBundle,
-    native_resources, run_owner,
-    spawn_tun_stacks, validate_prepared_tun_devices,
+    TunFlowRecord, TunNativeResources, native_resources,
 };
 use weneed_tun_platform::tun_hooks::{
     PreparedSystemTunCore, StartedSystemTunCore, SystemTunCoreHost, SystemTunPreparedMeta,
-    TunRuntimeOwnerServices,
 };
-use weneed_tun_tcp::{OwnedPacketIo, PacketIo, TunTcpConfig, TunTcpHandle, TunTcpObserver};
+use weneed_tun_tcp::{OwnedPacketIo, PacketIo, TunTcpConfig, TunTcpObserver};
 
 use crate::cert_manager::PreparedCertificateManagerRuntimeExt as _;
 use crate::config_driven_dns::ConfiguredNetworkOwnerSnapshot;
-use crate::host_workers::Worker;
 use crate::native_socks_transport::NativeFuture;
 use crate::tcp_outbound::raw::{self as raw_outbound, RawDispatchBundle};
 use crate::tun_dns::{TunDns, TunDnsConfig, TunDnsReport, TunDnsSnapshot};
@@ -35,7 +31,7 @@ use crate::tun_udp::{TunUdpConfig, TunUdpSnapshot};
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{
     CoreHostPolicy, CoreNativeRawSocksPrepareError, CoreVlessClientConfig, NetworkAuthority,
-    NetworkChangeSource, NetworkMonitor, NetworkMonitorStatus, PlatformNetwork,
+    NetworkChangeSource, NetworkMonitorStatus, PlatformNetwork,
     TcpDispatcherReport,
 };
 #[cfg(feature = "transport-anytls")]
@@ -48,12 +44,21 @@ enum TunConfigRef<'a> {
     Live(&'a Arc<CoreConfigPlan>, &'a RuntimeTunHostMeta),
 }
 
+mod activation;
+mod host_publication;
+pub(crate) use host_publication::TunStartup;
+#[cfg(test)]
+pub(crate) use activation::StartupFault;
+#[cfg(test)]
+pub(crate) use activation::StartupPause;
 mod services;
-use services::RuntimeTunOwnerServices;
+mod rollback;
+mod startup;
 
 /// Pure preparation: no packet reads, sockets, threads or network registration.
 pub struct PreparedTunCore {
     pub(crate) bundle: RawDispatchBundle,
+    startup: TunStartup,
     authority: NetworkAuthority,
     source: Option<Arc<dyn NetworkChangeSource>>,
     policy: CoreHostPolicy,
@@ -74,9 +79,7 @@ pub struct PreparedTunCore {
     ntp_sync: Option<crate::ntp_sync::PreparedNtpSync>,
     local_time: Option<crate::local_timezone::PreparedLocalTime>,
     #[cfg(test)]
-    fail_after_local_time_start: bool,
-    #[cfg(test)]
-    fail_before_tun_stacks: bool,
+    startup_fault: Option<StartupFault>,
     api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     api_server: Option<crate::api_runtime::PreparedApiServer>,
     api_handoff: Arc<OnceLock<crate::api_runtime::ApiHandoffHandle>>,
@@ -538,6 +541,7 @@ impl PreparedTunCore {
         );
         Ok(Self {
             bundle,
+            startup: preflight.map_or_default(|meta| meta.startup.clone()),
             authority,
             source: None,
             policy,
@@ -559,9 +563,7 @@ impl PreparedTunCore {
             ntp_sync,
             local_time: crate::local_timezone::PreparedLocalTime::prepare(config),
             #[cfg(test)]
-            fail_after_local_time_start: false,
-            #[cfg(test)]
-            fail_before_tun_stacks: false,
+            startup_fault: None,
             api_bridge,
             api_server: Some(api_server),
             api_handoff: Arc::new(OnceLock::new()),
@@ -583,14 +585,19 @@ impl PreparedTunCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn fail_at_for_test(&mut self, fault: StartupFault) {
+        self.startup_fault = Some(fault);
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_before_tun_stacks_for_test(&mut self) {
-        self.fail_before_tun_stacks = true;
+        self.fail_at_for_test(StartupFault::BeforePackets);
     }
 
     #[cfg(test)]
     pub(crate) fn fail_after_local_time_start_for_test(&mut self) {
         assert!(self.local_time.is_some(), "test requires a prepared timezone");
-        self.fail_after_local_time_start = true;
+        self.fail_at_for_test(StartupFault::TimeZone);
     }
 
     // Native parsing supplies implicit DNS even when the input omits the section.
@@ -864,333 +871,6 @@ impl PreparedTunCore {
             .collect();
         self.start_devices(stop, prepared)
     }
-
-
-    #[allow(
-        clippy::too_many_lines,
-        reason = "shared single-TUN and multi-TUN startup preserves exact rollback ordering"
-    )]
-    fn start_devices(
-        mut self,
-        stop: CoreStop,
-        mut devices: Vec<PreparedDeviceInput>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<TunCore>> + Send>> {
-        // Capture the transaction on the caller thread before crossing either
-        // the Tokio task boundary or the co-hosted blocking startup pool.
-        let reverse_handoff = weneed_protocols::reverse::current_reverse_handoff();
-        Box::pin(async move {
-            validate_prepared_tun_devices(
-                &mut devices,
-                self.runtime_tun_geometry,
-                &self.bundle.policy_enforcer,
-                self.dns_plan.is_some(),
-            )?;
-            let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-            let transports = self.bundle.take_transports()
-                .ok_or_else(|| io::Error::other("missing primary TUN transport owner"))?;
-            let mut owner_services = Box::new(RuntimeTunOwnerServices::new(self.bundle, transports));
-            let mut monitor = None;
-            // Keep every started resource in the owner before the next fallible step.
-            let startup = async {
-                owner_services.transports.publish_runtime(&runtime)?;
-                owner_services.bundle.log_runtime.activate()?;
-                if let Some(source) = self.source {
-                    monitor = Some(NetworkMonitor::start_into(source, self.authority.clone()).map_err(io::Error::other)?);
-                }
-                let network = self.dns_plan.as_ref().map(|plan| {
-                    let _live_scope = crate::live_reload::enter_prepare_scope(&self.live_reload);
-                    crate::config_driven_dns::ConfiguredNetworkStartup::prepare(
-                        plan, self.dns_escape_platform.clone(),
-                    )
-                }).transpose().map_err(io::Error::other)?;
-                owner_services.state_store = crate::core_host::restore_selections(
-                    network.as_ref(),
-                    self.state_plan.as_ref(),
-                    owner_services.bundle.groups.as_deref(),
-                    Some(&owner_services.bundle.route_mode),
-                ).map_err(io::Error::other)?;
-                let dns_resolver =
-                    if let Some(network) = network {
-                        let parts = network.start().map_err(io::Error::other)?;
-                        parts.owner.set_log_runtime(Arc::clone(&owner_services.bundle.log_runtime));
-                        owner_services.configured_owner = Some(parts.owner);
-                        self.dns_slot
-                            .set(parts.resolver.clone())
-                            .map_err(|_| io::Error::other("TUN DNS resolver slot already installed"))?;
-                        self.live_reload
-                            .set_ech_dns_backend(Arc::new(parts.resolver.clone()));
-                        if let Some(ingress) = self.dns_ingress {
-                            let resolver = parts.resolver.clone();
-                            let authority = self.authority.clone();
-                            let cancellation = stop.cancellation.clone();
-                            owner_services.dns_ingress = Some(
-                                tokio::task::spawn_blocking(move || {
-                                    ingress.start(&resolver, &authority, cancellation)
-                                })
-                                .await
-                                .map_err(io::Error::other)??,
-                            );
-                        }
-                        Some(parts.resolver)
-                    } else {
-                        None
-                    };
-                if let Some(prepared_rs) = self.rule_sets {
-                    let rs_cancel = stop.cancellation.clone();
-                    let rs_state_store = owner_services.state_store.clone();
-                    let (mgr, _warnings) = tokio::task::spawn_blocking(move || {
-                        crate::rule_set_manager::RuleSetManager::start(
-                            prepared_rs,
-                            rs_state_store,
-                            rs_cancel,
-                        )
-                    })
-                    .await
-                    .map_err(io::Error::other)?
-                    .map_err(io::Error::other)?;
-                    owner_services.workers.adopt(Worker::Rules(mgr));
-                }
-                if let Some(ntp) = self.ntp_sync {
-                    let ntp_stop = stop.cancellation.clone();
-                    let manager = tokio::task::spawn_blocking(move || {
-                        crate::ntp_sync::NtpSyncManager::start(ntp, ntp_stop)
-                    }).await.map_err(io::Error::other)??;
-                    owner_services.workers.adopt(Worker::Clock(manager));
-                }
-                let resource_reload = crate::live_reload::ResourceReloadManager::start(
-                    Arc::clone(&self.live_reload),
-                    stop.cancellation.clone(),
-                )
-                .map_err(io::Error::other)?;
-                owner_services.workers.adopt(Worker::Resources(resource_reload));
-                let cert_manager = self
-                    .cert_manager
-                    .start(Some(Arc::clone(&owner_services.bundle.log_runtime)), stop.cancellation.clone())
-                    .map_err(io::Error::other)?;
-                owner_services.workers.adopt(Worker::Certificates(cert_manager));
-                owner_services.api_server = self
-                    .api_server
-                    .map(|srv| srv.start(stop.cancellation.clone()))
-                    .transpose()
-                    .map_err(io::Error::other)?;
-                if let Some(server) = &owner_services.api_server {
-                    self.api_handoff.set(server.handoff_handle())
-                        .map_err(|_| io::Error::other("management handle already installed"))?;
-                }
-                #[cfg(test)]
-                if self.fail_before_tun_stacks {
-                    return Err(io::Error::other("injected failure before TUN stack start"));
-                }
-                for wg_ep in owner_services.transports.endpoints() {
-                    wg_ep.bind_listeners()?;
-                }
-
-                let tun_detour_targets: Vec<Option<usize>> = devices
-                    .iter()
-                    .map(|dev| {
-                        dev.tun
-                            .as_ref()
-                            .and_then(|t| t.detour())
-                            .map(|det| det.inbound_index)
-                    })
-                    .collect();
-
-                let spawned = spawn_tun_stacks(
-                    devices,
-                    &self.authority,
-                    self.runtime_tun_geometry,
-                    owner_services.bundle.resource_budgets.max_memory_bytes(),
-                    dns_resolver.as_ref(),
-                    self.routed_dns,
-                    &owner_services.bundle.active_tun_subnets,
-                ).await?;
-                let primary_stack_observer = spawned.stacks.first()
-                    .ok_or_else(|| io::Error::other("TUN startup produced no TCP stacks"))?
-                    .observer();
-                Ok((spawned, tun_detour_targets, primary_stack_observer))
-            }.await;
-            let (spawned, tun_detour_targets, primary_stack_observer) = match startup {
-                Ok(value) => value,
-                Err(error) => {
-                    stop.request();
-                    self.authority.stop();
-                    return Err(owner_services.rollback_start(monitor, self.policy, error).await);
-                }
-            };
-            let SpawnedTunStacks { stacks, tcp_receivers, udp_channels, icmp_channels, active_devices } = spawned;
-            let bundle = &owner_services.bundle;
-            #[cfg(any(
-                feature = "transport-anytls",
-                feature = "transport-grpc",
-                feature = "transport-mkcp"
-            ))]
-            let transports = &owner_services.transports;
-            let monitor_observer = monitor.as_ref().map(NetworkMonitor::observer);
-            let configured_dns_observer = owner_services.configured_owner
-                .as_ref().map(crate::config_driven_dns::ConfiguredNetworkOwner::observer);
-            if let Some(obs) = configured_dns_observer.clone() {
-                self.api_bridge.set_dns_observer(obs);
-            }
-            let api_addrs = owner_services.api_server.as_ref()
-                .map_or_else(|| Box::new([]) as Box<[_]>, |srv| srv.addrs().into());
-            let primary_dns = active_devices.first().and_then(|d| d.dns.clone());
-            let extra_stack_observers: Vec<TunTcpObserver> =
-                stacks.iter().skip(1).map(TunTcpHandle::observer).collect();
-            let route_mode = Arc::clone(&bundle.route_mode);
-            let log_runtime = Arc::clone(&bundle.log_runtime);
-            let mut core = TunCore {
-                stop,
-                state: Arc::new(Mutex::new(TunCoreState::default())),
-                udp_state: Arc::new(Mutex::new(crate::tun_udp::UdpState::default())),
-                dns: primary_dns,
-                stack: primary_stack_observer,
-                extra_stacks: extra_stack_observers,
-                authority: self.authority.clone(),
-                platform: self.platform.clone(),
-                monitor_observer,
-                configured_dns_observer,
-                native_counters: Arc::clone(&bundle.io_counters),
-                registry: Arc::downgrade(&bundle.registry),
-                dispatcher_counters: Arc::clone(&bundle.counters),
-                stats: Arc::clone(&bundle.stats),
-                route_mode,
-                log_runtime: Arc::clone(&log_runtime),
-                api_addrs,
-                listener_addrs: Box::new([]),
-                api_bridge: self.api_bridge,
-                #[cfg(feature = "transport-anytls")]
-                anytls_observers: transports.anytls_observers(),
-                #[cfg(feature = "transport-grpc")]
-                grpc_monitor: transports.grpc_monitor(),
-                #[cfg(feature = "transport-mkcp")]
-                mkcp_monitor: transports.mkcp_monitor(),
-                owner: None,
-            };
-            let owner_stop = core.stop.clone();
-            let wireguard = if bundle.wireguard_endpoints.is_empty() {
-                None
-            } else {
-                let dns_hijack = self
-                    .routed_dns
-                    .then(|| {
-                        bundle.resolution_backend.configured_slot().map(|slot| {
-                            crate::tun_dns::SocketDnsHijack::new(
-                                slot,
-                                self.authority.clone(),
-                                self.dns_query_timeout,
-                            )
-                        })
-                    })
-                    .flatten();
-                Some(crate::wireguard::WireguardStartServices {
-                    tcp_dispatcher: Arc::clone(&bundle.dispatcher),
-                    udp_dispatcher: bundle.udp.clone(),
-                    dns_hijack,
-                    icmp_router: Arc::clone(&bundle.icmp_router),
-                    outbound_tags: Arc::clone(&bundle.outbound_tags),
-                })
-            };
-            let per_device_detours: Box<[Option<TunDeviceDispatchOverride>]> = tun_detour_targets
-                .iter()
-                .map(|target_idx| {
-                    let target_idx = (*target_idx)?;
-                    let cohosted = self.cohosted_inbounds.as_ref()?;
-                    let det = cohosted.build_detour_services_for_target(target_idx);
-                    Some(TunDeviceDispatchOverride {
-                        dispatcher: Arc::clone(&det.tcp_dispatcher),
-                        udp: det.udp_dispatcher.clone(),
-                    })
-                })
-                .collect();
-            let (default_dispatcher, default_udp) = if let [Some(ov)] = &*per_device_detours {
-                (Arc::clone(&ov.dispatcher), ov.udp.clone())
-            } else {
-                (Arc::clone(&bundle.dispatcher), bundle.udp.clone())
-            };
-            let dispatch_bundle = TunOwnerDispatchBundle {
-                udp: default_udp,
-                streams: bundle.streams.clone(),
-                dispatcher: default_dispatcher,
-                per_device: per_device_detours,
-                registry: Arc::clone(&bundle.registry),
-                resource_budgets: Arc::clone(&bundle.resource_budgets),
-            };
-            let (ready, started) = tokio::sync::oneshot::channel();
-            let owner_state = Arc::clone(&core.state);
-            let owner_udp_state = Arc::clone(&core.udp_state);
-            core.owner = Some(tokio::spawn(async move {
-                // A failed handoff, a late listener failure and a successful start
-                // all converge on the same packet, service and pool teardown.
-                let activation = owner_services
-                    .activate(
-                        owner_stop.cancellation.clone(),
-                        wireguard,
-                        self.cohosted_inbounds,
-                        reverse_handoff,
-                        self.local_time,
-                    )
-                    .await;
-                #[cfg(test)]
-                let activation = activation.and_then(|addresses| {
-                    if self.fail_after_local_time_start && owner_services.has_time_zone() {
-                        Err(io::Error::other("injected failure after timezone startup"))
-                    } else {
-                        Ok(addresses)
-                    }
-                });
-                if activation.is_ok() {
-                    owner_services.activate_dns_ingress();
-                } else {
-                    owner_stop.request();
-                }
-                if ready.send(activation).is_err() {
-                    owner_stop.request();
-                }
-                Box::pin(run_owner(
-                    dispatch_bundle,
-                    self.authority,
-                    self.policy,
-                    monitor,
-                    stacks,
-                    tcp_receivers,
-                    owner_stop,
-                    owner_state,
-                    udp_channels,
-                    icmp_channels,
-                    owner_udp_state,
-                    active_devices,
-                    owner_services,
-                ))
-                .await
-            }));
-            let activation = started
-                .await
-                .unwrap_or_else(|err| Err(io::Error::other(err)))
-                .and_then(|addresses| {
-                    core.stop.activate_packets()?;
-                    Ok(addresses)
-                });
-            match activation {
-                Ok(addresses) => core.listener_addrs = addresses,
-                Err(error) => {
-                    if !matches!(core.stop().await, Ok(report) if report.cleanup_clean) {
-                        log_runtime.emit_runtime(
-                            weneed_config_adapter::NativeLogLevel::Warn,
-                            "core",
-                            "TUN cleanup did not finish cleanly after owner startup failed",
-                        );
-                    }
-                    return Err(error);
-                }
-            }
-            log_runtime.emit_runtime(
-                weneed_config_adapter::NativeLogLevel::Info,
-                "core",
-                "tun core started",
-            );
-            Ok(core)
-        })
-    }
 }
 
 /// Sole runtime owner. Drop requests stop; `stop` provides the join receipt.
@@ -1403,6 +1083,7 @@ impl Drop for TunCore {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeTunHostMeta {
+    pub(crate) startup: TunStartup,
     pub(crate) api_bridge: Arc<crate::api_runtime::ApiControlBridge>,
     pub(crate) api_handoff: Arc<OnceLock<crate::api_runtime::ApiHandoffHandle>>,
     pub(crate) updates: Option<crate::rule_set_manager::UpdateLease>,
@@ -1450,6 +1131,7 @@ impl PreparedSystemTunCore<RuntimeTunHostMeta> for PreparedTunCore {
             log_runtime: self.log_runtime_arc(),
             live_reload: self.live_reload_arc(),
             host_meta: RuntimeTunHostMeta {
+                startup: self.startup.clone(),
                 api_bridge: self.api_bridge_arc(),
                 api_handoff: Arc::clone(&self.api_handoff),
                 updates: self.rule_sets.as_ref().map(|rules| rules.updates.clone()),

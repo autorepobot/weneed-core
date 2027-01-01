@@ -484,8 +484,8 @@ impl<M: Send + 'static> PreparedLinuxSystemTun<M> {
                     log_runtime,
                 })
             }
-            Err(error) => Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
-                error.kind(),
+            Err(error) => Err(crate::tun_hooks::SystemTunStartFailure::roll_back_io(
+                &error,
                 cancellation.is_cancelled(),
                 || owner.shutdown(),
             )),

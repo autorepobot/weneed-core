@@ -7,9 +7,13 @@ use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
 use weneed_tun_platform::tun_core::{TunDeviceRuntimeSpec, TunDnsConfig, TunUdpConfig};
 
+#[path = "tun_handoff_failures.rs"]
+mod handoff_failures;
+
 #[derive(Default)]
 struct PacketProbe {
     fail: AtomicBool,
+    access: AtomicUsize,
     closes: AtomicUsize,
     closed: Notify,
 }
@@ -22,6 +26,7 @@ impl PacketIo for TestDevice {
     }
 
     fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.0.access.fetch_add(1, Ordering::Relaxed);
         if self.0.fail.load(Ordering::Acquire) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -29,6 +34,7 @@ impl PacketIo for TestDevice {
     }
 
     fn try_send(&mut self, _: &[u8]) -> io::Result<()> {
+        self.0.access.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

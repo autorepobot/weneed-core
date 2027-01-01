@@ -166,6 +166,9 @@ async fn native_dispatch_panic_sends_rst_and_balances_owned_resources() {
     client.stop().await.unwrap();
 }
 
+#[path = "tun_start_ownership.rs"]
+mod start_ownership;
+
 struct EmptyPacketIo(Arc<AtomicUsize>);
 impl PacketIo for EmptyPacketIo {
     fn mtu(&self) -> usize {
@@ -297,6 +300,23 @@ async fn ordinary_start_stop_closes_backend_once() {
     assert!(authority.snapshot().stopped);
 }
 
+async fn assert_single_close(authority: &crate::NetworkAuthority, closed: Arc<AtomicUsize>) {
+    // The device holds the sole other strong reference. Observe its release
+    // before consuming the counter, so a second close cannot occur later.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !authority.snapshot().stopped || Arc::strong_count(&closed) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!(
+        "TUN owner still active: stopped={}, handles={}, closes={}",
+        authority.snapshot().stopped, Arc::strong_count(&closed), closed.load(Ordering::Acquire),
+    ));
+    let retired = Arc::try_unwrap(closed).expect("backend no longer owns a handle");
+    assert_eq!(retired.into_inner(), 1);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn dropping_pending_start_future_cancels_owner_and_closes_backend_once() {
     let prepared = prepare_direct();
@@ -313,17 +333,7 @@ async fn dropping_pending_start_future_cancels_owner_and_closes_backend_once() {
     assert!(!authority.snapshot().stopped);
     assert_eq!(closed.load(Ordering::SeqCst), 0);
     drop(starting);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !authority.snapshot().stopped || closed.load(Ordering::SeqCst) != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // Give any duplicate cleanup path a chance to run before asserting exactly
-    // once, rather than accepting the first close observation alone.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_single_close(&authority, closed).await;
 }
 
 #[cfg(any(windows, unix))]
@@ -487,15 +497,7 @@ async fn tun_dns_configured_owner_start_failure_unpolled_polled_cancel_and_stop(
         assert!(starting.as_mut().poll(&mut context).is_pending());
     }
     drop(starting);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !authority.snapshot().stopped || closed.load(Ordering::SeqCst) != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_single_close(&authority, closed).await;
 
     let closed = Arc::new(AtomicUsize::new(0));
     let core = prepare_dns()

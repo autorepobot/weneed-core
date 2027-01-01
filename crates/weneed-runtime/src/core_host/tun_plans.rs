@@ -95,6 +95,7 @@ where
     let ntp_clock = out.live_reload.ntp_clock();
     let shared = Arc::new(
         CoreShared::new()
+            .with_tun_startup(out.host_meta.startup)
             .with_stats(out.host_meta.stats)
             .with_event_bus(out.event_bus)
             .with_resource_budgets(out.resource_budgets, out.configured_limits),
@@ -121,6 +122,7 @@ where
 
 #[cfg(all(unix, feature = "tun-tcp"))]
 pub(super) struct SystemTunPlanMeta {
+    pub(super) startup: crate::tun_runtime_bridge::TunStartup,
     pub(super) local_addrs: Box<[SocketAddr]>,
     pub(super) api_addrs: Box<[SocketAddr]>,
     pub(super) acme_addrs: Box<[SocketAddr]>,
@@ -148,6 +150,7 @@ pub(super) fn assemble_unix_system_tun_plan(
     let ntp_clock = meta.live_reload.ntp_clock();
     let shared = Arc::new(
         CoreShared::new()
+            .with_tun_startup(meta.startup)
             .with_stats(meta.stats)
             .with_event_bus(meta.event_bus)
             .with_resource_budgets(meta.resource_budgets, meta.configured_limits),
@@ -233,6 +236,7 @@ where
         platform,
         policy,
         SystemTunPlanMeta {
+            startup: out.host_meta.startup,
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
@@ -299,6 +303,7 @@ where
         platform,
         policy,
         SystemTunPlanMeta {
+            startup: out.host_meta.startup,
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
@@ -365,6 +370,7 @@ where
         platform,
         policy,
         SystemTunPlanMeta {
+            startup: out.host_meta.startup,
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,
@@ -431,6 +437,7 @@ where
         platform,
         policy,
         SystemTunPlanMeta {
+            startup: out.host_meta.startup,
             local_addrs: out.local_addrs,
             api_addrs: out.api_addrs,
             acme_addrs: out.acme_addrs,

@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     ActiveIcmpChannel, ActiveTunDevice, ActiveUdpChannel, CoreStop, FlowOwner, TunCoreReport,
-    TunCoreState, TunFlowOutcome, TunFlowRecord, TunNativeResources, TunOwnerDispatchBundle,
+    TunCoreState, TunFlowOutcome, TunFlowRecord, TunOwnerDispatchBundle,
     joined, upload_identity,
 };
 
@@ -339,44 +339,17 @@ pub async fn run_owner(
     let cleanup_clean = !shutdown_bound_exceeded
         && !dns_owner_failed
         && !dns_drain_timed_out
-        && aux.configured_dns_joined
-        && aux
-            .configured_dns
-            .as_ref()
-            .and_then(weneed_dns::ConfiguredNetworkReport::quic_drain)
-            .is_none_or(|q| q.clean)
-        && aux.dns_ingress_clean
-        && aux.background_clean
+        && aux.audit_cleanup(network_monitor.as_ref()).is_ok()
         && dns_clean
         && udp.clean()
         && network_active_leases == 0
         && !drain_timed_out
-        && aux.cohosted_clean
         && packet_error.is_none()
-        && aux.registry_entries == 0
-        && aux.raw_io == 0
         && snapshot.task_panics == 0
-        && aux.native_resources == TunNativeResources::default()
         && snapshot.active == 0
         && snapshot.tasks_started == snapshot.tasks_finished
         && snapshot.tasks_started == snapshot.tasks_joined
-        && all_stacks_clean
-        && network_monitor.as_ref().is_none_or(|s| {
-            s.stopped && s.worker_joined && !s.worker_panicked && s.pending_registrations == 0
-        });
-    #[cfg(feature = "transport-xhttp")]
-    let cleanup_clean = cleanup_clean && aux.xhttp_tcp_clean;
-    #[cfg(feature = "transport-grpc")]
-    let cleanup_clean = cleanup_clean
-        && aux.grpc.is_none_or(weneed_protocols::grpc_client::GrpcClientSnapshot::clean);
-    #[cfg(feature = "transport-anytls")]
-    let cleanup_clean = cleanup_clean
-        && aux.anytls_pool.iter().all(weneed_protocols::anytls_client::AnyTlsPoolSnapshot::clean);
-    #[cfg(feature = "transport-mkcp")]
-    let cleanup_clean = cleanup_clean && aux.mkcp.is_none_or(crate::mkcp::MkcpClientSnapshot::clean);
-    #[cfg(feature = "quic")]
-    let cleanup_clean =
-        cleanup_clean && aux.quic.is_none_or(weneed_protocols::QuicTransportSnapshot::clean);
+        && all_stacks_clean;
     TunCoreReport {
         dns: dns_report,
         configured_dns: aux.configured_dns,

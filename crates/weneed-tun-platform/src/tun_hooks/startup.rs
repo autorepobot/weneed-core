@@ -33,6 +33,84 @@ pub struct SystemTunRollback {
     pub outcome: SystemTunRollbackOutcome,
 }
 
+/// Internal carrier for the runtime-to-adapter boundary. The original
+/// error remains the cause; diagnostics never decide whether reuse is safe.
+#[derive(Debug)]
+struct CoreStartError {
+    primary: io::Error,
+    rollback: SystemTunRollback,
+    cleanup: Option<io::Error>,
+}
+
+impl fmt::Display for CoreStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.primary.fmt(f)?;
+        if let Some(cleanup) = &self.cleanup {
+            write!(f, "; TUN startup rollback was not clean ({cleanup})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CoreStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
+}
+
+/// The host can win the publication gate before its cancellation token
+/// is signalled. Only inspect the primary cause in our own typed carriers.
+fn cancelled_at_publication(mut error: &io::Error) -> bool {
+    while let Some(inner) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CoreStartError>())
+    {
+        error = &inner.primary;
+    }
+    error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<SystemTunStartError>())
+        == Some(&SystemTunStartError::Cancelled)
+}
+
+impl SystemTunRollback {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_start_error(error: &io::Error) -> Option<Self> {
+        error
+            .get_ref()?
+            .downcast_ref::<CoreStartError>()
+            .map(|inner| inner.rollback)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn attach(self, primary: io::Error, cleanup: Option<io::Error>) -> io::Error {
+        let rollback =
+            Self::from_start_error(&primary).map_or(self, |earlier| earlier.combine(self));
+        io::Error::new(
+            primary.kind(),
+            CoreStartError {
+                primary,
+                rollback,
+                cleanup,
+            },
+        )
+    }
+
+    fn combine(self, other: Self) -> Self {
+        use SystemTunRollbackOutcome::{Complete, Incomplete, Panicked};
+        Self {
+            started_at: self.started_at.min(other.started_at),
+            outcome: match (self.outcome, other.outcome) {
+                (Panicked, _) | (_, Panicked) => Panicked,
+                (Incomplete, _) | (_, Incomplete) => Incomplete,
+                (Complete, Complete) => Complete,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SystemTunStartFailure {
     pub cause: SystemTunStartError,
@@ -50,6 +128,25 @@ impl From<SystemTunStartError> for SystemTunStartFailure {
 }
 
 impl SystemTunStartFailure {
+    /// Internal adapter entry. A failed core start has no running handle,
+    /// but its completed rollback still counts against the host deadline.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn roll_back_io(
+        error: &io::Error,
+        cancelled: bool,
+        shutdown: impl FnOnce() -> Result<(), SystemTunShutdownError>,
+    ) -> Self {
+        let cancelled = cancelled || cancelled_at_publication(error);
+        let mut failure = Self::roll_back(error.kind(), cancelled, shutdown);
+        if let Some(inner) = SystemTunRollback::from_start_error(error)
+            && let Some(outer) = failure.rollback
+        {
+            failure.rollback = Some(inner.combine(outer));
+        }
+        failure
+    }
+
     /// Run rollback before returning control to the caller. The owner is
     /// consumed once and a panic never permits a second shutdown attempt.
     #[must_use]
@@ -95,6 +192,10 @@ impl std::error::Error for SystemTunStartFailure {
         Some(&self.cause)
     }
 }
+
+#[cfg(test)]
+#[path = "rollback_tests.rs"]
+mod rollback_tests;
 
 #[cfg(test)]
 mod tests {

@@ -66,8 +66,18 @@ impl CoreStop {
     /// # Errors
     /// Activation cannot race past an earlier stop or repeat a publication.
     pub fn activate_packets(&self) -> io::Result<()> {
-        self.lifecycle
-            .compare_exchange(0, Self::PACKETS_READY, Ordering::AcqRel, Ordering::Acquire)
+        // An external owner can stop the authority directly. A snapshot
+        // followed by the CAS would leave a gap between those two events.
+        self.authority
+            .with_local_publication(|| {
+                self.lifecycle.compare_exchange(
+                    0,
+                    Self::PACKETS_READY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+            })
+            .map_err(|error| io::Error::new(io::ErrorKind::Interrupted, error))?
             .map(|_| ())
             .map_err(|previous| {
                 if previous & Self::STOP_REQUESTED != 0 {

@@ -10,6 +10,8 @@
 #[cfg(feature = "tun-tcp")]
 mod startup;
 #[cfg(feature = "tun-tcp")]
+mod cleanup;
+#[cfg(feature = "tun-tcp")]
 pub use startup::{
     StartedSystemTun, SystemTunRollback, SystemTunRollbackOutcome, SystemTunStartFailure,
 };

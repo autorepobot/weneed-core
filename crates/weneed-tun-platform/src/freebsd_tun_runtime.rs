@@ -952,10 +952,13 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
             Err(error) => {
                 let cancelled = cancellation.is_cancelled();
                 if error.kind() != io::ErrorKind::Interrupted || !cancelled {
-                    eprintln!("ERROR [freebsd-tun] startup failed: {error}");
+                    crate::log_runtime::emit_global_runtime_warn(
+                        "tun.freebsd",
+                        &format!("FreeBSD TUN startup failed: {error}"),
+                    );
                 }
-                Err(crate::tun_hooks::SystemTunStartFailure::roll_back(
-                    error.kind(),
+                Err(crate::tun_hooks::SystemTunStartFailure::roll_back_io(
+                    &error,
                     cancelled,
                     || owner.shutdown(),
                 ))

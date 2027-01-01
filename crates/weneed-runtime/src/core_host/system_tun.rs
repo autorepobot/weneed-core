@@ -128,6 +128,10 @@ impl Service {
 }
 
 #[cfg(test)]
+#[path = "../unit_tests/inline/tun_host_startup.rs"]
+mod startup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core_host::CoreOwned;

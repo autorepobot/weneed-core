@@ -1494,6 +1494,30 @@ impl NetworkAuthority {
         Ok(operation())
     }
 
+    /// Publish a local host resource while the owning authority is still running.
+    /// This serializes the final in-memory transition with stop. The callback
+    /// must not block or re-enter the authority.
+    ///
+    /// A host may start without a usable route. Outbound connections must
+    /// still pass their own path, resolver and source checks.
+    ///
+    /// # Errors
+    /// Returns [`NetworkAdmissionError::Stopped`] once shutdown has begun.
+    pub fn with_local_publication<T>(
+        &self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, NetworkAdmissionError> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return Err(NetworkAdmissionError::Stopped);
+        }
+        Ok(publish())
+    }
+
     /// Serialize one nonblocking IO step of an established path-bound resource.
     /// A valid old binding survives a change in the selected default path.
     ///
