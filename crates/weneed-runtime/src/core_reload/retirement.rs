@@ -38,8 +38,18 @@ impl DrainingGeneration {
             .kind != ReloadOverlapKind::None
     }
 
-    pub(super) fn blocks(&self, candidate: &ReloadBindInventory, allow_interruption: bool) -> bool {
-        (self.protected || !allow_interruption) && self.conflicts(candidate)
+    pub(super) fn conflicting_owner(
+        &self,
+        candidate: &ReloadBindInventory,
+        allow_interruption: bool,
+    ) -> Result<Option<super::CoreControl>, super::CoreReloadError> {
+        if !self.conflicts(candidate) {
+            return Ok(None);
+        }
+        if self.protected || !allow_interruption {
+            return Err(super::CoreReloadError::Blocked(super::CoreReloadBlock::ProtectedGeneration));
+        }
+        Ok(Some(self.instance.control()))
     }
 }
 
@@ -94,6 +104,7 @@ impl CoreReloadHost {
         allow_interruption: bool,
     ) {
         self.listeners.installed(&mut self.last_recovery);
+        self.instance_generation = self.instance_generation.saturating_add(1);
         let previous = std::mem::replace(&mut self.active_lifecycle, lifecycle);
         let Some(mut old) = self.active.replace(instance) else {
             return;
@@ -104,8 +115,9 @@ impl CoreReloadHost {
         // This applies even to disjoint sockets. Otherwise an old listener can
         // replenish a supposedly draining generation with new connections.
         control.stop_accepting_listeners();
-        let stop_now = !control.has_active_sessions()
-            || (allow_interruption && previous.reload_drain_secs == 0);
+        let interrupt = allow_interruption && previous.reload_drain_secs == 0;
+        let stop_now = (interrupt || !control.has_active_sessions())
+            && control.try_finish_reverse_reload(interrupt);
         // A removed listener held by retired_api can reply independently.
         // This host cannot release that ownership while joining the old core.
         if stop_now && !control.api_handoff_handle()

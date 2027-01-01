@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::{BTreeMap, HashMap, btree_map::Entry as MapEntry};
+use std::collections::{BTreeMap, btree_map::Entry as MapEntry};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,15 +18,8 @@ use super::{
 };
 use weneed_protocols::udp_hooks::{
     FullConeReplyPath, UdpFullConeOpen, UdpFullConeReader, UdpFullConeWriter, UdpOpen, UdpReader,
-    UdpWriter,
+    UdpIngressRoute, UdpIngressTable, UdpWriter,
 };
-
-const ROUTE_BUCKET_CACHE_LIMIT: usize = 4096;
-
-type RouteBucketCache = HashMap<
-    (SocketAddr, SocketAddr, Option<Box<str>>, Option<u8>),
-    Option<weneed_protocols::udp_hooks::UdpRouteBucket>,
->;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum NatMapKey {
@@ -66,7 +59,7 @@ enum NatSessionKey {
     // No udpNat policy: a connected socket belongs to exactly one endpoint pair.
     Connected(SocketAddr, SocketAddr),
     Mapped {
-        outbound_index: Option<usize>,
+        owner: u64,
         filtering: NativeTunUdpNatPolicy,
         nat: NatMapKey,
     },
@@ -114,6 +107,7 @@ enum Writer {
 
 struct NatDatagram {
     destination: SocketAddr,
+    route: Option<Arc<UdpIngressRoute>>,
     payload: Payload,
 }
 
@@ -155,12 +149,15 @@ async fn sleep_idle_or_pending(deadline: Option<tokio::time::Instant>) {
 fn joined_nat(
     result: Result<(NatSessionKey, TunUdpRecord), tokio::task::JoinError>,
     sessions: &mut BTreeMap<NatSessionKey, NatEntry>,
+    routes: &mut UdpIngressTable,
     state: &SharedState,
 ) {
     update(state, |s| {
         s.snapshot.tasks_joined += 1;
         match result {
             Ok((key, record)) => {
+                routes.retire(record.id);
+                s.snapshot.reports_completed = s.snapshot.reports_completed.saturating_add(1);
                 if sessions
                     .get(&key)
                     .is_some_and(|entry| entry.id == record.id)
@@ -183,7 +180,14 @@ fn joined_nat(
             Err(error) => {
                 s.snapshot.task_panics += usize::from(error.is_panic());
                 s.snapshot.failed_sessions += 1;
-                sessions.retain(|_, entry| !entry.sender.is_closed());
+                sessions.retain(|_, entry| {
+                    if entry.sender.is_closed() {
+                        routes.retire(entry.id);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
     });
@@ -192,6 +196,7 @@ fn joined_nat(
 struct NatSessionArgs {
     id: u64,
     nat_key: NatSessionKey,
+    route: Option<Arc<UdpIngressRoute>>,
     initial_target: SocketAddr,
     initial_payload: Vec<u8>,
     initial_dscp: Option<u8>,
@@ -218,6 +223,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
     let NatSessionArgs {
         id,
         nat_key,
+        route,
         initial_target,
         initial_payload,
         initial_dscp,
@@ -284,7 +290,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
         let scope = identity.as_ref().map(|identity| identity.scope);
         if let Some(policy) = policy {
             dispatcher
-                .open_full_cone_udp(
+                .open_routed_udp(
                     dispatcher.clone(),
                     weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
                         logical,
@@ -300,6 +306,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                         initial_payload: Some(&initial_payload),
                         dscp: initial_dscp,
                     },
+                    route,
                     &stop,
                 )
                 .await
@@ -600,7 +607,7 @@ async fn nat_session(args: NatSessionArgs) -> (NatSessionKey, TunUdpRecord) {
                     Writer::Connected(writer) => writer.send(&dgram.payload.bytes).await,
                     Writer::Mapped(writer) => {
                         writer
-                            .send_to(&dgram.payload.bytes, dgram.destination)
+                            .send_routed(&dgram.payload.bytes, dgram.destination, dgram.route.as_deref())
                             .await
                     }
                 };
@@ -776,8 +783,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
     let mut sessions: BTreeMap<NatSessionKey, NatEntry> = BTreeMap::new();
     let mut tasks: JoinSet<(NatSessionKey, TunUdpRecord)> = JoinSet::new();
     let mut dns_tasks = JoinSet::new();
-    let mut route_bucket_cache: RouteBucketCache = HashMap::new();
-    let mut cached_group_epoch = nat.map_or(0, |_| dispatcher.group_selection_epoch());
+    let mut routes = UdpIngressTable::default();
     let mut next_id = 0u64;
     loop {
         if stop.is_cancelled() {
@@ -786,12 +792,16 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
         tokio::select! {
             biased;
             () = stop.cancelled() => break,
-            result = tasks.join_next(), if !tasks.is_empty() => if let Some(result) = result { joined_nat(result, &mut sessions, &state); },
+            result = tasks.join_next(), if !tasks.is_empty() => if let Some(result) = result { joined_nat(result, &mut sessions, &mut routes, &state); },
             result = dns_tasks.join_next(), if !dns_tasks.is_empty() => {
                 if result.is_some_and(|result| result.is_err()) { update(&state, |s| { s.snapshot.task_panics += 1; }); }
             },
             reply = replies.recv() => if let Some(reply) = reply {
                 if sessions.get(&reply.key).is_none_or(|entry| entry.id != reply.id || entry.sender.is_closed()) {
+                    update(&state, |s| s.snapshot.stale_replies += 1);
+                    continue;
+                }
+                if routes.stale_alias(reply.id, reply.reply_source) {
                     update(&state, |s| s.snapshot.stale_replies += 1);
                     continue;
                 }
@@ -817,6 +827,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                     });
                     continue;
                 }
+                let mut decision = None;
                 let nat_key = if let Some(nat_cfg) = nat {
                     let identity = dns
                         .as_ref()
@@ -829,128 +840,118 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         update(&state, |s| s.snapshot.blocked_datagrams += 1);
                         continue;
                     }
-                    let current_epoch = dispatcher.group_selection_epoch();
-                    if current_epoch != cached_group_epoch {
-                        route_bucket_cache.clear();
-                        cached_group_epoch = current_epoch;
-                    }
-                    let dst_canon = SocketAddr::new(
-                        datagram.destination.ip().to_canonical(),
-                        datagram.destination.port(),
+                    let dst = SocketAddr::new(datagram.destination.ip().to_canonical(), datagram.destination.port());
+                    let logical = weneed_routing_core::Destination::new(
+                        weneed_routing_core::Network::Udp,
+                        identity.as_ref().map_or_else(
+                            || weneed_routing_core::Host::Ip(dst.ip()),
+                            |name| weneed_routing_core::Host::Domain(name.domain.clone()),
+                        ),
+                        dst.port(),
                     );
-                    let cache_key = (
-                        datagram.source,
-                        dst_canon,
-                        identity.as_ref().map(|id_ref| Box::<str>::from(id_ref.domain.as_str())),
-                        datagram.dscp,
-                    );
-                    let bucket_opt = if let Some(&cached) = route_bucket_cache.get(&cache_key) {
-                        cached
-                    } else {
-                        let logical = weneed_routing_core::Destination::new(
-                            weneed_routing_core::Network::Udp,
-                            identity.as_ref().map_or_else(
-                                || weneed_routing_core::Host::Ip(dst_canon.ip()),
-                                |id_ref| weneed_routing_core::Host::Domain(id_ref.domain.clone()),
-                            ),
-                            dst_canon.port(),
-                        );
-                        let bucket_deadline = Instant::now()
-                            .checked_add(establishment_timeout)
-                            .unwrap_or_else(Instant::now);
-                        let resolved = tokio::select! {
-                            biased;
-                            () = stop.cancelled() => break,
-                            res = tokio::time::timeout(
-                                establishment_timeout,
-                                dispatcher.resolve_udp_route_bucket(
-                                    weneed_protocols::udp_hooks::UdpRouteBucketRequest {
-                                        logical,
-                                        base_mapping: nat_cfg.mapping,
-                                        base_filtering: nat_cfg.filtering,
-                                        deadline: bucket_deadline,
-                                        scope: identity.as_ref().map(|id_ref| id_ref.scope),
-                                        source: Some(datagram.source),
-                                        inbound: inbound.clone(),
-                                        principal: weneed_routing_core::InboundPrincipal::default(),
-                                        initial_payload: Some(&datagram.payload),
-                                        dscp: datagram.dscp,
-                                    },
-                                    &stop,
-                                ),
-                            ) => res,
-                        };
-                        match (resolved, dns.as_ref()) {
-                            (Ok(Ok(bucket)), _) => {
-                                if route_bucket_cache.len() >= ROUTE_BUCKET_CACHE_LIMIT {
-                                    route_bucket_cache.clear();
-                                }
-                                route_bucket_cache.insert(cache_key, bucket);
-                                bucket
+                    let deadline = Instant::now().checked_add(establishment_timeout)
+                        .unwrap_or_else(Instant::now);
+                    let request = weneed_protocols::udp_hooks::UdpFullConeOpenRequest {
+                        logical,
+                        raw_target: Some(dst),
+                        mapping: nat_cfg.mapping,
+                        filtering: nat_cfg.filtering,
+                        deadline: identity.as_ref().map_or(deadline, |name| deadline.min(name.valid_until)),
+                        scope: identity.as_ref().map(|name| name.scope),
+                        source: Some(datagram.source),
+                        inbound: inbound.clone(),
+                        principal: weneed_routing_core::InboundPrincipal::default(),
+                        dns: dns.clone(),
+                        initial_payload: Some(&datagram.payload),
+                        dscp: datagram.dscp,
+                    };
+                    let resolved = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break,
+                        result = tokio::time::timeout(
+                            establishment_timeout, routes.select(dispatcher.as_ref(), &request, &stop),
+                        ) => result,
+                    };
+                    let selected = match (resolved, dns.as_ref()) {
+                        (Ok(Ok(selected)), _) => selected,
+                        (
+                            Ok(Err(UdpDispatchError::Dispatch(
+                                crate::TcpDispatchError::DnsIntercept,
+                            ))),
+                            Some(dns),
+                        ) => {
+                            if dns_tasks.len() >= dns.max_requests() {
+                                dns.capacity_drop();
+                            } else {
+                                let dns = dns.clone();
+                                let stop = stop.clone();
+                                let outgoing = outgoing.clone();
+                                dns_tasks.spawn(async move {
+                                    dns.answer_udp(
+                                        datagram.source,
+                                        datagram.destination,
+                                        &datagram.payload,
+                                        &outgoing,
+                                        &stop,
+                                    )
+                                    .await;
+                                });
                             }
-                            (
-                                Ok(Err(UdpDispatchError::Dispatch(
-                                    crate::TcpDispatchError::DnsIntercept,
-                                ))),
-                                Some(dns),
-                            ) => {
-                                if dns_tasks.len() >= dns.max_requests() {
-                                    dns.capacity_drop();
-                                } else {
-                                    let dns = dns.clone();
-                                    let stop = stop.clone();
-                                    let outgoing = outgoing.clone();
-                                    dns_tasks.spawn(async move {
-                                        dns.answer_udp(
-                                            datagram.source,
-                                            datagram.destination,
-                                            &datagram.payload,
-                                            &outgoing,
-                                            &stop,
-                                        )
-                                        .await;
-                                    });
-                                }
-                                continue;
-                            }
-                            (
-                                Ok(Err(UdpDispatchError::Dispatch(
-                                    crate::TcpDispatchError::RouteRejected,
-                                ))),
-                                _,
-                            ) => {
-                                let _ = outgoing.try_send_port_unreachable(
-                                    datagram.source,
-                                    datagram.destination,
-                                    &datagram.payload,
-                                );
-                                update(&state, |s| s.snapshot.blocked_datagrams += 1);
-                                continue;
-                            }
-                            (Ok(Err(_)) | Err(_), _) => {
-                                update(&state, |s| s.snapshot.blocked_datagrams += 1);
-                                continue;
-                            }
+                            continue;
+                        }
+                        (
+                            Ok(Err(UdpDispatchError::Dispatch(
+                                crate::TcpDispatchError::RouteRejected,
+                            ))),
+                            _,
+                        ) => {
+                            let rejected = outgoing.try_send_port_unreachable(
+                                datagram.source,
+                                datagram.destination,
+                                &datagram.payload,
+                            );
+                            update(&state, |s| {
+                                s.snapshot.blocked_datagrams += 1;
+                                s.snapshot.response_drops += u64::from(rejected.is_err());
+                            });
+                            continue;
+                        }
+                        (Ok(Err(_)) | Err(_), _) => {
+                            update(&state, |s| s.snapshot.blocked_datagrams += 1);
+                            continue;
                         }
                     };
-                    let (outbound_index, effective_mapping, effective_filtering) = match bucket_opt {
-                        Some(b) => (Some(b.outbound_index), b.mapping, b.filtering),
-                        None => (None, nat_cfg.mapping, nat_cfg.filtering),
-                    };
-                    NatSessionKey::Mapped {
-                        outbound_index,
-                        filtering: effective_filtering,
-                        nat: NatMapKey::from_policies(
-                            effective_mapping,
-                            datagram.source,
-                            datagram.destination,
-                        ),
+                    if let Some(budgets) = resource_budgets.as_ref()
+                        && !routes.has_destination_room(&selected, budgets.max_udp_destinations_per_session())
+                    {
+                        update(&state, |s| s.snapshot.capacity_drops += 1);
+                        continue;
                     }
+                    let bucket = selected.bucket();
+                    let key = |owner| NatSessionKey::Mapped {
+                        owner,
+                        filtering: bucket.filtering,
+                        nat: NatMapKey::from_policies(bucket.mapping, datagram.source, dst),
+                    };
+                    let mut current = selected.owner;
+                    if let Some(owner) = current
+                        && sessions.get(&key(owner)).is_none_or(|entry| entry.sender.is_closed())
+                    {
+                        routes.retire(owner);
+                        sessions.remove(&key(owner));
+                        current = None;
+                    }
+                    let Some(owner) = current.or_else(|| next_id.checked_add(1)) else {
+                        update(&state, |s| s.snapshot.capacity_drops += 1);
+                        continue;
+                    };
+                    decision = Some(selected);
+                    key(owner)
                 } else {
                     NatSessionKey::Connected(datagram.source, datagram.destination)
                 };
                 // A closed owner may still have a pending join notification.
-                if sessions.get(&nat_key).is_some_and(|entry| entry.sender.is_closed()) {
+                if decision.is_none() && sessions.get(&nat_key).is_some_and(|entry| entry.sender.is_closed()) {
                     sessions.remove(&nat_key);
                 }
                 if let MapEntry::Vacant(entry) = sessions.entry(nat_key) {
@@ -958,35 +959,21 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         update(&state, |s| s.snapshot.capacity_drops += 1);
                         continue;
                     }
-                    let udp_permit = if let Some(budgets) = resource_budgets.as_ref() {
-                        let Some(p) = budgets.reserve_udp_session() else {
-                            update(&state, |s| s.snapshot.capacity_drops += 1);
-                            continue;
-                        };
-                        Some(p)
-                    } else {
-                        None
-                    };
                     let Some(id) = next_id.checked_add(1) else {
                         update(&state, |s| s.snapshot.capacity_drops += 1);
+                        continue;
+                    };
+                    let Some(guard) = SessionGuard::admit(&state, resource_budgets.as_deref()) else {
                         continue;
                     };
                     next_id = id;
                     let (sender, receiver) = mpsc::channel(config.session_queue_capacity);
                     entry.insert(NatEntry { id, sender });
-                    update(&state, |s| {
-                        s.snapshot.active_sessions += 1;
-                        s.snapshot.tasks_started += 1;
-                        s.snapshot.peak_sessions = s.snapshot.peak_sessions.max(s.snapshot.active_sessions);
-                    });
-                    let guard = SessionGuard {
-                        state: state.clone(),
-                        _permit: udp_permit,
-                    };
                     let header_overhead = if datagram.source.is_ipv6() { 48 } else { 28 };
                     tasks.spawn(nat_session(NatSessionArgs {
                         id,
                         nat_key,
+                        route: decision.as_ref().and_then(|item| item.route.clone()),
                         initial_target: datagram.destination,
                         initial_payload: datagram.payload.clone(),
                         initial_dscp: datagram.dscp,
@@ -1011,12 +998,16 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
                         .sender
                         .try_send(NatDatagram {
                             destination: datagram.destination,
+                            route: decision.as_ref().and_then(|item| item.route.clone()),
                             payload,
                         })
                         .is_err()
                 }) {
                     update(&state, |s| s.snapshot.capacity_drops += 1);
                 } else {
+                    if let Some(selected) = decision && let Some(entry) = sessions.get(&nat_key) {
+                        routes.accepted(selected, entry.id);
+                    }
                     update(&state, |s| s.snapshot.admitted_datagrams += 1);
                 }
             }
@@ -1036,7 +1027,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
             }
         }
         while let Some(result) = tasks.join_next().await {
-            joined_nat(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &mut routes, &state);
         }
     };
     if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
@@ -1049,7 +1040,7 @@ pub async fn run_with_dns_inbound_and_nat(args: TunUdpSupervisorArgs) {
             }
         }
         while let Some(result) = tasks.join_next().await {
-            joined_nat(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &mut routes, &state);
         }
     }
 }

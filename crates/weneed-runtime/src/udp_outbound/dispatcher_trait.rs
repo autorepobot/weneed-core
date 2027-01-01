@@ -12,7 +12,7 @@ use weneed_protocols::udp_hooks::{
     ServerProxyUdpAssociation, ServerUdpOutboundKind, ServerUdpRoutePlan, ServerUdpRouteRequest,
     IcmpEchoRequest, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpOpen,
     UdpDestinationOpenRequest, UdpDirectTargetsRequest, UdpFullConeOpenRequest,
-    UdpOutboundOpenRequest, UdpRouteBucket, UdpRouteBucketRequest,
+    UdpIngressRoute, UdpOutboundOpenRequest, UdpRouteBucket, UdpRouteBucketRequest,
     UnaddressedMultiTargetUdpRequest,
 };
 use weneed_reality_server_flight::CancellationToken;
@@ -492,11 +492,27 @@ where
         let id = req.identifier;
         let seq = req.sequence;
         let payload = req.payload;
-        let join = tokio::task::spawn_blocking(move || {
-            let op = move || {
+        weneed_protocols::udp_hooks::icmp_work::blocking_echo(cancel, deadline, move |window| {
+            let op = || {
+                // A namespace handoff and time spent in the blocking queue
+                // cannot grant the packet a fresh timeout or a new authority.
+                let timeout = match window {
+                    Some(window) => match window.remaining()? {
+                        Some(remaining) => remaining.min(timeout),
+                        None => return Ok(None),
+                    },
+                    None => timeout,
+                };
                 let protect_platform = outbound_platform.clone();
-                let protect_cb =
-                    has_protect.then_some(move |fd: i32| protect_platform.protect_unix_fd(fd));
+                let protect_cb = has_protect.then_some(move |fd: i32| {
+                    protect_platform.protect_unix_fd(fd)?;
+                    if let Some(window) = window
+                        && window.remaining()?.is_none()
+                    {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "ICMP deadline elapsed"));
+                    }
+                    Ok(())
+                });
                 weneed_tun_tcp::send_icmp_echo_with_options(
                     dst_ip,
                     id,
@@ -517,12 +533,7 @@ where
                 return ns.run(op);
             }
             op()
-        });
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "ICMP cancelled")),
-            res = join => res.map_err(io::Error::other)?,
-        }
+        }).await
     }
 
     async fn resolve_server_udp_outbound_kind(
@@ -553,6 +564,7 @@ where
                 })
             }
             _ => Ok(ServerUdpOutboundKind::Proxy {
+                group_cancel: plan.group_cancel.take().map(Arc::new),
                 supports_multi_target: plan.options.udp_connect != Some(true)
                     && self
                         .outbound_supports_multi_target_udp
@@ -578,6 +590,22 @@ where
         self.routes
             .outbound_groups()
             .map_or(0, crate::OutboundGroupRegistry::selection_epoch)
+    }
+
+    fn udp_policy_revision(&self) -> u64 {
+        // Each source advances independently and never decreases within this
+        // dispatcher. Addition retains changes even for a switch back to A.
+        let mode = self.route_modes.as_deref().map_or(0, weneed_routing_core::RouteModeState::revision);
+        self.live_routes.iter().fold(mode, |version, set| version.wrapping_add(set.version()))
+    }
+
+    fn udp_target_lease(
+        &self,
+        address: IpAddr,
+    ) -> Result<Option<Arc<weneed_protocols::udp_hooks::UdpTargetLease>>, UdpDispatchError> {
+        self.routes.fake_ip_registry().map_or(Ok(None), |registry| {
+            weneed_protocols::udp_hooks::UdpTargetLease::observe(&registry, address)
+        })
     }
 
     fn dns_hijack(&self) -> Option<crate::tun_dns::SocketDnsHijack> {
@@ -695,6 +723,27 @@ where
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<UdpOpen, UdpDispatchError>> {
         self.open_inner(UdpOpenRequest::Selected(req), cancel)
+    }
+
+    fn prepare_udp_route<'a>(
+        &'a self,
+        req: &'a UdpFullConeOpenRequest<'a>,
+        cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<Option<UdpIngressRoute>, UdpDispatchError>> {
+        Box::pin(async move { self.select_ingress_route(req, cancel, true).await.map(Some) })
+    }
+
+    fn open_routed_udp<'a>(
+        &'a self,
+        self_arc: Arc<dyn UdpDispatcher>,
+        req: UdpFullConeOpenRequest<'a>,
+        route: Option<Arc<UdpIngressRoute>>,
+        cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<UdpFullConeOpen, UdpDispatchError>> {
+        match route {
+            Some(route) => Box::pin(self.open_selected_ingress(self_arc, req, route, cancel)),
+            None => self.open_full_cone_udp(self_arc, req, cancel),
+        }
     }
 
     fn open_full_cone_udp<'a>(
@@ -907,6 +956,10 @@ where
             };
             if plan.target.port() == 0 {
                 return Err(UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination));
+            }
+            self.project_packet_address(&mut plan, request.deadline, cancel).await?;
+            if matches!(plan.target.host(), Host::Ip(ip) if self.is_fake_ip_for_dns(None, *ip)) {
+                return Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected));
             }
             self.emit_udp_route_accepted_log(
                 &inbound_tag,

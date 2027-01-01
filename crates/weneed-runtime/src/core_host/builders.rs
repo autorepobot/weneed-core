@@ -411,9 +411,11 @@ where
     ///
     /// Returns the first stable capability/reference/resource failure.
     pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
+        let echo_limits = crate::connection_budget::icmp::IcmpLimits::from_config(&self.config);
         let quic_diagnostics = self.config.quic_capacity_diagnostics();
         let nowhere_diagnostics = self.config.nowhere_handshake_diagnostics();
         let mut plan = self.prepare_inner()?;
+        plan.echo_limits = Some(Box::new(echo_limits));
         plan.quic_diagnostics = quic_diagnostics;
         plan.nowhere_diagnostics = nowhere_diagnostics;
         Ok(plan)
@@ -728,9 +730,11 @@ where
     ///
     /// Returns the first stable capability/reference/resource failure.
     pub fn prepare(self) -> Result<PreparedCorePlan, CorePrepareError> {
+        let echo_limits = crate::connection_budget::icmp::IcmpLimits::from_config(&self.config);
         let quic_diagnostics = self.config.quic_capacity_diagnostics();
         let nowhere_diagnostics = self.config.nowhere_handshake_diagnostics();
         let mut plan = self.prepare_inner()?;
+        plan.echo_limits = Some(Box::new(echo_limits));
         plan.quic_diagnostics = quic_diagnostics;
         plan.nowhere_diagnostics = nowhere_diagnostics;
         Ok(plan)

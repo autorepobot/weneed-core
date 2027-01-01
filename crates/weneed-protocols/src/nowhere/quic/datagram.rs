@@ -9,10 +9,10 @@ use std::io;
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
-use weneed_quic_transport::runtime::Tasks as SessionTasks;
+use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::Destination;
 
-use super::client::ActiveFlowGuard;
+use super::client::{ActiveFlowGuard, SessionLifetime};
 use super::routes;
 use crate::native_socks_transport::NativeFuture;
 use crate::udp_hooks::{
@@ -36,6 +36,7 @@ pub(in crate::nowhere) fn pair_with_spawner<F, G>(
     conn: &quinn::Connection,
     mut reader: quinn::RecvStream,
     mut writer: quinn::SendStream,
+    parent_stop: &CancellationToken,
     spawn: F,
     guard: Arc<G>,
 ) -> io::Result<MultiTargetUdpPair>
@@ -45,11 +46,17 @@ where
 {
     let (read, write, control) = registration.activate(conn)?;
     let (receipt, done) = oneshot::channel();
+    let parent_stop = parent_stop.clone();
+    let limit = super::delivery::window(conn);
     spawn(Box::pin(async move {
         let mut byte = [0u8; 1];
+        let mut explicit_close = false;
         let result = tokio::select! {
             biased;
-            () = control.ended() => Ok(()),
+            () = control.ended() => {
+                explicit_close = control.local_finish_requested();
+                Ok(())
+            }
             res = reader.read(&mut byte) => match res {
                 Ok(None) => Ok(()),
                 Ok(Some(_)) => Err(io::Error::from(io::ErrorKind::InvalidData)),
@@ -59,8 +66,15 @@ where
         };
         drop(control);
         let outcome = result.and_then(|()| writer.finish().map_err(io::Error::other));
+        drop(writer);
+        let receive_fin = explicit_close && outcome.is_ok();
         if receipt.send(outcome).is_err() {
             // Receiver half was already dropped without awaiting explicit close().
+        }
+        if receive_fin {
+            // Keep the local submission receipt independent from the peer's
+            // FIN. Dropping an unread Quinn stream sends STOP_SENDING(0).
+            super::control_close::finish_read(reader, &parent_stop, limit).await;
         }
     }));
     Ok((
@@ -81,7 +95,7 @@ pub(super) fn client_pair(
     conn: &quinn::Connection,
     reader: quinn::RecvStream,
     writer: quinn::SendStream,
-    tasks: &SessionTasks,
+    lifetime: &SessionLifetime,
     guard: Arc<ActiveFlowGuard>,
 ) -> io::Result<MultiTargetUdpPair> {
     pair_with_spawner(
@@ -89,8 +103,9 @@ pub(super) fn client_pair(
         conn,
         reader,
         writer,
+        &lifetime.release,
         |fut| {
-            tasks.spawn(fut);
+            lifetime.tasks.spawn(fut);
         },
         guard,
     )
@@ -120,7 +135,7 @@ impl<G: Send + Sync + 'static> ProtocolMultiTargetUdpWriter for ClientWrite<G> {
 
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(async move {
-            self.write.stop();
+            self.write.finish();
             if let Some(done) = self.done.as_mut() {
                 let result = done
                     .await

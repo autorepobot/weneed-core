@@ -49,6 +49,24 @@ pub(in crate::wireguard) trait PeerEditor {
 pub(in crate::wireguard) type PeerWork = Box<dyn FnOnce(&mut dyn PeerEditor) + Send>;
 
 impl WgDeviceHandle {
+    /// Return a one-command mailbox solely for testing loss of an accepted reply.
+    #[cfg(feature = "test-support")]
+    pub(in crate::wireguard) fn detached_command_for_test(
+        &self,
+    ) -> (Self, impl Future<Output = bool> + Send + use<>) {
+        let mut handle = self.clone();
+        let (tx, mut rx) = super::command_queue::CommandQueue::channel(1);
+        handle.cmd_tx = tx;
+        handle.peer_sender = rx.peer_sender();
+        (handle, async move {
+            let Some(DeviceCmd::ManagePeer(envelope)) = rx.recv().await else {
+                return false;
+            };
+            drop(envelope);
+            true
+        })
+    }
+
     pub(in crate::wireguard) fn same_device(&self, other: &Self) -> bool {
         self.cmd_tx.same_channel(&other.cmd_tx)
     }
@@ -61,9 +79,13 @@ impl WgDeviceHandle {
             mpsc::error::TrySendError::Full(()) => PeerCommandError::Busy,
             mpsc::error::TrySendError::Closed(()) => PeerCommandError::Unavailable,
         })?;
-        // The slot is exclusive, but the device cannot receive the command
-        // until the management owner has registered its pending result.
-        slot.send(DeviceCmd::ManagePeer(accepted()));
+        // Acceptance publishes the pending receipt and may race actor exit.
+        // Tokio permits can still send to a dropped receiver. Only enqueue a
+        // weak ticket so the command cannot retain its own mailbox. If the
+        // receiver has already left, dropping the accepted work settles loss.
+        if let Some(ticket) = self.peer_sender.register(accepted()) {
+            slot.send(DeviceCmd::ManagePeer(ticket));
+        }
         Ok(())
     }
 }

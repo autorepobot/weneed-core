@@ -431,7 +431,7 @@ impl Client {
                 &session.conn,
                 reader,
                 writer,
-                &session.lifetime.tasks,
+                &session.lifetime,
                 flow_guard,
             )
             .map_err(|e| Failure::io(Phase::ResponseHeader, &e))?;

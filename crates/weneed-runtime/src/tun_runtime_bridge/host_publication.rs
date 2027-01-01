@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 #[cfg(feature = "quic")]
 use crate::tcp_outbound::raw::{IdleQuicPools, IdleQuicRelease};
-use weneed_tun_platform::tun_core::CoreStop;
+use weneed_tun_platform::tun_core::{CoreStop, PacketSessionAdmission};
 use weneed_tun_platform::tun_hooks::SystemTunStartError;
 
 #[derive(Default)]
@@ -38,9 +38,16 @@ impl Phase {
     }
 }
 
+struct PublishedSessions {
+    observations: super::TunSessions,
+    admission: PacketSessionAdmission,
+}
+
 #[derive(Default)]
 struct State {
     phase: Mutex<Phase>,
+    sessions: OnceLock<PublishedSessions>,
+    proxy_listener: OnceLock<crate::core_host::AcceptStopSignal>,
     #[cfg(feature = "quic")]
     idle: OnceLock<IdleQuicPools>,
     rollback: OnceLock<Instant>,
@@ -53,6 +60,46 @@ struct State {
 pub(crate) struct TunStartup(Arc<State>);
 
 impl TunStartup {
+    // Only the lifecycle owner adopts listener admission. Session readers
+    // never acquire a handle that can stop a listener or cancel a flow.
+    pub(super) fn register_proxy_listener(
+        &self,
+        signal: crate::core_host::AcceptStopSignal,
+    ) -> io::Result<()> {
+        self.0
+            .proxy_listener
+            .set(signal)
+            .map_err(|_| io::Error::other("co-hosted listener already registered"))
+    }
+
+    pub(crate) fn proxy_listener(&self) -> Option<crate::core_host::AcceptStopSignal> {
+        self.0.proxy_listener.get().cloned()
+    }
+
+    pub(super) fn register_sessions(
+        &self,
+        observations: super::TunSessions,
+        admission: PacketSessionAdmission,
+    ) -> io::Result<()> {
+        self.0
+            .sessions
+            .set(PublishedSessions {
+                observations,
+                admission,
+            })
+            .map_err(|_| io::Error::other("TUN session sources already registered"))
+    }
+
+    pub(crate) fn sessions(&self) -> Option<&super::TunSessions> {
+        self.0.sessions.get().map(|current| &current.observations)
+    }
+
+    pub(crate) fn close_packet_admission(&self) {
+        if let Some(current) = self.0.sessions.get() {
+            current.admission.close();
+        }
+    }
+
     #[cfg(feature = "quic")]
     pub(super) fn observe_pools(&self, sweep: IdleQuicPools) -> io::Result<()> {
         self.0.idle.set(sweep).map_err(|_| io::Error::other("TUN pools already registered"))

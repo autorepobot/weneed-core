@@ -109,6 +109,7 @@ where
             },
             effective_target,
             outbound_kind: ServerUdpOutboundKind::Proxy {
+                group_cancel: self.group_cancel.clone().map(Arc::new),
                 supports_multi_target: true,
                 assoc_mode: self.assoc_mode,
             },

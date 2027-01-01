@@ -43,20 +43,47 @@ impl ApiReloadRecovery {
     }
 }
 
-/// Stage that could not complete. Neither variant contains configuration or OS error text.
+/// Stage that could not complete. Only stable facts are exposed to remote callers.
+/// When a forced cutover had no plan, report that fact separately from any
+/// subsequent failure to confirm rollback of the candidate.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ApiCutoverFailure {
     Startup(Option<ApiReloadRecovery>),
     StatePublication(Option<ApiReloadRecovery>),
+    UnrecoveredStartup {
+        reason: ApiReloadRecovery,
+        outcome: ApiReloadRecovery,
+        listeners_only: bool,
+    },
+    UnrecoveredStatePublication {
+        reason: ApiReloadRecovery,
+        outcome: ApiReloadRecovery,
+        listeners_only: bool,
+    },
 }
 
 impl fmt::Display for ApiCutoverFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (stage, result) = match *self {
-            Self::Startup(outcome) => ("candidate startup failed", outcome),
-            Self::StatePublication(outcome) => ("candidate state publication failed", outcome),
+        let (stage, result, missing) = match *self {
+            Self::Startup(outcome) => ("startup", outcome, None),
+            Self::StatePublication(outcome) => ("state publication", outcome, None),
+            Self::UnrecoveredStartup { reason, outcome, listeners_only } => {
+                ("startup", Some(outcome), Some((reason, listeners_only)))
+            }
+            Self::UnrecoveredStatePublication { reason, outcome, listeners_only } => {
+                ("state publication", Some(outcome), Some((reason, listeners_only)))
+            }
         };
         let status = result.map_or("unknown", ApiReloadRecovery::as_str);
-        write!(f, "{stage} (recovery={status})")
+        write!(f, "candidate {stage} failed (recovery={status})")?;
+        if let Some((reason, listeners_only)) = missing {
+            let loss = if listeners_only {
+                "stream listeners unavailable, previous generation retained"
+            } else {
+                "service unavailable"
+            };
+            write!(f, ", {loss} (no recovery plan: {})", reason.as_str())?;
+        }
+        Ok(())
     }
 }

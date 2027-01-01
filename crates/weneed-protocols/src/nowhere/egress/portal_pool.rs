@@ -34,13 +34,14 @@ use super::super::stream;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::raw_server_async_session::select_establishment;
 use crate::reverse::{
-    CloseBudget, ReverseIoRuntime, ReversePoolDigest, ReversePoolHandle, ReverseShutdown,
+    CloseBudget, PoolActivity, PoolLease, ReverseIoRuntime, ReversePoolDigest, ReversePoolHandle,
+    ReverseShutdown,
 };
 use crate::socks_raw_async_session::RawUploadReady;
 #[cfg(feature = "udp-relay")]
 use crate::udp_hooks::MultiTargetUdpPair;
 use crate::vless_raw_state::{
-    LiveGuard, RawCounters, RawSessionFacts, VlessRawFailure as Failure,
+    LiveGuard, RawCounters, RawSessionFacts, StandbyIo, VlessRawFailure as Failure,
     VlessRawFailureKind as Kind, VlessRawPhase as Phase, VlessRawSecurity,
 };
 
@@ -76,6 +77,7 @@ struct TlsCarrierLifetime {
     _admitted_policy: Option<AdmittedPolicySession>,
     _mtls_guard: MtlsMonitorGuard,
     _io_guard: LiveGuard,
+    _lease: PoolLease,
     done: CancellationToken,
 }
 
@@ -101,6 +103,7 @@ impl ClaimedTlsCarrier {
         self,
         pool: &PortalEgressPool,
         io_guard: LiveGuard,
+        lease: PoolLease,
     ) -> (
         BoxedAsyncRead,
         BoxedAsyncWrite,
@@ -119,16 +122,19 @@ impl ClaimedTlsCarrier {
             _admitted_policy: self.admitted_policy,
             _mtls_guard: self.mtls_guard,
             _io_guard: io_guard,
+            _lease: lease,
             done: lifetime_done,
         });
         (self.read, self.write, self.abort, lifetime)
     }
 }
 
+type TlsIoReservation = Arc<Mutex<StandbyIo>>;
+
 struct TlsStandbyHandle {
     expires_at: Instant,
     alive: Arc<AtomicBool>,
-    io_guard: Arc<Mutex<Option<LiveGuard>>>,
+    io_guard: TlsIoReservation,
     claim_tx: oneshot::Sender<oneshot::Sender<ClaimedTlsCarrier>>,
 }
 
@@ -175,15 +181,17 @@ impl QuicEgressCarrier {
 struct QuicFlowGuard {
     carrier: Arc<QuicEgressCarrier>,
     _io_guard: LiveGuard,
+    _lease: PoolLease,
 }
 
 #[cfg(feature = "quic")]
 impl QuicFlowGuard {
-    fn acquire(carrier: Arc<QuicEgressCarrier>, io_guard: LiveGuard) -> Arc<Self> {
+    fn acquire(carrier: Arc<QuicEgressCarrier>, io_guard: LiveGuard, lease: PoolLease) -> Arc<Self> {
         carrier.active_flows.fetch_add(1, Ordering::AcqRel);
         Arc::new(Self {
             carrier,
             _io_guard: io_guard,
+            _lease: lease,
         })
     }
 }
@@ -210,9 +218,9 @@ enum FifoCandidate {
 }
 
 enum SelectedCarrier {
-    Tls(Box<ClaimedTlsCarrier>),
+    Tls(Box<ClaimedTlsCarrier>, PoolLease),
     #[cfg(feature = "quic")]
-    Quic(Arc<QuicEgressCarrier>),
+    Quic(Arc<QuicEgressCarrier>, PoolLease),
 }
 
 #[derive(Default)]
@@ -221,21 +229,21 @@ struct IndexedFifo {
     order: VecDeque<u64>,
     entries: HashMap<u64, FifoEntry>,
     active_io_counters: Option<Arc<RawCounters>>,
-    in_flight_tls_guards: HashMap<u64, Arc<Mutex<Option<LiveGuard>>>>,
+    in_flight_tls_guards: HashMap<u64, TlsIoReservation>,
 }
 
 impl IndexedFifo {
     fn allocate_in_flight_tls_guard(
         &mut self,
-        fallback_counters: &RawCounters,
-    ) -> (u64, Arc<Mutex<Option<LiveGuard>>>) {
+        fallback_counters: &Arc<RawCounters>,
+    ) -> (u64, TlsIoReservation) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let target = self
             .active_io_counters
-            .as_deref()
+            .as_ref()
             .unwrap_or(fallback_counters);
-        let guard = Arc::new(Mutex::new(Some(LiveGuard::new(&target.io))));
+        let guard = Arc::new(Mutex::new(StandbyIo::registering(target)));
         self.in_flight_tls_guards.insert(id, Arc::clone(&guard));
         (id, guard)
     }
@@ -268,6 +276,11 @@ impl IndexedFifo {
             match entry {
                 FifoEntry::Tls(tls) => {
                     if tls.alive.load(Ordering::Acquire) && now < tls.expires_at {
+                        // A claim represents real work before the waiter is notified.
+                        tls.io_guard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .claim();
                         return Some(FifoCandidate::Tls(tls));
                     }
                 }
@@ -289,25 +302,19 @@ impl IndexedFifo {
         for entry in self.entries.values() {
             match entry {
                 FifoEntry::Tls(tls) => {
-                    let mut slot = tls
-                        .io_guard
+                    tls.io_guard
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if slot.is_some() {
-                        *slot = Some(LiveGuard::new(&counters.io));
-                    }
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .transfer(counters);
                 }
                 #[cfg(feature = "quic")]
                 FifoEntry::Quic(_) => {}
             }
         }
         for guard in self.in_flight_tls_guards.values() {
-            let mut slot = guard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_some() {
-                *slot = Some(LiveGuard::new(&counters.io));
-            }
+            guard.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .transfer(counters);
         }
     }
 
@@ -379,7 +386,7 @@ struct PoolInner {
 
 /// Shared unified FIFO pool backing a `nowhereEgress` Portal outbound across hot-reloads.
 #[derive(Clone)]
-pub struct PortalEgressPool(Arc<PoolInner>);
+pub struct PortalEgressPool(Arc<PoolInner>, PoolActivity);
 
 impl PortalEgressPool {
     pub(super) fn new(
@@ -395,7 +402,11 @@ impl PortalEgressPool {
             available_notify: Notify::new(),
             io_runtime,
             shutdown: CancellationToken::new(),
-        }))
+        }), PoolActivity::default())
+    }
+
+    pub(super) fn successor(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1.successor())
     }
 
     #[must_use]
@@ -576,6 +587,12 @@ impl PortalEgressPool {
                 if pool.0.shutdown.is_cancelled() {
                     return;
                 }
+                // The registration flush has completed. The FIFO lock also
+                // serializes claims and generation ownership transfers.
+                io_guard_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .park();
                 fifo.insert(FifoEntry::Tls(TlsStandbyHandle {
                     expires_at,
                     alive: Arc::clone(&alive),
@@ -803,6 +820,9 @@ impl PortalEgressPool {
             return Err(Failure::new(Phase::Connect, Kind::Deadline));
         }
 
+        // Acquire before removing a FIFO entry. Cancellation or an unsuccessful
+        // setup drops the same lease that protects both halves on success.
+        let lease = self.1.claim().ok_or_else(|| Failure::new(Phase::Connect, Kind::Cancelled))?;
         loop {
             if cancel.is_cancelled() || self.0.shutdown.is_cancelled() {
                 return Err(Failure::new(Phase::Connect, Kind::Cancelled));
@@ -834,11 +854,11 @@ impl PortalEgressPool {
                             Err(_) => continue,
                         },
                     };
-                    return Ok(SelectedCarrier::Tls(Box::new(claimed)));
+                    return Ok(SelectedCarrier::Tls(Box::new(claimed), lease));
                 }
                 #[cfg(feature = "quic")]
                 Some(FifoCandidate::Quic(quic)) => {
-                    return Ok(SelectedCarrier::Quic(quic));
+                    return Ok(SelectedCarrier::Quic(quic, lease));
                 }
                 None => {
                     tokio::select! {
@@ -874,9 +894,9 @@ impl PortalEgressPool {
 
         let open_fut = async {
             match self.select_carrier(deadline, cancel).await? {
-                SelectedCarrier::Tls(claimed) => {
+                SelectedCarrier::Tls(claimed, lease) => {
                     let (mut read, mut write, abort, lifetime) =
-                        claimed.into_parts(self, LiveGuard::new(&io_counters.io));
+                        claimed.into_parts(self, LiveGuard::new(&io_counters.io), lease);
                     write
                         .write_all(&request_bytes)
                         .await
@@ -898,9 +918,9 @@ impl PortalEgressPool {
                     ))
                 }
                 #[cfg(feature = "quic")]
-                SelectedCarrier::Quic(carrier) => {
+                SelectedCarrier::Quic(carrier, lease) => {
                     let flow_guard =
-                        QuicFlowGuard::acquire(Arc::clone(&carrier), LiveGuard::new(&io_counters.io));
+                        QuicFlowGuard::acquire(Arc::clone(&carrier), LiveGuard::new(&io_counters.io), lease);
                     let (mut writer, mut reader) = carrier
                         .conn
                         .open_bi()
@@ -962,9 +982,9 @@ impl PortalEgressPool {
 
         let open_fut = async {
             match self.select_carrier(deadline, cancel).await? {
-                SelectedCarrier::Tls(claimed) => {
+                SelectedCarrier::Tls(claimed, lease) => {
                     let (mut read, mut write, abort, lifetime) =
-                        claimed.into_parts(self, LiveGuard::new(&io_counters.io));
+                        claimed.into_parts(self, LiveGuard::new(&io_counters.io), lease);
                     write
                         .write_all(&request_bytes)
                         .await
@@ -988,7 +1008,7 @@ impl PortalEgressPool {
                     ))
                 }
                 #[cfg(feature = "quic")]
-                SelectedCarrier::Quic(carrier) => {
+                SelectedCarrier::Quic(carrier, lease) => {
                     if carrier.conn.max_datagram_size().is_none() {
                         return Err(Failure::new(Phase::RequestHeader, Kind::RelayDisabled));
                     }
@@ -997,7 +1017,7 @@ impl PortalEgressPool {
                         .as_ref()
                         .ok_or_else(|| Failure::new(Phase::RequestHeader, Kind::RelayDisabled))?;
                     let flow_guard =
-                        QuicFlowGuard::acquire(Arc::clone(&carrier), LiveGuard::new(&io_counters.io));
+                        QuicFlowGuard::acquire(Arc::clone(&carrier), LiveGuard::new(&io_counters.io), lease);
                     let (mut writer, mut reader) = carrier
                         .conn
                         .open_bi()
@@ -1036,6 +1056,7 @@ impl PortalEgressPool {
                         &carrier.conn,
                         reader,
                         writer,
+                        &carrier.cancel,
                         move |fut| io_rt.spawn_tracked(fut),
                         flow_guard,
                     )
@@ -1057,6 +1078,10 @@ impl PortalEgressPool {
 }
 
 impl ReversePoolHandle for PortalEgressPool {
+    fn activity(&self) -> Option<&PoolActivity> {
+        Some(&self.1)
+    }
+
     fn kind_label(&self) -> &'static str {
         "nowhereEgress"
     }
@@ -1090,6 +1115,79 @@ impl ReversePoolHandle for PortalEgressPool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[tokio::test]
+    async fn cancelled_carrier_selection_releases_an_inherited_pool() {
+        use crate::reverse::{ActiveReversePools, ReverseTransaction};
+
+        let runtime = ReverseIoRuntime::new("await-carrier").expect("new runtime");
+        let portal = PortalEgressPool::new(
+            [0x39; 32],
+            PortalPoolConfig {
+                max_pending_tls: 1,
+                tls_standby_ttl: Duration::from_secs(60),
+            },
+            runtime,
+        );
+        let stop = CancellationToken::new();
+        let mut pending = Box::pin(portal.select_carrier(
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a pool without a carrier cannot complete a claim"),
+            () = std::future::ready(()) => {}
+        }
+        let adopted = ActiveReversePools::default();
+        let mut transaction = ReverseTransaction::default();
+        transaction.stage_fresh_pool(portal.successor());
+        adopted.commit_transaction(transaction, None).expect("register new owner");
+        assert!(adopted.has_inherited_work());
+        assert!(!adopted.try_finish_reload(true));
+        stop.cancel();
+        let Err(rejected) = pending.await else {
+            panic!("cancelled selection returned a carrier");
+        };
+        assert_eq!(rejected.phase, Phase::Connect);
+        assert_eq!(rejected.kind, Kind::Cancelled);
+        assert!(!adopted.has_work());
+        assert!(adopted.try_finish_reload(false));
+        let report = tokio::task::spawn_blocking(move || adopted.retire(0, Duration::from_secs(30)))
+            .await
+            .expect("retire after cancellation");
+        assert!(report.clean() && !report.deferred, "{report:?}");
+    }
+
+    #[test]
+    fn claiming_a_migrated_standby_protects_io_before_notifying_the_worker() {
+        let previous = Arc::new(RawCounters::default());
+        let current = Arc::new(RawCounters::default());
+        let mut fifo = IndexedFifo::default();
+        let (id, io_guard) = fifo.allocate_in_flight_tls_guard(&previous);
+        assert!(previous.has_non_standby_io());
+        fifo.take_in_flight_tls_guard(id);
+        io_guard.lock().expect("registration guard").park();
+        let (claim_tx, mut receiver) = oneshot::channel();
+        let now = Instant::now();
+        fifo.insert(FifoEntry::Tls(TlsStandbyHandle {
+            expires_at: now + Duration::from_secs(60),
+            alive: Arc::new(AtomicBool::new(true)),
+            io_guard,
+            claim_tx,
+        }));
+        assert!(!previous.has_non_standby_io());
+        fifo.rehome_tls_io_guards(&current);
+        assert_eq!(previous.io.values().0, 0);
+        assert_eq!(current.io.values().0, 1);
+        assert!(!current.has_non_standby_io());
+        let claim = fifo.pop_next_selectable(now).expect("queued standby");
+        assert!(current.has_non_standby_io());
+        assert!(matches!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        drop(claim);
+        assert_eq!(current.io.values().0, 0);
+        assert!(!current.has_non_standby_io());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_tls_standby_claim_spawns_zero_leaked_revocation_watchers() {
@@ -1325,6 +1423,7 @@ mod tests {
             "gen1 raw_io must drop to 0 immediately when in-flight standby is re-homed to gen2"
         );
         assert_eq!(gen2_counters.io.values().0, 1);
+        assert!(gen2_counters.has_non_standby_io(), "registration is still flushing");
 
         // A late standby arriving via a retiring gen1 listener after commit also binds to gen2.
         let (server2, mut client2) = tokio::io::duplex(256);
@@ -1361,6 +1460,7 @@ mod tests {
         assert_eq!(pool.fifo_len(), 2);
         assert_eq!(gen1_counters.io.values().0, 0);
         assert_eq!(gen2_counters.io.values().0, 2);
+        assert!(!gen2_counters.has_non_standby_io(), "both sockets are unclaimed");
 
         let shutdown = tokio::task::spawn_blocking(move || {
             pool.finish_shutdown(CloseBudget {

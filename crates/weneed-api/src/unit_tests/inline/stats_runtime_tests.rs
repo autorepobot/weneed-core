@@ -174,8 +174,7 @@ fn tag_inclusion_vless_account_redaction_and_online_ips_respect_plan() {
     );
 }
 
-#[test]
-fn active_connection_guard_and_notes_budget_release_on_drop() {
+fn tracked_collector() -> Arc<StatsCollector> {
     let cfg = serde_json::json!({
         "general": {
             "schema": {"major": 1, "minor": 0},
@@ -194,8 +193,53 @@ fn active_connection_guard_and_notes_budget_release_on_drop() {
         "outbound": [{"tag": "direct", "protocol": "direct"}],
         "route": {"final": "direct"}
     });
-    let plan = parse_native_config_json(&cfg.to_string()).unwrap();
-    let collector = Arc::new(StatsCollector::from_plan(plan.stats()));
+    let plan = parse_native_config_json(&cfg.to_string()).expect("tracked connection settings");
+    Arc::new(StatsCollector::from_plan(plan.stats()))
+}
+
+#[test]
+fn delegating_drain_preserves_management_and_never_hides_another_connection() {
+    let collector = tracked_collector();
+    let metadata = || NewConnectionMetadata {
+        inbound_tag: Some("shared".into()),
+        outbound_tag: None,
+        network: "nowhere-quic",
+        source: None,
+        target: "nowhere-session".into(),
+        account_id: None,
+        account_name: None,
+        matched_asn: None,
+    };
+    let stop = CancellationToken::new();
+    let parent = collector
+        .open_connection_with_cancel(metadata(), Some(stop.clone()))
+        .expect("tracked parent");
+    let id = parent.connection_id();
+    assert!(collector.has_connection_drain_work());
+    for _ in 0..2 {
+        collector.inner.delegate_drain_to_requests(id);
+        assert_eq!(collector.active_connection_count(), 1);
+        assert!(!collector.has_connection_drain_work());
+    }
+    let other = collector
+        .open_connection(metadata())
+        .expect("same metadata, distinct owner");
+    assert_eq!(collector.active_connection_count(), 2);
+    assert!(collector.has_connection_drain_work());
+    assert!(collector.close_connection(id).expect("kick parent"));
+    assert!(stop.is_cancelled());
+    drop(parent);
+    assert!(!collector.close_connection(id).expect("already gone"));
+    assert_eq!(collector.active_connection_count(), 1);
+    assert!(collector.has_connection_drain_work());
+    drop(other);
+    assert!(!collector.has_connection_drain_work());
+    assert_eq!(collector.active_connection_count(), 0);
+}
+
+#[test]
+fn active_connection_guard_and_notes_budget_release_on_drop() {
+    let collector = tracked_collector();
 
     let g1 = collector
         .open_connection(NewConnectionMetadata {

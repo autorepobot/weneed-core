@@ -10,7 +10,14 @@ use tokio::time::{Interval, MissedTickBehavior};
 use weneed_reality_server_flight::CancellationToken;
 
 use super::{ApiEndpointState, ApiPhysicalListener, ConnSessionMeta};
-use crate::event_bus::{EventDelivery, EventSubscription};
+pub(crate) use crate::event_bus::EventRevocation as Revocation;
+use crate::event_bus::{EventCheckpoint, EventDelivery, EventSubscription};
+
+impl ApiEndpointState {
+    pub(super) fn renew_revocation(&mut self) {
+        self.auth_revoke = Revocation::for_bus(&self.bridge.event_bus);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreamEnd {
@@ -24,39 +31,106 @@ pub(super) type Resume = (Option<String>, u64);
 
 pub(super) struct EventFeed<'a> {
     pub(super) access: StreamAccess<'a>,
-    pub(super) subscription: EventSubscription,
+    subscription: EventSubscription,
+    progress: EventCheckpoint,
+    peer_notifications: bool,
 }
 
 impl<'a> EventFeed<'a> {
     pub(super) fn new(access: StreamAccess<'a>, resume: Option<&Resume>) -> Self {
         let cursor = resume.map(|(boot, seq)| (boot.as_deref(), *seq));
-        let subscription = access.state.bridge.event_bus.subscribe(cursor);
+        let subscription = access.owner.state.bridge.event_bus.subscribe(cursor);
         Self {
             access,
+            progress: subscription.checkpoint(),
             subscription,
+            peer_notifications: true,
         }
     }
 
+    // Legacy log views have no operation receipt API. A peer change must
+    // neither expose an identifier nor disconnect an unrelated subscriber.
+    pub(super) fn for_logs(mut self) -> Self {
+        self.peer_notifications = false;
+        self
+    }
+
+    /// Call only after the complete local frame succeeded.
+    pub(super) fn frame_written(&mut self) {
+        self.progress.written(&self.subscription);
+    }
+
+    pub(super) fn changed_gap(&self) -> EventDelivery {
+        let state = self.access.owner.state;
+        self.progress
+            .revoked_gap(state.auth_revoke.end_for(&state.bridge.event_bus))
+    }
+
     pub(super) async fn next(&mut self) -> Result<EventDelivery, StreamEnd> {
-        tokio::select! {
-            biased;
-            end = self.access.closed() => Err(end),
-            delivery = self.subscription.next() => {
-                if self.access.check.is_some() {
-                    self.access.check_current()?;
+        loop {
+            let delivery = tokio::select! {
+                biased;
+                end = self.access.closed() => return Err(end),
+                delivery = self.subscription.next() => delivery,
+            };
+            self.access.check_current()?;
+            if matches!(&delivery, EventDelivery::Event(event) if event.kind == "operationChanged")
+            {
+                if !self.peer_notifications {
+                    tokio::task::consume_budget().await;
+                    continue;
                 }
-                Ok(delivery)
-            },
+                if self.access.owner.state.operation_scope().is_none() {
+                    return Err(StreamEnd::Forbidden);
+                }
+            }
+            return Ok(delivery);
         }
     }
 }
 
 pub(super) struct StreamAccess<'a> {
+    owner: StreamOwner<'a>,
+    check: Option<Interval>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamOwner<'a> {
     state: &'a ApiEndpointState,
     listener: Option<&'a ApiPhysicalListener>,
     meta: &'a ConnSessionMeta,
     stop: &'a CancellationToken,
-    check: Option<Interval>,
+}
+
+impl StreamOwner<'_> {
+    fn check_current(self) -> Result<(), StreamEnd> {
+        if self.stop.is_cancelled() {
+            return Err(StreamEnd::Stopped);
+        }
+        if self.state.auth_revoke.is_cancelled() {
+            return Err(StreamEnd::Revoked);
+        }
+        let live = self.listener.map(ApiPhysicalListener::current_state);
+        let current = live.as_deref().unwrap_or(self.state);
+        if self.meta.still_authorized(current) {
+            return Ok(());
+        }
+        // Successful checks already verified the filesystem. On denial
+        // record a changed Unix ACL for other sessions and reconnects.
+        #[cfg(unix)]
+        if let Some(listener) = self.listener
+            && !super::listener_io::enforce_unix_acl_tick(listener)
+        {
+            return Err(StreamEnd::Forbidden);
+        }
+        if current.acl_revoked {
+            Err(StreamEnd::Forbidden)
+        } else if !self.meta.same_auth_epoch(current) {
+            Err(StreamEnd::Revoked)
+        } else {
+            Err(StreamEnd::Unauthorized)
+        }
+    }
 }
 
 impl<'a> StreamAccess<'a> {
@@ -72,39 +146,37 @@ impl<'a> StreamAccess<'a> {
             check
         });
         Self {
-            state,
-            listener,
-            meta,
-            stop,
+            owner: StreamOwner {
+                state,
+                listener,
+                meta,
+                stop,
+            },
             check,
         }
     }
 
-    pub(super) fn changed_gap(&self) -> EventDelivery {
-        let seq = self.state.bridge.event_bus.current_seq().saturating_add(1);
-        EventDelivery::Gap {
-            reason: "authChanged",
-            dropped_count: 0,
-            from_seq: seq,
-            next_seq: seq,
-        }
+    pub(super) fn check_current(&self) -> Result<(), StreamEnd> {
+        self.owner.check_current()
     }
 
-    fn check_current(&self) -> Result<(), StreamEnd> {
-        #[cfg(unix)]
-        if let Some(listener) = self.listener
-            && !super::listener_io::enforce_unix_acl_tick(listener)
-        {
-            return Err(StreamEnd::Forbidden);
-        }
-        let live = self.listener.map(ApiPhysicalListener::current_state);
-        let current = live.as_deref().unwrap_or(self.state);
-        if self.meta.still_authorized(current) {
-            Ok(())
-        } else if current.acl_revoked {
-            Err(StreamEnd::Forbidden)
-        } else {
-            Err(StreamEnd::Unauthorized)
+    /// Poll the live owner on each write resumption. Flow control can unblock
+    /// before the next periodic permission tick, including mid-frame.
+    pub(super) async fn write(
+        &mut self,
+        output: impl Future<Output = std::io::Result<()>>,
+    ) -> bool {
+        let owner = self.owner;
+        let mut output = std::pin::pin!(output);
+        tokio::select! {
+            biased;
+            _ = self.closed() => false,
+            sent = std::future::poll_fn(|cx| {
+                if owner.check_current().is_err() {
+                    return std::task::Poll::Ready(false);
+                }
+                output.as_mut().poll(cx).map(|result| result.is_ok())
+            }) => sent,
         }
     }
 
@@ -121,8 +193,8 @@ impl<'a> StreamAccess<'a> {
     }
 
     pub(super) async fn closed(&mut self) -> StreamEnd {
-        let stop = self.stop;
-        let revoke = &self.state.auth_revoke;
+        let stop = self.owner.stop;
+        let revoke = &self.owner.state.auth_revoke;
         tokio::select! {
             biased;
             () = stop.cancelled() => StreamEnd::Stopped,

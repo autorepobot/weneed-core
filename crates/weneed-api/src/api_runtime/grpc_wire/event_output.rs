@@ -31,6 +31,10 @@ pub(super) async fn write(
         let Some(Ok(available)) = capacity else {
             return false;
         };
+        if access.check_current().is_err() {
+            send.send_reset(h2::Reason::CANCEL);
+            return false;
+        }
         let size = available.min(body.len());
         if size == 0 || send.send_data(body.split_to(size), false).is_err() {
             return false;
@@ -53,9 +57,12 @@ pub(super) async fn pump(
                 Err(end) => return Some(end),
             },
         };
-        if !write(send, &mut feed.access, encode(&event)).await {
+        let body = encode(&event);
+        drop(event);
+        if !write(send, &mut feed.access, body).await {
             return None;
         }
+        feed.frame_written();
     }
 }
 

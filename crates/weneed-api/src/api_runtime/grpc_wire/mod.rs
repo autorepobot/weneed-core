@@ -244,7 +244,7 @@ async fn run_h2_events_sse(
         |event: &EventDelivery| Bytes::from(ctx.state.bridge.event_bus.format_sse_frame(event));
     if let Some(end) = event_output::pump(&mut send, &mut feed, encode).await {
         let last = if end == StreamEnd::Revoked {
-            encode(&feed.access.changed_gap())
+            encode(&feed.changed_gap())
         } else {
             Bytes::new()
         };
@@ -303,7 +303,7 @@ async fn run_h2_clash_logs(
     extra_headers: &[(String, String)],
     ctx: H2StreamCtx<'_>,
 ) {
-    let mut feed = EventFeed::new(ctx.access(), None);
+    let mut feed = EventFeed::new(ctx.access(), None).for_logs();
     let Some(mut send) =
         start_h2_stream_response(respond, "application/json; charset=utf-8", extra_headers)
     else {

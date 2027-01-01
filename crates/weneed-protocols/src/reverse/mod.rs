@@ -17,7 +17,8 @@ pub use runtime::{
 
 #[cfg(feature = "experimental-vless-raw-async")]
 pub use handoff::{
-    ActiveReversePools, ReverseCommitAction, ReversePoolDigest, ReversePoolHandle,
+    ActiveReversePools, ClaimFence, PoolActivity, PoolLease, ReverseCommitAction, ReversePoolDigest,
+    ReversePoolHandle,
     ReverseReloadHandoffGuard, ReverseReloadHandoffHandle, ReverseStartupContext,
     ReverseTransaction, current_reverse_handoff, enter_reverse_reload_handoff,
 };

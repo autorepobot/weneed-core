@@ -66,6 +66,18 @@ impl RuntimeTunOwnerServices {
         Arc::clone(&self.bundle.log_runtime)
     }
 
+    pub(super) fn session_sources(
+        &self,
+        streams: &Arc<std::sync::Mutex<super::TunCoreState>>,
+        datagrams: &crate::tun_udp::SharedState,
+    ) -> super::TunSessions {
+        let listener = self
+            .cohosted_service
+            .as_ref()
+            .map(NativeRawCoreService::observer);
+        super::TunSessions::new(streams, datagrams, listener)
+    }
+
     pub(super) fn retire_before_packets(&self, deadline: Option<Instant>) {
         if let Some(store) = &self.state_store {
             store.retire_selections();
@@ -108,7 +120,9 @@ impl RuntimeTunOwnerServices {
                     io::Error::new(error.kind, "co-hosted inbound listener startup failed")
                 })?;
             addresses.extend_from_slice(service.local_addrs());
+            let listener = service.accept_stop_signal();
             self.cohosted_service = Some(service);
+            self.startup.register_proxy_listener(listener)?;
             #[cfg(test)]
             self.checkpoint(StartupFault::Listeners)?;
         }
@@ -219,11 +233,15 @@ impl TunRuntimeOwnerServices for RuntimeTunOwnerServices {
                 tokio::task::spawn_blocking(move || svc.shutdown())
                     .await
                     .is_ok_and(|r| {
-                        r.exit_error.is_none()
+                        let clean = r.exit_error.is_none()
                             && r.listener_tasks.clean()
                             && !r.frontend_drain.timed_out()
                             && !r.shutdown_bound_exceeded
-                            && r.snapshot.owner_panics == 0
+                            && r.snapshot.owner_panics == 0;
+                        if let Some(sessions) = startup.sessions() {
+                            sessions.finish_proxy(r);
+                        }
+                        clean
                     })
             } else {
                 true

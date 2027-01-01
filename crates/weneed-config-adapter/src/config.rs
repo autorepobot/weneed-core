@@ -59,14 +59,73 @@ pub struct GeneralLimits {
     pub max_inbound_connections: u32,
     pub max_connections_per_ip: u32,
     pub max_udp_sessions: u32,
+    /// In-flight routed echo tasks shared by the entire Core instance.
+    pub max_icmp_echo_tasks: crate::IcmpEchoLimit,
     pub max_udp_destinations_per_session: u32,
+    /// Independent management receipt bounds. A zero value always selects the bounded default.
+    pub management_operations: ManagementOperationLimits,
     /// Retired generations that may drain alongside the active instance (0 selects the default).
     pub max_draining_generations: u8,
+    /// Host-wide management event history. Zero selects the default.
+    pub max_management_events: u16,
     pub max_memory_bytes: u64,
     pub quic: GeneralQuicLimits,
 }
 
+/// Per-host capacity for management writes. Receipt expiry and concurrent
+/// device work are controlled separately from these retention budgets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManagementOperationLimits {
+    /// Total unexpired identities, including pending operations and reservations.
+    pub registrations: u32,
+    /// Count of completed operations retaining their full details.
+    pub details: u32,
+    /// Bytes retained to replay successful operations, excluding index metadata.
+    pub replay_bytes: u32,
+}
+
+impl ManagementOperationLimits {
+    pub const DEFAULTS: Self = Self {
+        registrations: 8_192,
+        details: 1_024,
+        replay_bytes: 8 * 1024 * 1024,
+    };
+
+    pub const MAX_REGISTRATIONS: u32 = 65_536;
+    pub const MAX_DETAILS: u32 = 16_384;
+    pub const MAX_REPLAY_BYTES: u32 = 64 * 1024 * 1024;
+
+    /// Clamp programmatic inputs as well. Native JSON rejects excessive values.
+    #[must_use]
+    pub const fn effective(self) -> Self {
+        const fn bound(raw: u32, default: u32, max: u32) -> u32 {
+            match raw {
+                0 => default,
+                n if n > max => max,
+                n => n,
+            }
+        }
+        Self {
+            registrations: bound(self.registrations, Self::DEFAULTS.registrations, Self::MAX_REGISTRATIONS),
+            details: bound(self.details, Self::DEFAULTS.details, Self::MAX_DETAILS),
+            replay_bytes: bound(self.replay_bytes, Self::DEFAULTS.replay_bytes, Self::MAX_REPLAY_BYTES),
+        }
+    }
+}
+
 impl GeneralLimits {
+    pub const DEFAULT_MANAGEMENT_EVENTS: usize = 512;
+    pub const MAX_MANAGEMENT_EVENTS: u16 = 32_768;
+
+    /// Independent of log retention, operation receipts and connection budgets.
+    #[must_use]
+    pub fn management_event_limit(self) -> usize {
+        match self.max_management_events {
+            0 => Self::DEFAULT_MANAGEMENT_EVENTS,
+            limit => usize::from(limit.min(Self::MAX_MANAGEMENT_EVENTS)),
+        }
+    }
+
     /// Each host has its own limit. The active generation is never charged against this limit.
     #[must_use]
     pub fn draining_generation_limit(self) -> usize {

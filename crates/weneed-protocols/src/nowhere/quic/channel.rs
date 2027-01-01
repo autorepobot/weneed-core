@@ -13,7 +13,7 @@ use weneed_nowhere_wire::quic_frames::FlowId;
 use weneed_nowhere_wire::wire::SetupResult;
 use weneed_routing_core::Destination;
 
-use super::super::flow::{Flow, FlowResult};
+use super::super::flow::{Flow, FlowResult, setup_io_failure};
 use super::super::outlet::{Outlet, PacketRead, PacketWrite};
 use super::routes::{Read, Table, Write};
 use crate::connection_policy::AdmittedPolicySession;
@@ -80,7 +80,7 @@ impl Channel {
         };
         let mut outlet = match Outlet::prepare(flow, policy).await {
             Ok(outlet) => outlet,
-            Err(status) => return flow.reject(&mut write, status).await,
+            Err(failure) => return failure.finish(flow, &mut write).await,
         };
         // Activate the flow's datagram route BEFORE flushing `SetupResult::Ready` so the
         // client's first immediately sent UDP datagram is queued rather than dropped as inactive.
@@ -91,7 +91,7 @@ impl Channel {
         if let Err(error) = flow.ready(&mut write).await {
             drop((incoming, outgoing, control));
             outlet.close().await;
-            return Err(error);
+            return setup_io_failure(&error);
         }
         let mut byte = [0u8; 1];
         let result = tokio::select! {

@@ -1718,9 +1718,41 @@ fn api_validation_auth_cors_plaintext_and_collisions() {
     let reload = parse_api_reload_request(br#"{"expectedConfigGen":7,"discardRuntimeMutations":true,"config":{"a":1}}"#).unwrap();
     assert_eq!(reload.expected_config_gen, Some(7));
     assert!(reload.discard_runtime_mutations);
+    assert!(!reload.allow_interruption);
+    assert!(!reload.allow_without_recovery);
     assert_eq!(reload.inline_config_json.as_deref(), Some(r#"{"a":1}"#));
     parse_api_ws_ticket_request(b"{}").unwrap();
     parse_api_ws_ticket_request(b"").unwrap();
+}
+
+#[test]
+fn reload_permissions_require_independent_boolean_fields() {
+    use crate::parse_api_reload_request;
+
+    for (json, interrupt, extra) in [
+        ("", false, false),
+        ("{}", false, false),
+        (r#"{"allowInterruption":true}"#, true, false),
+        (r#"{"allowWithoutRecovery":true}"#, false, true),
+        (r#"{"allowWithoutRecovery":false,"allowInterruption":true}"#, true, false),
+        (r#"{"allowInterruption":true,"allowWithoutRecovery":true}"#, true, true),
+        (r#"{"config":{"allowWithoutRecovery":true}}"#, false, false),
+    ] {
+        let request = parse_api_reload_request(json.as_bytes()).expect("valid reload");
+        assert_eq!(request.allow_interruption, interrupt, "{json}");
+        assert_eq!(request.allow_without_recovery, extra, "{json}");
+        assert!(!request.discard_runtime_mutations);
+    }
+    for json in [
+        r#"{"allowWithoutRecovery":null}"#,
+        r#"{"allowWithoutRecovery":1}"#,
+        r#"{"allowWithoutRecovery":"true"}"#,
+        r#"{"allowWithoutRecovery":true,"allowWithoutRecovery":false}"#,
+        r#"{"allowwithoutrecovery":true}"#,
+        r#"{"allowInterruption":null,"allowWithoutRecovery":true}"#,
+    ] {
+        assert!(parse_api_reload_request(json.as_bytes()).is_err(), "{json}");
+    }
 }
 
 #[test]

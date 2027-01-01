@@ -17,7 +17,8 @@ use super::super::protocol::{
 };
 use super::endpoint_failover::canonicalize_socket_addr;
 use super::engine::DeviceEngine;
-use super::handle::{DeviceCmd, SharedCounters, WgPeerSpec};
+use super::command_queue::CommandQueue;
+use super::handle::{SharedCounters, WgPeerSpec};
 
 /// Local address and dual-stack capability metadata for one outer UDP socket.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -700,7 +701,7 @@ impl DeviceEngine {
 
 pub(super) async fn run_device_actor(
     mut engine: DeviceEngine,
-    mut cmd_rx: mpsc::Receiver<DeviceCmd>,
+    mut cmd_rx: CommandQueue,
     mut tunnel_egress_rx: mpsc::Receiver<Vec<u8>>,
     outer_tx: mpsc::Sender<(usize, SocketAddr, Vec<u8>)>,
     mut outer_in_rx: mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,

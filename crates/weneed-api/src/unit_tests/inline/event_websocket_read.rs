@@ -31,10 +31,13 @@ async fn run_events(mut io: DuplexStream, mut prefix: Vec<u8>, state: Arc<ApiEnd
             resume: None,
             key: "local-test".into(),
         },
-        Vec::new(),
-        state,
-        &meta,
-        CancellationToken::new(),
+        handlers::StreamIoCtx {
+            extra_headers: Vec::new(),
+            state,
+            conn_meta: &meta,
+            shutdown: CancellationToken::new(),
+            listener: None,
+        },
     )
     .await;
 }

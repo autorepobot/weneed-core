@@ -16,7 +16,7 @@ use weneed_nowhere_wire::uot::UOT_MAX_BODY_LEN;
 use weneed_nowhere_wire::wire::SetupResult;
 use weneed_routing_core::Destination;
 
-use super::flow::{Flow, FlowResult};
+use super::flow::{Flow, FlowResult, OpenFailure, setup_io_failure};
 use super::uot_io::{UotReader, UotWriter};
 use crate::PlatformNetworkError;
 use crate::adaptive_udp_nat_pool::{
@@ -82,12 +82,12 @@ impl Outlet {
     pub(in crate::nowhere) async fn prepare(
         flow: &Flow<'_>,
         policy: Option<&AdmittedPolicySession>,
-    ) -> Result<Self, SetupResult> {
+    ) -> Result<Self, OpenFailure> {
         let services = flow.services;
         let dispatcher = services
             .udp_dispatcher
             .as_ref()
-            .ok_or(SetupResult::InternalError)?;
+            .ok_or(OpenFailure::Refused(SetupResult::InternalError))?;
 
         let preopen_req = UnaddressedMultiTargetUdpRequest {
             inbound: Arc::clone(flow.owner.identity()),
@@ -106,12 +106,15 @@ impl Outlet {
             .await
         {
             Ok(preopened) => preopened,
-            Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit)) => {
-                return Err(SetupResult::FlowLimit);
+            Err(error) if error.revoked() && flow.cancel.is_cancelled() => {
+                return Err(OpenFailure::Cancelled);
             }
-            Err(_) => return Err(SetupResult::DialFailed),
+            Err(UdpDispatchError::Platform(PlatformNetworkError::OutboundSocketLimit)) => {
+                return Err(OpenFailure::Refused(SetupResult::FlowLimit));
+            }
+            Err(_) => return Err(OpenFailure::Refused(SetupResult::DialFailed)),
         };
-        Self::build_nat_pool(flow, dispatcher, policy, preopened)
+        Self::build_nat_pool(flow, dispatcher, policy, preopened).map_err(OpenFailure::Refused)
     }
 
     fn build_nat_pool(
@@ -253,11 +256,11 @@ where
 {
     let mut outlet = match Outlet::prepare(flow, policy).await {
         Ok(outlet) => outlet,
-        Err(status) => return flow.reject(&mut write, status).await,
+        Err(failure) => return failure.finish(flow, &mut write).await,
     };
     if let Err(err) = flow.ready(&mut write).await {
         outlet.close().await;
-        return Err(err);
+        return setup_io_failure(&err);
     }
     let mut writer = UotWriter::new(write);
     let result = tokio::select! {

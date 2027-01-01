@@ -6,13 +6,7 @@ use super::*;
 fn fresh_bus() -> EventBus {
     EventBus {
         boot_id: String::from("0123456789abcdef0123456789abcdef").into_boxed_str(),
-        capacity: 16,
-        state: std::sync::Mutex::new(EventBusState {
-            ring: std::collections::VecDeque::new(),
-            next_seq: 1,
-            min_replay_seq: 1,
-        }),
-        notify: tokio::sync::Notify::new(),
+        ..EventBus::with_capacity(16)
     }
 }
 

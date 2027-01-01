@@ -143,6 +143,8 @@ pub struct NativeApiUiPlan {
 pub enum NativeApiListenEndpoint {
     Tcp {
         address: SocketAddr,
+        /// Per-connection policy, independent of proxy listener and dial defaults.
+        tcp_no_delay: bool,
         tls: Option<Box<RawTlsServerPlan>>,
         reject_unknown_sni: bool,
         is_strong_client_auth: bool,
@@ -235,6 +237,7 @@ struct PendingUi {
 enum PendingEndpoint {
     Tcp {
         address: SocketAddr,
+        tcp_no_delay: bool,
         path: String,
         tls: Option<JsonObject>,
         allow_insecure_plaintext: bool,
@@ -363,6 +366,7 @@ impl PendingApi {
             let endpoint = match listener.endpoint {
                 PendingEndpoint::Tcp {
                     address,
+                    tcp_no_delay,
                     path,
                     tls,
                     allow_insecure_plaintext,
@@ -447,6 +451,7 @@ impl PendingApi {
 
                     NativeApiListenEndpoint::Tcp {
                         address,
+                        tcp_no_delay,
                         tls: compiled_tls,
                         reject_unknown_sni,
                         is_strong_client_auth,
@@ -935,7 +940,8 @@ fn parse_listener(
     let has_insecure = obj.get_exact("allowInsecurePlaintext").is_some();
     let has_mark = obj.get_exact("routingMark").is_some();
     let has_table = obj.get_exact("routingTable").is_some();
-    let has_tcp_fields = has_address || has_port || has_tls || has_insecure || has_mark || has_table;
+    let has_tcp_fields = has_address || has_port || has_tls || has_insecure || has_mark
+        || has_table || obj.get_exact("tcpNoDelay").is_some();
 
     let has_unix_path = obj.get_exact("unixPath").is_some();
     let has_unix_mode = obj.get_exact("unixMode").is_some();
@@ -968,6 +974,7 @@ fn parse_listener(
             .filter(|&p| p >= 1)
             .ok_or_else(|| invalid(&port_path, "expected a port in 1..=65535"))?;
 
+        let tcp_no_delay = optional_bool(&mut obj, "tcpNoDelay")?.unwrap_or(true);
         let allow_insecure_plaintext_path = has_insecure.then(|| obj.field_path("allowInsecurePlaintext"));
         let allow_insecure_plaintext = optional_bool(&mut obj, "allowInsecurePlaintext")?.unwrap_or(false);
 
@@ -1017,6 +1024,7 @@ fn parse_listener(
         obj.finish()?;
         PendingEndpoint::Tcp {
             address: SocketAddr::new(ip, port),
+            tcp_no_delay,
             path,
             tls,
             allow_insecure_plaintext,

@@ -18,6 +18,8 @@ pub struct ApiReloadRequest {
     pub expected_config_gen: Option<u64>,
     pub discard_runtime_mutations: bool,
     pub allow_interruption: bool,
+    /// Accept the risk of this cutover failing without a recovery plan.
+    pub allow_without_recovery: bool,
     pub inline_config_json: Option<String>,
 }
 
@@ -201,6 +203,11 @@ pub fn parse_api_reload_request(body: &[u8]) -> Result<ApiReloadRequest, String>
         Some(Value::Bool(b)) => b,
         Some(_) => return Err("allowInterruption must be a boolean".to_owned()),
     };
+    let allow_without_recovery = match obj.take_exact("allowWithoutRecovery") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return Err("allowWithoutRecovery must be a boolean".to_owned()),
+    };
     let inline_config_json = match obj.take_exact("config") {
         None | Some(Value::Null) => None,
         Some(val @ Value::Object(_)) => {
@@ -215,6 +222,7 @@ pub fn parse_api_reload_request(body: &[u8]) -> Result<ApiReloadRequest, String>
         expected_config_gen,
         discard_runtime_mutations,
         allow_interruption,
+        allow_without_recovery,
         inline_config_json,
     })
 }

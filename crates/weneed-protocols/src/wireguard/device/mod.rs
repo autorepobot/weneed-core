@@ -3,6 +3,7 @@
 
 //! Multi-peer WireGuard/WARP/AmneziaWG device engine and session lifecycle.
 
+mod command_queue;
 mod crypto_actor;
 mod endpoint_failover;
 mod engine;

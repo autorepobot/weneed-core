@@ -31,6 +31,39 @@ use crate::dial_detour_hooks::DetourDialer;
 use crate::udp_hooks::UdpDispatchError;
 
 impl WireguardEndpointRuntime {
+    /// Install a test-only one-shot receiver after startup. Do not interfere with
+    /// another owner installed by a concurrent management lifecycle transition.
+    #[cfg(feature = "test-support")]
+    pub async fn abandon_accepted_peer_for_test(
+        &self,
+        ready: tokio::sync::oneshot::Sender<()>,
+    ) -> bool {
+        let (previous, target, abandon) = {
+            let mut device = self
+                .device_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(previous) = device.clone() else {
+                return false;
+            };
+            let (target, abandon) = previous.detached_command_for_test();
+            *device = Some(target.clone());
+            (previous, target, abandon)
+        };
+        let observed = ready.send(()).is_ok() && abandon.await;
+        let mut device = self
+            .device_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if device
+            .as_ref()
+            .is_some_and(|active| active.same_device(&target))
+        {
+            *device = Some(previous);
+        }
+        observed
+    }
+
     #[must_use]
     pub fn total_peer_count(&self) -> usize {
         self.peers

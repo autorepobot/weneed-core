@@ -1075,23 +1075,43 @@ struct GroupCancelledFullConeWriter {
     cancel: FullConeCancel,
 }
 
-impl ProtocolFullConeWriter for GroupCancelledFullConeWriter {
-    fn send_to<'a>(
+impl GroupCancelledFullConeWriter {
+    fn send<'a>(
         &'a mut self,
         payload: &'a [u8],
         dst: SocketAddr,
+        route: Option<&'a weneed_protocols::udp_hooks::UdpIngressRoute>,
     ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
         Box::pin(async move {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => {}
-                res = self.inner.send_to(payload, dst) => return res,
+                res = self.inner.send_routed(payload, dst, route) => return res,
             }
             // Full-cone owners join their pumps and release sockets here.
             // Revoked proxy pumps may not start a protocol terminal.
             self.inner.close().await?;
             Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled))
         })
+    }
+}
+
+impl ProtocolFullConeWriter for GroupCancelledFullConeWriter {
+    fn send_to<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        dst: SocketAddr,
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+        self.send(payload, dst, None)
+    }
+
+    fn send_routed<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        dst: SocketAddr,
+        route: &'a weneed_protocols::udp_hooks::UdpIngressRoute,
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+        self.send(payload, dst, Some(route))
     }
 
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {

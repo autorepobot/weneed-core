@@ -32,6 +32,7 @@ mod system_tun_controls;
 
 /// Pure validated Core plan with one remaining start attempt.
 pub struct PreparedCorePlan {
+    pub(super) echo_limits: Option<Box<crate::connection_budget::icmp::IcmpLimits>>,
     pub(super) quic_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
     pub(super) nowhere_diagnostics: Vec<(weneed_config_adapter::NativeLogLevel, String)>,
     pub(super) network_notifications: Option<Arc<dyn crate::NetworkChangeSource>>,
@@ -109,6 +110,7 @@ impl PreparedCorePlan {
             ntp_sync: None,
             local_time: None,
             route_mode: None,
+            echo_limits: None,
             quic_diagnostics: Vec::new(),
             nowhere_diagnostics: Vec::new(),
             log_runtime: None,
@@ -415,8 +417,9 @@ impl PreparedCorePlan {
             StartupTimeoutWatchdog::start(self.policy.startup_timeout(), &self.shared);
         let quic_diagnostics = std::mem::take(&mut self.quic_diagnostics);
         let nowhere_diagnostics = std::mem::take(&mut self.nowhere_diagnostics);
+        let echo_limits = self.echo_limits.take();
         let instance = self.start_with_inner(spawner, &mut watchdog)?;
-        Ok(super::StagedCore { instance, quic_diagnostics, nowhere_diagnostics })
+        Ok(super::StagedCore { instance, echo_limits, quic_diagnostics, nowhere_diagnostics })
     }
 
     pub(super) fn publish_started_instance<SP>(
@@ -625,6 +628,9 @@ impl PreparedCorePlan {
         log: Arc<crate::LogRuntime>,
     ) {
         owned.log_runtime = Some(Arc::clone(&log));
+        if let Some(listener) = meta.startup.proxy_listener() {
+            self.shared.listeners.register(listener);
+        }
         self.shared.install_log_runtime(Some(log));
         self.shared.install_fake_ip_registry(meta.fake_ip);
         self.shared.install_reverse_handoff(meta.reverse_handoff);

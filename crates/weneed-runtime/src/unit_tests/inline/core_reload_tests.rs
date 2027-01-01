@@ -1613,6 +1613,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
             // A rejected candidate does not consume the next fixture endpoint.
             let port = self.next_ports.lock().expect("candidate ports")
                 .front().copied().ok_or(ApiReloadFailure::Unavailable)?;
+            let permissions = crate::CoreReloadPermissions::from(&invoke);
             let cfg = invoke.inline_config_json.unwrap_or_else(|| {
                 format!(
                     r#"{{
@@ -1655,7 +1656,7 @@ fn post_api_v1_reload_optimistic_locking_with_runtime_mutations() {
                     discard_runtime_mutations: invoke.discard_runtime_mutations,
                     is_signal_reload: false,
                 },
-                invoke.allow_interruption,
+                permissions,
                 || {
                     let plan = load_core_config_json_at(&cfg, &dir)
                         .map_err(|_| crate::CorePrepareError::NoInbounds)?;
@@ -2243,6 +2244,13 @@ fn udp_reload_config(
     )
 }
 
+// These fixtures construct the host directly without retaining the initial
+// input as a recovery factory. Disruptive cases grant both permissions.
+const ALLOW_STOP_WITHOUT_RECOVERY: crate::CoreReloadPermissions = crate::CoreReloadPermissions {
+    allow_interruption: true,
+    allow_without_recovery: true,
+};
+
 struct UdpReloadFixture {
     dir: PathBuf,
     log_path: PathBuf,
@@ -2326,7 +2334,7 @@ impl UdpReloadFixture {
         wait_for_active_session(&host);
 
         // The shared UDP socket must be released before gen2 can bind it.
-        let snap = host.reload_with(CoreReloadOptions::default(), || {
+        let snap = host.reload_controlled(CoreReloadOptions::default(), ALLOW_STOP_WITHOUT_RECOVERY, || {
             let (prepared, mut next) = self.prepare(&self.config("127.0.0.2"))?;
             if let Some(seconds) = grace {
                 next.reload_drain_secs = seconds;
@@ -2419,7 +2427,7 @@ fn non_pausable_tcp_release_does_not_strand_its_predecessors_fixed_udp_socket() 
     let proposed = candidate.to_string();
     let denied = host.reload_controlled(CoreReloadOptions::default(), false, || fixture.prepare(&proposed));
     assert!(
-        matches!(denied, Err(CoreReloadError::Blocked(crate::CoreReloadBlock::InterruptionRequired))),
+        matches!(denied, Err(CoreReloadError::Blocked(crate::CoreReloadBlock::InterruptionRequired(crate::CoreReloadResource::RecoveryDatagram)))),
         "{denied:?}"
     );
     assert!(!previous.status().shutdown_requested());
@@ -2446,14 +2454,14 @@ fn dns_udp_reload_reclaims_draining_socket_with_maximum_grace() {
     wait_for_active_session(&host);
     let other = make_config(free_loopback_port(), &fixture.dir.join("state"), 30);
     let away = host
-        .reload_with(CoreReloadOptions::default(), || fixture.prepare(&other))
+        .reload_controlled(CoreReloadOptions::default(), true, || fixture.prepare(&other))
         .expect("move to a disjoint listener");
     assert_eq!(away.config_gen, 3, "{away:?}");
     assert_eq!(away.draining_generations, 1, "{away:?}");
     assert_eq!(away.retired_generations, 1, "{away:?}");
     let third = host.active_control().expect("gen3 control");
     let back = host
-        .reload_with(CoreReloadOptions::default(), || fixture.prepare(&fixture.config("127.0.0.4")))
+        .reload_controlled(CoreReloadOptions::default(), true, || fixture.prepare(&fixture.config("127.0.0.4")))
         .expect("reclaim UDP socket from draining generation");
     assert_eq!(back.config_gen, 4, "{back:?}");
     assert_eq!(back.retired_generations + back.draining_generations, 3, "{back:?}");
@@ -2504,8 +2512,9 @@ fn same_port_dns_tcp_reload_with_active_sessions_stops_dns_accept_and_rebinds_cl
         )
     };
 
-    let prepare = |cfg_text: &str| {
-        let plan = load_core_config_json_at(cfg_text, &dir).expect("parse dns tcp config");
+    let directory = dir.clone();
+    let prepare = move |cfg_text: &str| {
+        let plan = load_core_config_json_at(cfg_text, &directory).expect("parse dns tcp config");
         let lc = plan.lifecycle();
         let platform = PlatformNetwork::new(
             Arc::new(AllowAllSocketPolicy),
@@ -2516,7 +2525,10 @@ fn same_port_dns_tcp_reload_with_active_sessions_stops_dns_accept_and_rebinds_cl
             .map(|p| (p, lc))
     };
 
-    let (prep1, lc1) = prepare(&make_cfg("127.0.0.10")).expect("prepare gen1");
+    let original = make_cfg("127.0.0.10");
+    let (prep1, lc1) = prepare(&original).expect("prepare gen1");
+    let recover = prepare.clone();
+    let prep1 = prep1.with_recovery_source(move || recover(&original).ok().map(|(plan, _)| plan));
     let mut host = CoreReloadHost::new(prep1.start().expect("start gen1"), lc1);
 
     assert_eq!(
@@ -2615,8 +2627,16 @@ fn api_and_business_tcp_cross_role_port_swap_reloads_cleanly() {
     assert_eq!(socks_round_trip(port_b, echo_port, b"before-swap"), b"before-swap");
 
     // Swap API (port_a -> port_b) and SOCKS (port_b -> port_a) in one hot-reload!
+    let denied = host.reload_with(CoreReloadOptions::default(), || prepare(&make_cfg(port_b, port_a)));
+    assert!(matches!(
+        denied,
+        Err(CoreReloadError::Blocked(crate::CoreReloadBlock::InterruptionRequired(
+            crate::CoreReloadResource::ApiListener
+        )))
+    ), "{denied:?}");
+    assert_eq!(host.current_config_gen(), 1);
     let snap = host
-        .reload_with(CoreReloadOptions::default(), || {
+        .reload_controlled(CoreReloadOptions::default(), ALLOW_STOP_WITHOUT_RECOVERY, || {
             prepare(&make_cfg(port_b, port_a))
         })
         .expect("API/business cross-role port swap must reload cleanly");

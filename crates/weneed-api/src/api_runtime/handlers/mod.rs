@@ -26,8 +26,7 @@ use weneed_reality_server_flight::CancellationToken;
 use crate::event_bus::parse_last_event_id;
 use super::events::{EventFeed, StreamAccess, StreamEnd};
 use crate::inbound_accounts::{
-    AuthModeResult, EndpointPeerDeleteResult, EndpointPeerMutationResult, InboundAccountError,
-    InboundAccountManager, UserDeleteResult, UserMutationResult,
+    AuthModeResult, InboundAccountError, InboundAccountManager, UserDeleteResult, UserMutationResult,
 };
 use crate::log_runtime::{format_rfc3339_utc, push_json_str};
 use crate::stats_runtime::StatsConnectionsDisabledError;
@@ -234,6 +233,9 @@ pub(super) async fn dispatch_request(
 
     // Native weneedHttp routes
     if has_weneed {
+        if let Some(route) = endpoints_reload::EndpointRoute::parse(&req) {
+            return route.serve(&state, &req, cors_headers).await;
+        }
         match (req.method.clone(), req.path.as_str()) {
             (Method::GET | Method::HEAD, "/api/v1/status") => {
                 return DispatchOutcome::json(
@@ -444,11 +446,11 @@ pub(super) async fn dispatch_request(
             (method, path) if path.starts_with("/api/v1/inbounds/") => {
                 return handle_inbound_subroute(&method, path, &state, &req, cors_headers);
             }
-            (Method::GET | Method::HEAD, "/api/v1/endpoints") => {
-                return handle_list_endpoints(&state, cors_headers);
+            (Method::GET | Method::HEAD, "/api/v1/operations") => {
+                return operation_queries::list(&state, req.query.as_deref(), cors_headers);
             }
-            (method, path) if path.starts_with("/api/v1/endpoints/") => {
-                return handle_endpoint_subroute(&method, path, &state, &req, cors_headers).await;
+            (Method::GET | Method::HEAD, "/api/v1/operations/detail") => {
+                return operation_queries::get(&state, req.query.as_deref(), cors_headers);
             }
             (Method::GET, "/api/v1/events" | "/events") => {
                 let resume = parse_events_resume(&req);
@@ -676,28 +678,41 @@ pub(super) async fn dispatch_request(
     DispatchOutcome::json_err(StatusCode::NOT_FOUND, "endpoint not found", cors_headers)
 }
 
-struct StreamIoCtx<'a> {
-    extra_headers: Vec<(String, String)>,
-    state: Arc<ApiEndpointState>,
-    conn_meta: &'a ConnSessionMeta,
-    shutdown: CancellationToken,
+pub(super) struct StreamIoCtx<'a> {
+    pub(super) extra_headers: Vec<(String, String)>,
+    pub(super) state: Arc<ApiEndpointState>,
+    pub(super) conn_meta: &'a ConnSessionMeta,
+    pub(super) shutdown: CancellationToken,
+    pub(super) listener: Option<&'a super::ApiPhysicalListener>,
+}
+
+impl StreamIoCtx<'_> {
+    fn feed(&self, resume: Option<&super::events::Resume>) -> EventFeed<'_> {
+        EventFeed::new(
+            StreamAccess::new(&self.state, self.listener, self.conn_meta, &self.shutdown),
+            resume,
+        )
+    }
+
+    // A final gap can be sent after revocation, but must not keep a parked
+    // subscriber alive indefinitely after the transport stops reading.
+    async fn finish(&self, output: impl Future<Output = io::Result<()>>) -> bool {
+        let bound = self.state.shutdown_drain.min(super::API_REQUEST_TIMEOUT);
+        tokio::select! {
+            biased;
+            // Offer a ready Close frame one poll, but never park after stop.
+            result = tokio::time::timeout(bound, output) => matches!(result, Ok(Ok(()))),
+            () = self.shutdown.cancelled() => false,
+        }
+    }
 }
 
 pub(super) async fn run_stream<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     prebuf: &mut Vec<u8>,
     kind: StreamKind,
-    extra_headers: Vec<(String, String)>,
-    state: Arc<ApiEndpointState>,
-    conn_meta: &ConnSessionMeta,
-    shutdown: CancellationToken,
+    ctx: StreamIoCtx<'_>,
 ) {
-    let ctx = StreamIoCtx {
-        extra_headers,
-        state,
-        conn_meta,
-        shutdown,
-    };
     match kind {
         StreamKind::EventsSse { resume } => {
             run_events_sse_stream(io, resume.as_ref(), ctx).await;
@@ -719,27 +734,22 @@ async fn run_events_sse_stream<T: AsyncRead + AsyncWrite + Unpin>(
     resume: Option<&(Option<String>, u64)>,
     ctx: StreamIoCtx<'_>,
 ) {
-    let mut feed = EventFeed::new(
-        StreamAccess::new(&ctx.state, None, ctx.conn_meta, &ctx.shutdown),
-        resume,
-    );
-    if write_streaming_headers(
+    let mut feed = ctx.feed(resume);
+    let headers = write_streaming_headers(
         io,
         "text/event-stream; charset=utf-8",
         false,
         &ctx.extra_headers,
-    )
-    .await
-    .is_err()
-    {
+    );
+    if !feed.access.write(headers).await {
         return;
     }
     loop {
         let delivery = match feed.next().await {
             Ok(event) => event,
             Err(StreamEnd::Revoked) => {
-                let gap = ctx.state.bridge.event_bus.format_sse_frame(&feed.access.changed_gap());
-                if io.write_all(gap.as_bytes()).await.is_err() {
+                let gap = ctx.state.bridge.event_bus.format_sse_frame(&feed.changed_gap());
+                if !ctx.finish(io.write_all(gap.as_bytes())).await {
                     return;
                 }
                 break;
@@ -747,16 +757,17 @@ async fn run_events_sse_stream<T: AsyncRead + AsyncWrite + Unpin>(
             Err(_) => break,
         };
         let frame = ctx.state.bridge.event_bus.format_sse_frame(&delivery);
-        tokio::select! {
-            biased;
-            _ = feed.access.closed() => return,
-            write = async {
-                io.write_all(frame.as_bytes()).await?;
-                io.flush().await
-            } => if write.is_err() { return; }
+        drop(delivery);
+        let write = async {
+            io.write_all(frame.as_bytes()).await?;
+            io.flush().await
+        };
+        if !feed.access.write(write).await {
+            return;
         }
+        feed.frame_written();
     }
-    drop(io.shutdown().await);
+    ctx.finish(io.shutdown()).await;
 }
 
 async fn run_events_ws_stream<T: AsyncRead + AsyncWrite + Unpin>(
@@ -766,48 +777,53 @@ async fn run_events_ws_stream<T: AsyncRead + AsyncWrite + Unpin>(
     key: &str,
     ctx: StreamIoCtx<'_>,
 ) {
-    let mut feed = EventFeed::new(
-        StreamAccess::new(&ctx.state, None, ctx.conn_meta, &ctx.shutdown),
-        resume,
-    );
-    if send_upgrade_101(io, key, &ctx.extra_headers).await.is_err() {
+    let mut feed = ctx.feed(resume);
+    let upgrade = send_upgrade_101(io, key, &ctx.extra_headers);
+    if !feed.access.write(upgrade).await {
         return;
     }
     loop {
-        let event = tokio::select! {
+        let delivery = tokio::select! {
+            // In particular, a buffered Close must win over queued replay.
             biased;
-            end = feed.access.closed() => {
-                if end == StreamEnd::Revoked {
-                    let gap = ctx.state.bridge.event_bus.format_delivery_json(&feed.access.changed_gap());
-                    if write_server_frame(io, OP_TEXT, gap.as_bytes()).await.is_err() {
-                        return;
+            client = read_client_frame(io, prebuf) => {
+                if let Err(end) = feed.access.check_current() {
+                    Err(end)
+                } else {
+                    match client {
+                        Ok(WsClientFrame::Ping(payload)) => {
+                            if !feed.access.write(write_server_frame(io, OP_PONG, &payload)).await {
+                                return;
+                            }
+                        }
+                        Ok(WsClientFrame::Close | WsClientFrame::Eof) | Err(_) => break,
+                        Ok(_) => {}
                     }
+                    continue;
+                }
+            }
+            result = feed.next() => result,
+        };
+        let event = match delivery {
+            Ok(event) => event,
+            Err(StreamEnd::Revoked) => {
+                let gap = ctx.state.bridge.event_bus.format_delivery_json(&feed.changed_gap());
+                if !ctx.finish(write_server_frame(io, OP_TEXT, gap.as_bytes())).await {
+                    return;
                 }
                 break;
             }
-            client = read_client_frame(io, prebuf) => {
-                match client {
-                    Ok(WsClientFrame::Ping(payload)) => {
-                        if write_server_frame(io, OP_PONG, &payload).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(WsClientFrame::Close | WsClientFrame::Eof) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                continue;
-            }
-            event = feed.subscription.next() => event,
+            Err(_) => break,
         };
         let json = ctx.state.bridge.event_bus.format_delivery_json(&event);
-        tokio::select! {
-            biased;
-            _ = feed.access.closed() => return,
-            result = write_server_frame(io, OP_TEXT, json.as_bytes()) => if result.is_err() { return; }
+        drop(event);
+        if !feed.access.write(write_server_frame(io, OP_TEXT, json.as_bytes())).await {
+            return;
         }
+        feed.frame_written();
     }
-    if write_server_frame(io, OP_CLOSE, &[]).await.is_ok() {
-        drop(io.shutdown().await);
+    if ctx.finish(write_server_frame(io, OP_CLOSE, &[])).await {
+        ctx.finish(io.shutdown()).await;
     }
 }
 
@@ -864,75 +880,46 @@ async fn run_clash_traffic_stream<T: AsyncRead + AsyncWrite + Unpin>(
     let _ = io.shutdown().await;
 }
 
+// The existing Clash view mirrors management notifications. It does not
+// publish runtime log records into the management history.
 async fn run_clash_logs_stream<T: AsyncRead + AsyncWrite + Unpin>(
     io: &mut T,
     ws_key: Option<&str>,
     ctx: StreamIoCtx<'_>,
 ) {
-    if let Some(key) = ws_key {
-        if send_upgrade_101(io, key, &ctx.extra_headers).await.is_err() {
-            return;
+    let mut feed = ctx.feed(None).for_logs();
+    let headers = async {
+        if let Some(key) = ws_key {
+            send_upgrade_101(io, key, &ctx.extra_headers).await
+        } else {
+            write_streaming_headers(io, "application/json; charset=utf-8", true, &ctx.extra_headers).await
         }
-    } else if write_streaming_headers(
-        io,
-        "application/json; charset=utf-8",
-        true,
-        &ctx.extra_headers,
-    )
-    .await
-    .is_err()
-    {
+    };
+    if !feed.access.write(headers).await {
         return;
     }
-    let mut sub = ctx.state.bridge.event_bus.subscribe(None);
-    let mut poll_auth = tokio::time::interval(Duration::from_millis(250));
-    poll_auth.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            biased;
-            () = ctx.shutdown.cancelled() => {
-                if ws_key.is_some() {
-                    let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                }
-                break;
+    while let Ok(delivery) = feed.next().await {
+        let raw = ctx.state.bridge.event_bus.format_delivery_json(&delivery);
+        drop(delivery);
+        let mut line = String::from("{\"type\":\"info\",\"payload\":");
+        push_json_str(&mut line, &raw);
+        drop(raw);
+        line.push_str("}\n");
+        let write = async {
+            if ws_key.is_some() {
+                write_server_frame(io, OP_TEXT, line.trim_end().as_bytes()).await
+            } else {
+                write_http_chunk(io, line.as_bytes()).await
             }
-            () = ctx.state.auth_revoke.cancelled() => {
-                if ws_key.is_some() {
-                    let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                }
-                break;
-            }
-            _ = poll_auth.tick(), if ConnSessionMeta::has_live_auth_checks(&ctx.state) => {
-                if !ctx.conn_meta.still_authorized(&ctx.state) {
-                    if ws_key.is_some() {
-                        let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                    }
-                    break;
-                }
-            }
-            delivery = sub.next() => {
-                if !ctx.conn_meta.still_authorized(&ctx.state) {
-                    if ws_key.is_some() {
-                        let _ = write_server_frame(io, OP_CLOSE, &[]).await;
-                    }
-                    break;
-                }
-                let raw = ctx.state.bridge.event_bus.format_delivery_json(&delivery);
-                let mut line = String::from("{\"type\":\"info\",\"payload\":");
-                push_json_str(&mut line, &raw);
-                line.push_str("}\n");
-                let res = if ws_key.is_some() {
-                    write_server_frame(io, OP_TEXT, line.trim_end().as_bytes()).await
-                } else {
-                    write_http_chunk(io, line.as_bytes()).await
-                };
-                if res.is_err() {
-                    break;
-                }
-            }
+        };
+        if !feed.access.write(write).await {
+            return;
         }
+        feed.frame_written();
     }
-    let _ = io.shutdown().await;
+    if ws_key.is_none() || ctx.finish(write_server_frame(io, OP_CLOSE, &[])).await {
+        ctx.finish(io.shutdown()).await;
+    }
 }
 
 fn parse_events_resume(req: &ParsedHttpRequest) -> Option<(Option<String>, u64)> {
@@ -1047,11 +1034,12 @@ pub(super) async fn handle_mode_select(
 
 mod endpoints_reload;
 mod inbounds;
+pub(super) mod operation_queries;
+pub(super) mod peer_operations;
 pub(super) mod peer_receipts;
 mod outbounds;
 mod rule_sets;
 mod renderers;
-use endpoints_reload::{handle_endpoint_subroute, handle_list_endpoints};
 pub(super) use endpoints_reload::{ReloadDispatchError, execute_reload_op, handle_reload, render_reload_outcome};
 use inbounds::{handle_inbound_subroute, handle_list_inbounds};
 pub(super) use renderers::{

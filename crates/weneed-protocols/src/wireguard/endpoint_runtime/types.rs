@@ -376,6 +376,9 @@ pub struct WireguardEndpointRuntime {
     pub(super) ntp_clock: Arc<weneed_platform_net::ntp_clock::NtpClock>,
     pub(super) streams: StreamBudget,
     pub(super) capacity_rejections: std::sync::atomic::AtomicU32,
+    pub(super) standalone_echoes: std::sync::OnceLock<
+        Arc<weneed_platform_net::connection_budget::icmp::IcmpBudget>,
+    >,
     #[cfg(feature = "udp-relay")]
     pub(super) udp_sessions: Option<Arc<ConnectionBudget>>,
     pub(super) resource_budgets: Option<Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>>,

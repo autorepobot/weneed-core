@@ -20,7 +20,7 @@ use super::{
     AdaptiveUdpReply, LogicalDestKey, PoolCounters, ProxyAssocDatagram, ProxyReplyReverseTable,
 };
 use crate::connection_policy::PolicyRateLimiter;
-use crate::udp_hooks::submission::Submission;
+use super::upload::Upload;
 use crate::udp_hooks::{
     ProtocolMultiTargetUdpReader, ProtocolMultiTargetUdpWriter, UdpDispatchError, UdpReader,
     UdpWriter,
@@ -29,7 +29,9 @@ use crate::udp_hooks::{
 pub(super) const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) struct ReplyPath {
+    pub lifetime: Option<super::ownership::Lifetime>,
     pub outbound_index: usize,
+    pub aliases: super::super::aliases::ReplyScope,
     pub max_payload: usize,
     pub replies: mpsc::Sender<AdaptiveUdpReply>,
     pub counters: Arc<PoolCounters>,
@@ -42,17 +44,20 @@ pub(super) struct ReplyPath {
 pub(super) enum FixedInput {
     Routed {
         target: LogicalDestKey,
+        original: LogicalDestKey,
         packets: mpsc::Receiver<ProxyAssocDatagram>,
     },
-    Fallback(mpsc::Receiver<Submission>),
+    Fallback(mpsc::Receiver<Upload>),
 }
 
 impl FixedInput {
-    async fn next(&mut self, counters: &PoolCounters) -> Option<Submission> {
+    async fn next(&mut self, counters: &PoolCounters) -> Option<Upload> {
         match self {
-            Self::Routed { target, packets } => loop {
+            Self::Routed { target, original, packets } => loop {
                 let packet = packets.recv().await?;
-                if LogicalDestKey::from_destination(&packet.effective_dest) == *target {
+                if LogicalDestKey::from_destination(&packet.effective_dest) == *target
+                    && LogicalDestKey::from_destination(&packet.original_dest) == *original
+                {
                     return Some(packet.payload);
                 }
                 // The dispatcher returned a fixed writer for a shared request.
@@ -72,6 +77,14 @@ pub(super) struct AddressedInput {
 }
 
 impl ReplyPath {
+    pub(super) async fn unused(&self) {
+        if let Some(lifetime) = &self.lifetime {
+            lifetime.unused().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     // Only a pre-write refusal leaves the writer and all earlier replies usable.
     // A partially submitted frame, cancellation or I/O failure ends the association.
     fn sent(&self, result: Result<(), UdpDispatchError>) -> Result<bool, UdpDispatchError> {
@@ -90,7 +103,7 @@ impl ReplyPath {
             self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         };
-        if payload.len() > self.max_payload
+        if !self.aliases.permits(&source) || payload.len() > self.max_payload
             || self
                 .rate_limiter
                 .as_ref()
@@ -140,7 +153,7 @@ impl ReplyPath {
         self,
         cancel: &CancellationToken,
         mut input: FixedInput,
-        first: Submission,
+        first: Upload,
         source: Destination,
         mut reader: UdpReader,
         mut writer: UdpWriter,
@@ -168,6 +181,7 @@ impl ReplyPath {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}
+            () = self.unused() => {}
             () = relay => {}
         }
         drop(input);
@@ -177,12 +191,13 @@ impl ReplyPath {
     async fn write_fixed(
         &self,
         writer: &mut UdpWriter,
-        packet: Submission,
+        packet: Upload,
     ) -> Result<bool, UdpDispatchError> {
-        if packet.abandoned() {
+        let Some(write) = packet.start() else {
             return Ok(false);
-        }
-        let result = packet.write(writer.send(&packet.bytes)).await;
+        };
+        let result = packet.data.write(writer.send(&packet.data.bytes)).await;
+        write.finish(&result);
         packet.complete(&result);
         self.sent(result)
     }
@@ -200,20 +215,34 @@ impl ReplyPath {
             loop {
                 tokio::task::consume_budget().await;
                 if let Some(data) = next.take() {
-                    if data.payload.abandoned() {
+                    if data.payload.data.abandoned() {
                         continue;
                     }
-                    let send = writer.send_to(&data.effective_dest, &data.payload.bytes);
-                    let result = data.payload.write(send).await;
-                    data.payload.complete(&result);
-                    match self.sent(result) {
-                        Ok(true) => table.record_outbound(
+                    if !self.aliases.permits(&data.original_dest) {
+                        data.payload.complete(&Err(UdpDispatchError::MappingWithdrawn));
+                        self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if !table.permits(&data.original_dest, &data.effective_dest) {
+                        data.payload.complete(&Err(UdpDispatchError::Unsupported));
+                        self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Some(write) = data.payload.start() else { continue };
+                    let send = writer.send_to(&data.effective_dest, &data.payload.data.bytes);
+                    let result = data.payload.data.write(send).await;
+                    write.finish(&result);
+                    if result.is_ok() {
+                        table.record_outbound(
                             &data.original_dest,
                             &data.effective_dest,
                             data.disable_domain_unmapping,
-                        ),
-                        Ok(false) => {}
-                        Err(_) => break,
+                        );
+                    }
+                    let outcome = self.sent(result.clone());
+                    data.payload.complete(&result);
+                    if outcome.is_err() {
+                        break;
                     }
                 }
                 tokio::select! {
@@ -232,6 +261,7 @@ impl ReplyPath {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}
+            () = self.unused() => {}
             () = relay => {}
         }
         drop(input.packets);

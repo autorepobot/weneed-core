@@ -313,6 +313,7 @@ fn authenticated_reload_receives_its_reply_after_the_api_socket_is_rebound() {
     impl ApiReloadCallback for HeldReload {
         fn reload(self: Arc<Self>, request: ApiReloadInvoke) -> ApiReloadFuture {
             assert!(request.allow_interruption);
+            assert!(request.allow_without_recovery);
             let release = self.release.lock().expect("receipt lock").take().expect("one reload");
             self.entered.send(()).expect("host is awaiting the reload");
             Box::pin(async move {
@@ -361,7 +362,7 @@ fn authenticated_reload_receives_its_reply_after_the_api_socket_is_rebound() {
     };
     let (completed, reply) = mpsc::sync_channel(1);
     let client = std::thread::spawn(move || {
-        let body = r#"{"allowInterruption":true}"#;
+        let body = r#"{"allowInterruption":true,"allowWithoutRecovery":true}"#;
         let response = request(&format!("POST /api/v1/reload HTTP/1.1\r\nAuthorization: Bearer old-test-endpoint\r\nContent-Type: application/json\r\nContent-Length: {}", body.len()), body);
         completed.send(response).expect("report original reply");
     });
@@ -599,7 +600,7 @@ pub(super) fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &
     Arc::new(ApiEndpointState {
         listener_id: 1,
         auth_gen: 1,
-        auth_revoke: CancellationToken::new(),
+        auth_revoke: events::Revocation::for_bus(&bridge.event_bus),
         acl_revoked: false,
         bridge,
         protocols: api.protocols,
@@ -612,6 +613,7 @@ pub(super) fn test_state(read_only: bool, secret: Option<&str>, allow_origins: &
             is_tcp: true,
             is_loopback: true,
             reject_unknown_sni: false,
+            tcp_no_delay: Some(true),
         },
 
         listen_port: 19123,
@@ -1021,7 +1023,7 @@ fn clash_compat_live_fields_and_prometheus_metrics_and_unix_acl() {
     let endpoint = Arc::new(ApiEndpointState {
         listener_id: 2,
         auth_gen: 1,
-        auth_revoke: CancellationToken::new(),
+        auth_revoke: events::Revocation::for_bus(&bridge.event_bus),
         acl_revoked: false,
         bridge,
         protocols: plan.api().protocols.clone(),
@@ -1034,6 +1036,7 @@ fn clash_compat_live_fields_and_prometheus_metrics_and_unix_acl() {
             is_tcp: true,
             is_loopback: true,
             reject_unknown_sni: false,
+            tcp_no_delay: Some(true),
         },
 
         listen_port: 19129,
@@ -1233,7 +1236,7 @@ fn prometheus_active_streams_tracks_live_stream_budget_independently_of_connecti
     let endpoint = Arc::new(ApiEndpointState {
         listener_id: 3,
         auth_gen: 1,
-        auth_revoke: CancellationToken::new(),
+        auth_revoke: events::Revocation::for_bus(&bridge.event_bus),
         acl_revoked: false,
         bridge,
         protocols: plan.api().protocols.clone(),
@@ -1246,6 +1249,7 @@ fn prometheus_active_streams_tracks_live_stream_budget_independently_of_connecti
             is_tcp: true,
             is_loopback: true,
             reject_unknown_sni: false,
+            tcp_no_delay: Some(true),
         },
 
         listen_port: 19131,
@@ -1366,7 +1370,7 @@ fn outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
     let endpoint = Arc::new(ApiEndpointState {
         listener_id: 4,
         auth_gen: 1,
-        auth_revoke: CancellationToken::new(),
+        auth_revoke: events::Revocation::for_bus(&bridge.event_bus),
         acl_revoked: false,
         bridge,
         protocols: plan.api().protocols.clone(),
@@ -1379,6 +1383,7 @@ fn outbound_group_ui_hidden_and_icon_exposed_in_weneed_and_clash_api() {
             is_tcp: true,
             is_loopback: true,
             reject_unknown_sni: false,
+            tcp_no_delay: Some(true),
         },
 
         listen_port: 19132,
@@ -1477,7 +1482,7 @@ async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocat
         let endpoint = Arc::new(ApiEndpointState {
             listener_id: 5,
             auth_gen: 1,
-            auth_revoke: CancellationToken::new(),
+            auth_revoke: events::Revocation::for_bus(&bridge.event_bus),
             acl_revoked: false,
             bridge,
             protocols: plan.api().protocols.clone(),
@@ -1493,6 +1498,8 @@ async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocat
                 is_loopback: true,
 
                 reject_unknown_sni: false,
+
+                tcp_no_delay: Some(true),
 
             },
 
@@ -1556,10 +1563,13 @@ async fn idle_clash_logs_http_and_ws_streams_disconnect_on_live_auth_gen_revocat
                     &mut server_io,
                     &mut prebuf,
                     kind,
-                    Vec::new(),
-                    ep,
-                    &conn_meta,
-                    stop_c,
+                    handlers::StreamIoCtx {
+                        extra_headers: Vec::new(),
+                        state: ep,
+                        conn_meta: &conn_meta,
+                        shutdown: stop_c,
+                        listener: None,
+                    },
                 )
                 .await;
             }

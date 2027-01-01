@@ -69,6 +69,8 @@ impl TunUdpConfig {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TunUdpSnapshot {
     pub active_sessions: usize,
+    /// Joined UDP associations with a terminal record, independent of packet count.
+    pub reports_completed: usize,
     pub active_sockets: usize,
     pub peak_sessions: usize,
     pub tasks_started: usize,
@@ -145,6 +147,7 @@ pub struct UdpState {
     pub(crate) snapshot: TunUdpSnapshot,
     records: VecDeque<TunUdpRecord>,
     drain_timed_out: bool,
+    admission_closed: bool,
 }
 pub type SharedState = Arc<Mutex<UdpState>>;
 fn update<T>(state: &SharedState, f: impl FnOnce(&mut UdpState) -> T) -> T {
@@ -155,6 +158,11 @@ fn update<T>(state: &SharedState, f: impl FnOnce(&mut UdpState) -> T) -> T {
 pub fn snapshot(state: &SharedState) -> TunUdpSnapshot {
     update(state, |s| s.snapshot)
 }
+
+pub(crate) fn stop_accepting(state: &SharedState) {
+    update(state, |s| s.admission_closed = true);
+}
+
 pub fn report(state: &SharedState, owner_panicked: bool, drain_timed_out: bool) -> TunUdpReport {
     update(state, |s| TunUdpReport {
         snapshot: s.snapshot,
@@ -201,6 +209,38 @@ struct SessionGuard {
     state: SharedState,
     _permit: Option<crate::connection_budget::ConnectionPermit>,
 }
+
+impl SessionGuard {
+    // Only a new association calls this. Existing mappings can still
+    // exchange datagrams while the previous generation drains.
+    fn admit(
+        state: &SharedState,
+        budgets: Option<&crate::connection_budget::CoreResourceBudgets>,
+    ) -> Option<Self> {
+        update(state, |s| {
+            if s.admission_closed {
+                return None;
+            }
+            let permit = if let Some(budgets) = budgets {
+                let Some(permit) = budgets.reserve_udp_session() else {
+                    s.snapshot.capacity_drops += 1;
+                    return None;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            s.snapshot.active_sessions += 1;
+            s.snapshot.tasks_started += 1;
+            s.snapshot.peak_sessions = s.snapshot.peak_sessions.max(s.snapshot.active_sessions);
+            Some(Self {
+                state: Arc::clone(state),
+                _permit: permit,
+            })
+        })
+    }
+}
+
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         update(&self.state, |s| {

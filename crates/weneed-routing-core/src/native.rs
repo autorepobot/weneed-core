@@ -165,6 +165,7 @@ pub struct RouteModeState {
     modes: Box<[Box<str>]>,
     default_index: usize,
     active_index: AtomicUsize,
+    revision: std::sync::RwLock<u64>,
 }
 
 impl RouteModeState {
@@ -182,6 +183,7 @@ impl RouteModeState {
             modes,
             default_index,
             active_index: AtomicUsize::new(default_index),
+            revision: std::sync::RwLock::new(0),
         }
     }
 
@@ -209,6 +211,24 @@ impl RouteModeState {
         self.active_index.load(Ordering::Acquire)
     }
 
+    /// Counts committed changes, including a switch back to an earlier mode.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        *self.revision.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn activate(&self, index: usize) -> bool {
+        // Rule matching still reads the atomic index directly. A UDP planner
+        // checking its revision on both sides of a lookup must not finish
+        // between publishing the new index and advancing the revision.
+        let mut revision = self.revision.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = self.active_index.swap(index, Ordering::AcqRel) != index;
+        if changed {
+            *revision = revision.wrapping_add(1);
+        }
+        changed
+    }
+
     /// Currently active canonical mode name.
     #[must_use]
     pub fn active_mode(&self) -> &str {
@@ -227,14 +247,12 @@ impl RouteModeState {
     #[must_use]
     pub fn select_by_name(&self, candidate: &str) -> Option<(usize, bool)> {
         let index = self.find_index(candidate)?;
-        let previous = self.active_index.swap(index, Ordering::AcqRel);
-        Some((index, previous != index))
+        Some((index, self.activate(index)))
     }
 
     /// Resets the active mode back to `defaultMode`.
     pub fn reset_to_default(&self) {
-        self.active_index
-            .store(self.default_index, Ordering::Release);
+        self.activate(self.default_index);
     }
 }
 

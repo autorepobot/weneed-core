@@ -47,7 +47,7 @@ pub(super) fn bind_nonblocking_udp() -> BoundDatagram {
     }
 }
 
-fn quic_test_config(
+pub(super) fn quic_test_config(
     ports: &[u16],
     cert: &GeneratedCert,
     morph: MorphSpec,
@@ -117,6 +117,19 @@ pub(super) fn spawn_quic_portal(
     CancellationToken,
     tokio::task::JoinHandle<()>,
 ) {
+    spawn_with_reports(portal, bound, services, None)
+}
+
+pub(super) fn spawn_with_reports(
+    portal: Arc<Portal>,
+    bound: Vec<BoundDatagram>,
+    services: Arc<InboundServices>,
+    reports: Option<Arc<dyn super::super::QuicFlowReports>>,
+) -> (
+    CancellationToken,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
     let primary_local = bound[0].local_addr;
     let (endpoint, primary_acl, per_conn_cost) =
         prepare_nowhere_quic_endpoint(&portal, bound, &services, 64)
@@ -127,6 +140,10 @@ pub(super) fn spawn_quic_portal(
     let stop_c = stop.clone();
     let budget = ConnectionBudget::new(128);
     let mem_budget = QuicMemoryBudget::new(512 * 1024 * 1024);
+    let services = match reports {
+        Some(sink) => super::super::QuicListenerServices::observed(services, sink),
+        None => super::super::QuicListenerServices::from(services),
+    };
     let handle = tokio::spawn(async move {
         run_nowhere_quic_endpoint(
             portal,
@@ -323,17 +340,14 @@ async fn quic_portal_vector_streams_and_fragmented_datagrams_across_morph_matrix
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quic_portal_accepts_pipelined_stream_zero_auth_and_request() {
-    let cert = generate_test_cert(false);
-    let clock = Arc::new(NtpClock::new(false));
-    let bound = bind_nonblocking_udp();
-    let server_addr = bound.local_addr;
-    let cfg = quic_test_config(&[server_addr.port()], &cert, MorphSpec::OFF, None);
-    let (portal, services, _parsed) =
-        build_portal_and_services(&cfg, Duration::from_secs(5), &clock);
-    let (accept_stop, stop, server_handle) = spawn_quic_portal(portal, vec![bound], services);
-
+pub(super) async fn raw_client(
+    cert: &GeneratedCert,
+    server_addr: SocketAddr,
+) -> (
+    quinn::Endpoint,
+    quinn::Connection,
+    weneed_nowhere_wire::auth::AuthFrame,
+) {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).expect("add test root");
@@ -371,6 +385,22 @@ async fn quic_portal_accepts_pipelined_stream_zero_auth_and_request() {
         AuthTransport::Quic,
         &exporter,
     );
+    (client_ep, conn, auth_frame)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_portal_accepts_pipelined_stream_zero_auth_and_request() {
+    let cert = generate_test_cert(false);
+    let clock = Arc::new(NtpClock::new(false));
+    let bound = bind_nonblocking_udp();
+    let server_addr = bound.local_addr;
+    let cfg = quic_test_config(&[server_addr.port()], &cert, MorphSpec::OFF, None);
+    let (portal, services, _parsed) =
+        build_portal_and_services(&cfg, Duration::from_secs(5), &clock);
+    let (observer, mut receipts) = super::quic_receipts::observe(&services);
+    let (accept_stop, stop, server_handle) =
+        spawn_with_reports(portal, vec![bound], services, Some(observer.clone()));
+    let (client_ep, conn, auth_frame) = raw_client(&cert, server_addr).await;
     let target = Destination::new(
         Network::Tcp,
         Host::Domain(DomainName::new("pipelined.nowhere.test").expect("domain")),
@@ -400,6 +430,13 @@ async fn quic_portal_accepts_pipelined_stream_zero_auth_and_request() {
         .expect("read Stream 0 destination header");
     assert_eq!(got_hdr, expected_hdr);
 
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        super::quic_receipts::reset_sibling(&conn, &req_bytes, expected_hdr, &mut receipts),
+    )
+    .await
+    .expect("sibling reset deadline");
+
     send0
         .write_all(b"stream-zero-payload")
         .await
@@ -417,12 +454,14 @@ async fn quic_portal_accepts_pipelined_stream_zero_auth_and_request() {
         .await
         .expect("read Stream 0 post-FIN trailer");
     assert_eq!(tail, POST_FIN_TRAILER);
+    super::quic_receipts::pipelined(&mut receipts, expected_hdr.len()).await;
 
     conn.close(0u32.into(), b"");
     client_ep.wait_idle().await;
     accept_stop.cancel();
     stop.cancel();
     server_handle.await.expect("join QUIC Portal task");
+    observer.assert_joined(2);
 }
 
 fn assert_sequenced_hop_zero_loss_and_cid_rotation(

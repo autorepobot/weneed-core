@@ -31,6 +31,9 @@ use weneed_runtime::{
     SocksListenerPolicy, SocksSessionPolicy,
 };
 
+#[path = "nowhere_raw_core_tests/egress_replacement.rs"]
+mod egress_replacement;
+
 const SHARED_KEY_A: &str = "0123456789abcdef0123456789abcdef";
 const SHARED_KEY_B: &str = "fedcba9876543210fedcba9876543210";
 const IO_BOUND: Duration = Duration::from_secs(20);

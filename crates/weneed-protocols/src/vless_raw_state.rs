@@ -403,8 +403,15 @@ impl LiveCounter {
     }
 }
 
+#[cfg(feature = "transport-nowhere")]
+mod standby_io;
+#[cfg(feature = "transport-nowhere")]
+pub(crate) use standby_io::StandbyIo;
+
 #[derive(Default)]
 pub struct RawCounters {
+    #[cfg(feature = "transport-nowhere")]
+    standby_io: std::sync::Mutex<usize>,
     pub attempts: Arc<LiveCounter>,
     pub io: Arc<LiveCounter>,
     pub reads: Arc<LiveCounter>,

@@ -24,6 +24,7 @@ use weneed_reality_server_flight::CancellationToken;
 use super::super::address::{map_morph_cipher, map_morph_grade};
 use super::super::morph_udp::MorphUdpSocket;
 use super::super::portal::Portal;
+use super::receipts::QuicListenerServices;
 use super::session::{SessionLaunch, serve_nowhere_quic_connection};
 use super::transport::{build_server_transport_config, configure_endpoint_config};
 use crate::inbound::{BoundDatagram, InboundServices};
@@ -442,13 +443,17 @@ pub async fn run_nowhere_quic_endpoint(
     primary_acl: Option<Arc<InboundAccessControl>>,
     per_conn_cost: u64,
     local_addr: SocketAddr,
-    services: Arc<InboundServices>,
+    services: impl Into<QuicListenerServices>,
     listener_budget: Arc<ConnectionBudget>,
     max_active_sessions: usize,
     memory_budget: Arc<QuicMemoryBudget>,
     accept_stop: CancellationToken,
     stop: CancellationToken,
 ) {
+    let QuicListenerServices {
+        inbound: services,
+        reports,
+    } = services.into();
     let Ok((base_transport, _, post_auth_stream_limit)) =
         build_server_transport_config(&portal, services.max_streams_per_connection)
     else {
@@ -541,11 +546,13 @@ pub async fn run_nowhere_quic_endpoint(
                             post_auth_stream_limit,
                             portal: Arc::clone(&portal),
                             services: Arc::clone(&services),
+                            reports: reports.clone(),
                             listener_budget: Arc::clone(&listener_budget),
+                            accept_stop: accept_stop.clone(),
+                            opening: activity,
                             stop: stop.clone(),
                         };
                         tasks.spawn(async move {
-                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             serve_nowhere_quic_connection(connecting, launch).await;
@@ -557,10 +564,11 @@ pub async fn run_nowhere_quic_endpoint(
                         let portal_c = Arc::clone(&portal);
                         let transport_c = Arc::clone(&base_transport);
                         let services_c = Arc::clone(&services);
+                        let reports_c = reports.clone();
                         let budget_c = Arc::clone(&listener_budget);
+                        let accept_stop_c = accept_stop.clone();
                         let stop_c = stop.clone();
                         tasks.spawn(async move {
-                            let _activity = activity;
                             let _conn_count = ActiveCountGuard(active_ref);
                             let _mem_guard = mem_guard;
                             let raw_hello = match portal_c.initial_hellos.as_ref() {
@@ -604,7 +612,10 @@ pub async fn run_nowhere_quic_endpoint(
                                 post_auth_stream_limit,
                                 portal: portal_c,
                                 services: services_c,
+                                reports: reports_c,
                                 listener_budget: budget_c,
+                                accept_stop: accept_stop_c,
+                                opening: activity,
                                 stop: stop_c,
                             };
                             serve_nowhere_quic_connection(connecting, launch).await;

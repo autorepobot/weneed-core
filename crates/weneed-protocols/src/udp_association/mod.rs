@@ -205,6 +205,15 @@ impl ProtocolFullConeWriter for RuntimeFullConeWriter {
         Box::pin(Self::send_to(self, payload, dst))
     }
 
+    fn send_routed<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        dst: SocketAddr,
+        route: &'a crate::udp_hooks::UdpIngressRoute,
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+        Box::pin(self.send_selected(payload, dst, route))
+    }
+
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>> {
         Box::pin(Self::close(self))
     }

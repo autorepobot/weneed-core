@@ -176,6 +176,7 @@ impl UdpDispatcher for LocalAdaptiveTestDispatcher {
                     },
                     effective_target,
                     outbound_kind: ServerUdpOutboundKind::Proxy {
+                        group_cancel: None,
                         supports_multi_target: true,
                         assoc_mode: UdpAssociationMode::Auto,
                     },
@@ -1195,7 +1196,7 @@ async fn rate_dropped_udp_upload_preserves_session_and_bucket_idle_timestamps() 
         guard
             .bucket_idles
             .values()
-            .map(|(_, ts)| Arc::clone(ts))
+            .map(|timer| Arc::clone(&timer.clock))
             .collect()
     };
     assert_eq!(bucket_handles.len(), 1);
@@ -1357,6 +1358,7 @@ impl PreopenedUdpRoutePlanner for TestPreopenedPlanner {
             },
             effective_target,
             outbound_kind: ServerUdpOutboundKind::Proxy {
+                group_cancel: None,
                 supports_multi_target: true,
                 assoc_mode: UdpAssociationMode::Auto,
             },
@@ -1632,6 +1634,7 @@ impl PreopenedUdpRoutePlanner for CancellableTestPreopenedPlanner {
             },
             effective_target: logical.clone(),
             outbound_kind: ServerUdpOutboundKind::Proxy {
+                group_cancel: None,
                 supports_multi_target: true,
                 assoc_mode: UdpAssociationMode::Auto,
             },
@@ -2027,4 +2030,11 @@ async fn preopened_route_cancel_exits_bridge_on_normal_close_early_drop_and_satu
     std_pool.close().await;
 }
 
+mod direct_limits;
 mod direct_writes;
+mod preflight_refund;
+mod provisional_owner;
+
+#[cfg(feature = "udp-relay")]
+#[path = "bind_withdrawal.rs"]
+mod bind_withdrawal;

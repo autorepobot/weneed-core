@@ -34,13 +34,9 @@ pub(super) async fn patch(port: u16, expected: u64, peer: &str, name: &str) -> (
 
 pub(super) async fn expect_pending(port: u16, expected: u64, peer: &str, name: &str) {
     let (status, body) = patch(port, expected, peer, name).await;
-    assert_eq!(status, 504, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .expect("unknown outcome")
-            .contains("outcome is unknown")
-    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["status"], "pending");
+    assert!(body.get("error").is_none() && body.get("message").is_none());
     assert!(body.get("ok").is_none() && body.get("configGen").is_none());
     assert!(body.get("kickedSessions").is_none());
 }
@@ -104,7 +100,9 @@ fn wg_peer_receipt_timeout_rechecks_generation_and_publishes_late_success_once()
         check("original", (1, false));
         let (busy, error) = patch(port, 1, &peer, "never-admitted").await;
         assert_eq!(busy, 429, "{error}");
-        assert!(error["error"].as_str().expect("busy").contains("busy"));
+        assert!(error["message"].as_str().expect("busy").contains("busy"));
+        assert_eq!(error["accepted"], false);
+        assert_eq!(error["retryHint"], "retrySame");
         let reload = bridge
             .generation_state()
             .reserve_reload(Some(1), true)
@@ -114,7 +112,7 @@ fn wg_peer_receipt_timeout_rechecks_generation_and_publishes_late_success_once()
         assert_eq!(&*device_name().await, "original");
         check("original", (2, false));
 
-        // The client has received an unknown result. The device still owns publication.
+        // The caller stopped waiting. The device still owns publication.
         let release = hold().await;
         expect_pending(port, 2, &peer, "confirmed").await;
         check("original", (2, false));

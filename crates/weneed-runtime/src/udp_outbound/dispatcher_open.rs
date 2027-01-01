@@ -12,11 +12,11 @@ use weneed_platform_net::platform_network::UdpEgressBinding;
 use weneed_protocols::udp_hooks::{
     UdpConnection, UdpDispatcher, UdpDispatchError, UdpFullConeOpen, UdpFullConeReader,
     UdpFullConeWriter, UdpOpen, UdpDestinationOpenRequest, UdpFullConeOpenRequest,
-    UdpOutboundOpenRequest,
+    ServerUdpOutboundKind, UdpIngressPath, UdpIngressRoute, UdpOutboundOpenRequest,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{
-    AddressSelector, Destination, EgressDecision, Host, Network, Resolver,
+    AddressSelector, Destination, EgressDecision, Host, Resolver,
 };
 use weneed_protocols::udp_association::{
     AdaptiveDirectTable, AdaptiveSocketPool, BoundDirectSocket, DIRECT_RECV_CHANNEL_CAPACITY,
@@ -57,7 +57,7 @@ struct DirectFullConeContext<'a> {
     source: Option<SocketAddr>,
     inbound: Option<Arc<weneed_routing_core::InboundIdentity>>,
     dns: Option<crate::tun_dns::TunDns>,
-    plan: NativeRoutePlan,
+    plan: Arc<UdpIngressRoute>,
 }
 
 struct BoundAdaptivePrimary {
@@ -80,6 +80,7 @@ struct AdaptiveDirectSetup {
 struct ProxyFullConeContext<'a> {
     self_arc: Arc<dyn UdpDispatcher>,
     index: usize,
+    first: Option<(SocketAddr, Destination)>,
     effective_mapping: NativeTunUdpNatPolicy,
     filtering: NativeTunUdpNatPolicy,
     cancel: &'a CancellationToken,
@@ -88,7 +89,8 @@ struct ProxyFullConeContext<'a> {
     source: Option<SocketAddr>,
     dns: Option<crate::tun_dns::TunDns>,
     disable_domain_unmapping: bool,
-    udp_connect: Option<bool>,
+    assoc_mode: weneed_config_adapter::UdpAssociationMode,
+    supports_multi_target: bool,
     udp_timeout_secs: Option<u64>,
 }
 
@@ -99,6 +101,7 @@ pub(super) enum UdpOpenRequest<'a> {
 
 struct UdpEndpointOpenCtx<'a> {
     index: usize,
+    binding: Option<UdpEgressBinding>,
     logical: &'a Destination,
     plan: &'a mut NativeRoutePlan,
     deadline: Instant,
@@ -123,7 +126,7 @@ where
     R: Resolver + Send + Sync + 'static,
     S: AddressSelector + Send + Sync + 'static,
 {
-    async fn plan_full_cone_route(
+    pub(super) async fn plan_full_cone_route(
         &self,
         req: &UdpFullConeOpenRequest<'_>,
         cancel: &CancellationToken,
@@ -147,6 +150,7 @@ where
                 req.scope,
                 IngressRequest {
                     source: req.source,
+                    local_addr: weneed_protocols::udp_hooks::current_udp_inbound_local_addr(),
                     inbound: req.inbound.clone(),
                     user,
                     route_id,
@@ -181,96 +185,85 @@ where
         cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<UdpFullConeOpen, UdpDispatchError>> {
         Box::pin(async move {
-            check_dispatch_lifetime(req.deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
-            let mut plan = self.plan_full_cone_route(&req, cancel).await?;
-            let mut logical = req.logical;
-            let (effective_mapping, filtering) = plan
-                .options
-                .udp_nat
-                .unwrap_or_default()
-                .resolve(req.mapping, req.filtering);
-            let index = plan.outbound_index;
-            let disable_domain_unmapping = plan.options.udp_disable_domain_unmapping == Some(true)
-                && plan.options.address.is_none();
-            if disable_domain_unmapping
-                && matches!(logical.host(), Host::Domain(_))
-                && let Some(raw) = req.raw_target
-                && !self.is_fake_ip_for_dns(req.dns.as_ref(), raw.ip())
-            {
-                let raw_canon = SocketAddr::new(raw.ip().to_canonical(), raw.port());
-                let dial_sources = self.dial_sources.get(index).copied().unwrap_or_default();
-                let egress_present = self
-                    .egress_filters
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some();
-                logical = Destination::new(Network::Udp, Host::Ip(raw_canon.ip()), raw_canon.port());
-                plan.target = logical.clone();
-                plan.direct_targets = Some(vec![DirectSocketTarget {
-                    address: raw_canon,
-                    source: dial_sources.for_address(raw_canon.ip()),
-                    verify_connected_peer: egress_present,
-                }]);
+            let route = self.select_ingress_route(&req, cancel, false).await?;
+            self.open_selected_ingress(self_arc, req, Arc::new(route), cancel).await
+        })
+    }
+
+    pub(super) async fn open_selected_ingress(
+        &self,
+        self_arc: Arc<dyn UdpDispatcher>,
+        req: UdpFullConeOpenRequest<'_>,
+        route: Arc<UdpIngressRoute>,
+        cancel: &CancellationToken,
+    ) -> Result<UdpFullConeOpen, UdpDispatchError> {
+        check_dispatch_lifetime(req.deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
+        if route.cancelled() {
+            return Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled));
+        }
+        if route.stale_alias() {
+            return Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected));
+        }
+        let index = route.bucket.outbound_index;
+        let filtering = route.bucket.filtering;
+        match &route.path {
+            UdpIngressPath::Blackhole => {
+                let mut open = UdpFullConeOpen::blackhole(index);
+                open.udp_timeout_secs_override = route.options.udp_timeout_secs;
+                if let Some(gc) = route.group.clone() {
+                    open = wrap_full_cone_open_with_group_cancel(open, gc);
+                }
+                Ok(open)
             }
-            let endpoint = self.udp_endpoint(index)?;
-            match endpoint {
-                Endpoint::Blackhole => {
-                    let mut open = UdpFullConeOpen::blackhole(index);
-                    open.udp_timeout_secs_override = plan.options.udp_timeout_secs;
-                    if let Some(gc) = plan.group_cancel.take() {
-                        open = wrap_full_cone_open_with_group_cancel(open, gc);
-                    }
-                    Ok(open)
-                }
-                Endpoint::Direct => {
-                    self.open_full_cone_direct(DirectFullConeContext {
-                        self_arc,
-                        index,
-                        logical,
-                        raw_target: req.raw_target,
-                        filtering,
-                        deadline: req.deadline,
-                        cancel,
-                        source: req.source,
-                        inbound: req.inbound,
-                        dns: req.dns,
-                        plan,
-                    })
-                    .await
-                }
-                _ => Ok(self.open_full_cone_proxy(ProxyFullConeContext {
+            UdpIngressPath::Direct { remote, binding } => {
+                self.open_full_cone_direct(DirectFullConeContext {
                     self_arc,
                     index,
-                    effective_mapping,
+                    logical: req.logical,
+                    raw_target: req.raw_target,
+                    filtering,
+                    deadline: req.deadline,
+                    cancel,
+                    source: req.source,
+                    inbound: req.inbound,
+                    dns: req.dns,
+                    plan: Arc::clone(&route),
+                }, *remote, binding.clone()).await
+            }
+            UdpIngressPath::Proxy { mode, multiple } => {
+                let original = req.raw_target.or_else(|| match req.logical.host() {
+                    Host::Ip(ip) => Some(SocketAddr::new(*ip, req.logical.port())),
+                    Host::Domain(_) => None,
+                });
+                Ok(self.open_full_cone_proxy(ProxyFullConeContext {
+                    self_arc,
+                    index,
+                    first: original.map(|raw| (
+                        SocketAddr::new(raw.ip().to_canonical(), raw.port()), route.target.clone(),
+                    )),
+                    effective_mapping: route.bucket.mapping,
                     filtering,
                     cancel,
-                    group_cancel: plan.group_cancel.take(),
-                    scope: req.scope,
+                    group_cancel: route.group.clone(),
+                    scope: route.scope,
                     source: req.source,
                     dns: req.dns,
-                    disable_domain_unmapping,
-                    udp_connect: plan.options.udp_connect,
-                    udp_timeout_secs: plan.options.udp_timeout_secs,
-                })),
+                    disable_domain_unmapping: route.options.udp_disable_domain_unmapping == Some(true)
+                        && route.options.address.is_none(),
+                    assoc_mode: *mode,
+                    supports_multi_target: *multiple,
+                    udp_timeout_secs: route.options.udp_timeout_secs,
+                }))
             }
-        })
+        }
     }
 
     async fn open_full_cone_direct(
         &self,
-        mut ctx: DirectFullConeContext<'_>,
+        ctx: DirectFullConeContext<'_>,
+        initial_addr: SocketAddr,
+        binding: UdpEgressBinding,
     ) -> Result<UdpFullConeOpen, UdpDispatchError> {
-        let targets = ctx.plan.direct_targets.take().ok_or(UdpDispatchError::Unsupported)?;
-        let (initial_addr, binding) = self
-            .select_direct_udp_target(
-                ctx.index,
-                targets,
-                ctx.dns.as_ref(),
-                &ctx.plan.options,
-                ctx.deadline,
-                ctx.cancel,
-            )
-            .await?;
         let outbound_platform = self.outbound_platform(ctx.index).clone();
         let outbound_netns = self
             .outbound_netns
@@ -312,7 +305,7 @@ where
                 setup.binding.source(),
                 ctx.deadline,
                 ctx.cancel,
-                ctx.plan.resolver_scope,
+                ctx.plan.scope,
             )
         })
         .await
@@ -332,7 +325,7 @@ where
         };
         let lease = conn.lease();
         let conn: UdpConnection = conn.into();
-        let conn = if let Some(gc) = ctx.plan.group_cancel.clone() {
+        let conn = if let Some(gc) = ctx.plan.group.clone() {
             wrap_udp_connection_with_group_cancel(conn, gc)
         } else {
             conn
@@ -406,8 +399,8 @@ where
             lease,
             permit,
         } = Self::bind_adaptive_direct_primary(&setup, ctx.deadline, ctx.cancel).await?;
-        let has_group_cancel = ctx.plan.group_cancel.is_some();
-        let child_cancel = link_group_cancellation(ctx.cancel, ctx.plan.group_cancel.clone());
+        let has_group_cancel = ctx.plan.group.is_some();
+        let child_cancel = link_group_cancellation(ctx.cancel, ctx.plan.group.clone());
         let (recv_tx, recv_rx) = tokio::sync::mpsc::channel(DIRECT_RECV_CHANNEL_CAPACITY);
         let primary_id = 0u64;
         let original = ctx.raw_target
@@ -485,18 +478,8 @@ where
 
     fn open_full_cone_proxy(&self, ctx: ProxyFullConeContext<'_>) -> UdpFullConeOpen {
         let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(256);
-        let assoc_mode = self
-            .outbound_udp_association_modes
-            .get(ctx.index)
-            .copied()
-            .unwrap_or_default();
-        let supports_multi_target = ctx.udp_connect != Some(true)
-            && self
-                .outbound_supports_multi_target_udp
-                .get(ctx.index)
-                .copied()
-                .unwrap_or(false);
         let has_group_cancel = ctx.group_cancel.is_some();
+        let group = ctx.group_cancel.clone().map(Arc::new);
         let child_cancel = link_group_cancellation(ctx.cancel, ctx.group_cancel);
         let open = UdpFullConeOpen {
             outbound_index: ctx.index,
@@ -504,10 +487,12 @@ where
                 ProxyFullConeWriterState {
                     dispatcher: ctx.self_arc,
                     outbound_index: ctx.index,
-                    assoc_mode,
+                    initial_target: ctx.first,
+                    group,
+                    assoc_mode: ctx.assoc_mode,
                     effective_mapping: ctx.effective_mapping,
                     effective_filtering: ctx.filtering,
-                    supports_multi_target,
+                    supports_multi_target: ctx.supports_multi_target,
                     dns: ctx.dns,
                     fallback_fake_ip: self.routes.fake_ip_registry(),
                     source: ctx.source,
@@ -536,7 +521,7 @@ where
 }
 
 impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
-    fn is_fake_ip_for_dns(&self, dns: Option<&crate::tun_dns::TunDns>, ip: IpAddr) -> bool {
+    pub(super) fn is_fake_ip_for_dns(&self, dns: Option<&crate::tun_dns::TunDns>, ip: IpAddr) -> bool {
         if let Some(d) = dns {
             d.contains_fake_ip(ip)
         } else {
@@ -703,12 +688,36 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         Box::pin(async move {
             let (deadline, source, allow_multi_target, is_explicit_outbound) = match &req {
                 UdpOpenRequest::Routed(r) => (r.deadline, r.source, false, false),
-                UdpOpenRequest::Selected(r) => (r.deadline, r.source, r.allow_multi_target, true),
+                UdpOpenRequest::Selected(r) => (r.deadline, r.source, r.allow_multi_target, r.selection.is_none()),
             };
             check_dispatch_lifetime(deadline, cancel).map_err(UdpDispatchError::Dispatch)?;
+            let mut selected_binding = None;
             let mut plan = match req {
                 UdpOpenRequest::Routed(r) => self.plan_routed_udp(r, cancel).await?,
-                UdpOpenRequest::Selected(r) => self.plan_selected_udp(r, cancel).await?,
+                UdpOpenRequest::Selected(mut r) => {
+                    let selection = r.selection.take();
+                    if let Some(ServerUdpOutboundKind::Direct { real_remote, .. }) = &selection {
+                        r.logical = Destination::new(
+                            weneed_routing_core::Network::Udp, Host::Ip(real_remote.ip()), real_remote.port(),
+                        );
+                    }
+                    let mut plan = self.plan_selected_udp(r, cancel).await?;
+                    match selection {
+                        Some(ServerUdpOutboundKind::Direct { binding, route_udp_noise, .. }) => {
+                            selected_binding = Some(binding.egress);
+                            plan.group_cancel = binding.group_cancel.as_deref().cloned();
+                            plan.options.udp_noise = route_udp_noise;
+                        }
+                        Some(ServerUdpOutboundKind::Proxy { group_cancel, .. }) => {
+                            plan.group_cancel = group_cancel.as_deref().cloned();
+                        }
+                        Some(ServerUdpOutboundKind::Blackhole) => {
+                            return Err(UdpDispatchError::Dispatch(TcpDispatchError::RouteRejected));
+                        }
+                        None => {}
+                    }
+                    plan
+                }
             };
             let index = plan.outbound_index;
             let logical = plan.target.clone();
@@ -745,6 +754,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                     };
                     let mut ctx = UdpEndpointOpenCtx {
                         index,
+                        binding: selected_binding,
                         logical: &logical,
                         plan: &mut plan,
                         deadline,
@@ -1012,7 +1022,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
                     }
                 }
             }
-            let binding = match selector.select(peer.ip(), target.source) {
+            let binding = match ctx.binding.clone().map_or_else(|| selector.select(peer.ip(), target.source), Ok) {
                 Ok(binding) => binding,
                 Err(error) => {
                     rejected = Some(error);
@@ -1069,7 +1079,7 @@ impl<R: Resolver + 'static, S: AddressSelector + 'static> Dispatcher<R, S> {
         }
     }
 
-    async fn resolve_packet_addr_target(
+    pub(super) async fn resolve_packet_addr_target(
         &self,
         logical: &Destination,
         deadline: Instant,

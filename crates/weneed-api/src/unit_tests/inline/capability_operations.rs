@@ -103,8 +103,6 @@ fn agreed_but_unimplemented_operations_have_no_dependent_answers() {
         "streamLogs",
         "getRunningConfig",
         "getStartupConfig",
-        "getOperation",
-        "listOperations",
         "getConfigSchema",
     ] {
         assert_eq!(rows[key], ["no", "notApplicable", "notApplicable"], "{key}");
@@ -137,5 +135,14 @@ fn selectable_objects_and_read_only_queries_are_distinct() {
     ] {
         assert_eq!(read_only[name], ["yes", "no", "no"], "{name}");
         assert_eq!(writable[name], ["yes", "no", "yes"], "{name}");
+    }
+}
+
+#[test]
+fn operation_reads_are_independent_of_mutation_access_and_target_existence() {
+    for name in ["getOperation", "listOperations"] {
+        assert_eq!(view(&[WeneedHttp], true)[name], ["yes", "yes", "yes"]);
+        assert_eq!(view(&[Grpc], true)[name], ["yes", "yes", "yes"]);
+        assert_eq!(view(&[WeneedHttp, Grpc], false)[name], ["yes", "yes", "yes"]);
     }
 }

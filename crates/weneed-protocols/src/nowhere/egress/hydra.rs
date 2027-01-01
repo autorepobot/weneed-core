@@ -337,15 +337,22 @@ async fn run_single_hydra_worker(mut args: WorkerLaunch) {
             }));
             return;
         }
-        Ok(_) => {
-            drop(args.events_tx.send(HydraEvent::FlowStarted {
-                worker_id: args.worker_id,
-            }));
-        }
+        Ok(_) => {}
     }
 
+    // No lease for idle standbys. Take one before announcing a claimed flow.
+    let Some((dispatch_ctx, _work)) = args.gen_rx.borrow().claim() else {
+        // The first byte consumed a standby even if the admission fence won.
+        // Release the slot so a rolled-back handoff can replenish the seed.
+        drop(args.events_tx.send(HydraEvent::AttemptFailed {
+            worker_id: args.worker_id,
+        }));
+        return;
+    };
+    drop(args.events_tx.send(HydraEvent::FlowStarted {
+        worker_id: args.worker_id,
+    }));
     let _permit = permit;
-    let dispatch_ctx = Arc::clone(&args.gen_rx.borrow().dispatch_ctx);
     let now = Instant::now();
     let Some(flow_deadline) = now.checked_add(dispatch_ctx.services.establishment_timeout) else {
         return;
@@ -388,9 +395,10 @@ async fn run_single_hydra_worker(mut args: WorkerLaunch) {
             &mut report,
         )
         .await
+        .outcome
         .is_err()
     {
-        // Reverse flow errors are recorded on the session report and isolated per connection.
+        // A reverse worker owns only this connection. It publishes no Portal receipt.
     }
     cancel_task.abort();
 }

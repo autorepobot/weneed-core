@@ -29,7 +29,9 @@ pub use egress::{
 };
 pub use portal::Portal;
 #[cfg(feature = "quic")]
-pub use quic::{prepare_nowhere_quic_endpoint, run_nowhere_quic_endpoint};
+pub use quic::{
+    QuicFlowReports, QuicListenerServices, prepare_nowhere_quic_endpoint, run_nowhere_quic_endpoint,
+};
 pub use vector::Vector;
 
 #[cfg(test)]

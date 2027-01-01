@@ -148,6 +148,8 @@ impl RunOwnerArgs<'_> {
                 policy,
                 accept_stop: &self.accept_stop.cancel,
                 stop: self.session_stop,
+                #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+                reports: self.observer,
                 #[cfg(feature = "udp-relay")]
                 enforcer: &self.prepared.bundle.policy_enforcer,
             }

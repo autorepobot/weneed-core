@@ -36,7 +36,7 @@ impl Wake for WakeBarrier {
     }
 }
 
-fn pause_when_notified<T>(
+pub(super) fn pause_when_notified<T>(
     mut future: Pin<&mut impl Future<Output = T>>,
 ) -> mpsc::Receiver<mpsc::Sender<()>> {
     let (sender, receiver) = mpsc::channel();
@@ -153,11 +153,11 @@ fn wg_peer_publication_keeps_all_endpoint_reads_coherent_at_both_notifications()
         .expect("test flow");
     let initial = observe(port, &peer);
     let mut events = bridge.event_bus.subscribe(None);
-    let mut event = Box::pin(events.next());
     let mut cancellation = Box::pin(token.cancelled());
-    let at_event = pause_when_notified(event.as_mut());
     let at_cancel = pause_when_notified(cancellation.as_mut());
     let observations = std::thread::scope(|scope| {
+        let mut accepted = Box::pin(events.next());
+        let at_admission = pause_when_notified(accepted.as_mut());
         let operation = scope.spawn(|| {
             http_api_request(
                 port,
@@ -168,6 +168,23 @@ fn wg_peer_publication_keeps_all_endpoint_reads_coherent_at_both_notifications()
                 Some(r#"{"name":"updated","enabled":false}"#),
             )
         });
+        let admission_gate = at_admission.recv_timeout(BOUND).expect("accepted edit");
+        let Poll::Ready(EventDelivery::Event(first)) = accepted
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("missing pending operation event");
+        };
+        assert_eq!(first.kind, "operationChanged");
+        let pending: Value = serde_json::from_str(&first.data_json).expect("pending receipt");
+        assert_eq!(pending["status"], "pending");
+        assert!(!token.is_cancelled());
+        drop(accepted);
+        let mut event = Box::pin(events.next());
+        let at_event = pause_when_notified(event.as_mut());
+        admission_gate
+            .send(())
+            .expect("release pending notification");
         let cancel_gate = at_cancel.recv_timeout(BOUND).expect("flow cancellation");
         assert!(token.is_cancelled());
         let before_event = observe(port, &peer);
@@ -201,6 +218,18 @@ fn wg_peer_publication_keeps_all_endpoint_reads_coherent_at_both_notifications()
         let receipt: Value = serde_json::from_str(&body).expect("success receipt");
         assert_eq!(receipt["kickedSessions"], 1);
         assert_eq!(receipt["configGen"], 2);
+        drop(event);
+        let EventDelivery::Event(last) = rt.block_on(async {
+            tokio::time::timeout(BOUND, events.next())
+                .await
+                .expect("terminal receipt")
+        }) else {
+            panic!("missing terminal operation event");
+        };
+        assert_eq!(last.kind, "operationChanged");
+        let terminal: Value = serde_json::from_str(&last.data_json).expect("terminal result");
+        assert_eq!(terminal["status"], "succeeded");
+        assert_eq!(terminal["operationId"], pending["operationId"]);
         (
             before_event,
             on_event,
@@ -212,7 +241,6 @@ fn wg_peer_publication_keeps_all_endpoint_reads_coherent_at_both_notifications()
         )
     });
     let after = observe(port, &peer);
-    drop(event);
     drop((flow, cancellation, events));
     assert!(core.shutdown().expect("core stopped").is_clean());
     let (during, event_view, version, free_cancel, free_event, reload_cancel, reload_event) =

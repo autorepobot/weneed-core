@@ -78,14 +78,23 @@ impl ApiControlBridge {
         }
     }
 
-    pub(in crate::api_runtime) async fn submit_peer<T: Send + 'static>(
+    pub(in crate::api_runtime) fn submit_peer<T, F, R>(
         self: &Arc<Self>,
         expected: Option<u64>,
         accounts: &Arc<InboundAccountManager>,
         revoked: &CancellationToken,
         changes_config: bool,
         prepare: impl FnOnce() -> Result<EndpointPeerCommand<T>, InboundAccountError>,
-    ) -> Result<(u64, bool, T), RuntimeMutationError<InboundAccountError>> {
+        accepted: impl FnOnce() -> F,
+    ) -> Result<
+        impl Future<Output = Result<R, InboundAccountError>> + Send,
+        RuntimeMutationError<InboundAccountError>,
+    >
+    where
+        T: Send + 'static,
+        F: FnOnce(Result<(u64, bool, T), InboundAccountError>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         self.gen_state.try_checked(expected, |_, _| Ok(()))?;
         if !self.peer_owner_is_current(accounts, revoked) {
             return Err(self.peer_conflict());
@@ -98,7 +107,7 @@ impl ApiControlBridge {
             expected,
             changes_config,
         };
-        let result = command.execute(move || queued.claim()).await;
+        let result = command.queue_with(move || queued.claim(), accepted);
         match result {
             Err(InboundAccountError::PeerOwnerChanged) => Err(self.peer_conflict()),
             other => other.map_err(RuntimeMutationError::Inner),

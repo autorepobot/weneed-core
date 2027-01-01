@@ -206,6 +206,26 @@ impl PeerEditSlot {
     }
 }
 
+// Keep this value intact in the command closure. On an unclaimed delivery,
+// Rust drops struct fields in declaration order. The peer edit gate must be
+// available before dropping the completion can notify a reentrant observer.
+struct PendingEdit<A, F> {
+    edit: PreparedPeerEdit,
+    authorize: A,
+    complete: F,
+}
+
+impl<A, F> PendingEdit<A, F> {
+    fn execute<G>(self, device: &mut dyn PeerEditor)
+    where
+        A: FnOnce() -> Result<G, PeerCommandError>,
+        F: FnOnce(Result<(G, usize), PeerCommandError>),
+    {
+        let result = self.edit.execute_device(device, self.authorize);
+        (self.complete)(result);
+    }
+}
+
 impl PreparedPeerEdit {
     async fn run(self) -> Result<usize, PeerCommandError> {
         self.submit(|| Ok(()), |(), count| count)?
@@ -243,8 +263,12 @@ impl PreparedPeerEdit {
     {
         let sender = self.slot.handle.clone();
         sender.try_manage(move || {
-            let complete = accepted();
-            Box::new(move |device| complete(self.execute_device(device, authorize)))
+            let pending = PendingEdit {
+                edit: self,
+                authorize,
+                complete: accepted(),
+            };
+            Box::new(move |device| pending.execute(device))
         })
     }
 

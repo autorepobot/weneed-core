@@ -102,7 +102,9 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
                 runtime_failure: Some(CoreRuntimeFailure::SupervisorPanicked),
                 cleanup_failures: cleanup_failures.into_boxed_slice(),
                 cleanup_failures_truncated: false,
-                native_raw_socks: owned.native_raw_report.clone(),
+                native_raw_socks: owned.proxy_report(Some(shared)),
+                #[cfg(feature = "tun-tcp")]
+                tun_sessions: shared.tun_session_snapshot(),
                 native_vless_server: shared.vless_report(),
                 configured_network: None,
                 dispatcher: report_source.report(),
@@ -117,6 +119,7 @@ pub(super) fn run_supervisor_contained(shared: &CoreShared, mut owned: CoreOwned
 }
 
 pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> CoreRunReport {
+    let receipts = shared.api_bridge().map(|bridge| bridge.operation_wait_budget());
     let runtime_failure = loop {
         if shared.status().shutdown_requested() || shared.cancellation.is_cancelled() {
             // A published worker failure survives a later shutdown request.
@@ -152,7 +155,11 @@ pub(super) fn run_supervisor(shared: &CoreShared, owned: &mut CoreOwned) -> Core
             shared.request_shutdown();
             break dns_failure(owned);
         }
-        shared.wait_poll_or_shutdown(owned.monitor_poll_interval);
+        let mut wait = owned.monitor_poll_interval;
+        if let Some(budget) = &receipts {
+            wait = budget(wait);
+        }
+        shared.wait_poll_or_shutdown(wait);
     };
     let shutdown_started_at = shared.begin_stopping();
     owned.finish_with_shared(

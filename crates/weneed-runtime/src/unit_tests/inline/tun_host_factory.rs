@@ -103,6 +103,12 @@ async fn interrupt(trigger: Interrupt) {
     let cause = owner.system_tun.record_start_failure(adapter);
     let report = fail_start(&shared, &mut owner, cause);
     assert!(report.report().cleanup_confirmed(), "{report:?}");
+    assert!(control.tun_session_snapshot().is_none());
+    assert!(control.native_raw_socks_snapshot().is_none());
+    assert!(control.native_raw_socks_memory_snapshot().is_none());
+    assert!(control.take_native_raw_socks_session().is_none());
+    assert!(report.report().native_raw_socks().is_none());
+    assert!(report.report().tun_session_snapshot().is_none());
     let expected = match trigger {
         Interrupt::BeforeRegistration => CoreStartFailure::Cancelled,
         Interrupt::Watchdog => CoreStartFailure::StartupTimeout {

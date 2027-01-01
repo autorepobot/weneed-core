@@ -47,6 +47,9 @@ use weneed_runtime::{
 };
 use weneed_tun_tcp::{MemoryPacketIo, PacketIo, TunTcpConfig};
 
+#[path = "outbound_fullcone_udp_e2e/translation.rs"]
+mod translation;
+
 const IO_BOUND: Duration = Duration::from_secs(8);
 const TEST_UUID_PLAIN: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const TEST_UUID_VISION: &str = "33445566-7788-499a-bbcc-ddeeff001122";

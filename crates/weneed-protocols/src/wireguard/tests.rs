@@ -2602,6 +2602,7 @@ mod wg_inbound_audit_tests {
                     },
                     effective_target: request.logical,
                     outbound_kind: ServerUdpOutboundKind::Proxy {
+                        group_cancel: None,
                         supports_multi_target: false,
                         assoc_mode: weneed_config_adapter::UdpAssociationMode::PerTarget,
                     },

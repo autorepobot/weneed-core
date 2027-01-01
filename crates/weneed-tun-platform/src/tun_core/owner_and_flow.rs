@@ -219,10 +219,15 @@ pub async fn run_owner(
                     });
                     continue;
                 }
+                let admitted = state.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit_stream();
+                if !admitted {
+                    flow.abort.abort();
+                    continue;
+                }
                 let registration = bundle.registry.register();
                 let id = registration.id();
-                { let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                  state.snapshot.active += 1; state.snapshot.tasks_started += 1; }
                 let guard = FlowOwner { registration, state: state.clone(), abort: flow.abort.clone(), complete: false };
                 let bundle = bundle.clone(); let stop = stop.clone(); let dns = dev_dns.cloned();
                 flows.spawn(async move {

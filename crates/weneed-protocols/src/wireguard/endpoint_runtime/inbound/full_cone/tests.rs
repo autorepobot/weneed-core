@@ -54,6 +54,25 @@ struct Writer {
 }
 
 impl ProtocolFullConeWriter for Writer {
+    fn send_routed<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        dst: SocketAddr,
+        route: &'a crate::udp_hooks::UdpIngressRoute,
+    ) -> NativeFuture<'a, Result<(), Error>> {
+        if route.alias.is_none() {
+            return self.send_to(payload, dst);
+        }
+        // Mirror the native writer's canonical source for virtual addresses.
+        self.replies
+            .send(Ok(UdpFullConePacket {
+                source: SocketAddr::new(dst.ip().to_canonical(), dst.port()),
+                payload: payload.to_vec(),
+            }))
+            .expect("enqueue the alias reply");
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn send_to<'a>(
         &'a mut self,
         payload: &'a [u8],
@@ -104,7 +123,7 @@ struct Relay {
     incoming: mpsc::UnboundedSender<Reply>,
     send: mpsc::Sender<Upload>,
     replies: mpsc::UnboundedReceiver<UdpFullConePacket>,
-    fallback: mpsc::Receiver<Upload>,
+    fallback: mpsc::Receiver<Fallback>,
     stop: CancellationToken,
     closes: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<(u64, u64, bool)>,
@@ -184,7 +203,14 @@ impl Relay {
 
     fn submit(&self, host: u8, data: &[u8]) {
         self.send
-            .try_send((target(host), data.to_vec()))
+            .try_send(Upload {
+                claim: super::super::claims::Claim::default(),
+                admission: crate::udp_hooks::destinations::Admission::default(),
+                destination: target(host),
+                payload: data.to_vec(),
+                route: None,
+                epoch: 7,
+            })
             .expect("enqueue one upload");
     }
 
@@ -204,9 +230,11 @@ impl Relay {
             .expect("bounded relay exit")
             .expect("relay worker");
         assert_eq!(actual, counts);
-        assert_eq!(
-            self.fallback.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected),
+        assert!(
+            matches!(
+                self.fallback.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ),
             "no extra reroute or live fallback sender"
         );
         assert_eq!(
@@ -278,10 +306,9 @@ async fn fallback_only_for_unsupported_and_never_accounted_as_upload() {
     relay.submit(3, b"separate");
     relay.submit(3, b"queue full");
     relay.exchange(1, b"one").await;
-    assert_eq!(
-        relay.fallback.try_recv().expect("one fallback"),
-        (target(3), b"separate".to_vec())
-    );
+    let (to, payload, epoch, alias) = relay.fallback.try_recv().expect("one fallback");
+    assert_eq!((to, payload, epoch), (target(3), b"separate".to_vec(), 7));
+    assert!(alias.is_none());
     relay.fallback.close();
     relay.submit(3, b"closed");
     relay.exchange(2, b"ok").await;
@@ -328,3 +355,6 @@ async fn group_revocation_and_other_failures_keep_the_original_exit() {
         relay.finish((2, 2, false)).await;
     }
 }
+
+#[path = "ingress_withdrawal.rs"]
+mod ingress_withdrawal;

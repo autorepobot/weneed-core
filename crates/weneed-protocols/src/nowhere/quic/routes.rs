@@ -36,6 +36,7 @@ const REASSEMBLY_SWEEP_STEP: Duration = Duration::from_secs(1);
 struct RouteSignal {
     ready: Notify,
     stop: CancellationToken,
+    local_finish: AtomicBool,
 }
 
 struct QueuedDatagram {
@@ -111,6 +112,7 @@ impl Table {
         let signal = Arc::new(RouteSignal {
             ready: Notify::new(),
             stop: CancellationToken::new(),
+            local_finish: AtomicBool::new(false),
         });
         st.entries.insert(
             id,
@@ -267,7 +269,7 @@ impl Registration {
             packet_ids: NextPacketId::new(),
             morph_enabled: self.table.morph_enabled,
             initial_packet_size_bytes: self.table.initial_packet_size_bytes,
-            stop: self.signal.stop.clone(),
+            signal: Arc::clone(&self.signal),
         };
         Ok((read, write, Control(self)))
     }
@@ -296,6 +298,10 @@ impl Drop for Registration {
 pub(in crate::nowhere) struct Control(Registration);
 
 impl Control {
+    pub(super) fn local_finish_requested(&self) -> bool {
+        self.0.signal.local_finish.load(Ordering::Acquire)
+    }
+
     pub(in crate::nowhere) async fn ended(&self) {
         self.0.signal.stop.cancelled().await;
     }
@@ -346,7 +352,7 @@ pub(in crate::nowhere) struct Write {
     packet_ids: NextPacketId,
     morph_enabled: bool,
     initial_packet_size_bytes: u16,
-    stop: CancellationToken,
+    signal: Arc<RouteSignal>,
 }
 
 impl Write {
@@ -371,7 +377,7 @@ impl Write {
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             tokio::select! {
                 biased;
-                () = self.stop.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
+                () = self.signal.stop.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
                 result = self.conn.send_datagram_wait(encoded) => match result {
                     Ok(()) => {}
                     Err(quinn::SendDatagramError::TooLarge) => {
@@ -384,14 +390,21 @@ impl Write {
         Ok(())
     }
 
-    pub(in crate::nowhere) fn stop(&self) {
-        if !self.stop.is_cancelled() {
+    pub(super) fn finish(&self) {
+        // Publish explicit close intent before the advisory frame or wakeup.
+        // A dropped writer or a withdrawn route must not imply graceful FIN.
+        self.signal.local_finish.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    fn stop(&self) {
+        if !self.signal.stop.is_cancelled() {
             if let Ok(close_bytes) = (QuicUdpFrame::Close { flow_id: self.id }).encode_to_bytes()
                 && self.conn.send_datagram(close_bytes).is_err()
             {
                 // Best-effort advisory CLOSE datagram; control stream closure retires the route.
             }
-            self.stop.cancel();
+            self.signal.stop.cancel();
         }
     }
 }

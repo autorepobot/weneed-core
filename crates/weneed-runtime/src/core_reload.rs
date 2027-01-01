@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use weneed_config_adapter::NativeLifecyclePlan;
 
-use crate::api_runtime::RuntimeGenerationState;
+use crate::api_runtime::{ApiCutoverFailure, ApiReloadInvoke, RuntimeGenerationState};
 use crate::core_host::ReloadBindInventory;
 use crate::{
     CoreControl, CoreInstance, CorePrepareError, CoreRunReport, CoreStartError, CoreWaitError,
-    PreparedCorePlan, ResourceReloadSnapshot,
+    CoreReloadResource, PreparedCorePlan, ResourceReloadSnapshot,
 };
 
 mod admission;
@@ -36,6 +36,34 @@ pub struct CoreReloadOptions {
     pub is_signal_reload: bool,
 }
 
+/// One request's independent cutover grants. Neither is persisted or inferred
+/// from a drain deadline, signal, generation precondition or mutation policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoreReloadPermissions {
+    /// Permit interruption of this generation when needed for the transition.
+    pub allow_interruption: bool,
+    /// Accept possible loss of service if the generation or its stream
+    /// listeners must stop without a prepared fallback. This permission
+    /// does not grant interruption on its own.
+    pub allow_without_recovery: bool,
+}
+
+impl From<bool> for CoreReloadPermissions {
+    /// The original interruption argument never authorizes loss of recovery.
+    fn from(allow_interruption: bool) -> Self {
+        Self { allow_interruption, allow_without_recovery: false }
+    }
+}
+
+impl From<&ApiReloadInvoke> for CoreReloadPermissions {
+    fn from(request: &ApiReloadInvoke) -> Self {
+        Self {
+            allow_interruption: request.allow_interruption,
+            allow_without_recovery: request.allow_without_recovery,
+        }
+    }
+}
+
 /// Last failed retirement observed by a [`CoreReloadHost`]. Panic payloads are
 /// deliberately excluded; an unclean report is bounded to the latest one.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,8 +80,13 @@ pub enum CoreRetirementFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoreReloadBlock {
     DrainingLimit { limit: usize, draining: usize },
-    InterruptionRequired,
+    InterruptionRequired(CoreReloadResource),
+    RecoveryRequired {
+        resource: CoreReloadResource,
+        reason: CoreReloadRecovery,
+    },
     ProtectedGeneration,
+    InheritedReverseWork,
     RuleSetPublication,
     Admission(io::ErrorKind),
 }
@@ -65,9 +98,25 @@ impl fmt::Display for CoreReloadBlock {
                 f,
                 "cannot retain another draining generation (current {draining}, limit {limit})"
             ),
-            Self::InterruptionRequired => {
-                f.write_str("a shared listener requires permission to interrupt")
+            Self::InheritedReverseWork => {
+                f.write_str("an earlier generation still uses a reverse pool required for cutover")
             }
+            Self::InterruptionRequired(CoreReloadResource::NonResumableListener) => {
+                f.write_str("a non-resumable listener requires permission to interrupt admission")
+            }
+            Self::InterruptionRequired(resource) => {
+                write!(f, "{resource} requires permission to interrupt the active generation")
+            }
+            Self::RecoveryRequired { resource: CoreReloadResource::NonResumableListener, reason } => write!(
+                f,
+                "releasing a non-resumable listener without recovery ({}) requires separate permission and may leave the service unable to accept new connections",
+                reason.as_str(),
+            ),
+            Self::RecoveryRequired { resource, reason } => write!(
+                f,
+                "{resource} requires stopping the active generation, but recovery is not prepared ({}). Proceeding without recovery requires separate permission and may leave the service unavailable",
+                reason.as_str(),
+            ),
             Self::RuleSetPublication => f.write_str("a rule set update is being published"),
             Self::ProtectedGeneration => {
                 f.write_str("a protected generation still owns the requested binding")
@@ -105,6 +154,13 @@ pub enum CoreReloadError {
     Prepare(CorePrepareError),
     Start(CoreStartError),
     StatePromotion(io::Error),
+    /// The previous service or its stream listeners were released, the
+    /// candidate failed, and no recovery plan was available. The underlying
+    /// error remains host-local.
+    Unrecovered {
+        receipt: ApiCutoverFailure,
+        failure: Box<CoreReloadError>,
+    },
     ActiveStopped,
 }
 
@@ -122,6 +178,7 @@ impl fmt::Display for CoreReloadError {
             Self::Prepare(err) => write!(f, "candidate prepare failed: {err}"),
             Self::Start(err) => write!(f, "candidate start failed: {err}"),
             Self::StatePromotion(err) => write!(f, "candidate state publication failed: {err}"),
+            Self::Unrecovered { receipt, .. } => receipt.fmt(f),
             Self::ActiveStopped => f.write_str("active Core instance is no longer running"),
         }
     }
@@ -133,6 +190,7 @@ impl Error for CoreReloadError {
             Self::Prepare(err) => Some(err),
             Self::Start(err) => Some(err),
             Self::StatePromotion(err) => Some(err),
+            Self::Unrecovered { failure, .. } => Some(failure.as_ref()),
             Self::Conflict { .. } | Self::Blocked(_) | Self::ActiveStopped => None,
         }
     }
@@ -212,6 +270,7 @@ impl ListenerAvailability {
 /// and retired draining generations across atomic configuration reloads.
 pub struct CoreReloadHost {
     active: Option<CoreInstance>,
+    instance_generation: u64,
     listeners: ListenerAvailability,
     active_lifecycle: NativeLifecyclePlan,
     gen_state: Arc<RuntimeGenerationState>,
@@ -241,6 +300,7 @@ impl CoreReloadHost {
         );
         Self {
             active: Some(active),
+            instance_generation: 1,
             active_lifecycle: lifecycle,
             listeners: ListenerAvailability::ACCEPTING,
             gen_state,
@@ -296,6 +356,13 @@ impl CoreReloadHost {
     #[must_use]
     pub fn current_config_gen(&self) -> u64 {
         self.gen_state.config_gen()
+    }
+
+    /// Ordinal of the last instance installed in this host. An in-place
+    /// mutation keeps its history, while a successful rebuild starts a new one.
+    #[must_use]
+    pub const fn current_instance_generation(&self) -> u64 {
+        self.instance_generation
     }
 
     #[must_use]
@@ -355,7 +422,8 @@ impl CoreReloadHost {
         }
     }
 
-    /// Atomically validate, prepare, and cut over to a candidate configuration.
+    /// Validate and apply a candidate without permitting interruption.
+    /// Use [`Self::reload_controlled`] to grant permissions for a single change.
     ///
     /// # Errors
     /// Returns [`CoreReloadError::Conflict`] before any candidate work if
@@ -370,11 +438,12 @@ impl CoreReloadHost {
     where
         F: FnOnce() -> Result<(PreparedCorePlan, NativeLifecyclePlan), CorePrepareError>,
     {
-        // Direct host calls retain the configured drain deadline.
-        self.reload_controlled(options, true, prepare_candidate)
+        self.reload_controlled(options, CoreReloadPermissions::default(), prepare_candidate)
     }
 
-    /// Apply a management request with permission scoped to this change.
+    /// Apply a request with permissions scoped to this change. A boolean only
+    /// controls interruption. Use [`CoreReloadPermissions`] to also accept
+    /// loss of service if the candidate fails without a prepared fallback.
     ///
     /// # Errors
     /// Returns a typed rejection before cutover if the transition would require
@@ -390,7 +459,7 @@ impl CoreReloadHost {
     pub fn reload_controlled<F>(
         &mut self,
         options: CoreReloadOptions,
-        allow_interruption: bool,
+        permissions: impl Into<CoreReloadPermissions>,
         prepare_candidate: F,
     ) -> Result<CoreReloadSnapshot, CoreReloadError>
     where
@@ -466,7 +535,7 @@ impl CoreReloadHost {
             preparation,
             &candidate,
             new_lifecycle.reload_drain_secs,
-            allow_interruption,
+            permissions.into(),
             reservation.has_untracked_changes(),
         )?;
         transaction.start(self, candidate, new_lifecycle, reservation, options)?;

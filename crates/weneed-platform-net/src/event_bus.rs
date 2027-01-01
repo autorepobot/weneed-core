@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 //! Bounded ring-buffer event stream with `bootId`, monotonic `seq`, `minReplaySeq`, and `gap` frames.
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use aws_lc_rs::rand;
@@ -13,8 +12,16 @@ use tokio::sync::Notify;
 
 use crate::log_runtime::{format_rfc3339_utc, push_json_str};
 
-/// Maximum retained history events in the ring buffer for bounded short-window replay.
-pub const EVENT_RING_CAPACITY: usize = 512;
+mod checkpoint;
+mod history;
+#[doc(hidden)]
+pub use checkpoint::{EventCheckpoint, EventRevocation};
+#[cfg(test)]
+mod replay_tests;
+use history::History;
+
+/// Default host-wide count. The history also enforces a fixed byte budget.
+pub const EVENT_RING_CAPACITY: usize = weneed_config_adapter::GeneralLimits::DEFAULT_MANAGEMENT_EVENTS;
 
 /// One outstanding refresh per published listener set. Retirement and
 /// delivery compete for the same notice, so a handoff can carry an unsent
@@ -72,29 +79,15 @@ pub enum EventDelivery {
 }
 
 struct EventBusState {
-    ring: VecDeque<EventRecord>,
+    history: History,
     next_seq: u64,
-    min_replay_seq: u64,
-}
-
-impl EventBusState {
-    fn oldest_seq(&self) -> u64 {
-        self.ring
-            .front()
-            .map_or(self.next_seq, |record| record.seq)
-    }
-
-    fn get_seq(&self, seq: u64) -> Option<&EventRecord> {
-        let first = self.ring.front()?;
-        let offset = usize::try_from(seq.checked_sub(first.seq)?).ok()?;
-        self.ring.get(offset)
-    }
+    auth_floor: u64,
+    epoch: Option<Arc<OnceLock<u64>>>,
 }
 
 /// Process-unique, reload-continuous event bus with non-blocking ring eviction.
 pub struct EventBus {
     boot_id: Box<str>,
-    capacity: usize,
     state: Mutex<EventBusState>,
     notify: Notify,
 }
@@ -121,11 +114,11 @@ impl EventBus {
         }
         Self {
             boot_id: boot_id.into_boxed_str(),
-            capacity: capacity.max(1),
             state: Mutex::new(EventBusState {
-                ring: VecDeque::with_capacity(capacity.clamp(1, EVENT_RING_CAPACITY)),
+                history: History::new(capacity),
                 next_seq: 1,
-                min_replay_seq: 1,
+                auth_floor: 1,
+                epoch: None,
             }),
             notify: Notify::new(),
         }
@@ -136,62 +129,85 @@ impl EventBus {
         &self.boot_id
     }
 
+    fn locked(&self) -> std::sync::MutexGuard<'_, EventBusState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Return the published sequence and oldest resumable sequence together.
+    #[must_use]
+    pub fn replay_position(&self) -> (u64, u64) {
+        let state = self.locked();
+        (
+            state.next_seq.saturating_sub(1),
+            state.history.oldest(state.next_seq),
+        )
+    }
+
     #[must_use]
     pub fn current_seq(&self) -> u64 {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.next_seq.saturating_sub(1)
+        self.replay_position().0
     }
 
     #[must_use]
     pub fn min_replay_seq(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .min_replay_seq
+        self.replay_position().1
     }
 
-    /// Appends a pre-formatted JSON object payload to the ring buffer without blocking.
+    /// Apply a committed host policy without replacing the bus or its cursors.
+    pub fn set_history_capacity(&self, capacity: usize) {
+        self.locked().history.resize(capacity);
+    }
+
+    /// Publish pre-formatted JSON. An oversized record consumes its sequence
+    /// but is reported as a gap instead of evicting unrelated history.
     pub fn publish(&self, kind: &'static str, data_json: String) -> u64 {
-        self.append_current(kind, data_json, None)
+        self.append_current(kind, data_json, None, ())
     }
 
     /// A superseded listener cannot append a delayed refresh after the new
     /// replay boundary. Never invoke a subscriber while holding a bridge lock.
     pub fn publish_capabilities_changed(&self, active: &CapabilityRefresh) {
-        self.append_current("capabilitiesChanged", "{}".to_owned(), Some(active));
+        self.append_current("capabilitiesChanged", "{}".to_owned(), Some(active), ());
     }
 
-    fn append_current(
+    fn append_current<G>(
         &self,
         kind: &'static str,
         data_json: String,
         active: Option<&CapabilityRefresh>,
+        grant: G,
     ) -> u64 {
-        let ts = format_rfc3339_utc(SystemTime::now()).into_boxed_str();
+        let timestamp = format_rfc3339_utc(SystemTime::now()).into_boxed_str();
+        // Drop obviously oversized inputs before taking the publisher lock.
+        // Smaller bodies are charged together with their metadata in History.
+        let data_json =
+            (data_json.len() < history::HISTORY_BYTES).then(|| data_json.into_boxed_str());
         let seq = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.locked();
+            // Keep the last cursor representable even at sequence exhaustion.
+            let Some(next) = state.next_seq.checked_add(1) else {
+                return 0;
+            };
             if active.is_some_and(|gate| !gate.claim()) {
                 return 0;
             }
             let seq = state.next_seq;
-            state.next_seq = state.next_seq.saturating_add(1);
-            if state.ring.len() >= self.capacity {
-                state.ring.pop_front();
+            state.next_seq = next;
+            if let Some(data_json) = data_json {
+                state.history.retain(EventRecord {
+                    seq,
+                    timestamp,
+                    kind,
+                    data_json,
+                });
             }
-            state.ring.push_back(EventRecord {
-                seq,
-                timestamp: ts,
-                kind,
-                data_json: data_json.into_boxed_str(),
-            });
             seq
         };
+        // Both the history lock and the publisher's grant must be gone
+        // before a synchronous subscriber can reenter either owner.
+        drop(grant);
         self.notify.notify_waiters();
         seq
     }
@@ -199,16 +215,14 @@ impl EventBus {
     /// Advances `minReplaySeq` on credential/mTLS/ACL epoch rotation so stale sessions
     /// reconnecting across an authentication change receive `reason: "authChanged"`.
     pub fn advance_auth_boundary(&self) -> u64 {
-        let bound = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.min_replay_seq = state.next_seq;
-            state.min_replay_seq
-        };
-        self.notify.notify_waiters();
-        bound
+        // No callback or wake under the caller's permission lock. An async
+        // reader can park only at next_seq. A resize or a fence never moves
+        // that tail. Publications wake readers and revocation wakes sessions.
+        let mut state = self.locked();
+        state.seal_epoch();
+        state.auth_floor = state.next_seq;
+        state.history.clear();
+        state.auth_floor
     }
 
     /// Emits a redacted routing audit event (`route.rules[].auditTag`).
@@ -304,11 +318,22 @@ impl EventBus {
     }
 
     pub fn publish_certificate_reload(&self, target: &str, generation: u64) -> u64 {
+        self.publish_certificate_reload_with_grant(target, generation, ())
+    }
+
+    /// Consume the issuer's grant with the append and release it before waking readers.
+    #[doc(hidden)]
+    pub fn publish_certificate_reload_with_grant<G>(
+        &self,
+        target: &str,
+        generation: u64,
+        grant: G,
+    ) -> u64 {
         let mut s = String::with_capacity(48 + target.len());
         s.push_str("{\"target\":");
         push_json_str(&mut s, target);
         let _ = write!(&mut s, ",\"generation\":{generation}}}");
-        self.publish("certificateReload", s)
+        self.append_current("certificateReload", s, None, grant)
     }
 
     /// Creates a stream subscription with optional `(client_boot_id, since_seq)` resume validation.
@@ -317,10 +342,7 @@ impl EventBus {
         self: &Arc<Self>,
         resume: Option<(Option<&str>, u64)>,
     ) -> EventSubscription {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.locked();
         let (pending_gap, cursor_next) = match resume {
             None => (None, state.next_seq),
             Some((client_boot_id, since_seq)) => {
@@ -338,7 +360,7 @@ impl EventBus {
                         }),
                         state.next_seq,
                     )
-                } else if requested_next < state.min_replay_seq {
+                } else if requested_next < state.auth_floor {
                     (
                         Some(EventDelivery::Gap {
                             reason: "authChanged",
@@ -349,7 +371,7 @@ impl EventBus {
                         state.next_seq,
                     )
                 } else {
-                    let oldest = state.oldest_seq();
+                    let oldest = state.history.oldest(state.next_seq);
                     if requested_next < oldest {
                         (
                             Some(EventDelivery::Gap {
@@ -366,9 +388,11 @@ impl EventBus {
                 }
             }
         };
+        let epoch = state.epoch();
         drop(state);
         EventSubscription {
             bus: Arc::clone(self),
+            epoch,
             cursor_next,
             pending_gap,
         }
@@ -377,7 +401,12 @@ impl EventBus {
     /// Encodes one [`EventDelivery`] as a standalone JSON frame (`event` or `gap`).
     #[must_use]
     pub fn format_delivery_json(&self, delivery: &EventDelivery) -> String {
-        let mut s = String::with_capacity(192);
+        // Reserve the ordinary envelope and body together, including the
+        // closing brace. Escaped fields can still grow beyond this estimate.
+        let mut s = String::with_capacity(match delivery {
+            EventDelivery::Event(rec) => 160 + rec.kind.len() + rec.data_json.len(),
+            EventDelivery::Gap { .. } => 192,
+        });
         match delivery {
             EventDelivery::Event(rec) => {
                 s.push_str("{\"type\":\"event\",\"bootId\":");
@@ -413,7 +442,11 @@ impl EventBus {
     #[must_use]
     pub fn format_sse_frame(&self, delivery: &EventDelivery) -> String {
         let json = self.format_delivery_json(delivery);
-        let mut out = String::with_capacity(json.len() + 64);
+        let header = match delivery {
+            EventDelivery::Event(rec) => 80 + rec.kind.len(),
+            EventDelivery::Gap { .. } => 24,
+        };
+        let mut out = String::with_capacity(json.len() + header);
         match delivery {
             EventDelivery::Event(rec) => {
                 let _ = write!(&mut out, "id: {}:{}\nevent: {}\n", self.boot_id, rec.seq, rec.kind);
@@ -446,72 +479,94 @@ impl EventBus {
 /// Stateful per-subscriber cursor into [`EventBus`].
 pub struct EventSubscription {
     bus: Arc<EventBus>,
+    epoch: Arc<OnceLock<u64>>,
     cursor_next: u64,
     pending_gap: Option<EventDelivery>,
 }
 
 impl EventSubscription {
-    /// Attempts to read the next buffered [`EventDelivery`] without awaiting.
+    /// Attempts to read the next buffered delivery without awaiting.
     pub fn try_next(&mut self) -> Option<EventDelivery> {
-        if let Some(gap) = self.pending_gap.take() {
-            return Some(gap);
-        }
-        let state = self
-            .bus
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let oldest = state.oldest_seq();
-        if self.cursor_next < oldest {
-            let gap = EventDelivery::Gap {
-                reason: "slowConsumer",
-                dropped_count: oldest.saturating_sub(self.cursor_next),
-                from_seq: self.cursor_next,
-                next_seq: oldest,
-            };
-            self.cursor_next = oldest;
-            return Some(gap);
-        }
-        if let Some(rec) = state.get_seq(self.cursor_next) {
-            self.cursor_next = self.cursor_next.saturating_add(1);
-            return Some(EventDelivery::Event(rec.clone()));
-        }
-        None
+        Self::read(&self.bus, &mut self.cursor_next, &mut self.pending_gap, &mut self.epoch)
     }
 
-    /// Awaits the next [`EventDelivery`], producing a `slowConsumer` gap immediately when behind.
+    /// Register before checking so concurrent publication cannot lose a wake.
     pub async fn next(&mut self) -> EventDelivery {
         loop {
-            if let Some(gap) = self.pending_gap.take() {
-                return gap;
-            }
             let notified = self.bus.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let state = self
-                    .bus
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let oldest = state.oldest_seq();
-                if self.cursor_next < oldest {
-                    let gap = EventDelivery::Gap {
-                        reason: "slowConsumer",
-                        dropped_count: oldest.saturating_sub(self.cursor_next),
-                        from_seq: self.cursor_next,
-                        next_seq: oldest,
-                    };
-                    self.cursor_next = oldest;
-                    return gap;
-                }
-                if let Some(rec) = state.get_seq(self.cursor_next) {
-                    self.cursor_next = self.cursor_next.saturating_add(1);
-                    return EventDelivery::Event(rec.clone());
-                }
+            if let Some(item) = Self::read(
+                &self.bus,
+                &mut self.cursor_next,
+                &mut self.pending_gap,
+                &mut self.epoch,
+            ) {
+                return item;
             }
             notified.await;
         }
+    }
+
+    fn read(
+        bus: &EventBus,
+        cursor: &mut u64,
+        pending: &mut Option<EventDelivery>,
+        epoch: &mut Arc<OnceLock<u64>>,
+    ) -> Option<EventDelivery> {
+        let mut state = bus.locked();
+        if epoch.get().is_some() {
+            *epoch = state.epoch();
+        }
+        let from = match pending.as_ref() {
+            Some(EventDelivery::Gap { reason: "bootChanged", .. }) => return pending.take(),
+            // Leave a pending auth notice intact unless a second fence
+            // overtook its destination. Extend it from the original request.
+            Some(EventDelivery::Gap { reason: "authChanged", .. })
+                if *cursor >= state.auth_floor => return pending.take(),
+            Some(EventDelivery::Gap { from_seq, .. }) => *from_seq,
+            _ => *cursor,
+        };
+        // A subscription may have been parked across a credential change,
+        // including between subscribe and the first read.
+        if from < state.auth_floor {
+            *pending = None;
+            *cursor = state.next_seq;
+            return Some(EventDelivery::Gap {
+                reason: "authChanged",
+                dropped_count: state.next_seq - from,
+                from_seq: from,
+                next_seq: state.next_seq,
+            });
+        }
+        if let Some(gap) = pending.take() {
+            return Some(gap);
+        }
+        if *cursor >= state.next_seq {
+            return None;
+        }
+        let retained = state.history.at_or_after(*cursor);
+        let next = retained.map_or(state.next_seq, history::StoredEvent::seq);
+        if next > *cursor {
+            let reason = if state.history.has_evicted(*cursor) {
+                "slowConsumer"
+            } else {
+                // A skipped oversized publication leaves no placeholder.
+                "evicted"
+            };
+            let from_seq = std::mem::replace(cursor, next);
+            return Some(EventDelivery::Gap {
+                reason,
+                dropped_count: next - from_seq,
+                from_seq,
+                next_seq: next,
+            });
+        }
+        let record = retained?.clone();
+        *cursor += 1;
+        // Never copy a potentially large payload while holding up publishers.
+        drop(state);
+        Some(EventDelivery::Event(record.into_record()))
     }
 }
 

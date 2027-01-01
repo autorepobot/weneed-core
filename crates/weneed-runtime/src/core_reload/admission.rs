@@ -5,22 +5,29 @@
 
 use std::time::Duration;
 
+use weneed_protocols::reverse::ClaimFence;
+
 use super::recovery::Recovery;
-use super::{CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadRecovery};
-use crate::PreparedCorePlan;
+use super::{
+    CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadPermissions, CoreReloadRecovery,
+};
+use crate::{CoreReloadResource, PreparedCorePlan};
 use crate::core_host::{ReloadOverlapAssessment, ReloadOverlapKind};
 use crate::native_socks_frontend::PausedAdmission;
 
 pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub(super) type RecoveryPlan = Result<Recovery, CoreReloadRecovery>;
+
 pub(super) struct Admission {
     pub(super) overlap: ReloadOverlapAssessment,
     pub(super) pause: Option<PausedAdmission>,
+    _claim_fences: Vec<ClaimFence>,
 }
 
 impl Admission {
     pub(super) fn full(&self) -> bool {
-        self.overlap.kind == ReloadOverlapKind::RequiresFullCutover
+        matches!(self.overlap.kind, ReloadOverlapKind::RequiresFullCutover(_))
     }
 
     pub(super) fn stop_listeners(&self) -> bool {
@@ -32,9 +39,9 @@ impl CoreReloadHost {
     pub(super) fn admit(
         &mut self,
         candidate: &PreparedCorePlan,
-        allow_interruption: bool,
+        permissions: CoreReloadPermissions,
         untracked: bool,
-    ) -> Result<(Admission, Result<Recovery, CoreReloadRecovery>), CoreReloadError> {
+    ) -> Result<(Admission, RecoveryPlan), CoreReloadError> {
         let current = self.active.as_ref().ok_or(CoreReloadError::ActiveStopped)?;
         let control = current.control();
         if self.stopping.is_cancelled() || control.status().shutdown_requested() {
@@ -52,14 +59,15 @@ impl CoreReloadHost {
         };
         let next = candidate.bind_inventory();
         let mut overlap = bindings.assess_overlap(next);
-        if self
-            .draining
-            .iter()
-            .any(|generation| generation.blocks(next, allow_interruption))
-        {
-            return Err(CoreReloadError::Blocked(
-                CoreReloadBlock::ProtectedGeneration,
-            ));
+        let mut claim_fences = Vec::new();
+        for generation in &self.draining {
+            if let Some(owner) = generation.conflicting_owner(next, permissions.allow_interruption)?
+                && let Some(reverse) = owner.reverse_handoff_handle()
+            {
+                claim_fences.push(reverse.pools.fence_claims(false).ok_or(
+                    CoreReloadError::Blocked(CoreReloadBlock::ProtectedGeneration),
+                )?);
+            }
         }
         let ingress = control.tcp_admission().filter(|_| self.listeners.traffic);
         if let Some(handle) = &ingress {
@@ -69,18 +77,12 @@ impl CoreReloadHost {
         }
         let release = overlap.kind == ReloadOverlapKind::StoppableOnly
             && bindings.assess_overlap(next).kind == ReloadOverlapKind::None;
-        let recovery = self.classify_recovery(&mut overlap, release, untracked);
-        let full = overlap.kind == ReloadOverlapKind::RequiresFullCutover;
-        if full && !allow_interruption {
-            // Shared descriptors can have live traffic outside stream accounting.
-            return Err(CoreReloadError::Blocked(
-                CoreReloadBlock::InterruptionRequired,
-            ));
-        }
+        let recovery = self.classify_recovery(&mut overlap, release, untracked, permissions)?;
+        let full = matches!(overlap.kind, ReloadOverlapKind::RequiresFullCutover(_));
         let limit = candidate.control().configured_limits().draining_generation_limit();
-        let at_limit = !full
-            && self.draining.len() >= limit
-            && (!allow_interruption || self.active_lifecycle.reload_drain_secs != 0);
+        let needs_slot = !full && self.draining.len() >= limit;
+        let at_limit = needs_slot
+            && (!permissions.allow_interruption || self.active_lifecycle.reload_drain_secs != 0);
         let limit_error = || {
             CoreReloadError::Blocked(CoreReloadBlock::DrainingLimit {
                 limit,
@@ -99,6 +101,16 @@ impl CoreReloadHost {
                 || !bindings.unix_stoppable.is_empty())
         {
             return Err(limit_error());
+        }
+        if (full || needs_slot) && let Some(reverse) = control.reverse_handoff_handle() {
+            let fence = reverse.pools.fence_claims(at_limit).ok_or_else(|| {
+                if full {
+                    CoreReloadError::Blocked(CoreReloadBlock::InheritedReverseWork)
+                } else {
+                    limit_error()
+                }
+            })?;
+            claim_fences.push(fence);
         }
         let pause = ingress
             .filter(|_| !full && (release || at_limit))
@@ -125,7 +137,7 @@ impl CoreReloadHost {
         if control.status().terminal_report_available() {
             return Err(CoreReloadError::ActiveStopped);
         }
-        Ok((Admission { overlap, pause }, recovery))
+        Ok((Admission { overlap, pause, _claim_fences: claim_fences }, recovery))
     }
 
     fn classify_recovery(
@@ -133,17 +145,34 @@ impl CoreReloadHost {
         overlap: &mut ReloadOverlapAssessment,
         pausable: bool,
         untracked: bool,
-    ) -> Result<Recovery, CoreReloadRecovery> {
-        let stoppable = overlap.kind == ReloadOverlapKind::StoppableOnly && !pausable;
-        if overlap.kind != ReloadOverlapKind::RequiresFullCutover && !stoppable {
-            return Err(CoreReloadRecovery::Unavailable);
+        permissions: CoreReloadPermissions,
+    ) -> Result<RecoveryPlan, CoreReloadError> {
+        let (resource, fallback) = match overlap.kind {
+            ReloadOverlapKind::RequiresFullCutover(resource) => (resource, None),
+            ReloadOverlapKind::StoppableOnly if !pausable => {
+                // Irreversible listener release may leave a running generation
+                // with no admission path. Keep ordinary recoverable handoffs.
+                match self.prepare_recovery(untracked) {
+                    Ok(plan) if !plan.needs_datagrams_released() => return Ok(Ok(plan)),
+                    Ok(plan) => {
+                        let resource = CoreReloadResource::RecoveryDatagram;
+                        overlap.kind = ReloadOverlapKind::RequiresFullCutover(resource);
+                        (resource, Some(Ok(plan)))
+                    }
+                    Err(reason) => (CoreReloadResource::NonResumableListener, Some(Err(reason))),
+                }
+            }
+            ReloadOverlapKind::None | ReloadOverlapKind::StoppableOnly => {
+                return Ok(Err(CoreReloadRecovery::Unavailable));
+            }
+        };
+        if !permissions.allow_interruption {
+            return Err(CoreReloadError::Blocked(CoreReloadBlock::InterruptionRequired(resource)));
         }
-        let recovery = self.prepare_recovery(untracked);
-        // A rebuild cannot reclaim the predecessor's fixed datagram sockets
-        // until the non-resumable owner is stopped. Classify before the drain limit.
-        if stoppable && recovery.as_ref().is_ok_and(Recovery::needs_datagrams_released) {
-            overlap.kind = ReloadOverlapKind::RequiresFullCutover;
+        let plan = fallback.unwrap_or_else(|| self.prepare_recovery(untracked));
+        if !permissions.allow_without_recovery && let Err(reason) = plan {
+            return Err(CoreReloadError::Blocked(CoreReloadBlock::RecoveryRequired { resource, reason }));
         }
-        recovery
+        Ok(plan)
     }
 }

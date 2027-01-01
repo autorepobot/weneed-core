@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use weneed_config_adapter::{NativeTunUdpNatPolicy, UdpAssociationMode};
 use crate::udp_hooks::{
-    UdpConnection, UdpDispatcher, UdpDispatchError, UdpFullConePacket,
+    UdpConnection, UdpDispatcher, UdpDispatchError, UdpFullConePacket, UdpIngressPath, UdpIngressRoute,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_routing_core::{Destination, Host, Network};
@@ -43,91 +43,6 @@ pub struct ProxyAssocDatagram {
     virtual_dst: SocketAddr,
     dest: Destination,
     payload: Submission,
-}
-
-#[derive(Default)]
-struct ProxyMultiTargetTable {
-    domain_reverse: HashMap<(String, u16), SocketAddr>,
-    domain_ips: HashMap<String, IpAddr>,
-    port_domains: HashMap<u16, HashMap<String, SocketAddr>>,
-    ip_reverse: HashMap<SocketAddr, SocketAddr>,
-    sent_ips: HashSet<IpAddr>,
-    sent_any: bool,
-}
-
-impl ProxyMultiTargetTable {
-    fn record_outbound(&mut self, virtual_dst: SocketAddr, dest: &Destination) {
-        self.sent_any = true;
-        match dest.host() {
-            Host::Domain(domain) => {
-                let lower = domain.as_str().to_ascii_lowercase();
-                self.domain_reverse
-                    .insert((lower.clone(), dest.port()), virtual_dst);
-                self.domain_ips
-                    .insert(lower.clone(), virtual_dst.ip().to_canonical());
-                self.port_domains
-                    .entry(dest.port())
-                    .or_default()
-                    .insert(lower, virtual_dst);
-            }
-            Host::Ip(ip) => {
-                let ep = SocketAddr::new(ip.to_canonical(), dest.port());
-                self.ip_reverse.insert(ep, virtual_dst);
-                self.sent_ips.insert(ep.ip());
-            }
-        }
-    }
-
-    fn resolve_reply(
-        &self,
-        reply_dest: &Destination,
-        filtering: NativeTunUdpNatPolicy,
-        domain_only_assoc: bool,
-    ) -> Option<SocketAddr> {
-        match reply_dest.host() {
-            Host::Domain(domain) => {
-                let lower = domain.as_str().to_ascii_lowercase();
-                if let Some(&vdst) = self.domain_reverse.get(&(lower.clone(), reply_dest.port())) {
-                    return Some(vdst);
-                }
-                if filtering != NativeTunUdpNatPolicy::AddressAndPortDependent
-                    && let Some(&vip) = self.domain_ips.get(&lower)
-                {
-                    return Some(SocketAddr::new(vip, reply_dest.port()));
-                }
-                None
-            }
-            Host::Ip(ip) => {
-                let ep = SocketAddr::new(ip.to_canonical(), reply_dest.port());
-                // 1. Exact literal IP:port target match.
-                if let Some(&vdst) = self.ip_reverse.get(&ep) {
-                    return Some(vdst);
-                }
-                // 2. Zero-DNS legacy `Domain -> IP` reply auto-restore when uniquely 1 active
-                //    domain is bound on this port for this remote association.
-                if let Some(domains) = self.port_domains.get(&ep.port()) {
-                    if domains.len() == 1 {
-                        return domains.values().next().copied();
-                    }
-                    // Ambiguous multi-domain legacy IP reply; never guess across domains.
-                    return None;
-                }
-                if domain_only_assoc {
-                    return None;
-                }
-                // 3. Unmapped literal IP reply filtering (`EIF` / `ADF` / `APDF`).
-                match filtering {
-                    NativeTunUdpNatPolicy::EndpointIndependent if self.sent_any => Some(ep),
-                    NativeTunUdpNatPolicy::AddressDependent
-                        if self.sent_ips.contains(&ep.ip()) =>
-                    {
-                        Some(ep)
-                    }
-                    _ => None,
-                }
-            }
-        }
-    }
 }
 
 fn select_proxy_assoc_key(
@@ -165,6 +80,8 @@ fn select_proxy_assoc_key(
 pub struct ProxyFullConeWriterState {
     pub dispatcher: Arc<dyn UdpDispatcher>,
     pub outbound_index: usize,
+    pub initial_target: Option<(SocketAddr, Destination)>,
+    pub group: Option<Arc<crate::policy_types::GroupCancellation>>,
     pub assoc_mode: UdpAssociationMode,
     pub effective_mapping: NativeTunUdpNatPolicy,
     pub effective_filtering: NativeTunUdpNatPolicy,
@@ -213,7 +130,31 @@ impl RuntimeFullConeWriter {
                 writer.send(payload).await
             }
             Self::Direct(st) => st.send_to(payload, dst).await,
-            Self::Proxy(st) => send_proxy_datagram(st, payload, dst).await,
+            Self::Proxy(st) => send_proxy_datagram(st, payload, dst, None).await,
+        }
+    }
+
+    pub(super) async fn send_selected(
+        &mut self,
+        payload: &[u8],
+        dst: SocketAddr,
+        route: &UdpIngressRoute,
+    ) -> Result<(), UdpDispatchError> {
+        if payload.len() > MAX_FRAME {
+            return Err(UdpDispatchError::Wire);
+        }
+        let dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
+        match (self, &route.path) {
+            (Self::Direct(state), UdpIngressPath::Direct { remote, binding })
+                if state.outbound_index == route.bucket.outbound_index => {
+                    state.send_selected(payload, dst, Some((*remote, binding))).await
+                }
+            (Self::Proxy(state), UdpIngressPath::Proxy { .. })
+                if state.outbound_index == route.bucket.outbound_index => {
+                    send_proxy_datagram(state, payload, dst, Some(route)).await
+                }
+            (Self::Blackhole, UdpIngressPath::Blackhole) => Ok(()),
+            _ => Err(UdpDispatchError::Dispatch(TcpDispatchError::InvalidDestination)),
         }
     }
 
@@ -308,6 +249,7 @@ async fn send_proxy_datagram(
     st: &mut ProxyFullConeWriterState,
     payload: &[u8],
     virtual_dst: SocketAddr,
+    route: Option<&UdpIngressRoute>,
 ) -> Result<(), UdpDispatchError> {
     while let Some(res) = st.tasks.try_join_next() {
         if let Ok((done_key, done_gen)) = res
@@ -319,7 +261,17 @@ async fn send_proxy_datagram(
             st.assoc_txs.remove(&done_key);
         }
     }
-    let (target_dest, target_scope) = resolve_proxy_destination(st, virtual_dst)?;
+    let (target_dest, target_scope) = if let Some(plan) = route {
+        (plan.target.clone(), plan.scope)
+    } else {
+        let (mut dest, scope) = resolve_proxy_destination(st, virtual_dst)?;
+        if let Some((original, selected)) = &st.initial_target
+            && *original == virtual_dst
+        {
+            dest = selected.clone();
+        }
+        (dest, scope)
+    };
     let assoc_key = select_proxy_assoc_key(
         st.supports_multi_target,
         st.effective_mapping,
@@ -443,14 +395,21 @@ impl MultiSession {
     async fn run(self, pair: crate::udp_hooks::MultiTargetUdpPair) {
         let (mut reader, mut writer) = pair;
         let Self { first, mut requests, replies, cancel, filtering, domain_only } = self;
-        let mut table = ProxyMultiTargetTable::default();
+        let mut table = crate::udp_hooks::ProxyReplyReverseTable::default();
         let mut pending = Some(first);
         loop {
             if let Some(packet) = pending.take() {
+                let original = Destination::new(
+                    Network::Udp, Host::Ip(packet.virtual_dst.ip()), packet.virtual_dst.port(),
+                );
+                if !table.permits(&original, &packet.dest) {
+                    packet.payload.complete(&Err(UdpDispatchError::Unsupported));
+                    continue;
+                }
                 let send = writer.send_to(&packet.dest, &packet.payload.bytes);
                 let result = write_packet(&cancel, &packet.payload, send).await;
                 if matches!(result, Ok(true)) {
-                    table.record_outbound(packet.virtual_dst, &packet.dest);
+                    table.record_outbound(&original, &packet.dest, false);
                 }
                 if !complete(packet.payload, result) {
                     break;
@@ -463,9 +422,9 @@ impl MultiSession {
                     Some(packet) => pending = Some(packet),
                     None => break,
                 },
-                result = reader.recv_with_addr(), if table.sent_any => {
+                result = reader.recv_with_addr(), if !table.is_empty() => {
                     let Ok((reply, payload)) = result else { break };
-                    if let Some(source) = table.resolve_reply(&reply, filtering, domain_only)
+                    if let Some(source) = table.resolve_packet(&reply, filtering, domain_only)
                         && !deliver(&cancel, &replies, UdpFullConePacket { source, payload }).await
                     {
                         break;
@@ -490,6 +449,11 @@ fn spawn_proxy_assoc_task(
     st.assoc_txs.insert(assoc_key.clone(), (task_gen, tx));
     let dispatcher = Arc::clone(&st.dispatcher);
     let outbound_index = st.outbound_index;
+    let selection = crate::udp_hooks::ServerUdpOutboundKind::Proxy {
+        group_cancel: st.group.clone(),
+        assoc_mode: st.assoc_mode,
+        supports_multi_target: st.supports_multi_target,
+    };
     let filtering = st.effective_filtering;
     let source = st.source;
     let replies = st.reply_tx.clone();
@@ -500,6 +464,7 @@ fn spawn_proxy_assoc_task(
         let deadline = Instant::now() + Duration::from_secs(10);
         let request = crate::udp_hooks::UdpOutboundOpenRequest {
             outbound_index,
+            selection: Some(selection),
             logical: first.dest.clone(),
             allow_multi_target,
             deadline,

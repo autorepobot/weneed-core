@@ -21,6 +21,7 @@ use super::capabilities::Availability;
 use super::generation::{RuntimeGenerationState, RuntimeMutationError};
 use super::outbounds::ApiOutboundCatalog;
 use super::rule_sets::ApiRuleSetEntry;
+use super::tcp_diagnostics::{ApiTcpNoDelayDiagnostic, TcpListenerDiagnostics};
 use super::ui_bundle::ApiUiNetworkContext;
 
 mod peer_change;
@@ -169,6 +170,9 @@ pub struct ApiReloadInvoke {
     pub expected_config_gen: Option<u64>,
     pub discard_runtime_mutations: bool,
     pub allow_interruption: bool,
+    /// Accept loss of service if this cutover fails and recovery could not be prepared.
+    /// This grant alone never authorizes interruption.
+    pub allow_without_recovery: bool,
     pub inline_config_json: Option<String>,
 }
 
@@ -242,6 +246,7 @@ struct Bindings {
     availability: Availability,
     callback: Option<Arc<dyn ApiReloadCallback>>,
     publication: Weak<CapabilityRefresh>,
+    tcp_diagnostics: Weak<TcpListenerDiagnostics>,
 }
 
 impl Bindings {
@@ -252,6 +257,7 @@ impl Bindings {
             availability,
             callback,
             publication: Weak::new(),
+            tcp_diagnostics: Weak::new(),
         }
     }
 
@@ -264,6 +270,7 @@ impl Bindings {
 pub struct ApiControlBridge {
     pub(super) catalog: Arc<super::capabilities::BuildCatalog>,
     selection_permit: Arc<tokio::sync::Semaphore>,
+    pub(super) operations: Arc<super::operations::Registry>,
     pub(super) started_at: Instant,
     pub event_bus: Arc<EventBus>,
     gen_state: Arc<RuntimeGenerationState>,
@@ -308,13 +315,23 @@ pub fn enter_reload_prepare_scope(
     ReloadPrepareGuard { pushed: true }
 }
 
+fn inherited_event_bus() -> Option<Arc<EventBus>> {
+    RELOAD_PREPARE_STACK.with(|stack| stack.borrow().last().and_then(|c| c.event_bus.clone()))
+}
+
 #[must_use]
 pub fn current_or_new_event_bus() -> Arc<EventBus> {
-    RELOAD_PREPARE_STACK.with(|s| {
-        s.borrow()
-            .last()
-            .and_then(|c| c.event_bus.clone())
-            .unwrap_or_else(|| Arc::new(EventBus::new()))
+    inherited_event_bus().unwrap_or_else(|| Arc::new(EventBus::new()))
+}
+
+/// Only a fresh host may select its retention limit during preparation.
+/// A reload or recovery borrows the live bus unchanged until publication.
+#[must_use]
+pub fn event_bus_for_config(config: &CoreConfigPlan) -> Arc<EventBus> {
+    inherited_event_bus().unwrap_or_else(|| {
+        Arc::new(EventBus::with_capacity(
+            config.limits().management_event_limit(),
+        ))
     })
 }
 
@@ -354,6 +371,7 @@ impl ApiControlBridge {
                     |probe| Arc::new(BuildCatalog::new(Some(probe))),
                 ),
                 started_at: prev.started_at,
+                operations: Arc::clone(&prev.operations),
                 selection_permit: Arc::clone(&prev.selection_permit),
                 event_bus,
                 gen_state: Arc::clone(&prev.gen_state),
@@ -364,6 +382,7 @@ impl ApiControlBridge {
                 catalog: Arc::new(BuildCatalog::new(support)),
                 selection_permit: Arc::new(tokio::sync::Semaphore::new(1)),
                 started_at: Instant::now(),
+                operations: super::operations::Registry::new(&event_bus),
                 event_bus,
                 gen_state: Arc::new(RuntimeGenerationState::new()),
                 bindings: RwLock::new(Bindings::new(handles, None)),
@@ -494,8 +513,9 @@ impl ApiControlBridge {
 
     // A cutover can reassign handles on the retiring bridge before installing
     // listener policy. Defer notification until the authoritative publication.
-    pub(super) fn retire_capabilities(&self) -> PublishedView {
+    pub(super) fn retire_listeners(&self) -> PublishedView {
         let mut state = self.bindings.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tcp_diagnostics = Weak::new();
         let previous = std::mem::take(&mut state.publication);
         if previous.upgrade().is_some_and(|owner| owner.retire()) {
             PublishedView::Pending
@@ -504,14 +524,26 @@ impl ApiControlBridge {
         }
     }
 
-    pub(super) fn publish_capabilities(
+    /// Read only published TCP listeners with a recorded option failure.
+    /// This is a host diagnostic, independent of the management wire formats.
+    #[must_use]
+    pub fn tcp_no_delay_diagnostics(&self) -> Vec<ApiTcpNoDelayDiagnostic> {
+        // Keep retirement from transferring a monitor halfway through this
+        // host snapshot. The accept loop does not read or lock these bindings.
+        let bindings = self.bindings.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings.tcp_diagnostics.upgrade().map_or_else(Vec::new, |view| view.snapshot())
+    }
+
+    pub(super) fn publish_listeners(
         &self,
         token: Weak<CapabilityRefresh>,
         previous: PublishedView,
         policy_changed: bool,
+        tcp_diagnostics: Weak<TcpListenerDiagnostics>,
     ) {
         let mut state = self.bindings.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.publication = token;
+        state.tcp_diagnostics = tcp_diagnostics;
         let refresh = state.refresh(policy_changed || previous != PublishedView::Announced(state.availability));
         drop(state);
         self.notify_capabilities(refresh);

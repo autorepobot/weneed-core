@@ -11,7 +11,9 @@ fn reply_path() -> (ReplyPath, mpsc::Receiver<AdaptiveUdpReply>) {
     let (replies, inbound) = mpsc::channel(3);
     (
         ReplyPath {
+            lifetime: None,
             outbound_index: 4,
+            aliases: crate::adaptive_udp_nat_pool::aliases::ReplyScope::default(),
             max_payload: 1024,
             replies,
             counters: Arc::new(PoolCounters::default()),
@@ -68,7 +70,7 @@ async fn fixed_rejections_do_not_cancel_accepted_data_but_wire_errors_remain_ter
     let counters = Arc::clone(&path.counters);
     let (tx, input) = mpsc::channel(5);
     for data in [vec![1], vec![2; 17], vec![3], vec![0], vec![4]] {
-        tx.try_send(crate::udp_hooks::submission::Completion::Queued.prepare(data).0).expect("seed fixed upload");
+        tx.try_send(crate::udp_hooks::submission::Completion::Queued.prepare(data).0.into()).expect("seed fixed upload");
     }
     drop(tx);
     let (accepted, mut output) = mpsc::channel(3);
@@ -78,7 +80,7 @@ async fn fixed_rejections_do_not_cancel_accepted_data_but_wire_errors_remain_ter
         path.fixed(
             &stop,
             FixedInput::Fallback(input),
-            crate::udp_hooks::submission::Completion::Queued.prepare(vec![5; 17]).0,
+            crate::udp_hooks::submission::Completion::Queued.prepare(vec![5; 17]).0.into(),
             address(53),
             UdpReader::new(Box::new(Quiet)),
             UdpWriter::new(Box::new(Limited(accepted))),
@@ -134,7 +136,7 @@ async fn rejected_target_does_not_authorize_a_reverse_mapping() {
         original_dest: address(port - 1),
         effective_dest: address(port),
         disable_domain_unmapping: false,
-        payload: crate::udp_hooks::submission::Completion::Queued.prepare(payload).0,
+        payload: crate::udp_hooks::submission::Completion::Queued.prepare(payload).0.into(),
     };
     let (path, mut replies) = reply_path();
     let counters = Arc::clone(&path.counters);

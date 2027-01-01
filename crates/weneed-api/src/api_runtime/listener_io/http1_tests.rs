@@ -14,9 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::super::{ApiEndpointState, ApiPhysicalListener, ConnSessionMeta, tests::test_state};
 use crate::tls_client_auth::ClientCertificateAdmission;
-use weneed_reality_server_flight::CancellationToken;
 
 mod boundaries;
+mod event_history;
 
 const AUTH: &str = "Authorization: Bearer fixture-management-only\r\n";
 const HOST: &str = "Host: 127.0.0.1:19123\r\n";
@@ -87,7 +87,9 @@ impl AsyncWrite for Wire {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.observed.lock().expect("test close").shutdown = true;
+        let mut observed = self.observed.lock().expect("test close");
+        assert!(!observed.shutdown, "duplicate transport shutdown");
+        observed.shutdown = true;
         Poll::Ready(Ok(()))
     }
 }
@@ -228,7 +230,7 @@ async fn a_new_authority_invalidates_an_incomplete_upload() {
         let prior = phys.current_state();
         let mut next = (*prior).clone();
         next.auth_gen += 1;
-        next.auth_revoke = CancellationToken::new();
+        next.renew_revocation();
         phys.swap_state(Arc::new(next));
         prior.auth_revoke.cancel();
     })

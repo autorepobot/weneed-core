@@ -28,6 +28,10 @@ const UUID: &str = "b2fd7b8e-fd29-4cff-8273-dcdba8731ee8";
 #[path = "outbound_retirement_tests.rs"]
 mod idle_retirement;
 
+#[cfg(all(feature = "quic", feature = "transport-nowhere"))]
+#[path = "nowhere_quic_sessions.rs"]
+mod nowhere_quic_sessions;
+
 struct HttpPeer {
     port: u16,
     worker: SocketWorker<io::Result<Vec<String>>>,

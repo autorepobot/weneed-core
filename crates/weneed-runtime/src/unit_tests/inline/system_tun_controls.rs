@@ -14,6 +14,12 @@
 #[path = "tun_route_reload.rs"]
 mod tun_route_reload;
 
+#[path = "cohosted_sessions.rs"]
+mod cohosted_sessions;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[path = "tun_device_ownership.rs"]
+mod tun_device_ownership;
+
 use std::sync::Arc;
 use std::time::Duration;
 

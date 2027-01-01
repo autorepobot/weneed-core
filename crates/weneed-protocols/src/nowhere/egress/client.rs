@@ -41,7 +41,8 @@ use crate::NetworkAuthority;
 #[cfg(feature = "quic")]
 use crate::native_socks_transport::NativeFrontendReport as _;
 use crate::reverse::{
-    CloseBudget, ReverseIoRuntime, ReversePoolDigest, ReversePoolHandle, ReverseShutdown,
+    CloseBudget, PoolActivity, PoolLease, ReverseIoRuntime, ReversePoolDigest, ReversePoolHandle,
+    ReverseShutdown,
 };
 #[cfg(feature = "quic")]
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
@@ -67,6 +68,14 @@ pub(super) struct EgressGeneration {
     pub plan: NativeNowhereEgressInboundPlan,
     pub carrier: EgressCarrierClient,
     pub dispatch_ctx: Arc<EgressDispatchContext>,
+    pub activity: PoolActivity,
+}
+
+impl EgressGeneration {
+    // The dispatch context and ownership lease come from the same watch value.
+    pub(super) fn claim(&self) -> Option<(Arc<EgressDispatchContext>, PoolLease)> {
+        self.activity.claim().map(|lease| (Arc::clone(&self.dispatch_ctx), lease))
+    }
 }
 
 struct SupervisorInner {
@@ -83,7 +92,7 @@ struct SupervisorInner {
 
 /// Active `inbound[].protocol = "nowhereEgress"` supervisor owned by [`crate::reverse::ActiveReversePools`].
 #[derive(Clone)]
-pub struct NowhereEgressSupervisor(Arc<SupervisorInner>);
+pub struct NowhereEgressSupervisor(Arc<SupervisorInner>, PoolActivity);
 
 impl NowhereEgressSupervisor {
     pub(super) fn new(
@@ -92,6 +101,7 @@ impl NowhereEgressSupervisor {
         initial_gen: Arc<EgressGeneration>,
         io_runtime: Arc<ReverseIoRuntime>,
     ) -> Self {
+        let activity = initial_gen.activity.clone();
         let (gen_tx, _gen_rx) = watch::channel(initial_gen);
         Self(Arc::new(SupervisorInner {
             digest,
@@ -103,7 +113,15 @@ impl NowhereEgressSupervisor {
             io_runtime,
             started: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
-        }))
+        }), activity)
+    }
+
+    pub(super) fn successor(&self) -> Self {
+        Self(Arc::clone(&self.0), self.1.successor())
+    }
+
+    pub(super) fn flow_activity(&self) -> PoolActivity {
+        self.1.clone()
     }
 
     #[must_use]
@@ -152,6 +170,10 @@ impl NowhereEgressSupervisor {
 }
 
 impl ReversePoolHandle for NowhereEgressSupervisor {
+    fn activity(&self) -> Option<&PoolActivity> {
+        Some(&self.1)
+    }
+
     fn kind_label(&self) -> &'static str {
         "nowhereEgress"
     }
@@ -427,7 +449,10 @@ fn spawn_quic_egress_flow(
     write: quinn::SendStream,
     read: quinn::RecvStream,
 ) {
-    let dispatch_ctx = Arc::clone(&gen_rx.borrow().dispatch_ctx);
+    // Reserve before spawning so even an unpolled stream prevents retirement.
+    let Some((dispatch_ctx, lease)) = gen_rx.borrow().claim() else {
+        return;
+    };
     #[cfg(feature = "udp-relay")]
     let channel = session
         .routes()
@@ -441,6 +466,7 @@ fn spawn_quic_egress_flow(
     let local_addr = SocketAddr::new(local_ip, 0);
 
     streams.spawn(async move {
+        let _lease = lease;
         let now = Instant::now();
         let Some(deadline) = now.checked_add(dispatch_ctx.services.establishment_timeout) else {
             return;
@@ -469,9 +495,11 @@ fn spawn_quic_egress_flow(
                 &mut report,
             )
             .await
+            .outcome
             .is_err()
         {
-            // Individual reverse flow failure does not abort sibling QUIC streams.
+            // This reverse task holds its own lease and publishes no Portal receipt.
+            // An individual failure does not stop other streams on the connection.
         }
     });
 }

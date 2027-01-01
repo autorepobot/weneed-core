@@ -149,6 +149,8 @@ pub const IFF_RUNNING: u32 = 0x40;
 pub const IFF_TUN: c_short = 0x0001;
 pub const IFF_MULTI_QUEUE: c_short = 0x0100;
 pub const IFF_NO_PI: c_short = 0x1000;
+// The kernel exposes this request bit in the signed, 16-bit ifreq flags.
+const IFF_TUN_EXCL: c_short = 0x8000_u16.cast_signed();
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -876,7 +878,18 @@ pub fn bind_tproxy_udp_reply_socket(
     bind_linux_udp_listener(orig_dst, &options)
 }
 
-/// Opens `/dev/net/tun` and configures a nonblocking `IFF_TUN | IFF_NO_PI` device.
+/// Creates a new single-queue interface. The kernel chooses the final name for
+/// an unnamed device or a template. An existing device is never attached.
+///
+/// # Errors
+/// Returns `AlreadyExists` for a name collision or the original setup error.
+pub fn create_tun_device(requested_name: Option<&str>) -> io::Result<(OwnedFd, String)> {
+    configure_tun(requested_name, IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL)
+}
+
+/// Opens a nonblocking TUN queue, possibly attaching to an existing interface.
+/// This operation does not establish ownership. Self-managed devices must use
+/// [`create_tun_device`].
 ///
 /// # Errors
 /// Returns an error if opening `/dev/net/tun`, `TUNSETIFF`, nonblocking setup, or reading the assigned name fails.
@@ -884,17 +897,22 @@ pub fn open_tun_device(
     requested_name: Option<&str>,
     multi_queue: bool,
 ) -> io::Result<(OwnedFd, String)> {
+    let extra = if multi_queue { IFF_MULTI_QUEUE } else { 0 };
+    configure_tun(requested_name, IFF_TUN | IFF_NO_PI | extra)
+}
+
+fn configure_tun(requested_name: Option<&str>, flags: c_short) -> io::Result<(OwnedFd, String)> {
     let file = OpenOptions::new().read(true).write(true).open("/dev/net/tun")?;
     let fd = OwnedFd::from(file);
     let mut ifr = make_ifreq(requested_name.unwrap_or(""))?;
-    let mut flags = IFF_TUN | IFF_NO_PI;
-    if multi_queue {
-        flags |= IFF_MULTI_QUEUE;
-    }
     ifr.ifr_ifru.ifru_flags = flags;
     // SAFETY: `fd` is an open `/dev/net/tun` descriptor and `ifr` is an initialized `IfReq`.
     if unsafe { ioctl(fd.as_raw_fd(), TUNSETIFF, &raw mut ifr) } < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if flags & IFF_TUN_EXCL != 0 && error.kind() == io::ErrorKind::ResourceBusy {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
+        }
+        return Err(error);
     }
     set_fd_nonblocking(fd.as_raw_fd(), true)?;
     let assigned_name = parse_ifreq_name(&ifr)?;

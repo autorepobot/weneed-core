@@ -17,6 +17,7 @@ use crate::raw_tls_config::prepared_server_with_admission;
 
 use super::bridge::{ApiBackendHandles, ApiControlBridge};
 use super::listener_io::{bind_api_tcp_listener, run_listener_loop};
+use super::tcp_diagnostics::{TcpListenerDiagnostics, TcpNoDelayMonitor};
 use super::ui_bundle::UiBundleManager;
 use super::{
     ApiEndpointState, ApiPrepareError, ApiStartError, AuthFingerprint,
@@ -45,39 +46,43 @@ struct StartContext<'a> {
 impl StartContext<'_> {
     fn endpoint_transport_meta(
         endpoint: &NativeApiListenEndpoint,
-    ) -> (bool, bool, u16, bool, bool, bool, bool) {
+    ) -> (EndpointTransportFlags, u16) {
         match endpoint {
             NativeApiListenEndpoint::Tcp {
                 address,
-                tls,
+                tcp_no_delay,
                 reject_unknown_sni,
-                is_strong_client_auth,
                 ..
-            } => {
-                let req = tls
-                    .as_ref()
-                    .and_then(|t| t.client_auth())
-                    .is_some_and(|ca| ca.required);
-                (
-                    true,
-                    address.ip().is_loopback(),
-                    address.port(),
-                    *reject_unknown_sni,
-                    *is_strong_client_auth,
-                    tls.as_ref().and_then(|t| t.client_auth()).is_some(),
-                    req,
-                )
-            }
+            } => (
+                EndpointTransportFlags {
+                    is_tcp: true,
+                    is_loopback: address.ip().is_loopback(),
+                    reject_unknown_sni: *reject_unknown_sni,
+                    tcp_no_delay: Some(*tcp_no_delay),
+                },
+                address.port(),
+            ),
             NativeApiListenEndpoint::Unix { .. } | NativeApiListenEndpoint::Pipe { .. } => {
-                (false, false, 0, false, false, false, false)
+                (EndpointTransportFlags::default(), 0)
             }
         }
     }
 
     fn build_auth_fingerprint(&self, item: &StagedListener) -> AuthFingerprint {
         let endpoint_plan = &item.endpoint_plan;
-        let (_, _, _, _, is_strong_client_auth, client_auth_configured, client_auth_required) =
-            Self::endpoint_transport_meta(&endpoint_plan.endpoint);
+        let client_auth = match &endpoint_plan.endpoint {
+            NativeApiListenEndpoint::Tcp { tls, is_strong_client_auth, .. } => {
+                let policy = tls.as_ref().and_then(|t| t.client_auth());
+                ClientAuthPolicy {
+                    strong: *is_strong_client_auth,
+                    required: policy.is_some_and(|ca| ca.required),
+                    configured: policy.is_some(),
+                }
+            }
+            NativeApiListenEndpoint::Unix { .. } | NativeApiListenEndpoint::Pipe { .. } => {
+                ClientAuthPolicy::default()
+            }
+        };
         let mut protocols = endpoint_plan.protocols.to_vec();
         protocols.sort_unstable();
         protocols.dedup();
@@ -87,11 +92,7 @@ impl StartContext<'_> {
                 .secret
                 .as_ref()
                 .map(|s| sha256_array(s.as_bytes())),
-            client_auth: ClientAuthPolicy {
-                strong: is_strong_client_auth,
-                required: client_auth_required,
-                configured: client_auth_configured,
-            },
+            client_auth,
             // Generation counters restart with each configuration, so replaced CA, pin, or
             // client-certificate requirement policy is detected by content rather than by counter.
             client_trust_digest: item
@@ -113,15 +114,7 @@ impl StartContext<'_> {
         auth_gen: u64,
         ws_tickets: Arc<WsTicketStore>,
     ) -> Arc<ApiEndpointState> {
-        let (
-            is_tcp,
-            is_loopback,
-            listen_port,
-            reject_unknown_sni,
-            is_strong_client_auth,
-            client_auth_configured,
-            client_auth_required,
-        ) = Self::endpoint_transport_meta(&item.endpoint_plan.endpoint);
+        let (transport, listen_port) = Self::endpoint_transport_meta(&item.endpoint_plan.endpoint);
         #[cfg(unix)]
         let (unix_path, unix_is_abstract) = match &item.endpoint_plan.endpoint {
             NativeApiListenEndpoint::Unix {
@@ -132,7 +125,7 @@ impl StartContext<'_> {
         Arc::new(ApiEndpointState {
             listener_id,
             auth_gen,
-            auth_revoke: CancellationToken::new(),
+            auth_revoke: super::events::Revocation::for_bus(&self.bridge.event_bus),
             acl_revoked: false,
             bridge: Arc::clone(self.bridge),
             protocols: item.endpoint_plan.protocols.clone(),
@@ -141,18 +134,10 @@ impl StartContext<'_> {
             cors: self.plan.cors.clone(),
             ui: self.plan.ui.clone(),
             ui_bundle: self.effective_ui_bundle.clone(),
-            transport: EndpointTransportFlags {
-                is_tcp,
-                is_loopback,
-                reject_unknown_sni,
-            },
+            transport,
             listen_port,
             tls: item.tls.clone(),
-            client_auth: ClientAuthPolicy {
-                strong: is_strong_client_auth,
-                required: client_auth_required,
-                configured: client_auth_configured,
-            },
+            client_auth: auth_fp.client_auth,
             server_client_auth_gen_handle: self.client_auth_gen_handle.clone(),
             ws_tickets,
             shutdown_drain: self.shutdown_drain,
@@ -293,6 +278,7 @@ fn spawn_ui_downloader(
 /// Side-effect-free validated preparation of all `general.api` listeners and TLS contexts.
 pub struct PreparedApiServer {
     plan: NativeApiPlan,
+    operation_limits: weneed_config_adapter::ManagementOperationLimits,
     shutdown_drain: Duration,
     bridge: Arc<ApiControlBridge>,
     staged: Vec<StagedListener>,
@@ -315,6 +301,7 @@ impl PreparedApiServer {
         if !plan.enabled {
             return Ok(Self {
                 plan,
+                operation_limits: config.limits().management_operations,
                 shutdown_drain,
                 bridge,
                 staged: Vec::new(),
@@ -367,6 +354,7 @@ impl PreparedApiServer {
         }
         Ok(Self {
             plan,
+            operation_limits: config.limits().management_operations,
             shutdown_drain,
             bridge,
             staged,
@@ -403,6 +391,18 @@ impl PreparedApiServer {
     /// Returns [`ApiStartError`] cleanly without touching the active generation on failure.
     pub fn start(self, core_stop: CancellationToken) -> Result<ApiServerOwner, ApiStartError> {
         if !self.plan.enabled {
+            // The host may still retain operations from the last active
+            // listener. Retire its history only on successful publication.
+            let (activate, _) = tokio::sync::watch::channel(false);
+            handoff::stage(handoff::Publication {
+                replacements: Vec::new(),
+                bridge: self.bridge,
+                operation_limits: self.operation_limits,
+                listeners: ApiHandoffHandle::default(),
+                tcp_diagnostics: Weak::new(),
+                capability_owner: Weak::new(),
+                activate,
+            })?;
             return Ok(ApiServerOwner::disabled());
         }
         if core_stop.is_cancelled() {
@@ -483,9 +483,21 @@ impl PreparedApiServer {
             return Err(ApiStartError::Cancelled);
         }
 
+        let tcp_diagnostics = (!bound_addrs.is_empty()).then(|| {
+            Arc::new(TcpListenerDiagnostics {
+                monitors: bindings
+                    .listeners
+                    .iter()
+                    .filter_map(|listener| listener.tcp_monitor.clone())
+                    .collect(),
+            })
+        });
         handoff::stage(handoff::Publication {
             replacements: pending_swaps,
+            operation_limits: self.operation_limits,
             bridge: Arc::clone(&self.bridge),
+            listeners: bindings.handoff_handle(),
+            tcp_diagnostics: tcp_diagnostics.as_ref().map_or_else(Weak::new, Arc::downgrade),
             capability_owner: capability_owner.as_ref().map_or_else(Weak::new, Arc::downgrade),
             activate,
         })?;
@@ -499,6 +511,7 @@ impl PreparedApiServer {
             };
         Ok(ApiServerOwner {
             bindings,
+            _tcp_diagnostics: tcp_diagnostics,
             capability_owner,
             addrs: bound_addrs.into_boxed_slice(),
             _ui_bundle: effective_ui_bundle,
@@ -553,6 +566,12 @@ impl ApiHandoffSet {
         clean
     }
 
+    fn handoff_handle(&self) -> ApiHandoffHandle {
+        ApiHandoffHandle {
+            listeners: self.listeners.iter().map(Arc::downgrade).collect(),
+        }
+    }
+
     fn find(&self, key: &PhysicalEndpointKey) -> Option<Arc<ApiPhysicalListener>> {
         self.listeners.iter().find(|l| &l.key == key).cloned()
     }
@@ -604,7 +623,7 @@ impl ApiHandoffHandle {
                 let prev = phys.current_state();
                 let mut next = (*prev).clone();
                 next.auth_gen = prev.auth_gen.saturating_add(1);
-                next.auth_revoke = CancellationToken::new();
+                next.renew_revocation();
                 phys.swap_state(Arc::new(next));
                 prev.auth_revoke.cancel();
             }
@@ -615,6 +634,9 @@ impl ApiHandoffHandle {
 /// Shared physical API listener capable of zero-downtime hot-reload generation swaps.
 pub struct ApiPhysicalListener {
     pub(super) key: PhysicalEndpointKey,
+    pub(super) tcp_monitor: Option<Arc<TcpNoDelayMonitor>>,
+    #[cfg(test)]
+    pub(super) accepted_tcp: std::sync::OnceLock<AcceptedTcpProbe>,
     actual_tcp: Option<SocketAddr>,
     pub(super) state: RwLock<Arc<ApiEndpointState>>,
     pub(super) stop: CancellationToken,
@@ -625,6 +647,10 @@ pub struct ApiPhysicalListener {
     owners: Mutex<usize>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
+
+#[cfg(test)]
+pub(super) type AcceptedTcpProbe =
+    Box<dyn Fn(&tokio::net::TcpStream, bool) -> std::io::Result<()> + Send + Sync>;
 
 impl Drop for ApiPhysicalListener {
     fn drop(&mut self) {
@@ -641,6 +667,8 @@ impl ApiPhysicalListener {
         let address = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, initial.listen_port));
         Arc::new(Self {
             key: PhysicalEndpointKey::Tcp(address, 0, None),
+            tcp_monitor: Some(Arc::new(TcpNoDelayMonitor::new(address))),
+            accepted_tcp: std::sync::OnceLock::new(),
             actual_tcp: Some(address),
             state: RwLock::new(initial),
             stop: CancellationToken::new(),
@@ -697,11 +725,41 @@ impl ApiPhysicalListener {
             .clone()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn swap_state(&self, next: Arc<ApiEndpointState>) {
         *self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    // A filesystem check may finish after a listener handoff. Publish only
+    // against the owner it observed. Both denial and restoration start a new
+    // replay epoch, so a restored client cannot read notifications from denial.
+    #[cfg(any(unix, test))]
+    pub(super) fn set_acl_revoked_if_current(
+        &self,
+        observed: &Arc<ApiEndpointState>,
+        revoked: bool,
+    ) -> bool {
+        let mut active = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !Arc::ptr_eq(&active, observed)
+            || observed.auth_revoke.is_cancelled()
+            || observed.acl_revoked == revoked
+        {
+            return false;
+        }
+        let mut next = (**observed).clone();
+        next.acl_revoked = revoked;
+        next.auth_gen = observed.auth_gen.saturating_add(1);
+        next.renew_revocation();
+        next.ws_tickets = Arc::new(WsTicketStore::new());
+        // Lock order is listener then history. Fencing dispatches no callbacks.
+        observed.bridge.event_bus.advance_auth_boundary();
+        *active = Arc::new(next);
+        drop(active);
+        observed.auth_revoke.cancel();
+        true
     }
 
     fn actual_tcp_addr(&self) -> Option<SocketAddr> {
@@ -744,6 +802,9 @@ impl ApiPhysicalListener {
 
         let phys = Arc::new(Self {
             key,
+            tcp_monitor: actual_tcp.map(|address| Arc::new(TcpNoDelayMonitor::new(address))),
+            #[cfg(test)]
+            accepted_tcp: std::sync::OnceLock::new(),
             actual_tcp,
             state: RwLock::new(initial_state),
             stop: stop.clone(),
@@ -767,7 +828,8 @@ impl ApiPhysicalListener {
                     return;
                 };
                 rt.block_on(async move {
-                    run_listener_loop(
+                    let operations = Arc::clone(&worker_phys.current_state().bridge.operations);
+                    let listener = run_listener_loop(
                         worker_phys,
                         endpoint_plan,
                         std_tcp,
@@ -775,8 +837,8 @@ impl ApiPhysicalListener {
                         worker_session_stop,
                         tx,
                         activation,
-                    )
-                    .await;
+                    );
+                    operations.serve(listener).await;
                 });
             })
             .map_err(|_| ApiStartError::WorkerThread)?;
@@ -862,6 +924,7 @@ impl Drop for ReloadReply<'_> {
 /// Active ownership handle for all physical listeners started by one Core generation.
 pub struct ApiServerOwner {
     bindings: ApiHandoffSet,
+    _tcp_diagnostics: Option<Arc<TcpListenerDiagnostics>>,
     capability_owner: Option<Arc<crate::event_bus::CapabilityRefresh>>,
     addrs: Box<[SocketAddr]>,
     _ui_bundle: Option<Arc<UiBundleManager>>,
@@ -870,6 +933,14 @@ pub struct ApiServerOwner {
 }
 
 impl ApiServerOwner {
+    #[cfg(all(test, any(unix, windows)))]
+    pub(super) fn observe_tcp(&self, address: SocketAddr, probe: AcceptedTcpProbe) {
+        let listener = self.bindings.listeners.iter()
+            .find(|item| item.actual_tcp == Some(address))
+            .expect("TCP listener under observation");
+        assert!(listener.accepted_tcp.set(probe).is_ok(), "one observer per physical listener");
+    }
+
     #[cfg(test)]
     pub(super) fn authority_snapshot(&self) -> Option<Arc<ApiEndpointState>> {
         self.bindings.listeners.first().map(|listener| listener.current_state())
@@ -879,6 +950,7 @@ impl ApiServerOwner {
     pub fn disabled() -> Self {
         Self {
             bindings: ApiHandoffSet { listeners: Vec::new() },
+            _tcp_diagnostics: None,
             capability_owner: None,
             addrs: Box::new([]),
             _ui_bundle: None,
@@ -892,10 +964,9 @@ impl ApiServerOwner {
         &self.addrs
     }
 
+    #[must_use]
     pub fn handoff_handle(&self) -> ApiHandoffHandle {
-        ApiHandoffHandle {
-            listeners: self.bindings.listeners.iter().map(Arc::downgrade).collect(),
-        }
+        self.bindings.handoff_handle()
     }
 
     pub fn stop_accepting(&self) {

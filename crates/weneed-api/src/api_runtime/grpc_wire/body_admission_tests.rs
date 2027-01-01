@@ -69,7 +69,7 @@ fn apply(listener: &ApiPhysicalListener, generation: &AtomicU64, change: Update)
             let mut next = (*previous).clone();
             next.auth_gen += 1;
             next.acl_revoked = matches!(change, Update::Acl);
-            next.auth_revoke = CancellationToken::new();
+            next.renew_revocation();
             listener.swap_state(Arc::new(next));
             previous.auth_revoke.cancel();
         }

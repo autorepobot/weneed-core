@@ -15,6 +15,10 @@ mod peer_publication;
 mod peer_reload;
 #[path = "wireguard_peer_identity.rs"]
 mod peer_identity;
+#[path = "wireguard_operations/mod.rs"]
+mod wireguard_operations;
+#[path = "wireguard_echo_limits.rs"]
+mod echo_limits;
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};

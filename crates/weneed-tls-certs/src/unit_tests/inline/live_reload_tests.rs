@@ -1276,3 +1276,57 @@ fn ca_cert_dir_emits_warnings_for_subdir_empty_plain_text_and_unrecognized_files
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn only_published_certificate_notices_use_the_shared_management_budget() {
+    use weneed_platform_net::{EventBus, EventDelivery};
+
+    let bus = Arc::new(EventBus::with_capacity(1));
+    let registry = LiveReloadRegistry::new(&NativeTrustPlan::default()).expect("local registry");
+    registry.set_event_bus(Arc::clone(&bus));
+    bus.publish("active", "{}".to_owned());
+    registry.emit_cert_reload("serverCert", 2);
+    assert_eq!(bus.replay_position(), (1, 1), "candidate must not evict");
+    registry.activate_certificate_publication();
+    let mut reader = bus.subscribe(None);
+    registry.emit_cert_reload("serverCert", 3);
+    assert_eq!(bus.replay_position(), (2, 2));
+    assert!(matches!(reader.try_next(), Some(EventDelivery::Event(record))
+        if record.kind == "certificateReload" && record.data_json.contains("serverCert")));
+    registry.retire_certificate_publication();
+    registry.emit_cert_reload("defaultTrust", 4);
+    assert_eq!(bus.replay_position(), (2, 2), "retired authority cannot evict");
+    assert_eq!(reader.try_next(), None);
+}
+
+#[test]
+fn only_published_client_authority_can_invalidate_management_replay() {
+    use weneed_platform_net::{EventBus, EventDelivery};
+
+    let registry = LiveReloadRegistry::new(&NativeTrustPlan::default()).expect("local trust");
+    let bus = Arc::new(EventBus::new());
+    registry.set_event_bus(Arc::clone(&bus));
+    bus.publish("visible", "{}".to_owned());
+    registry.advance_server_client_auth_gen();
+    assert_eq!(bus.replay_position(), (1, 1), "staged authority");
+    let mut waiting = bus.subscribe(Some((None, 0)));
+    registry.activate_certificate_publication();
+    let watcher = registry.subscribe_server_client_auth_gen();
+    let generation = registry.advance_server_client_auth_gen();
+    assert_eq!(*watcher.borrow(), generation);
+    assert_eq!(bus.replay_position(), (1, 2));
+    assert!(matches!(
+        waiting.try_next(),
+        Some(EventDelivery::Gap {
+            reason: "authChanged",
+            from_seq: 1,
+            next_seq: 2,
+            ..
+        })
+    ));
+    bus.publish("current", "{}".into());
+    registry.retire_certificate_publication();
+    registry.advance_server_client_auth_gen();
+    assert_eq!(bus.replay_position(), (2, 2), "retired authority");
+    assert!(matches!(waiting.try_next(), Some(EventDelivery::Event(r)) if r.kind == "current"));
+}

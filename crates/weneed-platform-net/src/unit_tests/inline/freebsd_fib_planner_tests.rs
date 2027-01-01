@@ -22,6 +22,45 @@ fn parse_freebsd(settings: &serde_json::Value) -> NativeTunPlan {
         .clone()
 }
 
+fn check_setup_pairs(plan: &FreeBsdFibPlan) {
+    let mut paired = std::collections::BTreeSet::new();
+    for inverse in &plan.teardown_steps {
+        if inverse.phase == FreeBsdTeardownPhase::CloseFdAndDestroyInterface {
+            assert!(inverse.setup_index.is_none());
+            continue;
+        }
+        let index = inverse.setup_index.expect("setup index");
+        assert!(paired.insert(index), "duplicate inverse for {index}");
+        let (program, args, _) = &plan.setup_commands[index];
+        assert_eq!(program, &inverse.program);
+        if inverse.phase == FreeBsdTeardownPhase::RemoveDns {
+            assert_eq!(args[0], "-a");
+            assert_eq!(inverse.args, ["-f", "-d", &args[1]]);
+        } else {
+            assert_eq!(args[..3], inverse.args[..3]);
+            assert_eq!(args[3], "add");
+            assert_eq!(inverse.args[3], "delete");
+            assert!(args[4..].starts_with(&inverse.args[4..]));
+            let expected = if inverse.phase == FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes {
+                plan.escape_fib
+            } else {
+                plan.capture_fib
+            };
+            assert_eq!(args[0], expected.to_string());
+        }
+    }
+    for (index, (program, args, _)) in plan.setup_commands.iter().enumerate() {
+        let capture_loopback = program == "/usr/sbin/setfib"
+            && args[0] == plan.capture_fib.to_string()
+            && args.last().is_some_and(|iface| iface == "lo0");
+        assert_eq!(
+            paired.contains(&index),
+            program != "/sbin/ifconfig" && !capture_loopback,
+            "setup {index}: {program} {args:?}"
+        );
+    }
+}
+
 #[test]
 fn freebsd_fib_planner_validates_bounds_and_bind_all_fibs() {
     let tun = parse_freebsd(&serde_json::json!({
@@ -146,6 +185,7 @@ fn freebsd_fib_planner_emits_no_dad_split_routes_loopback_rule_and_4_step_teardo
     let phases: Vec<FreeBsdTeardownPhase> =
         p_fib0.teardown_steps.iter().map(|s| s.phase).collect();
     assert_eq!(phases.first(), Some(&FreeBsdTeardownPhase::RemoveDns));
+    check_setup_pairs(&p_fib0);
     assert_eq!(p_fib0.teardown_steps[0].program, "/sbin/resolvconf");
     assert_eq!(p_fib0.teardown_steps[0].args, vec!["-f", "-d", "tun0"]);
     assert!(
@@ -554,6 +594,7 @@ Destination                       Gateway                       Flags     Netif 
         },
     )
     .unwrap();
+    check_setup_pairs(&mirror_plan);
     assert!(
         mirror_plan
             .setup_commands

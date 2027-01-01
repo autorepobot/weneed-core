@@ -258,6 +258,10 @@ impl std::error::Error for StatsConnectionsDisabledError {}
 pub trait ActiveConnectionBackend: Send + Sync {
     fn connection_notes_enabled(&self) -> bool;
     fn push_note(&self, id: u64, note: &str) -> bool;
+    /// Optional lifecycle hook for collectors participating in a host drain.
+    /// Keep this connection observable and cancellable until its guard drops.
+    fn delegate_drain_to_requests(&self, _id: u64) {}
+
     fn unregister_connection(
         &self,
         id: u64,
@@ -300,6 +304,13 @@ impl ActiveConnectionGuard {
     #[must_use]
     pub const fn connection_id(&self) -> u64 {
         self.id
+    }
+
+    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+    pub(crate) fn delegate_drain_to_requests(&self) {
+        if self.tracked_in_active_table {
+            self.backend.delegate_drain_to_requests(self.id);
+        }
     }
 
     #[must_use]

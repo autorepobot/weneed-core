@@ -7,6 +7,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use weneed_reality_server_flight::CancellationToken;
 
+mod echo;
+pub(super) use echo::serve_echoes;
+
 struct Registration(CancellationToken);
 
 impl Drop for Registration {
@@ -23,6 +26,16 @@ async fn run_flow<F: Future<Output = ()>>(
         return;
     }
     let registration = Registration(CancellationToken::new());
+    run_registered(stop, registration, start).await;
+}
+
+async fn run_registered<F: Future<Output = ()>>(
+    stop: CancellationToken,
+    registration: Registration,
+    start: impl FnOnce(CancellationToken) -> F,
+) {
+    // Keep the route future in one place. Passing an already constructed
+    // future through the spawn wrapper can retain several copies of its state.
     let worker = start(registration.0.clone());
     tokio::pin!(worker);
     tokio::select! {

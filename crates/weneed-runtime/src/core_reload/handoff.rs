@@ -113,6 +113,11 @@ impl Handoff {
 
             // Recovery releases the reservation without advancing the generation.
             if let Some(options) = reload {
+                // The active history survives failed preparation and recovery.
+                // Change it only after promotion, before notifying subscribers.
+                current
+                    .event_bus()
+                    .set_history_capacity(current.configured_limits().management_event_limit());
                 let discarded = reservation.had_mutations() && options.discard_runtime_mutations;
                 Some((reservation.commit(), discarded, options))
             } else {

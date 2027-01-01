@@ -972,35 +972,68 @@ fn mux_cool_sing_mux_vmess_and_shadowsocks_udp_enforce_rate_limit_and_outbound_i
         );
     }
 
-    // 2. sing-mux UDP + VMess UDP + Shadowsocks bare UDP: small packet echoes, >64B burst drops!
+    // Count arrivals at the target as well as replies at the client. A lost
+    // or closed association cannot satisfy the positive post-burst check.
+    let first = echo.hits.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(first, 1, "only the first XUDP packet reached the target");
     for (label, socks_port) in [
         ("sing-mux", socks_smux_port),
         ("vmess", socks_vmess_port),
         ("shadowsocks", socks_ss_port),
     ] {
-        let (_ctrl, relay_addr) =
-            socks5_udp_associate(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)));
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        udp.set_read_timeout(Some(Duration::from_millis(450))).unwrap();
-        let mut buf = [0u8; 512];
-
-        let msg = format!("{label}-ok");
-        udp.send_to(&encode_socks5_udp_v4(echo_v4, msg.as_bytes()), relay_addr)
-            .unwrap();
-        let (n, _) = udp
-            .recv_from(&mut buf)
-            .unwrap_or_else(|e| panic!("{label} small UDP echo failed: {e}"));
-        assert_eq!(&buf[10..n], msg.as_bytes(), "{label} echo payload mismatch");
-
-        // Oversized >64B burst MUST be dropped immediately on server inbound rateLimit!
-        udp.send_to(&encode_socks5_udp_v4(echo_v4, &[0xBC; 200]), relay_addr)
-            .unwrap();
-        assert!(
-            udp.recv_from(&mut buf).is_err(),
-            "{label} UDP payload strictly exceeding uploadBurstBytes must be dropped"
-        );
+        check_datagram_burst(label, socks_port, echo_v4, &echo);
     }
 
-    client_core.control().shutdown_and_wait().unwrap();
-    server.control().shutdown_and_wait().unwrap();
+    client_core
+        .control()
+        .shutdown_and_wait()
+        .expect("stop UDP client");
+    server
+        .control()
+        .shutdown_and_wait()
+        .expect("stop UDP relay");
+    assert_eq!(
+        echo.hits.load(std::sync::atomic::Ordering::Acquire),
+        first + 6,
+        "a late over-limit packet reached the target"
+    );
+}
+
+fn check_datagram_burst(label: &str, socks_port: u16, target: SocketAddrV4, echo: &UdpEchoServer) {
+    let (_control, relay) =
+        socks5_udp_associate(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)));
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP client");
+    // The first datagram opens the underlying transport. Bound a missing
+    // reply independently of the one-second idle policy under test.
+    udp.set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("bound UDP reply");
+    let count = || echo.hits.load(std::sync::atomic::Ordering::Acquire);
+    let initial = count();
+    let send = |payload: &[u8]| {
+        let frame = encode_socks5_udp_v4(target, payload);
+        let sent = udp
+            .send_to(&frame, relay)
+            .unwrap_or_else(|error| panic!("{label} send to {relay} failed: {error}"));
+        assert_eq!(sent, frame.len(), "{label} partial datagram");
+    };
+    let round_trip = |payload: &str| {
+        send(payload.as_bytes());
+        let mut response = [0_u8; 512];
+        let (len, source) = udp.recv_from(&mut response).unwrap_or_else(|error| {
+            panic!(
+                "{label} missing {payload} through {relay}: {error}, target hits={}",
+                count()
+            )
+        });
+        assert_eq!(source, relay, "{label} reply source");
+        assert_eq!(
+            &response[..len],
+            encode_socks5_udp_v4(target, payload.as_bytes()),
+            "{label} reply differs or a rejected packet was echoed"
+        );
+    };
+    round_trip(&format!("{label}-ok"));
+    send(&[0xBC; 200]);
+    round_trip(&format!("{label}-after"));
+    assert_eq!(count(), initial + 2, "{label} target delivery count");
 }

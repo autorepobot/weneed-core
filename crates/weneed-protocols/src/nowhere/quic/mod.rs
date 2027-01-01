@@ -9,8 +9,12 @@
 pub(in crate::nowhere) mod channel;
 pub(in crate::nowhere) mod client;
 #[cfg(feature = "udp-relay")]
+mod control_close;
+#[cfg(feature = "udp-relay")]
 pub(in crate::nowhere) mod datagram;
+mod delivery;
 mod establish;
+mod receipts;
 #[cfg(feature = "udp-relay")]
 pub(in crate::nowhere) mod routes;
 mod server;
@@ -23,4 +27,5 @@ pub(in crate::nowhere) use client::{Client, QuicEgressClient, Session as QuicSes
 pub(super) use server::ListenOriginTracker;
 #[cfg(all(test, feature = "udp-relay"))]
 pub(super) use transport::configure_endpoint_config;
+pub use receipts::{QuicFlowReports, QuicListenerServices};
 pub use server::{prepare_nowhere_quic_endpoint, run_nowhere_quic_endpoint};

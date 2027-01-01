@@ -115,7 +115,7 @@ where
         config.connection_policy().clone(),
         Arc::clone(&ntp_clock),
     ));
-    let event_bus = crate::api_runtime::current_or_new_event_bus();
+    let event_bus = crate::api_runtime::event_bus_for_config(config);
     let groups = crate::OutboundGroupRegistry::for_plan(config);
     if let Some(registry) = &groups {
         registry.set_event_bus(Arc::clone(&event_bus));

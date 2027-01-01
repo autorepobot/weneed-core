@@ -99,6 +99,7 @@ impl WireguardEndpointRuntime {
             ntp_clock,
             streams,
             capacity_rejections: std::sync::atomic::AtomicU32::new(0),
+            standalone_echoes: std::sync::OnceLock::new(),
             #[cfg(feature = "udp-relay")]
             udp_sessions,
             resource_budgets: weneed_platform_net::connection_budget::current_resource_budgets(),

@@ -367,6 +367,8 @@ pub struct CoreRunReport {
     pub(super) cleanup_failures: Box<[CoreCleanupFailure]>,
     pub(super) cleanup_failures_truncated: bool,
     pub(super) native_raw_socks: Option<CoreNativeRawSocksReport>,
+    #[cfg(feature = "tun-tcp")]
+    pub(super) tun_sessions: Option<crate::TunSessionSnapshot>,
     pub(super) native_vless_server: Option<crate::VlessServerCoreReport>,
     pub(super) configured_network: Option<ConfiguredNetworkReport>,
     pub(super) dispatcher: TcpDispatcherReport,
@@ -409,6 +411,13 @@ impl CoreRunReport {
     #[must_use]
     pub const fn native_raw_socks(&self) -> Option<&CoreNativeRawSocksReport> {
         self.native_raw_socks.as_ref()
+    }
+
+    /// Final device counts from this instance, separate from proxy listener reports.
+    #[cfg(feature = "tun-tcp")]
+    #[must_use]
+    pub const fn tun_session_snapshot(&self) -> Option<crate::TunSessionSnapshot> {
+        self.tun_sessions
     }
     /// Return the terminal VLESS raw server inbound report, when the Core ran
     /// the explicit server engine.

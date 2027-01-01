@@ -59,6 +59,8 @@ fn lookup(stream: &mut (impl Read + Write), txid: u16, expected: [u8; 4]) {
 
 fn drain<S: Read + Write>(inbound: &Value, connect: impl Fn() -> S) {
     let (plan, lifecycle) = generation(inbound, "127.0.0.10");
+    let original = inbound.clone();
+    let plan = plan.with_recovery_source(move || Some(generation(&original, "127.0.0.10").0));
     let mut host = CoreReloadHost::new(plan.start().expect("start DNS generation"), lifecycle);
     let mut old = connect();
     lookup(&mut old, 0x9211, [127, 0, 0, 10]);

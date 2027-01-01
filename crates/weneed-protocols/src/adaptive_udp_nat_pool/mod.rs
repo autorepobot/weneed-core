@@ -14,14 +14,18 @@
 //! - Deterministic zero-leak teardown on close, idle eviction, or `maxSessions` cap enforcement.
 
 mod active_write;
+mod aliases;
+mod capacity;
 mod direct_bucket;
+mod forwarding;
+mod publication;
 mod proxy_bucket;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,12 +33,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use weneed_config_adapter::{NativeTunUdpNatPlan, NativeTunUdpNatPolicy, UdpAssociationMode};
 use weneed_reality_server_flight::CancellationToken;
-use weneed_routing_core::{Destination, Host, InboundIdentity, InboundPrincipal};
+use weneed_routing_core::{Destination, InboundIdentity, InboundPrincipal};
 
 use crate::ResolverScope;
+use crate::udp_hooks::destinations;
 use crate::udp_hooks::submission::{Completion, credit::Routed};
 use weneed_platform_net::connection_budget::{
-    CoreResourceBudgets, InboundUdpSessionPermit, StreamPermit, UdpDestKey, UdpDestinationTracker,
+    CoreResourceBudgets, InboundUdpSessionPermit, StreamPermit, UdpDestKey,
 };
 use crate::udp_hooks::{
     PreopenedMultiTargetUdp, PreopenedRouteCancel, PreopenedUdpRoutePlanner,
@@ -45,8 +50,9 @@ use crate::udp_hooks::{
 use crate::PlatformNetworkError;
 
 use self::direct_bucket::DirectBucket;
+use self::forwarding::BucketKey;
 use self::proxy_bucket::{FallbackRelay, ProxyBucket};
-pub use self::proxy_bucket::ProxyReplyReverseTable;
+pub use crate::udp_hooks::{LogicalDestKey, LogicalHostKey, ProxyReplyReverseTable};
 
 pub(super) type PreopenedProxySeed = (
     usize,
@@ -80,59 +86,25 @@ fn bucket_idle_ns(idle: Option<Duration>) -> u64 {
     }
 }
 
-/// Canonical logical host key preserving domain vs literal IP distinction for collision isolation.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum LogicalHostKey {
-    Ip(IpAddr),
-    Domain(Box<str>),
-}
-
-impl LogicalHostKey {
-    #[must_use]
-    pub fn from_host(host: &Host) -> Self {
-        match host {
-            Host::Ip(ip) => Self::Ip(ip.to_canonical()),
-            Host::Domain(domain) => Self::Domain(
-                domain
-                    .as_str()
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase()
-                    .into_boxed_str(),
-            ),
-        }
-    }
-}
-
-/// Canonical logical destination key used for flow locking, route caching, and reverse mapping.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct LogicalDestKey {
-    pub host: LogicalHostKey,
-    pub port: u16,
-}
-
-impl LogicalDestKey {
-    #[must_use]
-    pub fn from_destination(dest: &Destination) -> Self {
-        Self {
-            host: LogicalHostKey::from_host(dest.host()),
-            port: dest.port(),
-        }
-    }
-}
-
 /// Mapping-mode primary socket group key inside one [`DirectBucket`].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum SlotGroupKey {
     Eim,
-    Adm(LogicalHostKey),
+    Adm(LogicalHostKey, LogicalHostKey),
     Apdm(LogicalDestKey),
 }
 
 impl SlotGroupKey {
-    pub(super) fn from_mapping(mapping: NativeTunUdpNatPolicy, key: &LogicalDestKey) -> Self {
+    pub(super) fn from_mapping(
+        mapping: NativeTunUdpNatPolicy,
+        key: &LogicalDestKey,
+        effective: &LogicalDestKey,
+    ) -> Self {
         match mapping {
             NativeTunUdpNatPolicy::EndpointIndependent => Self::Eim,
-            NativeTunUdpNatPolicy::AddressDependent => Self::Adm(key.host.clone()),
+            NativeTunUdpNatPolicy::AddressDependent => {
+                Self::Adm(key.host.clone(), effective.host.clone())
+            }
             NativeTunUdpNatPolicy::AddressAndPortDependent => Self::Apdm(key.clone()),
         }
     }
@@ -382,7 +354,16 @@ pub(super) fn link_child_cancellation(parent: &CancellationToken) -> Cancellatio
 
 struct RouteCacheState {
     epoch: u64,
-    entries: HashMap<LogicalDestKey, Option<ServerUdpRoutePlan>>,
+    entries: HashMap<(LogicalDestKey, u64), Option<ServerUdpRoutePlan>>,
+}
+
+impl RouteCacheState {
+    fn remember(&mut self, key: (LogicalDestKey, u64), plan: Option<ServerUdpRoutePlan>) {
+        if self.entries.len() >= ROUTE_CACHE_CAP {
+            self.entries.clear();
+        }
+        self.entries.insert(key, plan);
+    }
 }
 
 struct SessionIdleState {
@@ -392,7 +373,7 @@ struct SessionIdleState {
         reason = "None=no route resolved yet, Some(None)=unlimited (0s), Some(Some(d))=finite idle"
     )]
     last_effective_idle: Option<Option<Duration>>,
-    bucket_idles: HashMap<UdpRouteBucket, (Option<Duration>, Arc<AtomicU64>)>,
+    bucket_idles: HashMap<BucketKey, publication::Timer>,
 }
 
 /// Server-side per-session Adaptive Full-Cone / EIM / ADM / APDM UDP NAT engine.
@@ -414,13 +395,15 @@ pub struct AdaptiveUdpNatPool {
     cancel: CancellationToken,
     upload_drain: Option<CancellationToken>,
     retiring: active_write::Retiring,
-    dest_tracker: Mutex<UdpDestinationTracker>,
-    route_cache: Mutex<RouteCacheState>,
-    direct_buckets: tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<DirectBucket>>>,
-    proxy_buckets: tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<ProxyBucket>>>,
+    dest_tracker: destinations::Destinations,
+    route_cache: Arc<Mutex<RouteCacheState>>,
+    direct_buckets: tokio::sync::Mutex<HashMap<BucketKey, Arc<DirectBucket>>>,
+    proxy_buckets: tokio::sync::Mutex<HashMap<BucketKey, Arc<ProxyBucket>>>,
+    mapping_capacity: capacity::MappingCapacity,
+    aliases: Arc<aliases::Aliases>,
     fallback: FallbackRelay,
     // Concurrent callers share the retirement barrier through the session permit.
-    session_permit: tokio::sync::Mutex<Option<InboundUdpSessionPermit>>,
+    session_permit: tokio::sync::Mutex<Option<Arc<InboundUdpSessionPermit>>>,
     dns_hijack: Option<weneed_dns::tun_dns::SocketDnsHijack>,
     capture_domain: Option<Box<str>>,
     cached_dns: Mutex<Option<weneed_dns::tun_dns::TunDns>>,
@@ -432,7 +415,7 @@ pub struct AdaptiveUdpNatPool {
         reason = "None=inherit policy, Some(None)=explicit unlimited (0s), Some(Some(d))=explicit timeout"
     )]
     explicit_inbound_udp_idle: Option<Option<Duration>>,
-    session_idle: Mutex<SessionIdleState>,
+    session_idle: Arc<Mutex<SessionIdleState>>,
     preopened_planner: Option<Arc<dyn PreopenedUdpRoutePlanner>>,
     preopened_seed: Arc<Mutex<Option<PreopenedProxySeed>>>,
     preopened_route_cancel: Option<PreopenedRouteCancel>,
@@ -478,7 +461,9 @@ impl AdaptiveUdpNatPool {
         let last_active_ns = Arc::new(AtomicU64::new(0));
         let cancel = link_child_cancellation(&config.cancel);
         let max_payload_bytes = config.max_payload_bytes.clamp(1, MAX_UDP_PAYLOAD_LEN);
-        let initial_epoch = config.dispatcher.group_selection_epoch();
+        let initial_epoch = config.dispatcher.udp_route_epoch();
+        let client = config.session_permit.map(Arc::new);
+        let mapping_capacity = capacity::MappingCapacity::new(client.as_ref(), config.nat_plan.max_sessions);
         let rate_limiter = config.rate_limiter;
         let udp_idle_base = config.udp_idle_base;
         let explicit_inbound_udp_idle = config.explicit_inbound_udp_idle;
@@ -544,15 +529,17 @@ impl AdaptiveUdpNatPool {
             cancel,
             upload_drain,
             retiring: active_write::Retiring::default(),
-            dest_tracker: Mutex::new(UdpDestinationTracker::new(config.resource_budgets)),
-            route_cache: Mutex::new(RouteCacheState {
+            dest_tracker: destinations::Destinations::new(config.resource_budgets),
+            route_cache: Arc::new(Mutex::new(RouteCacheState {
                 epoch: initial_epoch,
                 entries: HashMap::new(),
-            }),
+            })),
             direct_buckets: tokio::sync::Mutex::new(HashMap::new()),
             proxy_buckets: tokio::sync::Mutex::new(HashMap::new()),
             fallback,
-            session_permit: tokio::sync::Mutex::new(config.session_permit),
+            session_permit: tokio::sync::Mutex::new(client),
+            mapping_capacity,
+            aliases: Arc::default(),
             dns_hijack,
             capture_domain: config.capture_domain,
             cached_dns: Mutex::new(None),
@@ -560,11 +547,11 @@ impl AdaptiveUdpNatPool {
             rate_limiter,
             udp_idle_base,
             explicit_inbound_udp_idle,
-            session_idle: Mutex::new(SessionIdleState {
+            session_idle: Arc::new(Mutex::new(SessionIdleState {
                 default_idle,
                 last_effective_idle: None,
                 bucket_idles: HashMap::new(),
-            }),
+            })),
             preopened_planner,
             preopened_seed,
             preopened_route_cancel,
@@ -626,15 +613,7 @@ impl AdaptiveUdpNatPool {
             .session_idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.bucket_idles.is_empty() {
-            let mut max_finite: Option<Duration> = None;
-            for &(idle, _) in state.bucket_idles.values() {
-                let dur = idle?;
-                max_finite = Some(max_finite.map_or(dur, |prev| prev.max(dur)));
-            }
-            return max_finite;
-        }
-        state.last_effective_idle.unwrap_or(state.default_idle)
+        state.effective()
     }
 
     /// Returns `true` when the session's effective UDP idle timeout has elapsed.
@@ -651,44 +630,13 @@ impl AdaptiveUdpNatPool {
     #[must_use]
     pub fn next_policy_idle_deadline(&self) -> Option<tokio::time::Instant> {
         let now_ns = duration_ns(self.created_at.elapsed());
-        let state = self
-            .session_idle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut earliest_rem: Option<Duration> = None;
-        for (idle, last_ns_handle) in state.bucket_idles.values() {
-            if let Some(dur) = idle {
-                let last_ns = last_ns_handle.load(Ordering::Acquire);
-                let elapsed = Duration::from_nanos(now_ns.saturating_sub(last_ns));
-                let rem = dur.saturating_sub(elapsed);
-                earliest_rem = Some(earliest_rem.map_or(rem, |prev| prev.min(rem)));
-            }
-        }
-        let session_idle = if state.bucket_idles.is_empty() {
-            state.last_effective_idle.unwrap_or(state.default_idle)
-        } else {
-            let mut max_finite: Option<Duration> = None;
-            let mut has_unlimited = false;
-            for &(idle, _) in state.bucket_idles.values() {
-                match idle {
-                    None => {
-                        has_unlimited = true;
-                        break;
-                    }
-                    Some(dur) => {
-                        max_finite = Some(max_finite.map_or(dur, |prev| prev.max(dur)));
-                    }
-                }
-            }
-            if has_unlimited { None } else { max_finite }
-        };
-        if let Some(dur) = session_idle {
-            let last_ns = self.last_active_ns.load(Ordering::Acquire);
-            let elapsed = Duration::from_nanos(now_ns.saturating_sub(last_ns));
-            let rem = dur.saturating_sub(elapsed);
-            earliest_rem = Some(earliest_rem.map_or(rem, |prev| prev.min(rem)));
-        }
-        earliest_rem.map(|rem| tokio::time::Instant::now() + rem)
+        let state = self.session_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = state.remaining(now_ns);
+        let session = state.effective().map(|idle| {
+            let last = self.last_active_ns.load(Ordering::Acquire);
+            idle.saturating_sub(Duration::from_nanos(now_ns.saturating_sub(last)))
+        });
+        bucket.into_iter().chain(session).min().map(|remaining| tokio::time::Instant::now() + remaining)
     }
 
     /// Returns the next `tokio::time::Instant` when any active outbound bucket reaches its
@@ -699,20 +647,11 @@ impl AdaptiveUdpNatPool {
     #[must_use]
     pub fn next_bucket_idle_deadline(&self) -> Option<tokio::time::Instant> {
         let now_ns = duration_ns(self.created_at.elapsed());
-        let state = self
-            .session_idle
+        self.session_idle
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut earliest_rem: Option<Duration> = None;
-        for (idle, last_ns_handle) in state.bucket_idles.values() {
-            if let Some(dur) = idle {
-                let last_ns = last_ns_handle.load(Ordering::Acquire);
-                let elapsed = Duration::from_nanos(now_ns.saturating_sub(last_ns));
-                let rem = dur.saturating_sub(elapsed);
-                earliest_rem = Some(earliest_rem.map_or(rem, |prev| prev.min(rem)));
-            }
-        }
-        earliest_rem.map(|rem| tokio::time::Instant::now() + rem)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remaining(now_ns)
+            .map(|remaining| tokio::time::Instant::now() + remaining)
     }
 
     /// Evicts any outbound bucket whose per-bucket effective policy idle timeout has elapsed
@@ -724,7 +663,7 @@ impl AdaptiveUdpNatPool {
         let mut evicted_direct = Vec::new();
         {
             let mut map = self.direct_buckets.lock().await;
-            let keys: Vec<UdpRouteBucket> = map
+            let keys: Vec<BucketKey> = map
                 .iter()
                 .filter(|(_, b)| {
                     b.effective_idle_ns().is_some_and(|timeout_ns| {
@@ -735,7 +674,7 @@ impl AdaptiveUdpNatPool {
                 .collect();
             for k in keys {
                 if let Some(b) = map.remove(&k) {
-                    evicted_keys.push(k);
+                    evicted_keys.push((k, b.bucket_last_active_handle()));
                     evicted_direct.push(b);
                 }
             }
@@ -744,7 +683,7 @@ impl AdaptiveUdpNatPool {
         let mut evicted_proxy = Vec::new();
         {
             let mut map = self.proxy_buckets.lock().await;
-            let keys: Vec<UdpRouteBucket> = map
+            let keys: Vec<BucketKey> = map
                 .iter()
                 .filter(|(_, b)| {
                     b.effective_idle_ns().is_some_and(|timeout_ns| {
@@ -755,7 +694,7 @@ impl AdaptiveUdpNatPool {
                 .collect();
             for k in keys {
                 if let Some(b) = map.remove(&k) {
-                    evicted_keys.push(k);
+                    evicted_keys.push((k, b.bucket_last_active_handle()));
                     evicted_proxy.push(b);
                 }
             }
@@ -767,8 +706,8 @@ impl AdaptiveUdpNatPool {
                     .session_idle
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for k in &evicted_keys {
-                    state.bucket_idles.remove(k);
+                for (key, clock) in evicted_keys {
+                    state.retire(key, &clock);
                 }
             }
             self.route_cache
@@ -852,10 +791,18 @@ impl AdaptiveUdpNatPool {
             });
         }
 
-        let logical_key = LogicalDestKey::from_destination(&dest);
+        let alias = match self.aliases.generation(self.dispatcher.as_ref(), &dest) {
+            Ok(generation) => generation,
+            Err(UdpDispatchError::Dispatch(crate::TcpDispatchError::RouteRejected)
+                | UdpDispatchError::MappingWithdrawn) => return Ok(self.refused(None)),
+            Err(error) => return Err(error),
+        };
+        let cache_key = (LogicalDestKey::from_destination(&dest), alias);
         let deadline = Instant::now()
             .checked_add(self.establishment_timeout)
             .ok_or(UdpDispatchError::Io(std::io::ErrorKind::InvalidInput))?;
+        let revision = self.dispatcher.udp_policy_revision();
+        let selection = self.dispatcher.group_selection_epoch();
         let (maybe_plan, uncached_route_epoch) = if let Some(planner) =
             self.preopened_planner.as_ref()
         {
@@ -875,14 +822,14 @@ impl AdaptiveUdpNatPool {
                 Err(err) => return Err(err),
             }
         } else {
-            let epoch = self.dispatcher.group_selection_epoch();
+            let epoch = selection.wrapping_add(revision);
             let cached_plan = {
                 let mut cache = self
                     .route_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if cache.epoch == epoch {
-                    cache.entries.get(&logical_key).cloned()
+                    cache.entries.get(&cache_key).cloned()
                 } else {
                     cache.epoch = epoch;
                     cache.entries.clear();
@@ -1034,21 +981,19 @@ impl AdaptiveUdpNatPool {
 
         // A planner can return a usable route in the poll that revoked it.
         completion.check()?;
+        if !self.aliases.scope(alias).permits(&dest) {
+            return Ok(self.refused(maybe_plan.as_ref()));
+        }
+        if self.preopened_planner.is_none()
+            && (revision != self.dispatcher.udp_policy_revision()
+                || selection != self.dispatcher.group_selection_epoch())
+        {
+            return Ok(self.refused(maybe_plan.as_ref()));
+        }
         if let Some(plan) = maybe_plan.as_ref()
             && matches!(plan.outbound_kind, ServerUdpOutboundKind::Blackhole)
         {
-            if let Some(cache_epoch) = uncached_route_epoch {
-                let mut cache = self
-                    .route_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cache.epoch == cache_epoch {
-                    if cache.entries.len() >= ROUTE_CACHE_CAP {
-                        cache.entries.clear();
-                    }
-                    cache.entries.insert(logical_key.clone(), maybe_plan.clone());
-                }
-            }
+            self.remember_route(uncached_route_epoch, &cache_key.0, alias, Some(plan));
             return Ok(AdaptiveUdpSendOutcome {
                 outbound_index: plan.bucket.outbound_index,
                 blocked: true,
@@ -1069,40 +1014,20 @@ impl AdaptiveUdpNatPool {
             },
             None => UdpDestKey::from_destination(&dest),
         };
-        {
-            let mut tracker = self
-                .dest_tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !tracker.allow_or_insert(effective_dest_key) {
-                self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
-                return Ok(AdaptiveUdpSendOutcome {
-                    outbound_index: maybe_plan.as_ref().map_or(0, |p| p.bucket.outbound_index),
-                    blocked: true,
-                    dropped: false,
-                    udp_timeout_secs_override: maybe_plan
-                        .as_ref()
-                        .and_then(|p| p.udp_timeout_secs_override),
-                });
-            }
-        }
-        if let Some(cache_epoch) = uncached_route_epoch {
-            let mut cache = self
-                .route_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.epoch == cache_epoch {
-                if cache.entries.len() >= ROUTE_CACHE_CAP {
-                    cache.entries.clear();
-                }
-                cache.entries.insert(logical_key.clone(), maybe_plan.clone());
-            }
-        }
-
+        let Some(admission) = self.dest_tracker.begin(effective_dest_key) else {
+            self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(AdaptiveUdpSendOutcome {
+                outbound_index: maybe_plan.as_ref().map_or(0, |p| p.bucket.outbound_index),
+                blocked: true,
+                dropped: false,
+                udp_timeout_secs_override: maybe_plan.as_ref().and_then(|p| p.udp_timeout_secs_override),
+            });
+        };
         let Some(plan) = maybe_plan else {
+            self.remember_route(uncached_route_epoch, &cache_key.0, alias, None);
             let (outbound_index, blocked) = self
                 .fallback
-                .send_to(logical_key, dest, payload, completion)
+                .send_to(cache_key.0, dest, payload, completion, admission)
                 .await?;
             if !blocked {
                 self.touch_activity();
@@ -1115,216 +1040,49 @@ impl AdaptiveUdpNatPool {
             });
         };
 
-        let outbound_index = plan.bucket.outbound_index;
-        let udp_timeout_secs_override = plan.udp_timeout_secs_override;
-        let bucket_idle = self.compute_effective_idle(udp_timeout_secs_override, outbound_index);
-
-        match plan.outbound_kind {
-            ServerUdpOutboundKind::Blackhole => Ok(AdaptiveUdpSendOutcome {
-                outbound_index,
-                blocked: true,
+        let generation = forwarding::Generation { revision, alias };
+        let selection = forwarding::Selection {
+            plan: &plan,
+            logical: cache_key.0,
+            uncached_epoch: uncached_route_epoch,
+        };
+        let upload = forwarding::Upload { payload, completion, admission };
+        let outcome = self.forward(selection, generation, dest, deadline, upload).await;
+        match outcome {
+            Err(UdpDispatchError::MappingCapacity) => Ok(self.refused(Some(&plan))),
+            Err(error) => Err(error),
+            Ok(()) => Ok(AdaptiveUdpSendOutcome {
+                outbound_index: plan.bucket.outbound_index,
+                blocked: false,
                 dropped: false,
-                udp_timeout_secs_override,
+                udp_timeout_secs_override: plan.udp_timeout_secs_override,
             }),
-            ServerUdpOutboundKind::Direct {
-                real_remote,
-                binding,
-                route_udp_noise,
-                udp_connect: false,
-            } => {
-                let bucket = {
-                    let mut map = self.direct_buckets.lock().await;
-                    self.ensure_open()?;
-                    completion.check()?;
-                    let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
-                        Arc::new(DirectBucket::new(
-                            plan.bucket,
-                            Arc::clone(&self.dispatcher),
-                            self.source,
-                            self.reply_tx.clone(),
-                            self.max_payload_bytes,
-                            Arc::clone(&self.counters),
-                            Arc::clone(&self.last_active_ns),
-                            bucket_idle,
-                            self.rate_limiter.clone(),
-                            self.created_at,
-                            &self.cancel,
-                        ))
-                    }));
-                    b.set_effective_idle(bucket_idle);
-                    b
-                };
-                {
-                    let mut st = self
-                        .session_idle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.last_effective_idle = Some(bucket_idle);
-                    st.bucket_idles
-                        .insert(plan.bucket, (bucket_idle, bucket.bucket_last_active_handle()));
-                }
-                let progress = {
-                    let write = std::pin::pin!(bucket.send_to(
-                        logical_key,
-                        dest,
-                        real_remote,
-                        binding,
-                        route_udp_noise,
-                        plan.udp_disable_domain_unmapping,
-                        deadline,
-                        &payload,
-                        &completion,
-                    ));
-                    bucket.active_write()
-                        .submit(self.upload_drain.as_ref(), write)
-                        .await?
-                };
-                progress
-                    .finish(self, plan.bucket, active_write::Slot::Direct(&bucket))
-                    .await?;
-                Ok(AdaptiveUdpSendOutcome {
-                    outbound_index,
-                    blocked: false,
-                    dropped: false,
-                    udp_timeout_secs_override,
-                })
-            }
-            ServerUdpOutboundKind::Direct {
-                real_remote,
-                udp_connect: true,
-                ..
-            } => {
-                let bucket = {
-                    let mut map = self.proxy_buckets.lock().await;
-                    self.ensure_open()?;
-                    completion.check()?;
-                    let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
-                        Arc::new(ProxyBucket::new(
-                            plan.bucket,
-                            false,
-                            UdpAssociationMode::PerTarget,
-                            Arc::clone(&self.dispatcher),
-                            self.source,
-                            self.establishment_timeout,
-                            self.max_payload_bytes,
-                            self.reply_tx.clone(),
-                            Arc::clone(&self.counters),
-                            Arc::clone(&self.last_active_ns),
-                            bucket_idle,
-                            self.rate_limiter.clone(),
-                            None,
-                            self.created_at,
-                            &self.cancel,
-                        ))
-                    }));
-                    b.set_effective_idle(bucket_idle);
-                    b
-                };
-                {
-                    let mut st = self
-                        .session_idle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.last_effective_idle = Some(bucket_idle);
-                    st.bucket_idles
-                        .insert(plan.bucket, (bucket_idle, bucket.bucket_last_active_handle()));
-                }
-                let effective_target = if plan.udp_disable_domain_unmapping
-                    && matches!(dest.host(), Host::Domain(_))
-                {
-                    Destination::new(
-                        weneed_routing_core::Network::Udp,
-                        Host::Ip(real_remote.ip().to_canonical()),
-                        real_remote.port(),
-                    )
-                } else {
-                    plan.effective_target
-                };
-                let progress = {
-                    let write = std::pin::pin!(bucket.send_to(
-                        dest,
-                        effective_target,
-                        plan.udp_disable_domain_unmapping,
-                        plan.resolver_scope,
-                        payload,
-                        completion,
-                    ));
-                    bucket.active_write()
-                        .submit(self.upload_drain.as_ref(), write)
-                        .await?
-                };
-                progress
-                    .finish(self, plan.bucket, active_write::Slot::Proxy(&bucket))
-                    .await?;
-                Ok(AdaptiveUdpSendOutcome {
-                    outbound_index,
-                    blocked: false,
-                    dropped: false,
-                    udp_timeout_secs_override,
-                })
-            }
-            ServerUdpOutboundKind::Proxy {
-                supports_multi_target,
-                assoc_mode,
-            } => {
-                let bucket = {
-                    let mut map = self.proxy_buckets.lock().await;
-                    self.ensure_open()?;
-                    completion.check()?;
-                    let b = Arc::clone(map.entry(plan.bucket).or_insert_with(|| {
-                        Arc::new(ProxyBucket::new(
-                            plan.bucket,
-                            supports_multi_target,
-                            assoc_mode,
-                            Arc::clone(&self.dispatcher),
-                            self.source,
-                            self.establishment_timeout,
-                            self.max_payload_bytes,
-                            self.reply_tx.clone(),
-                            Arc::clone(&self.counters),
-                            Arc::clone(&self.last_active_ns),
-                            bucket_idle,
-                            self.rate_limiter.clone(),
-                            Some(Arc::clone(&self.preopened_seed)),
-                            self.created_at,
-                            &self.cancel,
-                        ))
-                    }));
-                    b.set_effective_idle(bucket_idle);
-                    b
-                };
-                {
-                    let mut st = self
-                        .session_idle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.last_effective_idle = Some(bucket_idle);
-                    st.bucket_idles
-                        .insert(plan.bucket, (bucket_idle, bucket.bucket_last_active_handle()));
-                }
-                let progress = {
-                    let write = std::pin::pin!(bucket.send_to(
-                        dest,
-                        plan.effective_target,
-                        plan.udp_disable_domain_unmapping,
-                        plan.resolver_scope,
-                        payload,
-                        completion,
-                    ));
-                    bucket.active_write()
-                        .submit(self.upload_drain.as_ref(), write)
-                        .await?
-                };
-                progress
-                    .finish(self, plan.bucket, active_write::Slot::Proxy(&bucket))
-                    .await?;
-                Ok(AdaptiveUdpSendOutcome {
-                    outbound_index,
-                    blocked: false,
-                    dropped: false,
-                    udp_timeout_secs_override,
-                })
-            }
+        }
+    }
+
+    fn remember_route(
+        &self,
+        epoch: Option<u64>,
+        logical: &LogicalDestKey,
+        alias: u64,
+        plan: Option<&ServerUdpRoutePlan>,
+    ) {
+        let Some(epoch) = epoch else {
+            return;
+        };
+        let mut cache = self.route_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.epoch == epoch {
+            cache.remember((logical.clone(), alias), plan.cloned());
+        }
+    }
+
+    fn refused(&self, plan: Option<&ServerUdpRoutePlan>) -> AdaptiveUdpSendOutcome {
+        self.counters.filtered_drops.fetch_add(1, Ordering::Relaxed);
+        AdaptiveUdpSendOutcome {
+            outbound_index: plan.map_or(usize::MAX, |plan| plan.bucket.outbound_index),
+            blocked: true,
+            dropped: true,
+            udp_timeout_secs_override: plan.and_then(|plan| plan.udp_timeout_secs_override),
         }
     }
 
@@ -1339,14 +1097,14 @@ impl AdaptiveUdpNatPool {
         let mut evicted_direct = Vec::new();
         {
             let mut map = self.direct_buckets.lock().await;
-            let keys: Vec<UdpRouteBucket> = map
+            let keys: Vec<BucketKey> = map
                 .iter()
                 .filter(|(_, b)| now_ns.saturating_sub(b.last_active_elapsed_ns()) >= timeout_ns)
                 .map(|(k, _)| *k)
                 .collect();
             for k in keys {
                 if let Some(b) = map.remove(&k) {
-                    evicted_keys.push(k);
+                    evicted_keys.push((k, b.bucket_last_active_handle()));
                     evicted_direct.push(b);
                 }
             }
@@ -1355,14 +1113,14 @@ impl AdaptiveUdpNatPool {
         let mut evicted_proxy = Vec::new();
         {
             let mut map = self.proxy_buckets.lock().await;
-            let keys: Vec<UdpRouteBucket> = map
+            let keys: Vec<BucketKey> = map
                 .iter()
                 .filter(|(_, b)| now_ns.saturating_sub(b.last_active_elapsed_ns()) >= timeout_ns)
                 .map(|(k, _)| *k)
                 .collect();
             for k in keys {
                 if let Some(b) = map.remove(&k) {
-                    evicted_keys.push(k);
+                    evicted_keys.push((k, b.bucket_last_active_handle()));
                     evicted_proxy.push(b);
                 }
             }
@@ -1374,8 +1132,8 @@ impl AdaptiveUdpNatPool {
                     .session_idle
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for k in &evicted_keys {
-                    state.bucket_idles.remove(k);
+                for (key, clock) in evicted_keys {
+                    state.retire(key, &clock);
                 }
             }
             self.route_cache

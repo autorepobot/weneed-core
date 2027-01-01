@@ -821,6 +821,7 @@ async fn tun_dns_identity_scope_is_required_even_for_as_is_blackhole() {
         .open_outbound_index(
             weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
                 outbound_index: 0,
+                selection: None,
                 logical: Destination::new(
                     Network::Udp,
                     Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),

@@ -29,13 +29,24 @@ const ASSOCIATION_END_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) mod dns;
 
 // Adaptive NAT and these helpers share the parent udp_hooks feature gate.
+pub(crate) mod destinations;
 pub(crate) mod direct_send;
+#[cfg(feature = "udp-relay")]
+#[doc(hidden)]
+pub mod icmp_work;
 pub(crate) mod submission;
+pub(crate) mod slots;
+mod alias;
+pub use alias::UdpTargetLease;
+mod ingress;
+mod replies;
+pub use replies::{LogicalDestKey, LogicalHostKey, ProxyReplyReverseTable};
+pub use ingress::{UdpIngressDecision, UdpIngressPath, UdpIngressRoute, UdpIngressTable};
 
 #[cfg(feature = "udp-relay")]
 mod relays;
 #[cfg(feature = "udp-relay")]
-pub(crate) use relays::RelaySet;
+pub(crate) use relays::{RelayOffer, RelaySet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UdpDispatchError {
@@ -52,6 +63,8 @@ pub enum UdpDispatchError {
     /// This destination lost its binding. Its siblings can still exchange
     /// packets. A fresh association is required to move the retired flow.
     MappingWithdrawn,
+    /// An additional mapping was refused before the datagram was submitted.
+    MappingCapacity,
     Wire,
     #[cfg(feature = "experimental-vless-raw-async")]
     Trojan(crate::trojan_udp::TrojanUdpError),
@@ -89,7 +102,7 @@ impl UdpDispatchError {
     pub fn is_packet_rejection(&self) -> bool {
         match self {
             Self::EmptyDatagramUnsupported | Self::DatagramTooLarge { .. }
-            | Self::DnsCapacity | Self::MappingWithdrawn => true,
+            | Self::DnsCapacity | Self::MappingWithdrawn | Self::MappingCapacity => true,
             Self::Selected { error, .. } => error.is_packet_rejection(),
             _ => false,
         }
@@ -192,6 +205,7 @@ pub enum ServerUdpOutboundKind {
     Proxy {
         supports_multi_target: bool,
         assoc_mode: UdpAssociationMode,
+        group_cancel: Option<Arc<crate::policy_types::GroupCancellation>>,
     },
 }
 
@@ -376,6 +390,9 @@ pub struct UdpFullConeOpenRequest<'a> {
 /// Open a previously selected outbound without performing a second route lookup.
 pub struct UdpOutboundOpenRequest {
     pub outbound_index: usize,
+    /// An already planned packet owns its exact binding, including an
+    /// explicit absence of group cancellation. Bare index opens pass None.
+    pub selection: Option<ServerUdpOutboundKind>,
     pub logical: Destination,
     pub allow_multi_target: bool,
     pub deadline: Instant,
@@ -895,6 +912,15 @@ pub trait ProtocolFullConeWriter: Send + 'static {
         dst: SocketAddr,
     ) -> NativeFuture<'a, Result<(), UdpDispatchError>>;
 
+    fn send_routed<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        dst: SocketAddr,
+        _route: &'a UdpIngressRoute,
+    ) -> NativeFuture<'a, Result<(), UdpDispatchError>> {
+        self.send_to(payload, dst)
+    }
+
     fn close(&mut self) -> NativeFuture<'_, Result<(), UdpDispatchError>>;
 
     fn as_any(&self) -> &dyn Any;
@@ -955,6 +981,24 @@ impl UdpFullConeWriter {
     /// Returns [`UdpDispatchError`] if sending fails or `dst` is unsupported.
     pub async fn send_to(&mut self, payload: &[u8], dst: SocketAddr) -> Result<(), UdpDispatchError> {
         self.inner.send_to(payload, dst).await
+    }
+
+    /// Send using the exact route chosen before admission.
+    ///
+    /// # Errors
+    /// Propagates withdrawal, cancellation and transport errors.
+    pub async fn send_routed(
+        &mut self,
+        payload: &[u8],
+        dst: SocketAddr,
+        route: Option<&UdpIngressRoute>,
+    ) -> Result<(), UdpDispatchError> {
+        match route {
+            Some(route) if route.cancelled() => Err(UdpDispatchError::Dispatch(TcpDispatchError::Cancelled)),
+            Some(route) if route.stale_alias() => Err(UdpDispatchError::MappingWithdrawn),
+            Some(route) => self.inner.send_routed(payload, dst, route).await,
+            None => self.inner.send_to(payload, dst).await,
+        }
     }
 
     /// Closes the full-cone UDP writer association.
@@ -1091,6 +1135,22 @@ pub trait UdpDispatcher: Send + Sync {
         0
     }
 
+    /// Policy changes retire the association namespace. A selection-only
+    /// change may leave an unrelated, unchanged route usable.
+    fn udp_policy_revision(&self) -> u64 {
+        0
+    }
+
+    fn udp_route_epoch(&self) -> u64 {
+        self.group_selection_epoch().wrapping_add(self.udp_policy_revision())
+    }
+
+    /// # Errors
+    /// An unmapped synthetic address has no permissible raw forwarding path.
+    fn udp_target_lease(&self, _address: IpAddr) -> Result<Option<Arc<UdpTargetLease>>, UdpDispatchError> {
+        Ok(None)
+    }
+
     /// Optional shared DNS hijack handle for server-side UDP NAT pools whose inbound
     /// routes match `action: "hijackDns"`.
     fn dns_hijack(&self) -> Option<weneed_dns::tun_dns::SocketDnsHijack> {
@@ -1103,6 +1163,26 @@ pub trait UdpDispatcher: Send + Sync {
         _cancel: &'a CancellationToken,
     ) -> NativeFuture<'a, Result<Option<UdpRouteBucket>, UdpDispatchError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Select once per client target. Dispatchers without a separate planning
+    /// step continue to open from the original packet request.
+    fn prepare_udp_route<'a>(
+        &'a self,
+        _req: &'a UdpFullConeOpenRequest<'a>,
+        _cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<Option<UdpIngressRoute>, UdpDispatchError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn open_routed_udp<'a>(
+        &'a self,
+        self_arc: Arc<dyn UdpDispatcher>,
+        req: UdpFullConeOpenRequest<'a>,
+        _route: Option<Arc<UdpIngressRoute>>,
+        cancel: &'a CancellationToken,
+    ) -> NativeFuture<'a, Result<UdpFullConeOpen, UdpDispatchError>> {
+        self.open_full_cone_udp(self_arc, req, cancel)
     }
 
     fn open_destination<'a>(

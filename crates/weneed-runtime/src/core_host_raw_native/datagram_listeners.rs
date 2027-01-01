@@ -19,6 +19,8 @@ pub(super) struct Listeners<'a> {
     pub policy: crate::CoreHostPolicy,
     pub accept_stop: &'a CancellationToken,
     pub stop: &'a CancellationToken,
+    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+    pub reports: &'a Arc<super::CoreNativeRawSocksObserver>,
     #[cfg(feature = "udp-relay")]
     pub enforcer: &'a Arc<crate::PolicyEnforcer>,
 }
@@ -142,7 +144,10 @@ impl Listeners<'_> {
                             acl,
                             cost,
                             primary,
-                            services,
+                            weneed_protocols::nowhere::QuicListenerServices::observed(
+                                services,
+                                self.reports.clone(),
+                            ),
                             self.budget(index)?,
                             limits.max_active_sessions(),
                             Arc::clone(&self.services.resource_budgets.quic_memory),

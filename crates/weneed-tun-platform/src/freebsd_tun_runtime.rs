@@ -6,22 +6,19 @@
 //! Safe FreeBSD `/dev/tun` multi-FIB multi-TUN runtime
 //! (`PiHeaderFlavor::FreeBsd`, multi-CIDR aliases, strict blackhole routes, 4-step teardown).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{self, Write};
+use std::collections::BTreeSet;
+use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use weneed_config_adapter::{CoreConfigPlan, NativeSystemProxyPlan, NativeTunPlan};
 use weneed_network_source::freebsd::{
     FreeBsdFibSysctls, IFF_LOOPBACK, detect_default_freebsd_gateway,
-    detect_default_freebsd_interface, dup_fd_cloexec, get_freebsd_interface_mtu,
-    get_interface_fib, open_freebsd_tun, query_freebsd_fib_sysctls, query_freebsd_interfaces,
-    query_freebsd_tun_ifname, set_fd_nonblocking, validate_freebsd_tun_name,
+    detect_default_freebsd_interface, get_interface_fib, query_freebsd_fib_sysctls,
+    query_freebsd_interfaces, validate_freebsd_tun_name,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{PacketIo, PiFramedPacketIo, PiHeaderFlavor, TunInterfaceAddresses};
@@ -35,10 +32,7 @@ use crate::tun_core::{
     ResolvedTunPacProxy, TunDeviceRuntimeOverrides, TunDeviceRuntimeSpec, TunLoopbackPacServer,
     build_tun_http_proxy_pac_script, resolve_tun_http_proxy_and_pac,
 };
-use crate::tun_device_verify::{
-    ObservedTunInterface, TunDuplicateDeviceTracker, verify_and_readback_existing_tun_interface,
-    verify_fd_ifname,
-};
+use crate::tun_device_verify::TunDuplicateDeviceTracker;
 use crate::tun_hooks::{
     PreparedSystemTunCore, StartedSystemTunCore, SystemTunCoreHost, SystemTunPrepareError,
     SystemTunStartError,
@@ -106,10 +100,9 @@ pub type StartedFreeBsdSystemTun<M> = crate::tun_hooks::StartedSystemTun<M, Free
 pub struct FreeBsdSystemTunOwner {
     runtime: Option<tokio::runtime::Runtime>,
     core: Option<Box<dyn StartedSystemTunCore>>,
-    /// Retained while phases 1..3 of teardown run so `/dev/tunN` stays open during capture-route deletion.
-    hold_files: Vec<File>,
+    /// Each lease remains live through DNS and both route cleanup phases.
+    leases: Vec<device::TunLease>,
     pac_server: Option<TunLoopbackPacServer>,
-    teardown_steps: Vec<FreeBsdPlannedCommand>,
 }
 
 /// Appends `"alias"` to the 2nd+ `inet` and 2nd+ `inet6` (excluding `-ifdisabled`)
@@ -197,6 +190,7 @@ fn append_freebsd_strict_route_commands_for_families(
                 None,
             ));
             teardown_steps.push(FreeBsdPlannedCommand {
+                setup_index: Some(setup_commands.len() - 1),
                 phase: FreeBsdTeardownPhase::DeleteCaptureRoutesWhileTunOpen,
                 program: "/usr/sbin/setfib".to_owned(),
                 args: vec![
@@ -229,6 +223,7 @@ fn append_freebsd_strict_route_commands_for_families(
                 None,
             ));
             teardown_steps.push(FreeBsdPlannedCommand {
+                setup_index: Some(setup_commands.len() - 1),
                 phase: FreeBsdTeardownPhase::DeleteCaptureRoutesWhileTunOpen,
                 program: "/usr/sbin/setfib".to_owned(),
                 args: vec![
@@ -246,11 +241,8 @@ fn append_freebsd_strict_route_commands_for_families(
     }
 }
 
-static EXTERNAL_DEVICE_FDS: OnceLock<Mutex<BTreeMap<String, File>>> = OnceLock::new();
-
-fn external_fd_registry() -> &'static Mutex<BTreeMap<String, File>> {
-    EXTERNAL_DEVICE_FDS.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
+mod commands;
+mod device;
 
 /// Validates and prepares FreeBSD system-TUN core runtime components prior to opening `tun` devices.
 ///
@@ -302,7 +294,7 @@ where
             ));
         }
         // A supplied FD or an external-device registry hit can refer to a renamed interface.
-        // On a registry miss, open_freebsd_tun still validates the /dev/tun<N> name.
+        // A cold external attachment still requires a canonical device node.
         if !tun.external_device() && tun.file_descriptor().is_none() {
             validate_freebsd_tun_name(tun.interface_name())
                 .map_err(SystemTunPrepareError::Platform)?;
@@ -550,31 +542,6 @@ fn observe_freebsd_host_fib_state(
     }
 }
 
-fn run_freebsd_cmd(program: &str, args: &[String], stdin_data: Option<&str>) -> io::Result<()> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    if let Some(data) = stdin_data
-        && let Some(mut pipe) = child.stdin.take()
-    {
-        pipe.write_all(data.as_bytes())?;
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(io::Error::other(format!(
-            "{program} {} failed ({:?}): {}",
-            args.join(" "),
-            out.status.code(),
-            err.trim()
-        )));
-    }
-    Ok(())
-}
-
 type FreeBsdStartParts<M> = (
     tokio::runtime::Runtime,
     Box<dyn StartedSystemTunCore>,
@@ -591,10 +558,6 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
     ///
     /// Returns the cancellation or I/O cause and, if ownership was acquired,
     /// the outcome of the synchronous rollback attempt.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "transacted FreeBSD TUN startup keeps rollback steps paired with every OS mutation"
-    )]
     pub fn start(
         self,
         cancellation: &CancellationToken,
@@ -613,150 +576,29 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
         let mut owner = FreeBsdSystemTunOwner {
             runtime: None,
             core: None,
-            hold_files: Vec::new(),
+            leases: Vec::with_capacity(devices.len()),
             pac_server: None,
-            teardown_steps: Vec::new(),
         };
 
         let start_res: io::Result<FreeBsdStartParts<M>> = (|| {
             let sysctls = query_freebsd_fib_sysctls()?;
             let mut specs = Vec::with_capacity(devices.len());
             let mut attach_escape_fib: Option<u32> = None;
-            let mut dup_tracker = TunDuplicateDeviceTracker::default();
-            let mut tun_names = BTreeSet::new();
-            for dev in &devices {
-                if let Some(name) = dev.tun.interface_name() {
-                    tun_names.insert(name.to_owned());
-                } else if let Some(fd) = dev.tun.file_descriptor() {
-                    let fd = RawFd::try_from(fd).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "FreeBSD FD overflow")
-                    })?;
-                    tun_names.insert(query_freebsd_tun_ifname(fd)?);
-                }
-            }
+            let opened = owner.acquire_devices(devices, &fake_ip_ranges, cancellation)?;
+            let tun_names = owner.leases.iter().map(|lease| lease.name().to_owned()).collect();
 
-            for dev in devices {
+            for ((dev, packet), lease) in opened.into_iter().zip(&mut owner.leases) {
                 if cancellation.is_cancelled() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "startup cancelled",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"));
                 }
+                lease.verify()?;
+                let actual_ifname = lease.name().to_owned();
                 let tun = dev.tun;
-                let (tun_file, actual_ifname, actual_v4, actual_v6, actual_mtu, is_self_built, pi_flavor) =
-                    if let Some(raw_u32) = tun.file_descriptor() {
-                        let raw_fd = RawFd::try_from(raw_u32).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidInput, "FreeBSD FD overflow")
-                        })?;
-                        let dup = dup_fd_cloexec(raw_fd, 3)?;
-                        set_fd_nonblocking(dup.as_raw_fd(), true)?;
-                        let kernel_ifname = query_freebsd_tun_ifname(dup.as_raw_fd())?;
-                        verify_fd_ifname("FreeBSD", tun.interface_name(), &kernel_ifname)?;
-                        let ifaces = query_freebsd_interfaces()?;
-                        let mtu_opt = get_freebsd_interface_mtu(&kernel_ifname).ok();
-                        let observed = ifaces.iter().find(|i| i.name == kernel_ifname).map(|i| {
-                            ObservedTunInterface {
-                                name: i.name.as_str(),
-                                is_up: i.is_up(),
-                                mtu: mtu_opt,
-                                addresses: i
-                                    .addresses
-                                    .iter()
-                                    .map(|a| (a.addr, a.prefix_len))
-                                    .collect(),
-                            }
-                        });
-                        let (v4, v6, mtu) = verify_and_readback_existing_tun_interface(
-                            "FreeBSD",
-                            observed.as_ref(),
-                            &kernel_ifname,
-                            &tun,
-                            &fake_ip_ranges.v4,
-                            &fake_ip_ranges.v6,
-                            true,
-                        )?;
-                        (
-                            File::from(dup),
-                            kernel_ifname,
-                            v4,
-                            v6,
-                            mtu,
-                            false,
-                            PiHeaderFlavor::AutoDetect,
-                        )
-                    } else if tun.external_device() {
-                        let ifname = tun.interface_name().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "externalDevice TUN requires interfaceName",
-                            )
-                        })?;
-                        let file = {
-                            let mut reg = external_fd_registry()
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if let Some(existing) = reg.get(ifname) {
-                                let cloned = existing.try_clone()?;
-                                set_fd_nonblocking(cloned.as_raw_fd(), true)?;
-                                cloned
-                            } else {
-                                let (fd, assigned) = open_freebsd_tun(Some(ifname))?;
-                                let file = File::from(fd);
-                                reg.insert(assigned, file.try_clone()?);
-                                file
-                            }
-                        };
-                        let kernel_ifname = query_freebsd_tun_ifname(file.as_raw_fd())?;
-                        verify_fd_ifname("FreeBSD", Some(ifname), &kernel_ifname)?;
-                        let ifaces = query_freebsd_interfaces()?;
-                        let mtu_opt = get_freebsd_interface_mtu(&kernel_ifname).ok();
-                        let observed = ifaces.iter().find(|i| i.name == kernel_ifname).map(|i| {
-                            ObservedTunInterface {
-                                name: i.name.as_str(),
-                                is_up: i.is_up(),
-                                mtu: mtu_opt,
-                                addresses: i
-                                    .addresses
-                                    .iter()
-                                    .map(|a| (a.addr, a.prefix_len))
-                                    .collect(),
-                            }
-                        });
-                        let (v4, v6, mtu) = verify_and_readback_existing_tun_interface(
-                            "FreeBSD",
-                            observed.as_ref(),
-                            &kernel_ifname,
-                            &tun,
-                            &fake_ip_ranges.v4,
-                            &fake_ip_ranges.v6,
-                            true,
-                        )?;
-                        (
-                            file,
-                            kernel_ifname,
-                            v4,
-                            v6,
-                            mtu,
-                            false,
-                            PiHeaderFlavor::FreeBsd,
-                        )
-                    } else {
-                        let (fd, assigned) = open_freebsd_tun(tun.interface_name())?;
-                        (
-                            File::from(fd),
-                            assigned,
-                            tun.ipv4_addresses().to_vec(),
-                            tun.ipv6_addresses().to_vec(),
-                            tun.mtu(),
-                            true,
-                            PiHeaderFlavor::FreeBsd,
-                        )
-                    };
-
-                let dev_ino = tun_file.metadata().ok().map(|m| (m.dev(), m.ino()));
-                dup_tracker.register("FreeBSD", None, &actual_ifname, dev_ino)?;
-                tun_names.insert(actual_ifname.clone());
-                owner.hold_files.push(tun_file.try_clone()?);
+                let device::PacketDevice {
+                    file: tun_file,
+                    geometry: (actual_v4, actual_v6, actual_mtu),
+                    framing: pi_flavor,
+                } = packet;
 
                 let escape_fib = tun.freebsd().map_or(1, |fb| fb.escape_routing_table);
                 let host_state = observe_freebsd_host_fib_state(
@@ -779,7 +621,7 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
 
                 let mut setup_commands =
                     with_freebsd_ifconfig_aliases(&actual_ifname, fib_plan.setup_commands);
-                let mut dev_teardown = fib_plan.teardown_steps.clone();
+                let mut dev_teardown = fib_plan.teardown_steps;
                 append_freebsd_strict_route_commands_for_families(
                     &tun,
                     !actual_v4.is_empty(),
@@ -788,56 +630,31 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
                     &mut setup_commands,
                     &mut dev_teardown,
                 );
-                owner.teardown_steps.extend(dev_teardown);
-
-                for (prog, args, stdin) in &setup_commands {
-                    // Only pre-clean stale capture-FIB routes; NEVER forcibly delete pre-existing
-                    // routes on `escapeRoutingTable` (foreign routes are rejected by conflict scan).
-                    if prog == "/usr/sbin/setfib"
-                        && args.len() >= 5
-                        && args[0] == capture_fib_str
-                        && args[1] == "/sbin/route"
-                        && args[2] == "-q"
-                        && args[3] == "add"
-                    {
-                        let delete_tail: Option<Vec<&str>> = if args[4] == "default" {
-                            Some(vec!["default"])
-                        } else if args.len() >= 6 && args[4] == "-inet6" && args[5] == "default" {
-                            Some(vec!["-inet6", "default"])
-                        } else if args.len() >= 6 && args[4] == "-host" && args[5] == "127.0.0.1" {
-                            Some(vec!["-host", "127.0.0.1"])
-                        } else if args.len() >= 7
-                            && args[4] == "-inet6"
-                            && args[5] == "-host"
-                            && args[6] == "::1"
-                        {
-                            Some(vec!["-inet6", "-host", "::1"])
-                        } else if args.len() >= 6
-                            && args[4] == "-net"
-                            && (args[5] == "0.0.0.0/1" || args[5] == "128.0.0.0/1")
-                        {
-                            Some(vec!["-net", args[5].as_str()])
-                        } else if args.len() >= 7
-                            && args[4] == "-inet6"
-                            && args[5] == "-net"
-                            && (args[6] == "::/1" || args[6] == "8000::/1")
-                        {
-                            Some(vec!["-inet6", "-net", args[6].as_str()])
-                        } else {
-                            None
-                        };
-                        if let Some(tail) = delete_tail {
-                            let mut del_args = vec![
-                                args[0].clone(),
-                                "/sbin/route".to_owned(),
-                                "-q".to_owned(),
-                                "delete".to_owned(),
-                            ];
-                            del_args.extend(tail.into_iter().map(str::to_owned));
-                            let _ = run_freebsd_cmd(prog, &del_args, None);
-                        }
+                let inverses = commands::bind(&setup_commands, dev_teardown, lease.is_owned())?;
+                for (command, inverse) in setup_commands.iter().zip(inverses) {
+                    if cancellation.is_cancelled() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"));
                     }
-                    run_freebsd_cmd(prog, args, stdin.as_deref())?;
+                    let (prog, _, _) = command;
+                    let preclean_error = if let Some(delete) =
+                        commands::stale_capture_route(command, &capture_fib_str)
+                    {
+                        lease.verify()?;
+                        // The route is normally absent. A miss is diagnostic
+                        // only when the subsequent add also fails.
+                        commands::run(prog, &delete, None).err()
+                    } else {
+                        None
+                    };
+                    if let Err(error) = lease.apply(command, inverse) {
+                        if let Some(prior) = preclean_error {
+                            crate::log_runtime::emit_global_runtime_warn(
+                                "tun.freebsd",
+                                &format!("FreeBSD capture route pre-clean: {prior}"),
+                            );
+                        }
+                        return Err(error);
+                    }
                     if prog == "/sbin/resolvconf" {
                         let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").ok();
                         let unbound_fwd =
@@ -850,7 +667,8 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
                         .map_err(io::Error::other)?;
                     }
                 }
-                if is_self_built {
+                lease.verify()?;
+                if lease.is_owned() {
                     let ifaces = query_freebsd_interfaces()?;
                     if !ifaces
                         .iter()
@@ -971,6 +789,32 @@ impl<M: Send + 'static> PreparedFreeBsdSystemTun<M> {
 }
 
 impl FreeBsdSystemTunOwner {
+    // Acquire all units before changing an address, route or DNS setting.
+    // Register each lease before any further fallible operations, so a later
+    // duplicate or cancellation rolls back every newly created clone.
+    fn acquire_devices(
+        &mut self,
+        devices: Vec<PreparedFreeBsdTunDevice>,
+        fake_ip_ranges: &FakeIpRanges,
+        cancellation: &CancellationToken,
+    ) -> io::Result<Vec<(PreparedFreeBsdTunDevice, device::PacketDevice)>> {
+        let mut dup_tracker = TunDuplicateDeviceTracker::default();
+        let mut opened = Vec::with_capacity(devices.len());
+        for dev in devices {
+            if cancellation.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"));
+            }
+            let slot = self.leases.len();
+            self.leases.push(device::acquire(&dev.tun, fake_ip_ranges)?);
+            let lease = &self.leases[slot];
+            let packet = lease.packet_device(&dev.tun, fake_ip_ranges)?;
+            let meta = packet.file.metadata()?;
+            dup_tracker.register("FreeBSD", None, lease.name(), Some((meta.dev(), meta.ino())))?;
+            opened.push((dev, packet));
+        }
+        Ok(opened)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.core.as_ref().is_some_and(|c| c.is_finished())
     }
@@ -986,29 +830,19 @@ impl FreeBsdSystemTunOwner {
         if let Some(mut pac) = self.pac_server.take() {
             pac.shutdown();
         }
-        let steps = std::mem::take(&mut self.teardown_steps);
-        // Phases 1..=3 run BEFORE closing hold_files (/dev/tunN stays open while deleting capture routes).
+        // Run each phase across all devices before advancing to the next one.
         for phase in [
             FreeBsdTeardownPhase::RemoveDns,
             FreeBsdTeardownPhase::DeleteCaptureRoutesWhileTunOpen,
             FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
         ] {
-            for step in steps.iter().filter(|s| s.phase == phase) {
-                if let Err(err) = run_freebsd_cmd(&step.program, &step.args, step.stdin.as_deref())
-                {
-                    eprintln!("WARN [freebsd-tun] teardown {:?} failed: {err}", step.phase);
-                    clean = false;
-                }
+            for lease in &self.leases {
+                clean &= lease.roll_back(phase);
             }
         }
-        // Phase 4: Close TUN fds first, then destroy interfaces if self-built.
-        self.hold_files.clear();
-        for step in steps
-            .iter()
-            .filter(|s| s.phase == FreeBsdTeardownPhase::CloseFdAndDestroyInterface)
-        {
-            if let Err(err) = run_freebsd_cmd(&step.program, &step.args, step.stdin.as_deref()) {
-                eprintln!("WARN [freebsd-tun] destroy failed: {err}");
+        for lease in self.leases.drain(..) {
+            if let Err(err) = lease.release() {
+                eprintln!("WARN [freebsd-tun] device release failed: {err}");
                 clean = false;
             }
         }
@@ -1267,5 +1101,12 @@ mod tests {
         assert_eq!(strict_setup.len(), 2);
         assert!(strict_setup.iter().all(|(_, a, _)| a.contains(&"-blackhole".to_owned())));
         assert_eq!(strict_teardown.len(), 2);
+        let paired = commands::bind(&strict_setup, strict_teardown, false)
+            .expect("pair both strict routes");
+        for (index, entry) in paired.into_iter().enumerate() {
+            let inverse = entry.expect("strict capture route has an inverse");
+            assert_eq!(inverse.setup_index, Some(index));
+            assert!(strict_setup[index].1[4..].starts_with(&inverse.args[4..]));
+        }
     }
 }

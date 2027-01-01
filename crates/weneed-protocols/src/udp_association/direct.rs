@@ -330,12 +330,15 @@ impl DirectFullConeWriterState {
     }
 
     async fn select_socket(
-        &self, virtual_dst: SocketAddr,
+        &self, virtual_dst: SocketAddr, selected: Option<(SocketAddr, &UdpEgressBinding)>,
     ) -> Result<(u64, DirectSocketEntry, SocketAddr), UdpDispatchError> {
         if let Some(current) = self.cached(virtual_dst)? {
             return Ok(current);
         }
-        let (real_remote, binding) = self.resolve_target_for_send(virtual_dst).await?;
+        let (real_remote, binding) = match selected {
+            Some((remote, binding)) => (remote, binding.clone()),
+            None => self.resolve_target_for_send(virtual_dst).await?,
+        };
         let mut pool = self.pool.lock().await;
         if let Some(current) = self.cached(virtual_dst)? {
             return Ok(current);
@@ -420,11 +423,20 @@ impl DirectFullConeWriterState {
         payload: &[u8],
         dst: SocketAddr,
     ) -> Result<(), UdpDispatchError> {
+        self.send_selected(payload, dst, None).await
+    }
+
+    pub(super) async fn send_selected(
+        &self,
+        payload: &[u8],
+        dst: SocketAddr,
+        selected: Option<(SocketAddr, &UdpEgressBinding)>,
+    ) -> Result<(), UdpDispatchError> {
         if payload.len() > MAX_FRAME {
             return Err(UdpDispatchError::Wire);
         }
         let virtual_dst = SocketAddr::new(dst.ip().to_canonical(), dst.port());
-        match self.send_mapped(payload, virtual_dst).await {
+        match self.send_mapped(payload, virtual_dst, selected).await {
             Err(UdpDispatchError::Platform(PlatformNetworkError::Cancelled))
                 if self.withdrawn_with_sibling(virtual_dst) =>
             {
@@ -438,9 +450,10 @@ impl DirectFullConeWriterState {
         &self,
         payload: &[u8],
         virtual_dst: SocketAddr,
+        selected: Option<(SocketAddr, &UdpEgressBinding)>,
     ) -> Result<(), UdpDispatchError> {
         for _ in 0..=MAX_ISOLATION_SOCKETS_PER_FAMILY + 1 {
-            let (id, handle, remote) = self.select_socket(virtual_dst).await?;
+            let (id, handle, remote) = self.select_socket(virtual_dst, selected).await?;
             let socket = &handle.socket.io;
             let lease = &handle.socket.lease;
             let binding = (id, remote);

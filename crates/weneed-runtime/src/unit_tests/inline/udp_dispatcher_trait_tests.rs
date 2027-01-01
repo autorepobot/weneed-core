@@ -383,6 +383,7 @@ async fn outbound_group_interrupt_existing_cancels_active_udp_sessions() {
         .open_outbound_index(
             weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
                 outbound_index: srv_plan.bucket.outbound_index,
+                selection: None,
                 logical: dst.clone(),
                 allow_multi_target: false,
                 deadline: Instant::now() + Duration::from_secs(3),

@@ -198,6 +198,8 @@ pub struct ActiveIcmpChannel {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TunCoreSnapshot {
     pub active: usize,
+    /// Joined TCP flow results before optional detail retention.
+    pub reports_completed: usize,
     pub tasks_started: usize,
     pub tasks_finished: usize,
     pub tasks_joined: usize,
@@ -236,6 +238,48 @@ pub struct TunFlowRecord {
 pub struct TunCoreState {
     pub snapshot: TunCoreSnapshot,
     pub records: VecDeque<TunFlowRecord>,
+    admission_closed: bool,
+}
+
+impl TunCoreState {
+    fn admit_stream(&mut self) -> bool {
+        if self.admission_closed {
+            return false;
+        }
+        self.snapshot.active += 1;
+        self.snapshot.tasks_started += 1;
+        true
+    }
+}
+
+/// Stops new business without revoking the packet device or existing sessions.
+/// Each admission is serialized with its own activity counter. Never hold
+/// either state lock while acquiring the other or notifying a worker.
+#[doc(hidden)]
+pub struct PacketSessionAdmission {
+    tcp: std::sync::Weak<Mutex<TunCoreState>>,
+    udp: std::sync::Weak<Mutex<crate::tun_udp::UdpState>>,
+}
+
+impl PacketSessionAdmission {
+    #[must_use]
+    pub fn new(tcp: &Arc<Mutex<TunCoreState>>, udp: &crate::tun_udp::SharedState) -> Self {
+        Self {
+            tcp: Arc::downgrade(tcp),
+            udp: Arc::downgrade(udp),
+        }
+    }
+
+    pub fn close(&self) {
+        if let Some(tcp) = self.tcp.upgrade() {
+            tcp.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admission_closed = true;
+        }
+        if let Some(udp) = self.udp.upgrade() {
+            crate::tun_udp::stop_accepting(&udp);
+        }
+    }
 }
 
 #[cfg(feature = "transport-anytls")]
@@ -321,6 +365,7 @@ fn joined(result: Result<TunFlowRecord, tokio::task::JoinError>, state: &Mutex<T
     state.snapshot.tasks_joined += 1;
     match result {
         Ok(record) => {
+            state.snapshot.reports_completed = state.snapshot.reports_completed.saturating_add(1);
             match &record.outcome {
                 TunFlowOutcome::Blocked => state.snapshot.blocked += 1,
                 TunFlowOutcome::DispatchFailed(_) => state.snapshot.failed += 1,

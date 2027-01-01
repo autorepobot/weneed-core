@@ -40,6 +40,9 @@ fn prepare(
 
 fn host(doc: &Value) -> CoreReloadHost {
     let (prepared, lifecycle) = prepare(doc).expect("reverse owner");
+    // A Unix listener can release its name but cannot pause and resume.
+    let original = doc.clone();
+    let prepared = prepared.with_recovery_source(move || prepare(&original).ok().map(|(plan, _)| plan));
     CoreReloadHost::new(prepared.start().expect("reverse service"), lifecycle)
 }
 

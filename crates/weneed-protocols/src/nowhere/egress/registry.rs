@@ -138,7 +138,7 @@ impl PortalEgressRegistry {
                 if executor.is_none() {
                     executor = Some(Arc::clone(existing.io_runtime()));
                 }
-                (existing, false)
+                (existing.successor(), false)
             } else {
                 let io_rt = if let Some(rt) = &executor {
                     rt.sibling()?
@@ -289,7 +289,9 @@ pub fn stage_nowhere_egress(
             _policy_enforcer: Arc::clone(startup.enforcer),
         });
 
-        let existing = previous.and_then(|p| p.get::<NowhereEgressSupervisor>(&digest));
+        let existing = previous
+            .and_then(|p| p.get::<NowhereEgressSupervisor>(&digest))
+            .map(|pool| pool.successor());
         let authority = existing
             .as_ref()
             .map_or_else(crate::NetworkAuthority::default, NowhereEgressSupervisor::pool_authority);
@@ -340,6 +342,7 @@ pub fn stage_nowhere_egress(
             plan: eg_plan.clone(),
             carrier,
             dispatch_ctx,
+            activity: existing.as_ref().map_or_default(NowhereEgressSupervisor::flow_activity),
         });
 
         if let Some(supervisor) = existing {

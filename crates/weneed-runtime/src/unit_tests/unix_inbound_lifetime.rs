@@ -242,6 +242,51 @@ fn unix_stop_accepting_releases_the_name_and_drains_established_streams() {
 }
 
 #[test]
+fn an_unrecoverable_unix_listener_rejects_interruption_alone_before_unlink() {
+    use crate::{
+        CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadResource,
+    };
+
+    let folder = private_directory();
+    let path = folder.join("retained");
+    let address = json!({"unixPath":path});
+    let target = crate::test_ports::reserve_v4_tcp().expect("target");
+    let wire = request(target.local_addr().expect("loopback address").port());
+    let (prepared, lifecycle) = generation(&address);
+    let mut host = CoreReloadHost::new(prepared.start().expect("initial listener"), lifecycle);
+    let (mut client, mut peer) = open_stream(&path, &wire, &target).expect("original stream");
+    let before = host.snapshot();
+    let failed = host.reload_controlled(CoreReloadOptions::default(), true, || {
+        Ok(generation(&address))
+    });
+    assert!(
+        matches!(
+            failed,
+            Err(CoreReloadError::Blocked(
+                CoreReloadBlock::RecoveryRequired {
+                    resource: CoreReloadResource::NonResumableListener,
+                    reason: crate::CoreReloadRecovery::Unavailable
+                }
+            ))
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(host.snapshot(), before);
+    exchange(&mut client, &mut peer);
+    let (mut next, mut next_peer) =
+        open_stream(&path, &wire, &target).expect("listener still available");
+    exchange(&mut next, &mut next_peer);
+    drop((client, peer, next, next_peer));
+    let report = host
+        .shutdown_and_take_control()
+        .1
+        .expect("join")
+        .expect("active report");
+    assert!(report.is_clean(), "{report:?}");
+    fs::remove_dir(folder).expect("listener path removed by original owner");
+}
+
+#[test]
 fn unix_failed_candidate_rebuilds_without_disrupting_the_protected_flows() {
     use crate::{CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadRecovery};
 

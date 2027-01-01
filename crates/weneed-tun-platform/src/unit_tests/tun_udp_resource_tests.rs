@@ -198,6 +198,7 @@ async fn verify_close_failure(read_failure: bool, expected: &str) {
         // destination is refused at the live per-association limit.
         for (destination, value) in [(initial, 1), (another, 2), (initial, 3)] {
             let packet = NatDatagram {
+                route: None,
                 destination,
                 payload: Payload::new(vec![value], &state),
             };
@@ -211,8 +212,9 @@ async fn verify_close_failure(read_failure: bool, expected: &str) {
     let (replies, _rx) = mpsc::channel(1);
     let args = NatSessionArgs {
         id: 1,
+        route: None,
         nat_key: NatSessionKey::Mapped {
-            outbound_index: None,
+            owner: 1,
             filtering: NativeTunUdpNatPolicy::EndpointIndependent,
             nat: NatMapKey::EndpointIndependent(SocketAddr::from(([198, 18, 1, 1], 10001))),
         },
@@ -243,7 +245,7 @@ async fn verify_close_failure(read_failure: bool, expected: &str) {
     let result = tokio::time::timeout(BOUND, nat_session(args))
         .await
         .expect("association drain");
-    joined_nat(Ok(result), &mut BTreeMap::new(), &state);
+    joined_nat(Ok(result), &mut BTreeMap::new(), &mut UdpIngressTable::default(), &state);
     stack.stop().await.expect("stop stack");
     let terminal = report(&state, false, false);
     assert!(

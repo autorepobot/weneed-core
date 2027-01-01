@@ -135,12 +135,20 @@ impl IssuanceLifecycle {
         self.retired.cancel();
     }
 
-    pub(crate) fn permission(&self) -> Option<RwLockReadGuard<'_, ()>> {
+    /// Keep activation and retirement excluded even for a staged generation
+    /// whose local counters can still be updated without publishing events.
+    pub(super) fn publication_state(&self) -> (RwLockReadGuard<'_, ()>, bool) {
         let guard = self
             .access
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (self.committed.is_cancelled() && !self.retired.is_cancelled()).then_some(guard)
+        let published = self.committed.is_cancelled() && !self.retired.is_cancelled();
+        (guard, published)
+    }
+
+    pub(crate) fn permission(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let (guard, published) = self.publication_state();
+        published.then_some(guard)
     }
 
     pub(crate) async fn wait(&self, stop: &CancellationToken) -> bool {
@@ -158,3 +166,7 @@ impl IssuanceLifecycle {
         self.retired.cancelled().await;
     }
 }
+
+#[cfg(test)]
+#[path = "publication_wake.rs"]
+mod publication_wake;

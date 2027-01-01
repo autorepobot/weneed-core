@@ -13,6 +13,7 @@ fn literals(source: &str) -> impl Iterator<Item = &str> {
 fn every_native_rpc_has_a_registered_business_operation() {
     let handlers = include_str!("../../grpc_wire/rpc_handlers.rs");
     let methods = literals(handlers)
+        .chain(literals(include_str!("../../grpc_wire/rpc_handlers/peer_operations.rs")))
         .filter_map(|path| path.strip_prefix("/weneed.api.v1.ManagementService/"))
         .map(|method| {
             let mut name = method.to_owned();
@@ -39,6 +40,8 @@ fn native_http_operations_cover_each_object_route_and_keep_compatibility_aliases
     // the same handler is not another API operation.
     let routes = [
         ("getStatus", "status"),
+        ("getOperation", "operations/detail"),
+        ("listOperations", "operations"),
         ("getVersion", "version"),
         ("getCapabilities", "capabilities"),
         ("getStats", "stats"),
@@ -82,6 +85,7 @@ fn native_http_operations_cover_each_object_route_and_keep_compatibility_aliases
         .collect();
     assert_eq!(names, registered);
     let paths = literals(include_str!("../../handlers/mod.rs"))
+        .chain(literals(include_str!("../../handlers/endpoints_reload.rs")))
         .filter_map(|value| value.strip_prefix("/api/v1/"))
         .filter(|value| !value.is_empty())
         .collect::<BTreeSet<_>>();

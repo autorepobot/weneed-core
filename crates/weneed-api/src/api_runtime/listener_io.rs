@@ -12,10 +12,11 @@ use http::header::{
     ORIGIN, VARY,
 };
 use http::{HeaderMap, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use weneed_config_adapter::{NativeApiListenEndpoint, NativeApiListenPlan, NativeApiProtocol};
+use weneed_platform_net::prefixed_io::PrefixedIo;
 use weneed_reality_server_flight::CancellationToken;
 
 use crate::tls_client_auth::ClientCertificateAdmission;
@@ -23,9 +24,8 @@ use crate::tls_client_auth::ClientCertificateAdmission;
 use super::grpc_wire;
 use super::http_wire::{ParsedHttpRequest, header_matches_origin, normalize_header_origin};
 mod http1;
+mod tcp;
 use http1::serve_http_io;
-#[cfg(unix)]
-use super::WsTicketStore;
 #[cfg(unix)]
 use crate::listener_socket::UnixPathLease;
 use super::{
@@ -39,6 +39,8 @@ pub(super) type BoxedApiIo = Box<dyn ApiIo>;
 
 #[cfg(test)]
 mod http1_tests;
+#[cfg(test)]
+mod prefix_tests;
 
 struct ActiveApiSessionGuard(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -105,10 +107,13 @@ pub(super) async fn run_listener_loop(
                     accepted = listener.accept(), if sessions.len() < MAX_API_CONNS_PER_LISTENER => {
                         match accepted {
                             Ok((stream, _peer)) => {
+                                let guard = ActiveApiSessionGuard::enter(&phys.active_sessions);
+                                // Capture the published socket policy before the session can be
+                                // delayed in the task queue. Authorization has its own lifecycle.
+                                tcp::apply(&phys, &stream);
                                 let p = Arc::clone(&phys);
                                 let a = accept_stop.clone();
                                 let s = session_stop.clone();
-                                let guard = ActiveApiSessionGuard::enter(&phys.active_sessions);
                                 sessions.spawn(async move {
                                     let _guard = guard;
                                     Box::pin(serve_tcp_connection(p, stream, a, s)).await;
@@ -392,63 +397,10 @@ async fn serve_tcp_connection(
     }
 }
 
-struct PrefixedIo<T> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: T,
-}
-
-impl<T> PrefixedIo<T> {
-    fn new(prefix: Vec<u8>, inner: T) -> Self {
-        Self {
-            prefix,
-            pos: 0,
-            inner,
-        }
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for PrefixedIo<T> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        if let Some(avail) = self.prefix.get(self.pos..)
-            && !avail.is_empty()
-        {
-            let n = avail.len().min(buf.remaining());
-            if let Some(chunk) = avail.get(..n) {
-                buf.put_slice(chunk);
-                self.pos += n;
-            }
-            return std::task::Poll::Ready(Ok(()));
-        }
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+fn replay_prefix<T>(prefix: &[u8], io: T) -> PrefixedIo<T> {
+    PrefixedIo {
+        io,
+        prefix: bytes::Bytes::copy_from_slice(prefix),
     }
 }
 
@@ -497,7 +449,7 @@ async fn serve_plaintext_connection(
         let Some(prefix_slice) = buf.get(..n) else {
             return;
         };
-        let prefixed: BoxedApiIo = Box::new(PrefixedIo::new(prefix_slice.to_vec(), stream));
+        let prefixed: BoxedApiIo = Box::new(replay_prefix(prefix_slice, stream));
         if n == H2_PREFACE.len() && &buf == H2_PREFACE {
             grpc_wire::serve_h2_connection(phys, prefixed, meta, stop).await;
         } else {
@@ -517,10 +469,11 @@ pub(super) fn preflight_headers(
         ACCESS_CONTROL_ALLOW_METHODS.as_str().to_owned(),
         "GET, POST, PUT, PATCH, DELETE, OPTIONS".to_owned(),
     ));
-    preflight.push((
-        ACCESS_CONTROL_ALLOW_HEADERS.as_str().to_owned(),
-        "Authorization, Content-Type, X-Weneed-Api, If-Match".to_owned(),
-    ));
+    let mut allowed = "Authorization, Content-Type, X-Weneed-Api, If-Match".to_owned();
+    if state.protocols.contains(&NativeApiProtocol::WeneedHttp) {
+        allowed.push_str(", Weneed-Operation-Id, Weneed-Operation-Wait");
+    }
+    preflight.push((ACCESS_CONTROL_ALLOW_HEADERS.as_str().to_owned(), allowed));
     if state.cors.allow_private_network
         && headers
             .get("access-control-request-private-network")
@@ -669,17 +622,15 @@ pub(super) fn enforce_unix_acl_tick(phys: &ApiPhysicalListener) -> bool {
     if cur.unix_path.is_none() || cur.unix_is_abstract {
         return true;
     }
-    let ok = verify_unix_acl_runtime(&cur);
-    if !ok && !cur.acl_revoked {
-        let mut next = (*cur).clone();
-        next.acl_revoked = true;
-        next.auth_gen = cur.auth_gen.saturating_add(1);
-        next.auth_revoke = CancellationToken::new();
-        next.ws_tickets = Arc::new(WsTicketStore::new());
-        phys.swap_state(Arc::new(next));
-        cur.auth_revoke.cancel();
-        let _ = cur.bridge.event_bus.advance_auth_boundary();
-        let _ = cur.bridge.event_bus.publish_auth_failure(
+    let revoked = !verify_unix_acl_runtime(&cur);
+    if revoked == cur.acl_revoked {
+        return !revoked;
+    }
+    if !phys.set_acl_revoked_if_current(&cur, revoked) {
+        return false;
+    }
+    if revoked {
+        cur.bridge.event_bus.publish_auth_failure(
             "unixAclRevoked",
             cur.unix_path.as_deref().unwrap_or(""),
         );
@@ -690,12 +641,6 @@ pub(super) fn enforce_unix_acl_tick(phys: &ApiPhysicalListener) -> bool {
                 "unixPath ACL/inode/parent directory verification failed; revoking active streams and rejecting requests",
             );
         }
-        return false;
     }
-    if ok && cur.acl_revoked {
-        let mut next = (*cur).clone();
-        next.acl_revoked = false;
-        phys.swap_state(Arc::new(next));
-    }
-    ok
+    !revoked
 }

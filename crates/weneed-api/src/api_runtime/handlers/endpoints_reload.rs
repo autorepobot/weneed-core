@@ -3,12 +3,41 @@
 
 use super::*;
 use crate::api_runtime::ApiReloadOutcome;
+use crate::api_runtime::operations::Action;
 use super::inbounds::{
     get_inbound_accounts_or_503, map_inbound_account_err, merge_expected_gen,
     parse_if_match_gen,
 };
 
-pub(super) fn handle_list_endpoints(
+pub(super) enum EndpointRoute<'a> {
+    List,
+    Children(&'a str),
+}
+
+impl<'a> EndpointRoute<'a> {
+    pub(super) fn parse(req: &'a ParsedHttpRequest) -> Option<Self> {
+        if matches!(req.method, Method::GET | Method::HEAD) && req.path == "/api/v1/endpoints" {
+            return Some(Self::List);
+        }
+        req.path
+            .strip_prefix("/api/v1/endpoints/")
+            .map(Self::Children)
+    }
+
+    pub(super) async fn serve(
+        self,
+        state: &ApiEndpointState,
+        req: &ParsedHttpRequest,
+        headers: Vec<(String, String)>,
+    ) -> DispatchOutcome {
+        match self {
+            Self::List => handle_list_endpoints(state, headers),
+            Self::Children(path) => handle_endpoint_subroute(path, state, req, headers).await,
+        }
+    }
+}
+
+fn handle_list_endpoints(
     state: &ApiEndpointState,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
@@ -61,14 +90,13 @@ fn exact_peer_name(query: Option<&str>) -> Result<Option<String>, &'static str> 
         .map_err(|()| "invalid percent-encoded peer name")
 }
 
-pub(super) async fn handle_endpoint_subroute(
-    method: &Method,
-    path: &str,
+async fn handle_endpoint_subroute(
+    sub_path: &str,
     state: &ApiEndpointState,
     req: &ParsedHttpRequest,
     cors_headers: Vec<(String, String)>,
 ) -> DispatchOutcome {
-    let sub_path = path.strip_prefix("/api/v1/endpoints/").unwrap_or("");
+    let method = &req.method;
     let segs: Vec<&str> = sub_path.split('/').collect();
     if segs.iter().any(|s| s.is_empty()) {
         return DispatchOutcome::json_err(StatusCode::NOT_FOUND, "not found", cors_headers);
@@ -83,11 +111,11 @@ pub(super) async fn handle_endpoint_subroute(
                     cors_headers,
                 );
             };
-            let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
-                Ok(m) => m,
-                Err(unavailable) => return unavailable,
-            };
             if matches!(*method, Method::GET | Method::HEAD) {
+                let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
+                    Ok(m) => m,
+                    Err(unavailable) => return unavailable,
+                };
                 let name = match exact_peer_name(req.query.as_deref()) {
                     Ok(filter) => filter,
                     Err(message) => return DispatchOutcome::json_err(
@@ -128,42 +156,7 @@ pub(super) async fn handle_endpoint_subroute(
                     cors_headers,
                 );
             }
-            if state.read_only {
-                return DispatchOutcome::json_err(
-                    StatusCode::FORBIDDEN,
-                    "endpoint is readOnly",
-                    cors_headers,
-                );
-            }
-            let if_match_gen = match parse_if_match_gen(&req.headers) {
-                Ok(g) => g,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                }
-            };
-            let parsed = match parse_api_user_create_request(&req.body) {
-                Ok(p) => p,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers);
-                }
-            };
-            let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
-                Ok(e) => e,
-                Err(msg) => {
-                    return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                }
-            };
-            let res = state
-                .bridge
-                .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
-                    mgr.prepare_endpoint_create(&tag, &parsed)
-                }).await;
-            match res {
-                Ok((version, _, result)) => DispatchOutcome::json(
-                    StatusCode::CREATED, peer_receipts::mutation(version, &result), cors_headers,
-                ),
-                Err(err) => map_inbound_account_err(err, cors_headers),
-            }
+            peer_operations::write(state, req, Action::Create, &tag, None, cors_headers).await
         }
         [raw_tag, "peers" | "users", raw_id] => {
             let Ok(tag) = percent_decode(raw_tag) else {
@@ -180,11 +173,11 @@ pub(super) async fn handle_endpoint_subroute(
                     cors_headers,
                 );
             };
-            let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
-                Ok(m) => m,
-                Err(unavailable) => return unavailable,
-            };
             if matches!(*method, Method::GET | Method::HEAD) {
+                let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
+                    Ok(m) => m,
+                    Err(unavailable) => return unavailable,
+                };
                 let (config_gen, has_mut, peer) = match state.bridge.read_endpoint_view(
                     &mgr, &state.auth_revoke, |accounts| accounts.get_endpoint_peer(&tag, &id),
                 ) {
@@ -203,80 +196,26 @@ pub(super) async fn handle_endpoint_subroute(
                 return DispatchOutcome::json(StatusCode::OK, s, cors_headers);
             }
             if matches!(*method, Method::PATCH | Method::PUT) {
-                if state.read_only {
-                    return DispatchOutcome::json_err(
-                        StatusCode::FORBIDDEN,
-                        "endpoint is readOnly",
-                        cors_headers,
-                    );
-                }
-                let if_match_gen = match parse_if_match_gen(&req.headers) {
-                    Ok(g) => g,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                    }
-                };
-                let parsed = match parse_api_user_patch_request(&req.body) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers);
-                    }
-                };
-                let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
-                    Ok(e) => e,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                    }
-                };
-                let res = state
-                    .bridge
-                    .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
-                        mgr.prepare_endpoint_patch(&tag, &id, &parsed)
-                    }).await;
-                return match res {
-                    Ok((version, _, result)) => DispatchOutcome::json(
-                        StatusCode::OK, peer_receipts::mutation(version, &result), cors_headers,
-                    ),
-                    Err(err) => map_inbound_account_err(err, cors_headers),
-                };
+                return peer_operations::write(
+                    state,
+                    req,
+                    Action::Patch,
+                    &tag,
+                    Some(&id),
+                    cors_headers,
+                )
+                .await;
             }
             if *method == Method::DELETE {
-                if state.read_only {
-                    return DispatchOutcome::json_err(
-                        StatusCode::FORBIDDEN,
-                        "endpoint is readOnly",
-                        cors_headers,
-                    );
-                }
-                let if_match_gen = match parse_if_match_gen(&req.headers) {
-                    Ok(g) => g,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                    }
-                };
-                let parsed = match parse_api_user_delete_request(&req.body) {
-                    Ok(p) => p,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers);
-                    }
-                };
-                let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
-                    Ok(e) => e,
-                    Err(msg) => {
-                        return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers);
-                    }
-                };
-                let res = state
-                    .bridge
-                    .submit_peer(expected, &mgr, &state.auth_revoke, true, || {
-                        mgr.prepare_endpoint_delete(&tag, &id)
-                    }).await;
-                return match res {
-                    Ok((version, _, result)) => DispatchOutcome::json(
-                        StatusCode::OK, peer_receipts::deletion(version, &result), cors_headers,
-                    ),
-                    Err(err) => map_inbound_account_err(err, cors_headers),
-                };
+                return peer_operations::write(
+                    state,
+                    req,
+                    Action::Delete,
+                    &tag,
+                    Some(&id),
+                    cors_headers,
+                )
+                .await;
             }
             DispatchOutcome::json_err(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -311,33 +250,7 @@ async fn handle_peer_kick(
     let Ok(id) = percent_decode(raw_id) else {
         return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, "invalid percent-encoded peer id", cors_headers);
     };
-    let if_match_gen = match parse_if_match_gen(&req.headers) {
-        Ok(g) => g,
-        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers),
-    };
-    let parsed = match parse_api_user_kick_request(&req.body) {
-        Ok(p) => p,
-        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, &msg, cors_headers),
-    };
-    let expected = match merge_expected_gen(if_match_gen, parsed.expected_config_gen) {
-        Ok(e) => e,
-        Err(msg) => return DispatchOutcome::json_err(StatusCode::BAD_REQUEST, msg, cors_headers),
-    };
-    let mgr = match get_inbound_accounts_or_503(state, &cors_headers) {
-        Ok(m) => m,
-        Err(unavailable) => return unavailable,
-    };
-    let result = state.bridge.submit_peer(expected, &mgr, &state.auth_revoke, false, || {
-        mgr.prepare_endpoint_kick(&tag, &id)
-    }).await;
-    match result {
-        Ok((version, dirty, (endpoint_type, account, count))) => DispatchOutcome::json(
-            StatusCode::OK,
-            peer_receipts::kick(version, dirty, &tag, endpoint_type, &account, count),
-            cors_headers,
-        ),
-        Err(err) => map_inbound_account_err(err, cors_headers),
-    }
+    peer_operations::write(state, req, Action::Kick, &tag, Some(&id), cors_headers).await
 }
 
 pub(in crate::api_runtime) async fn handle_reload(
@@ -361,6 +274,7 @@ pub(in crate::api_runtime) async fn handle_reload(
         expected_config_gen,
         discard_runtime_mutations: parsed.discard_runtime_mutations,
         allow_interruption: parsed.allow_interruption,
+        allow_without_recovery: parsed.allow_without_recovery,
         inline_config_json: parsed.inline_config_json,
     };
     match execute_reload_op(state, invoke).await {

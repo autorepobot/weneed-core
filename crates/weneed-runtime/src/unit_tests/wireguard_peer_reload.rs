@@ -96,8 +96,13 @@ fn wg_peer_publication_uses_the_active_host_after_real_reload_and_reconciliation
         expect_pending(port, 1, &peer, "obsolete").await;
         gate
     });
+    // The same device port is required and the test host has no recovery source.
+    let permissions = crate::CoreReloadPermissions {
+        allow_interruption: true,
+        allow_without_recovery: true,
+    };
     let generation = host
-        .reload_with(options(1), || {
+        .reload_controlled(options(1), permissions, || {
             release
                 .send(())
                 .expect("finish while reload owns the generation");
@@ -134,7 +139,7 @@ fn wg_peer_publication_uses_the_active_host_after_real_reload_and_reconciliation
     ));
     expect_current(port, &peer, 3, true, "confirmed");
     let accepted = host
-        .reload_with(options(3), || prepare("confirmed"))
+        .reload_controlled(options(3), permissions, || prepare("confirmed"))
         .expect("matching accounts");
     assert_eq!(
         (accepted.config_gen, accepted.has_runtime_mutations),

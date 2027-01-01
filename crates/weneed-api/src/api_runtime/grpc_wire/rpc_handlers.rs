@@ -8,8 +8,7 @@ use std::borrow::Cow;
 
 mod capabilities;
 mod outbounds;
-#[cfg(test)]
-mod peer_receipt_tests;
+mod peer_operations;
 mod rule_sets;
 mod version;
 
@@ -19,18 +18,26 @@ pub(super) async fn dispatch_grpc_rpc(
     phys: Arc<ApiPhysicalListener>,
     st: Arc<ApiEndpointState>,
     conn_meta: Arc<ConnSessionMeta>,
-    path: &str,
-    raw_body: &[u8],
+    request: &crate::api_runtime::http_wire::ParsedHttpRequest,
     mut respond: SendResponse<Bytes>,
     stop: CancellationToken,
 ) {
-    let payload = match unwrap_single_grpc_frame(raw_body) {
+    let path = request.path.as_str();
+    let payload = match unwrap_single_grpc_frame(&request.body) {
         Ok(p) => p,
         Err((code, msg)) => {
             send_grpc_error(&mut respond, code, msg);
             return;
         }
     };
+
+    if let Some(operation) = peer_operations::Operation::from_path(path) {
+        let mut access = StreamAccess::new(&st, Some(&phys), &conn_meta, &stop);
+        operation
+            .call(&st, &request.headers, payload, &mut respond, &mut access)
+            .await;
+        return;
+    }
 
     if path == "/weneed.api.v1.ManagementService/StreamEvents" {
         handle_grpc_stream_events(phys, st, conn_meta, payload, &mut respond, stop).await;
@@ -674,6 +681,7 @@ fn decode_reload_fields(
     let mut has_expected = false;
     let mut discard = false;
     let mut allow_interruption = false;
+    let mut allow_without_recovery = false;
     for (fno, val) in fields {
         match (fno, val) {
             (1, ProtoField::Len(b)) => {
@@ -686,7 +694,8 @@ fn decode_reload_fields(
             (3, ProtoField::Varint(v @ 0..=1)) => has_expected = v == 1,
             (4, ProtoField::Varint(v @ 0..=1)) => discard = v == 1,
             (5, ProtoField::Varint(v @ 0..=1)) => allow_interruption = v == 1,
-            (1..=5, _) => return Err("invalid reload field"),
+            (6, ProtoField::Varint(v @ 0..=1)) => allow_without_recovery = v == 1,
+            (1..=6, _) => return Err("invalid reload field"),
             _ => {}
         }
     }
@@ -696,6 +705,7 @@ fn decode_reload_fields(
         expected_config_gen: expected_val.or(has_expected.then_some(0)),
         discard_runtime_mutations: discard,
         allow_interruption,
+        allow_without_recovery,
         inline_config_json,
     })
 }
@@ -717,8 +727,30 @@ fn reload_generation_presence_is_independent_of_wire_order() {
             Some(0)
         );
     }
-    let request = decode_reload_fields(vec![(5, ProtoField::Varint(1))]).expect("interruption flag");
-    assert!(request.allow_interruption);
+}
+
+#[test]
+fn reload_permission_fields_are_independent_and_typed() {
+    use ProtoField::{Len, Varint};
+
+    for (fields, interrupt, extra) in [
+        (vec![], false, false),
+        (vec![(5, Varint(1))], true, false),
+        (vec![(6, Varint(1))], false, true),
+        (vec![(6, Varint(1)), (5, Varint(1))], true, true),
+        (vec![(5, Varint(1)), (6, Varint(0))], true, false),
+        (vec![(7, Varint(1))], false, false),
+    ] {
+        let request = decode_reload_fields(fields).expect("valid permissions");
+        assert_eq!(request.allow_interruption, interrupt);
+        assert_eq!(request.allow_without_recovery, extra);
+        assert!(!request.discard_runtime_mutations);
+    }
+    for number in [5, 6] {
+        for value in [Varint(2), Len(&[1])] {
+            assert!(decode_reload_fields(vec![(number, value)]).is_err());
+        }
+    }
 }
 
 #[test]
@@ -728,6 +760,14 @@ fn cutover_receipts_do_not_expose_the_underlying_error() {
         (Phase::StatePublication(Some(ResultState::Rebuilt)), "candidate state publication failed (recovery=rebuilt)"),
         (Phase::Startup(Some(ResultState::UncleanRollback)), "candidate startup failed (recovery=uncleanRollback)"),
         (Phase::Startup(None), "candidate startup failed (recovery=unknown)"),
+        (
+            Phase::UnrecoveredStatePublication {
+                reason: ResultState::PreparationFailed,
+                outcome: ResultState::UncleanRollback,
+                listeners_only: false,
+            },
+            "candidate state publication failed (recovery=uncleanRollback), service unavailable (no recovery plan: preparationFailed)",
+        ),
     ] {
         let error = ReloadDispatchError::Host(ApiReloadFailure::Cutover(receipt));
         assert_eq!(map_reload_failure(error), (GRPC_INTERNAL, Cow::Borrowed(expected)));
@@ -888,7 +928,7 @@ async fn handle_grpc_stream_events(
     let status = match end {
         StreamEnd::Stopped => GRPC_OK,
         StreamEnd::Revoked => {
-            if send.send_data(encode(&feed.access.changed_gap()), false).is_err() {
+            if send.send_data(encode(&feed.changed_gap()), false).is_err() {
                 return;
             }
             GRPC_UNAUTHENTICATED

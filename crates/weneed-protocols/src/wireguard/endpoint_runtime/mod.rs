@@ -20,6 +20,8 @@ mod peers_helpers;
 mod types;
 #[cfg(feature = "udp-relay")]
 mod udp_route;
+#[cfg(all(feature = "test-support", feature = "udp-relay"))]
+pub mod udp_test_support;
 
 pub use management::PeerCommandError;
 pub(crate) use management::{PreparedPeerEdit, RECEIPT_TIMEOUT};

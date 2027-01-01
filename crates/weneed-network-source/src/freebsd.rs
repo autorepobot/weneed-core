@@ -12,6 +12,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 pub use crate::pf_natlook::get_pf_original_dst;
 
+mod tun;
+pub use tun::{CreatedFreeBsdTun, FreeBsdTunCreationFailure, attach_freebsd_tun};
+
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 28;
 const SOCK_STREAM: c_int = 1;
@@ -62,6 +65,8 @@ pub const IFF_POINTOPOINT: u32 = 0x10;
 union IfReqData {
     ifru_fib: c_int,
     ifru_mtu: c_int,
+    // The kernel's ifr_data member determines union alignment on 64-bit hosts.
+    _ifru_data: *mut c_void,
     _pad: [u8; 16],
 }
 
@@ -73,6 +78,7 @@ struct IfReq {
 
 const _: () = {
     assert!(size_of::<IfReq>() == 32);
+    assert!(align_of::<IfReq>() == align_of::<*mut c_void>());
     assert!(size_of::<SockaddrIn>() == 16);
     assert!(size_of::<SockaddrIn6>() == 28);
 };
@@ -873,7 +879,9 @@ pub fn validate_freebsd_tun_name(name: Option<&str>) -> Result<(), &'static str>
     Ok(())
 }
 
-/// Opens a FreeBSD `/dev/tun` (or `/dev/tun<N>`) device with `TUNSIFHEAD` enabled.
+/// Opens a raw FreeBSD `/dev/tun` queue with `TUNSIFHEAD` enabled.
+/// A successful open does not confer ownership. For managed interfaces use
+/// [`CreatedFreeBsdTun`], and for a pre-existing one use [`attach_freebsd_tun`].
 ///
 /// # Errors
 /// Returns an error if `name` is invalid or opening/configuring the device fails.
@@ -887,13 +895,7 @@ pub fn open_freebsd_tun(name: Option<&str>) -> io::Result<(OwnedFd, String)> {
 
     let file = OpenOptions::new().read(true).write(true).open(&dev_path)?;
     let fd = OwnedFd::from(file);
-    set_fd_cloexec(fd.as_raw_fd())?;
-    let enable_head: c_int = 1;
-    // SAFETY: `fd` is an open `/dev/tun` descriptor and `enable_head` is an initialized `c_int`.
-    if unsafe { ioctl(fd.as_raw_fd(), TUNSIFHEAD, &raw const enable_head) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    set_fd_nonblocking(fd.as_raw_fd(), true)?;
+    configure_freebsd_tun(fd.as_raw_fd())?;
     let assigned = if let Ok(ifname) = query_freebsd_tun_ifname(fd.as_raw_fd()) {
         ifname
     } else {
@@ -912,6 +914,16 @@ pub fn open_freebsd_tun(name: Option<&str>) -> io::Result<(OwnedFd, String)> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 tun device name"))?
     };
     Ok((fd, assigned))
+}
+
+fn configure_freebsd_tun(fd: RawFd) -> io::Result<()> {
+    set_fd_cloexec(fd)?;
+    let enable_head: c_int = 1;
+    // SAFETY: the caller holds a live tunnel descriptor and the flag is initialized.
+    if unsafe { ioctl(fd, TUNSIFHEAD, &raw const enable_head) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set_fd_nonblocking(fd, true)
 }
 
 fn open_freebsd_inet_ioctl_socket() -> io::Result<OwnedFd> {
@@ -1479,23 +1491,16 @@ mod tests {
         );
 
         if effective_uid() == 0 {
-            let (fd, assigned) = open_freebsd_tun(None).expect("open FreeBSD /dev/tun");
+            let owner = CreatedFreeBsdTun::create(None).expect("create FreeBSD TUN");
+            let assigned = owner.name();
             assert!(
                 assigned.starts_with("tun")
                     && assigned["tun".len()..].bytes().all(|b| b.is_ascii_digit()),
                 "unexpected assigned tun name: {assigned}"
             );
-            let fib = get_interface_fib(&assigned).expect("query tun interface FIB");
+            let fib = get_interface_fib(assigned).expect("query tun interface FIB");
             assert!(fib < sysctls.net_fibs);
-            drop(fd);
-            let status = std::process::Command::new("/sbin/ifconfig")
-                .args([assigned.as_str(), "destroy"])
-                .status()
-                .expect("run ifconfig destroy");
-            assert!(
-                status.success(),
-                "ifconfig {assigned} destroy failed: {status}"
-            );
+            owner.destroy().expect("release the created FreeBSD TUN");
         }
     }
 }

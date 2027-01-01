@@ -12,8 +12,14 @@ use serde_json::{Value, json};
 use super::{CoreReloadError, CoreReloadHost, CoreReloadOptions, UdpReloadFixture};
 use crate::{CoreReloadBlock, CoreReloadRecovery, CoreReloadSnapshot};
 
+#[path = "irreversible_admission.rs"]
+mod irreversible_admission;
+
 #[path = "mixed_generation_limits.rs"]
 mod mixed_generation_limits;
+
+#[path = "reload_authorization.rs"]
+mod reload_authorization;
 
 #[path = "reload_receipt.rs"]
 mod reload_receipt;
@@ -42,9 +48,9 @@ fn apply(
     fixture: &UdpReloadFixture,
     host: &mut CoreReloadHost,
     config: &Value,
-    allow: bool,
+    permissions: impl Into<crate::CoreReloadPermissions>,
 ) -> Result<CoreReloadSnapshot, CoreReloadError> {
-    host.reload_controlled(CoreReloadOptions::default(), allow, || {
+    host.reload_controlled(CoreReloadOptions::default(), permissions, || {
         fixture.prepare(&config.to_string())
     })
 }
@@ -196,19 +202,20 @@ fn managed_shared_socket_cutover_requires_a_fresh_grant() {
     assert!(matches!(
         apply(&fixture, &mut host, &config, false),
         Err(CoreReloadError::Blocked(
-            CoreReloadBlock::InterruptionRequired
+            CoreReloadBlock::InterruptionRequired(crate::CoreReloadResource::SharedDatagram)
         ))
     ));
     check(&mut tunnel);
     assert_eq!(host.current_config_gen(), 1);
-    let approved = apply(&fixture, &mut host, &config, true).expect("one cutover allowed");
+    let approved = apply(&fixture, &mut host, &config, super::ALLOW_STOP_WITHOUT_RECOVERY)
+        .expect("one cutover allowed");
     assert_eq!(approved.config_gen, 2);
     drop(tunnel);
     let mut new = fixture.live_tunnel(b"new");
     assert!(matches!(
         apply(&fixture, &mut host, &config, false),
         Err(CoreReloadError::Blocked(
-            CoreReloadBlock::InterruptionRequired
+            CoreReloadBlock::InterruptionRequired(crate::CoreReloadResource::SharedDatagram)
         ))
     ));
     check(&mut new);
@@ -254,6 +261,7 @@ fn failed_full_cutover_rebuilds_prior_addresses_and_keeps_the_version() {
         .ok()
     });
     let mut host = CoreReloadHost::new(original.start().expect("first generation"), lifecycle);
+    let first_instance = host.current_instance_generation();
     let blocker = crate::test_ports::reserve_v4_tcp().expect("occupy API socket");
     let candidate = broken_candidate(
         &fixture,
@@ -268,6 +276,7 @@ fn failed_full_cutover_rebuilds_prior_addresses_and_keeps_the_version() {
         Some(CoreReloadRecovery::Rebuilt),
         "{after:?}"
     );
+    assert_eq!(host.current_instance_generation(), first_instance + 1);
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert_eq!(
         super::query_dns_udp_a_record(fixture.dns_port, 0x1131),
@@ -277,6 +286,7 @@ fn failed_full_cutover_rebuilds_prior_addresses_and_keeps_the_version() {
     drop(blocker);
     let changed = apply(&fixture, &mut host, &candidate, true).expect("new transaction succeeds");
     assert_eq!(changed.config_gen, 2);
+    assert_eq!(host.current_instance_generation(), first_instance + 2);
     assert_eq!(changed.last_recovery, None);
     assert_eq!(
         super::query_dns_udp_a_record(fixture.dns_port, 0x1132),
@@ -441,8 +451,24 @@ fn failed_recovery_is_bounded_and_does_not_advertise_stale_addresses() {
         });
         let mut host = CoreReloadHost::new(original.start().expect("initial service"), lifecycle);
         let candidate = broken_candidate(&fixture, occupied);
-        let error = apply(&fixture, &mut host, &candidate, true).expect_err("blocked bind");
-        assert!(matches!(error, CoreReloadError::Start(_)), "{error:?}");
+        let error = apply(&fixture, &mut host, &candidate, super::ALLOW_STOP_WITHOUT_RECOVERY)
+            .expect_err("blocked bind");
+        if outcome == CoreReloadRecovery::PreparationFailed {
+            let CoreReloadError::Unrecovered { receipt, failure } = error else {
+                panic!("missing no-recovery receipt: {error:?}");
+            };
+            assert!(matches!(*failure, CoreReloadError::Start(_)), "{failure:?}");
+            assert_eq!(
+                receipt,
+                crate::api_runtime::ApiCutoverFailure::UnrecoveredStartup {
+                    reason: outcome,
+                    outcome,
+                    listeners_only: false,
+                }
+            );
+        } else {
+            assert!(matches!(error, CoreReloadError::Start(_)), "{error:?}");
+        }
         let after = host.snapshot();
         assert_eq!(after.last_recovery, Some(outcome), "{after:?}");
         assert_eq!(attempts.load(Ordering::SeqCst), 1);

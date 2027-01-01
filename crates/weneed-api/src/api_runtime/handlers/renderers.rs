@@ -148,11 +148,12 @@ pub(in crate::api_runtime) fn render_weneed_status(state: &ApiEndpointState) -> 
     let mut s = String::with_capacity(512);
     s.push_str("{\"status\":\"running\",\"bootId\":");
     push_json_str(&mut s, bus.boot_id());
+    let (seq, min_replay_seq) = bus.replay_position();
     let _ = write!(
         s,
         ",\"seq\":{},\"minReplaySeq\":{},\"configGen\":{config_gen},\"hasRuntimeMutations\":{has_mut},\"uptimeSecs\":{uptime},\"readOnly\":{},\"statsEnabled\":{},\"connectionsTrackingEnabled\":{}",
-        bus.current_seq(),
-        bus.min_replay_seq(),
+        seq,
+        min_replay_seq,
         state.read_only,
         handles.stats.is_enabled(),
         handles.stats.connections_tracking_enabled(),

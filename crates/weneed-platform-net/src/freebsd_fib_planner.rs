@@ -87,6 +87,9 @@ pub enum FreeBsdTeardownPhase {
 /// Single deterministic command emitted by the FreeBSD FIB planner.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FreeBsdPlannedCommand {
+    /// Zero-based index of the setup command that must acknowledge this
+    /// effect. Only device release is independent of command execution.
+    pub setup_index: Option<usize>,
     pub phase: FreeBsdTeardownPhase,
     pub program: String,
     pub args: Vec<String>,
@@ -603,6 +606,7 @@ fn append_capture_route_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteCaptureRoutesWhileTunOpen,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -633,6 +637,7 @@ fn append_capture_route_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteCaptureRoutesWhileTunOpen,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -677,6 +682,7 @@ fn append_escape_mirror_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -705,6 +711,7 @@ fn append_escape_mirror_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -740,6 +747,7 @@ fn append_escape_mirror_commands(
                 None,
             ));
             teardown_steps.push(FreeBsdPlannedCommand {
+                setup_index: Some(setup_commands.len() - 1),
                 phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
                 program: "/usr/sbin/setfib".to_owned(),
                 args: vec![
@@ -769,6 +777,7 @@ fn append_escape_mirror_commands(
                 None,
             ));
             teardown_steps.push(FreeBsdPlannedCommand {
+                setup_index: Some(setup_commands.len() - 1),
                 phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
                 program: "/usr/sbin/setfib".to_owned(),
                 args: vec![
@@ -799,6 +808,7 @@ fn append_escape_mirror_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -828,6 +838,7 @@ fn append_escape_mirror_commands(
             None,
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::DeleteOwnedEscapeRoutes,
             program: "/usr/sbin/setfib".to_owned(),
             args: vec![
@@ -915,6 +926,7 @@ pub fn build_freebsd_fib_plan(
             Some(resolv_conf),
         ));
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: Some(setup_commands.len() - 1),
             phase: FreeBsdTeardownPhase::RemoveDns,
             program: "/sbin/resolvconf".to_owned(),
             args: vec!["-f".to_owned(), "-d".to_owned(), ifname.to_owned()],
@@ -957,6 +969,7 @@ pub fn build_freebsd_fib_plan(
 
     if !host_managed_device {
         teardown_steps.push(FreeBsdPlannedCommand {
+            setup_index: None,
             phase: FreeBsdTeardownPhase::CloseFdAndDestroyInterface,
             program: "/sbin/ifconfig".to_owned(),
             args: vec![ifname.to_owned(), "destroy".to_owned()],

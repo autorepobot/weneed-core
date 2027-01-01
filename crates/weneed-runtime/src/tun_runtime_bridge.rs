@@ -47,6 +47,9 @@ enum TunConfigRef<'a> {
 mod activation;
 mod host_publication;
 pub(crate) use host_publication::TunStartup;
+mod sessions;
+pub use sessions::TunSessionSnapshot;
+pub(crate) use sessions::TunSessions;
 #[cfg(test)]
 pub(crate) use activation::StartupFault;
 #[cfg(test)]

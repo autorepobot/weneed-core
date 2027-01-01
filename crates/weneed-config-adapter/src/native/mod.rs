@@ -18,6 +18,7 @@ use crate::{
 mod access_control;
 mod dial;
 mod general;
+mod icmp_echo;
 mod inbound_link;
 mod inbounds;
 mod listen;
@@ -87,6 +88,7 @@ mod xhttp_download;
 mod xhttp_headers;
 mod xhttp_placement;
 pub use xhttp_download::NativeXhttpDownloadPlan;
+pub use icmp_echo::IcmpEchoLimit;
 
 pub use access_control::{InboundAccessControl, SourceList};
 pub(crate) use connection_policy::sha256_bytes;

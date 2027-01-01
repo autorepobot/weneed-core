@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: 2026 Cherry, autorepobot (Duhs), and xujiegb
+// SPDX-License-Identifier: BSD-3-Clause
+
+syntax = "proto3";
+
+package weneed.api.v1;
+
+// This file declares the peer-operation subset of the native management service.
+// Supply the target language import path to the generator at build time.
+// Write identities are carried in weneed-operation-id metadata, never in a write
+// body. Set weneed-operation-wait to "accepted" to skip the local device wait.
+// The default waits up to five seconds. Both forms can return OK with "pending".
+// Errors can carry weneed-error-code, weneed-accepted and weneed-retry-hint.
+// Missing admission metadata leaves admission unspecified. Query the operation
+// before retrying. An operation ID grants no access by itself.
+service ManagementService {
+  rpc CreateEndpointPeer(CreateEndpointPeerRequest) returns (PeerWriteResponse);
+  rpc PatchEndpointPeer(PatchEndpointPeerRequest) returns (PeerWriteResponse);
+  rpc DeleteEndpointPeer(DeleteEndpointPeerRequest) returns (PeerWriteResponse);
+  rpc KickEndpointPeer(KickEndpointPeerRequest) returns (PeerWriteResponse);
+  rpc GetOperation(GetOperationRequest) returns (OperationReceipt);
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse);
+}
+
+message CreateEndpointPeerRequest {
+  string endpoint = 1;
+  reserved 2, 3;
+  optional uint64 expected_config_gen = 4;
+  PeerCreation peer = 5;
+}
+
+message PatchEndpointPeerRequest {
+  string endpoint = 1;
+  string account_id = 2;
+  reserved 3;
+  optional uint64 expected_config_gen = 4;
+  PeerPatch changes = 5;
+}
+
+message DeleteEndpointPeerRequest {
+  string endpoint = 1;
+  string account_id = 2;
+  reserved 3;
+  optional uint64 expected_config_gen = 4;
+}
+
+message KickEndpointPeerRequest {
+  string endpoint = 1;
+  string account_id = 2;
+  reserved 3;
+  optional uint64 expected_config_gen = 4;
+}
+
+message PeerAddress {
+  string address = 1;
+  uint32 port = 2;
+}
+
+// A present, empty list is an explicit value subject to validation.
+message PeerPrefixes {
+  repeated string cidrs = 1;
+}
+
+message KeepaliveRange {
+  uint32 min = 1;
+  uint32 max = 2;
+}
+
+// Presence of this empty message selects the clear branch of an update.
+message ClearPeerField {}
+
+message PeerCreation {
+  optional string public_key = 1;
+  optional string name = 2;
+  optional bool enabled = 3; // Absent defaults to true.
+  optional string not_before = 4; // RFC 3339 with time zone.
+  optional string expires_at = 5; // RFC 3339 with time zone.
+  optional string policy = 6;
+  optional string pre_shared_key = 7;
+  PeerAddress endpoint = 8;
+  PeerPrefixes allowed_ips = 9;
+  oneof keepalive {
+    uint32 persistent_keepalive_secs = 10;
+    KeepaliveRange persistent_keepalive_range = 11;
+  }
+  optional bytes reserved_bytes = 12; // Exactly three octets in wire order.
+}
+
+// Omitted fields preserve their existing values. Select only one member of
+// each update. Field values use the same validation rules as the native API.
+message PeerPatch {
+  optional string public_key = 1; // May confirm the key, never replace it.
+  oneof name_update {
+    string name = 2;
+    ClearPeerField clear_name = 13;
+  }
+  optional bool enabled = 3;
+  oneof not_before_update {
+    string not_before = 4;
+    ClearPeerField clear_not_before = 14;
+  }
+  oneof expires_at_update {
+    string expires_at = 5;
+    ClearPeerField clear_expires_at = 15;
+  }
+  oneof policy_update {
+    string policy = 6;
+    ClearPeerField clear_policy = 16;
+  }
+  oneof key_update {
+    string pre_shared_key = 7;
+    ClearPeerField clear_pre_shared_key = 17;
+  }
+  oneof endpoint_update {
+    PeerAddress endpoint = 8;
+    ClearPeerField clear_endpoint = 18;
+  }
+  PeerPrefixes allowed_ips = 9;
+  oneof keepalive {
+    uint32 persistent_keepalive_secs = 10; // Explicit zero disables keepalives.
+    KeepaliveRange persistent_keepalive_range = 11;
+  }
+  optional bytes reserved_bytes = 12;
+}
+
+message PeerWriteResponse {
+  reserved 1;
+  string status = 2; // pending or succeeded.
+  bool details_available = 3;
+  // Absent while pending and after the full receipt has expired.
+  PeerWriteResult result = 4;
+}
+
+message PeerWriteResult {
+  uint64 config_gen = 1;
+  bool has_runtime_mutations = 2;
+  string endpoint = 3;
+  string type = 4;
+  string account_id = 5;
+  // A confirmed zero is different from a missing result.
+  optional uint64 kicked_sessions = 6;
+  oneof outcome {
+    WireGuardPeer peer = 7; // Create and patch.
+    uint64 remaining_peers = 8; // Delete, including zero.
+  }
+  repeated string warnings = 9;
+}
+
+// Only the redacted view can appear on the response path.
+message WireGuardPeer {
+  string account_id = 1;
+  string name = 2;
+  string public_key = 3;
+  bool has_pre_shared_key = 4;
+  PeerAddress endpoint = 5;
+  repeated string allowed_ips = 6;
+  oneof keepalive {
+    uint32 persistent_keepalive_secs = 7;
+    KeepaliveRange persistent_keepalive_range = 8;
+  }
+  bytes reserved_bytes = 9;
+  bool enabled = 10;
+  optional int64 not_before_unix_ms = 11;
+  optional int64 expires_at_unix_ms = 12;
+  optional string policy = 13;
+}
+
+message GetOperationRequest {
+  string operation_id = 1;
+}
+
+// Queries describe the original operation, independent of the query status.
+// Summary rows omit the per-operation outcome fields.
+message OperationReceipt {
+  string operation_id = 1;
+  string status = 2; // pending, succeeded, failed or unknown.
+  bool details_available = 3;
+  string action = 4;
+  string endpoint = 5;
+  optional string account_id = 6;
+  string accepted_at = 7;
+  optional string completed_at = 8;
+  optional uint64 kicked_sessions = 9;
+  optional uint64 config_gen = 10;
+  optional bool has_runtime_mutations = 11;
+  optional string error = 12;
+  // A stable business failure category may outlive the full error summary.
+  optional string code = 13;
+}
+
+message ListOperationsRequest {
+  uint32 page_size = 1;
+  optional string cursor = 2;
+  optional string action = 3;
+  optional string status = 4;
+  optional string endpoint = 5;
+  optional string account_id = 6;
+}
+
+message ListOperationsResponse {
+  repeated OperationReceipt operations = 1;
+  optional string next_cursor = 2;
+}

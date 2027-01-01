@@ -9,6 +9,12 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery};
 use weneed_tun_tcp::test_support::{decode_udp_packet, encode_udp_packet, spawn_client};
 use weneed_tun_tcp::{MemoryPacketIo, TunTcpConfig, UdpDatagram};
 
+#[path = "udp_target_translation.rs"]
+mod target_translation;
+
+#[path = "server_direct_limits.rs"]
+mod server_direct_limits;
+
 struct NoDns;
 impl Resolver for NoDns {
     fn lookup(

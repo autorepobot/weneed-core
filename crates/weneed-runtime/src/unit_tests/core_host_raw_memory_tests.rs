@@ -4,6 +4,7 @@
 //! Common observation controls and bounded record-storage ownership checks.
 
 use super::*;
+use crate::native_socks_results::CoreNativeSocksMemorySnapshot;
 use crate::socks_raw_async_session::{RawAcknowledgement, RawSessionFailure};
 use crate::{
     AsyncSocksDirectionCounters, AsyncSocksSessionCounters, AsyncSocksSessionError,
@@ -20,8 +21,7 @@ fn observer_for_capacity(active: usize, handshakes: usize) -> CoreNativeRawSocks
     CoreNativeRawSocksObserver {
         test_fault: None,
         admission: OnceLock::new(),
-        record_capacity: active + handshakes,
-        state: Mutex::new(ObservationState::new(active, handshakes)),
+        history: SessionHistory::new(active, handshakes, active + handshakes),
         stop_at: OnceLock::new(),
         auth: OnceLock::new(),
         registry: Arc::default(),
@@ -39,6 +39,22 @@ fn observer_for_capacity(active: usize, handshakes: usize) -> CoreNativeRawSocks
 }
 
 impl CoreNativeRawSocksObserver {
+    fn memory_snapshot(&self) -> CoreNativeSocksMemorySnapshot {
+        self.history.memory_snapshot()
+    }
+
+    fn take_session(&self) -> Option<CoreNativeRawSocksSessionRecord> {
+        self.history.take_session()
+    }
+
+    fn drain_sessions(&self) -> Vec<CoreNativeRawSocksSessionRecord> {
+        self.history.drain_sessions()
+    }
+
+    fn session_totals(&self) -> statistics::CoreSessionTotals {
+        self.history.session_totals()
+    }
+
     fn record(&self, value: CoreNativeRawSocksSessionRecord) {
         self.record_session(value.id, value.admitted_at, value.peer_addr, value.report);
     }
@@ -63,6 +79,7 @@ fn record(id: usize) -> CoreNativeRawSocksSessionRecord {
     };
     CoreNativeRawSocksSessionRecord {
         id,
+        ingress: CoreSessionIngress::NativeStream,
         admitted_at: now,
         peer_addr: "127.0.0.1:12345".parse().unwrap(),
         report: AsyncRawSocksSessionReport {
@@ -161,6 +178,93 @@ fn writer_capture_preserves_submission_without_copying_disabled_session_details(
         observer.session_finished();
         assert_eq!(observer.snapshot().reports_completed, 1);
         assert_eq!(observer.drain_sessions().len(), limit);
+    }
+}
+
+#[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+#[test]
+fn portal_outcome_and_transport_diagnostics_remain_independent() {
+    use crate::native_socks_transport::NativeFrontendReport;
+    use crate::{VlessRawFailure, VlessRawFailureKind, VlessRawPhase};
+    use weneed_protocols::nowhere::QuicFlowReports;
+
+    for capacity in [0, 1, 16] {
+        let observer = observer_for_capacity(capacity, 0);
+        let outcomes = [
+            Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
+            Ok(AsyncRawSocksSessionTermination::Blocked),
+            Ok(AsyncRawSocksSessionTermination::Cancelled),
+            Ok(AsyncRawSocksSessionTermination::DirectionsClosed),
+            Err(AsyncSocksSessionError::Session(
+                crate::SocksSessionError::RelayIo {
+                    direction: crate::SocksRelayDirection::Uplink,
+                    operation: crate::SocksRelayOperation::Read,
+                    kind: io::ErrorKind::ConnectionReset,
+                },
+            )),
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let details = observer.started();
+            assert_eq!(details, capacity != 0);
+            let registration = observer.registry.register_with_report_details(details);
+            let id = registration.id();
+            if index == 1 {
+                // A failed outbound setup was converted to a Portal rejection.
+                let cause = VlessRawFailure::new(
+                    VlessRawPhase::Connect,
+                    VlessRawFailureKind::Io(io::ErrorKind::ConnectionRefused),
+                );
+                let facts = observer.registry.get(id).expect("live setup");
+                assert_eq!(facts.fail(cause), cause);
+            }
+            let mut report = AsyncRawSocksSessionReport::new_report();
+            report.set_result(outcome);
+            observer.completed(id, Instant::now(), ([127, 0, 0, 1], 10).into(), report);
+            drop(registration);
+            let current = observer.snapshot();
+            assert_eq!(current.active_sessions(), 0);
+            assert_eq!(current.reports_completed, index + 1);
+            if index == 3 {
+                assert_eq!(
+                    (
+                        current.directions_closed,
+                        current.blocked,
+                        current.cancelled,
+                        current.session_errors
+                    ),
+                    (2, 1, 1, 0),
+                    "capacity={capacity}"
+                );
+            }
+        }
+        let snapshot = observer.snapshot();
+        assert_eq!(snapshot.session_errors, 1);
+        assert_eq!(snapshot.records_dropped, if capacity == 1 { 4 } else { 0 });
+        let details = observer.drain_sessions();
+        assert_eq!(details.len(), capacity.min(outcomes.len()));
+        for (entry, outcome) in details.iter().zip(outcomes) {
+            assert_eq!(entry.ingress, CoreSessionIngress::NowhereQuic);
+            assert_eq!(
+                entry.report.result,
+                outcome.map_err(RawSessionFailure::Frontend)
+            );
+        }
+        if capacity == 16 {
+            assert_eq!(
+                details[1]
+                    .report
+                    .io
+                    .first_failure
+                    .expect("diagnostic")
+                    .phase,
+                VlessRawPhase::Connect,
+            );
+        }
+        assert_eq!(observer.session_totals().first_failures.groups().len(), 1);
+        assert_eq!(observer.snapshot().reports_completed, 5);
+        assert_eq!(observer.started(), capacity != 0);
+        observer.abandoned();
+        assert_eq!(observer.snapshot(), snapshot);
     }
 }
 

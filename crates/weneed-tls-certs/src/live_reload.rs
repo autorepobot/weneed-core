@@ -300,14 +300,20 @@ impl LiveReloadRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bus);
     }
 
-    pub(crate) fn emit_cert_reload(&self, target: &str, generation: u64) {
-        let bus = self
-            .event_bus
+    fn event_bus(&self) -> Option<Arc<weneed_platform_net::EventBus>> {
+        self.event_bus
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(bus) = bus {
-            let _ = bus.publish_certificate_reload(target, generation);
+            .clone()
+    }
+
+    pub(crate) fn emit_cert_reload(&self, target: &str, generation: u64) {
+        // Staged resource watchers can run before host publication. Their
+        // notifications must not evict history from the serving instance.
+        if let Some(permission) = self.issuance.permission()
+            && let Some(bus) = self.event_bus()
+        {
+            bus.publish_certificate_reload_with_grant(target, generation, permission);
         }
     }
 
@@ -357,9 +363,19 @@ impl LiveReloadRegistry {
 
     /// Atomically advances `serverClientAuthGen` and wakes all watching mTLS connections.
     pub fn advance_server_client_auth_gen(&self) -> u64 {
-        let next = self.server_client_auth_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.server_client_auth_watch.send(next);
+        let next = self.rotate_client_authority();
+        self.server_client_auth_watch.send_replace(next);
         next
+    }
+
+    fn rotate_client_authority(&self) -> u64 {
+        // Even a staged rotation must finish its counter update before
+        // activation can return and the handoff compares live authorities.
+        let (_access, published) = self.issuance.publication_state();
+        if published && let Some(bus) = self.event_bus() {
+            bus.advance_auth_boundary();
+        }
+        self.server_client_auth_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn server_cert_gen_handle(&self) -> Arc<AtomicU64> {
@@ -1512,8 +1528,10 @@ impl WatchedResource for LiveClientCertVerifier {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let next_gen = current.0.saturating_add(1);
                 *current = (next_gen, Arc::new(next));
+                // Publish the new verifier only after the old replay epoch is fenced.
+                let auth_gen = registry.rotate_client_authority();
                 drop(current);
-                let auth_gen = registry.advance_server_client_auth_gen();
+                registry.server_client_auth_watch.send_replace(auth_gen);
                 let _ = self.verifier_gen_tx.send(next_gen);
                 registry.emit_cert_reload("clientAuthCa", auth_gen);
                 Some(true)

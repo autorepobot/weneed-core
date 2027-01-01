@@ -501,7 +501,9 @@ impl CoreOwned {
             runtime_failure,
             cleanup_failures: cleanup_failures.into_boxed_slice(),
             cleanup_failures_truncated,
-            native_raw_socks: self.native_raw_report.clone(),
+            native_raw_socks: self.proxy_report(shared),
+            #[cfg(feature = "tun-tcp")]
+            tun_sessions: shared.and_then(CoreShared::tun_session_snapshot),
             native_vless_server: shared.and_then(CoreShared::vless_report),
             configured_network,
             dispatcher: self.dispatcher_report(),
@@ -557,6 +559,21 @@ impl CoreOwned {
             failures.push(CoreCleanupFailure::ApiShutdownPanicked);
         }
         failures
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) fn proxy_report(
+        &self,
+        shared: Option<&CoreShared>,
+    ) -> Option<CoreNativeRawSocksReport> {
+        self.native_raw_report
+            .clone()
+            .or_else(|| shared.and_then(CoreShared::cohosted_report).cloned())
+    }
+
+    #[cfg(not(feature = "tun-tcp"))]
+    pub(super) fn proxy_report(&self, _: Option<&CoreShared>) -> Option<CoreNativeRawSocksReport> {
+        self.native_raw_report.clone()
     }
 
     fn cancel_primary_services(&self) {

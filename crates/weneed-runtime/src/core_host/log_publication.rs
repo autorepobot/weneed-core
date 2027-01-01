@@ -9,6 +9,7 @@ use weneed_config_adapter::NativeLogLevel;
 
 pub(crate) struct StagedCore {
     pub(crate) instance: CoreInstance,
+    pub(super) echo_limits: Option<Box<crate::connection_budget::icmp::IcmpLimits>>,
     pub(super) quic_diagnostics: Vec<(NativeLogLevel, String)>,
     pub(super) nowhere_diagnostics: Vec<(NativeLogLevel, String)>,
 }
@@ -16,6 +17,11 @@ pub(crate) struct StagedCore {
 impl StagedCore {
     pub(crate) fn commit_generation(self) -> CoreInstance {
         let shared = &self.instance.shared;
+        // Failed preparation, startup and state promotion must not change the
+        // live instance. Publish all scopes together while retaining old owners.
+        if let Some(limits) = self.echo_limits {
+            shared.resource_budgets.icmp_budget().replace_limits(*limits);
+        }
         if let Some(log) = shared.log_runtime() {
             log.commit_activated();
             crate::log_runtime::set_active_log_runtime(&log);

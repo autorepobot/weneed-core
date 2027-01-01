@@ -15,6 +15,29 @@ use weneed_config_adapter::{CoreConfigPlan, NativeApiListenEndpoint};
 
 use crate::dns_inbound::DnsPlannedBindEndpoints;
 
+/// Resource requiring a stop before a replacement can start. No paths, addresses
+/// or configuration contents are included in the management receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoreReloadResource {
+    SharedDatagram,
+    Tun,
+    ApiListener,
+    RecoveryDatagram,
+    NonResumableListener,
+}
+
+impl std::fmt::Display for CoreReloadResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SharedDatagram => "overlapping shared UDP listener",
+            Self::Tun => "overlapping TUN device or associated listener",
+            Self::ApiListener => "incompatible management listener",
+            Self::RecoveryDatagram => "shared UDP listener needed for recovery",
+            Self::NonResumableListener => "non-resumable listener",
+        })
+    }
+}
+
 /// High-level cutover strategy required when transitioning from an older generation
 /// (active or draining) to a candidate generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +51,7 @@ pub(crate) enum ReloadOverlapKind {
     /// At least one shared-FD UDP/QUIC/WireGuard endpoint, TUN device, or non-stoppable
     /// active API endpoint collides; the older generation must stop completely before
     /// the candidate binds.
-    RequiresFullCutover,
+    RequiresFullCutover(CoreReloadResource),
 }
 
 /// Complete overlap assessment between an older generation and a candidate generation.
@@ -266,12 +289,12 @@ impl ReloadBindInventory {
             )
             || unix_sets_overlap(&self.unix_stoppable, &candidate.api_unix);
 
-        let kind = if udp_overlap
-            || tun_overlap
-            || api_handoff_incompatible
-            || (self.has_tun && stoppable_overlap)
-        {
-            ReloadOverlapKind::RequiresFullCutover
+        let kind = if udp_overlap {
+            ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::SharedDatagram)
+        } else if tun_overlap || (self.has_tun && stoppable_overlap) {
+            ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::Tun)
+        } else if api_handoff_incompatible {
+            ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::ApiListener)
         } else if stoppable_overlap {
             ReloadOverlapKind::StoppableOnly
         } else {
@@ -344,7 +367,7 @@ fn unix_sets_overlap(a: &[(Box<str>, bool)], b: &[(Box<str>, bool)]) -> bool {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    use super::{ReloadBindInventory, ReloadOverlapKind};
+    use super::{CoreReloadResource, ReloadBindInventory, ReloadOverlapKind};
 
     fn v4(port: u16) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::LOCALHOST, port))
@@ -385,7 +408,7 @@ mod tests {
         let mut candidate = ReloadBindInventory::default();
         candidate.extend_udp_shared_fd(&[v6_any(5353)]);
         let res = active.assess_overlap(&candidate);
-        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover);
+        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::SharedDatagram));
         assert!(!res.api_handoff_incompatible);
     }
 
@@ -413,7 +436,7 @@ mod tests {
             let mut next = current.clone();
             next.api_tcp_keys[0] = key;
             let change = current.assess_overlap(&next);
-            assert_eq!(change.kind, ReloadOverlapKind::RequiresFullCutover);
+            assert_eq!(change.kind, ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::ApiListener));
             assert!(change.api_handoff_incompatible);
         }
     }
@@ -425,7 +448,7 @@ mod tests {
         let mut candidate = ReloadBindInventory::default();
         candidate.api_tcp.push(v4_any(9090));
         let res = active.assess_overlap(&candidate);
-        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover);
+        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::ApiListener));
         assert!(res.api_handoff_incompatible);
     }
 
@@ -436,7 +459,7 @@ mod tests {
         let mut candidate = ReloadBindInventory::default();
         candidate.extend_tcp_stoppable(&[v4(9090)]);
         let res = active.assess_overlap(&candidate);
-        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover);
+        assert_eq!(res.kind, ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::ApiListener));
         assert!(res.api_handoff_incompatible);
 
         // Old business TCP -> new API TCP only needs stopping old business accept loops.
@@ -480,7 +503,7 @@ mod tests {
 
         let pending = old.assess_overlap_with_api_release(&next, || false);
         assert!(pending.api_handoff_incompatible);
-        assert_eq!(pending.kind, ReloadOverlapKind::RequiresFullCutover);
+        assert_eq!(pending.kind, ReloadOverlapKind::RequiresFullCutover(CoreReloadResource::ApiListener));
 
         let confirmed = old.assess_overlap_with_api_release(&next, || true);
         assert!(!confirmed.api_handoff_incompatible);

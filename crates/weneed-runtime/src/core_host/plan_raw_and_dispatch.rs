@@ -453,7 +453,7 @@ pub(super) fn prepare_inboundless_core_plan(
         .and_then(|og| prepare_inboundless_health_check(&config, og, &platform));
     let api_parts = prepare_core_api_plane(CoreApiPlaneInputs {
         config: &config,
-        event_bus: crate::api_runtime::current_or_new_event_bus(),
+        event_bus: crate::api_runtime::event_bus_for_config(&config),
         stats: Arc::clone(&stats),
         route_mode: Some(Arc::clone(&route_mode)),
         outbound_groups: outbound_groups.clone(),

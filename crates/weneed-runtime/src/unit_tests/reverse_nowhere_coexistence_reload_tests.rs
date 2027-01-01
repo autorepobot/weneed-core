@@ -29,6 +29,9 @@ use crate::{
     SocksHandshakePolicy, SocksListenerPolicy, SocksSessionPolicy,
 };
 
+#[path = "reverse_pool_ownership.rs"]
+mod reverse_pool_ownership;
+
 const IO_BOUND: Duration = Duration::from_secs(35);
 const LARGE_MUX_FRAME_LEN: usize = 20_480;
 

@@ -279,16 +279,7 @@ pub(super) async fn handle_h2_stream(
         return;
     }
     if head.grpc {
-        dispatch_grpc_rpc(
-            phys,
-            state,
-            conn_meta,
-            &head.request.path,
-            &head.request.body,
-            respond,
-            stop,
-        )
-        .await;
+        dispatch_grpc_rpc(phys, state, conn_meta, &head.request, respond, stop).await;
     } else {
         dispatch_http(
             phys,

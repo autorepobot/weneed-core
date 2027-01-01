@@ -37,6 +37,7 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 mod dial;
 mod endpoints;
+mod peer_options;
 mod x25519;
 
 pub(super) use dial::DialFieldPresence;
@@ -313,6 +314,8 @@ pub struct WireguardSettingsPlan {
     pub tcp_relay: bool,
     pub udp_relay: bool,
     pub icmp_relay: bool,
+    /// Concurrent routed echoes across all peers on this endpoint.
+    pub max_icmp_echo_tasks: super::IcmpEchoLimit,
     pub domain_resolver_tag: Option<Box<str>>,
     pub domain_resolver_id: Option<DnsResolverId>,
     pub endpoint_refresh_secs: u64,
@@ -470,6 +473,16 @@ pub(super) fn parse_wireguard_settings(
     let tcp_relay = optional_bool(&mut settings, "tcpRelay")?.unwrap_or(true);
     let udp_relay = optional_bool(&mut settings, "udpRelay")?.unwrap_or(true);
     let icmp_relay = optional_bool(&mut settings, "icmpRelay")?.unwrap_or(true);
+    let echo_limit_explicit = settings.get_exact("maxIcmpEchoTasks").is_some();
+    let max_icmp_echo_tasks =
+        super::IcmpEchoLimit::required(&mut settings, super::IcmpEchoLimit::ENDPOINT)?;
+    if echo_limit_explicit && (!accept_inbound || !icmp_relay) {
+        warnings.push(ConfigWarning {
+            path: settings.field_path("maxIcmpEchoTasks"),
+            message: "WireGuard maxIcmpEchoTasks is inactive without acceptInbound and icmpRelay"
+                .into(),
+        });
+    }
     if !tcp_relay && !udp_relay && !icmp_relay {
         return Err(invalid(
             settings.field_path("tcpRelay"),
@@ -608,6 +621,7 @@ pub(super) fn parse_wireguard_settings(
         tcp_relay,
         udp_relay,
         icmp_relay,
+        max_icmp_echo_tasks,
         domain_resolver_tag: domain_resolver_tag.map(String::into_boxed_str),
         domain_resolver_id: None,
         endpoint_refresh_secs,

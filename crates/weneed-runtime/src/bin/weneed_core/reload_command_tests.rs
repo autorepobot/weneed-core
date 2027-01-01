@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use super::{
-    CliReloadRequest, ReloadParseOutcome, parse_reload_command_line, tokenize_reload_args,
+    CliReloadRequest, CoreReloadPermissions, ReloadParseOutcome, parse_reload_command_line, tokenize_reload_args,
 };
 
 #[test]
@@ -35,6 +35,7 @@ fn joined_path_keeps_surrounding_controls_separate() {
             expected_gen: Some(7),
             discard_mutations: true,
             is_signal_reload: true,
+            permissions: CoreReloadPermissions::default(),
         })
     );
 }
@@ -75,6 +76,7 @@ fn single_segment_quotes_preserve_control_arguments() {
             expected_gen: Some(7),
             discard_mutations: true,
             is_signal_reload: false,
+            permissions: CoreReloadPermissions::default(),
         })
     );
     assert_eq!(
@@ -86,6 +88,8 @@ fn single_segment_quotes_preserve_control_arguments() {
 #[test]
 fn joined_segments_cannot_form_reload_controls() {
     for args in [
+        r#" "--allow-"'interruption'"#,
+        r#" '--allow-'"without-recovery""#,
         r#" "sig"'nal'"#,
         r#" 'discard'"Mutations""#,
         r#" "expectedGen="'7'"#,
@@ -100,11 +104,45 @@ fn joined_segments_cannot_form_reload_controls() {
 }
 
 #[test]
+fn reload_grants_are_exact_independent_and_per_command() {
+    for (args, interrupt, extra) in [
+        ("", false, false),
+        ("signal", false, false),
+        ("--allow-interruption", true, false),
+        ("--allow-without-recovery", false, true),
+        ("signal --allow-interruption", true, false),
+        ("--allow-without-recovery next.json --allow-interruption", true, true),
+        ("--allow-interruption --allow-without-recovery expectedGen=8", true, true),
+        ("signal", false, false),
+        ("", false, false),
+    ] {
+        let ReloadParseOutcome::Request(request) = parse_reload_command_line(args) else {
+            panic!("invalid command: {args}");
+        };
+        assert_eq!(request.permissions.allow_interruption, interrupt, "{args}");
+        assert_eq!(request.permissions.allow_without_recovery, extra, "{args}");
+        assert_eq!(request.is_default_signal_reload(), args == "signal");
+        assert!(!request.discard_mutations);
+        assert_eq!(request.expected_gen, args.contains("expectedGen=8").then_some(8));
+    }
+    for args in [
+        "--allow-interruption --allow-interruption",
+        "--allow-without-recovery --allow-without-recovery",
+        "--allow-interruption=false",
+        "--allow-without-recovery=true",
+    ] {
+        assert_eq!(parse_reload_command_line(args), ReloadParseOutcome::Malformed);
+    }
+}
+
+#[test]
 fn paths_resembling_reload_controls_stay_literal() {
     for (args, path) in [
         (r#" "signal"'.json'"#, "signal.json"),
         (r#" 'discardMutations'".json""#, "discardMutations.json"),
         (" ./signal", "./signal"),
+        (" ./--allow-interruption", "./--allow-interruption"),
+        (" ./--allow-without-recovery", "./--allow-without-recovery"),
         (" ./discardMutations", "./discardMutations"),
         (" ./expectedGen=7", "./expectedGen=7"),
         (
@@ -119,6 +157,7 @@ fn paths_resembling_reload_controls_stay_literal() {
                 expected_gen: None,
                 discard_mutations: false,
                 is_signal_reload: false,
+                permissions: CoreReloadPermissions::default(),
             }),
             "{args:?}"
         );

@@ -296,6 +296,7 @@ mod udp_echo {
                     },
                     effective_target: request.logical,
                     outbound_kind: ServerUdpOutboundKind::Proxy {
+                        group_cancel: None,
                         supports_multi_target: true,
                         assoc_mode: UdpAssociationMode::Auto,
                     },

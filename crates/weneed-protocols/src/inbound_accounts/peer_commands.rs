@@ -69,12 +69,30 @@ impl<T: Send + 'static> EndpointPeerCommand<T> {
     ///
     /// # Errors
     /// Failure before admission, an expired wait, or a lost result.
-    #[cfg(feature = "experimental-vless-raw-async")]
     pub async fn execute_with<G, F, R>(
         self,
         authorize: impl FnOnce() -> Option<G> + Send + 'static,
         accepted: impl FnOnce() -> F,
     ) -> Result<R, InboundAccountError>
+    where
+        G: Fn() -> (u64, bool),
+        F: FnOnce(Result<(u64, bool, T), InboundAccountError>) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.queue_with(authorize, accepted)?.await
+    }
+
+    /// Queue the edit synchronously and return a bounded wait for its result.
+    /// Dropping this wait leaves the device's completion handler in charge.
+    ///
+    /// # Errors
+    /// Rejects an edit before acceptance if no device command slot is available.
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub fn queue_with<G, F, R>(
+        self,
+        authorize: impl FnOnce() -> Option<G> + Send + 'static,
+        accepted: impl FnOnce() -> F,
+    ) -> Result<impl Future<Output = Result<R, InboundAccountError>> + Send, InboundAccountError>
     where
         G: Fn() -> (u64, bool),
         F: FnOnce(Result<(u64, bool, T), InboundAccountError>) -> R + Send + 'static,
@@ -100,11 +118,14 @@ impl<T: Send + 'static> EndpointPeerCommand<T> {
                 }
             },
         )?;
-        match tokio::time::timeout(RECEIPT_TIMEOUT, receiver).await {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(_)) => Err(InboundAccountError::DeviceReceiptLost),
-            Err(_) => Err(InboundAccountError::DeviceTimedOut),
-        }
+        let deadline = tokio::time::Instant::now() + RECEIPT_TIMEOUT;
+        Ok(async move {
+            match tokio::time::timeout_at(deadline, receiver).await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(_)) => Err(InboundAccountError::DeviceReceiptLost),
+                Err(_) => Err(InboundAccountError::DeviceTimedOut),
+            }
+        })
     }
 
     /// The disabled device backend cannot claim a generation or submit work.
@@ -122,20 +143,21 @@ impl<T: Send + 'static> EndpointPeerCommand<T> {
     }
 
     /// The disabled backend never reserves a device slot.
+    ///
+    /// # Errors
+    /// Always returns an unsupported-operation error.
     #[cfg(not(feature = "experimental-vless-raw-async"))]
-    pub fn execute_with<G, F, R>(
+    pub fn queue_with<G, F, R>(
         self,
         _authorize: impl FnOnce() -> Option<G> + Send + 'static,
         _accepted: impl FnOnce() -> F,
-    ) -> std::future::Ready<Result<R, InboundAccountError>>
+    ) -> Result<std::future::Ready<Result<R, InboundAccountError>>, InboundAccountError>
     where
         G: Fn() -> (u64, bool),
         F: FnOnce(Result<(u64, bool, T), InboundAccountError>) -> R + Send + 'static,
         R: Send + 'static,
     {
-        std::future::ready(Err(InboundAccountError::Unsupported(
-            "WireGuard runtime unavailable",
-        )))
+        Err(InboundAccountError::Unsupported("WireGuard runtime unavailable"))
     }
 }
 

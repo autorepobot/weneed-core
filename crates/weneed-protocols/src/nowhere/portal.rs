@@ -294,6 +294,7 @@ impl TcpHandshake<'_> {
             report,
         )
         .await
+        .outcome
     }
 
     async fn serve_plain_tls(
@@ -392,5 +393,6 @@ impl TcpHandshake<'_> {
             report,
         )
         .await
+        .outcome
     }
 }

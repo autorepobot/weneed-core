@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #[cfg(feature = "udp-relay")]
+mod associations;
+#[cfg(feature = "udp-relay")]
+mod claims;
+#[cfg(feature = "udp-relay")]
+mod dns;
+#[cfg(feature = "udp-relay")]
 mod full_cone;
 
 #[cfg(feature = "udp-relay")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +26,8 @@ use super::super::stack::{
     AcceptedWgIcmpEcho, AcceptedWgTcpFlow, AcceptedWgUdpFlow, WgStackAcceptedReceivers,
 };
 use super::admission::{AdmittedPeer, FlowKind};
+#[cfg(feature = "udp-relay")]
+use super::udp_route::{Dedicated, DedicatedPacket, UploadPath};
 use super::types::{
     DEFAULT_ICMP_TIMEOUT, WgIcmpRouteRequest, WgIcmpRouteTarget,
     WireguardEndpointRuntime, WireguardStartServices,
@@ -151,14 +159,33 @@ impl WireguardEndpointRuntime {
             },
         ));
         let icmp = Arc::clone(self);
-        tasks.spawn(super::flow_tasks::serve(
+        tasks.spawn(super::flow_tasks::serve_echoes(
             accepted.icmp,
             stop.clone(),
             parent_cancel.clone(),
+            #[cfg(feature = "udp-relay")]
+            Arc::clone(icmp.echo_budget()),
             move |flow, cancel| {
+                if !icmp.plan.settings.icmp_relay {
+                    return None;
+                }
+                let AdmittedPeer {
+                    account_id, name, policy, capacity, ..
+                } = icmp.admit_inbound_peer(
+                    flow.peer_id, flow.src_ip, cancel, FlowKind::Icmp,
+                ).ok()?;
                 let ep = Arc::clone(&icmp);
                 let services = Arc::clone(&svc);
-                async move { ep.handle_inbound_icmp(flow, services, cancel).await }
+                let principal = weneed_routing_core::InboundPrincipal::authenticated(
+                    weneed_routing_core::OwnedInboundUser::Account {
+                        protocol: weneed_routing_core::AccountProtocol::Wireguard,
+                        account_id,
+                        name,
+                    },
+                );
+                Some(((policy, capacity), move |cancel| async move {
+                    ep.handle_inbound_icmp(flow, services, cancel, principal).await;
+                }))
             },
         ));
     }
@@ -308,13 +335,20 @@ impl WireguardEndpointRuntime {
     }
 
     #[cfg(feature = "udp-relay")]
+    fn count_udp_rejection(&self) {
+        self.capacity_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "udp-relay")]
     pub(super) async fn handle_inbound_udp(
         self: &Arc<Self>,
         flow: AcceptedWgUdpFlow,
         svc: Arc<WireguardStartServices>,
         flow_cancel: CancellationToken,
     ) {
-        type Destinations = crate::udp_hooks::RelaySet<SocketAddr, Vec<u8>, bool>;
+        type Target = (SocketAddr, u64);
+        type Destinations = crate::udp_hooks::RelaySet<Target, DedicatedPacket, (Target, bool)>;
+        type Leases = HashMap<Target, Arc<crate::udp_hooks::UdpTargetLease>>;
         let Some(udp_dispatcher) = svc.udp_dispatcher.clone() else {
             return;
         };
@@ -339,11 +373,22 @@ impl WireguardEndpointRuntime {
         );
 
         let mut destinations = Destinations::new();
-        let start_destination = |relays: &mut Destinations, dst_addr, packet| {
+        let mut leases = Leases::new();
+        let targets = crate::udp_hooks::destinations::Destinations::new(self.resource_budgets.clone());
+        let slots = crate::udp_hooks::slots::AssociationSlots::new();
+        let reserve = || slots.acquire(|_| self.reserve_flow(FlowKind::Udp)).ok();
+        let start_destination = |relays: &mut Destinations, aliases: &mut Leases, key: Target, packet| {
+            let Some(slot) = reserve() else {
+                self.count_udp_rejection();
+                return;
+            };
+            let (dst_addr, _) = key;
+            let Ok(alias) = udp_dispatcher.udp_target_lease(dst_addr.ip()) else { return };
             let (tx, mut rx) = tokio::sync::mpsc::channel(64);
             if tx.try_send(packet).is_err() {
                 return;
             }
+            let targets = targets.clone();
             let dispatcher = Arc::clone(&udp_dispatcher);
             let service = Arc::clone(&svc);
             let endpoint = Arc::clone(self);
@@ -353,9 +398,15 @@ impl WireguardEndpointRuntime {
             let admission = Arc::clone(&admitted);
             let replies = reply_sink.clone();
             let cancel = flow_cancel.clone();
-            relays.spawn(dst_addr, tx, async move {
-                endpoint.run_udp_dest_relay(
+            if let Some(lease) = &alias {
+                aliases.insert(key, Arc::clone(lease));
+            }
+            relays.spawn(key, tx, async move {
+                let _slot = slot;
+                let expired = endpoint.run_udp_dest_relay(
                     dst_addr,
+                    alias.as_deref(),
+                    &targets,
                     flow_source,
                     &mut rx,
                     &dispatcher,
@@ -368,16 +419,15 @@ impl WireguardEndpointRuntime {
                     handshake_timeout,
                     idle_timeout,
                     &cancel,
-                ).await
+                ).await;
+                (key, expired)
             });
         };
         let mut fc_fallback_dests: HashSet<SocketAddr> = HashSet::new();
-        let mut fc_checked_dests: HashSet<SocketAddr> = HashSet::new();
-        let mut dest_tracker =
-            weneed_platform_net::connection_budget::UdpDestinationTracker::new(self.resource_budgets.clone());
-        let mut full_cone = crate::udp_hooks::RelaySet::<(), (SocketAddr, Vec<u8>), bool>::new();
+        let mut fallback_epoch = udp_dispatcher.udp_route_epoch();
+        let mut full_cone = associations::Associations::new(targets.clone());
         let (fc_fallback_tx, mut fc_fallback_rx) =
-            tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(32);
+            tokio::sync::mpsc::channel::<full_cone::Fallback>(32);
         let mut last_active = tokio::time::Instant::now();
 
         loop {
@@ -390,19 +440,27 @@ impl WireguardEndpointRuntime {
                 biased;
                 () = flow_cancel.cancelled() => break,
                 ended = destinations.completed() => {
+                    if let Some((key, expired)) = ended {
+                        if leases.remove(&key).is_some() && key.1 == fallback_epoch {
+                            fc_fallback_dests.remove(&key.0);
+                        }
+                        if expired && full_cone.is_empty() && destinations.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                ended = full_cone.completed() => {
                     if ended == Some(true) && full_cone.is_empty() && destinations.is_empty() {
                         break;
                     }
                 }
-                ended = full_cone.completed() => {
-                    if ended == Some(true) && destinations.is_empty() {
-                        break;
+                Some((dst, payload, epoch, alias)) = fc_fallback_rx.recv() => {
+                    if epoch != udp_dispatcher.udp_route_epoch() || alias.is_some_and(|lease| !lease.is_current()) {
+                        continue;
                     }
-                }
-                Some((dst, payload)) = fc_fallback_rx.recv() => {
                     fc_fallback_dests.insert(dst);
-                    if let Some(packet) = destinations.offer(dst, payload) {
-                        start_destination(&mut destinations, dst, packet);
+                    if let Some(packet) = destinations.offer((dst, epoch), DedicatedPacket::FromWriter(payload)) {
+                        start_destination(&mut destinations, &mut leases, (dst, epoch), packet);
                     }
                 }
                 () = tokio::time::sleep_until(sleep_deadline), if outer_idle_active => break,
@@ -410,138 +468,76 @@ impl WireguardEndpointRuntime {
                     let Some(dgram) = pkt else { break };
                     last_active = tokio::time::Instant::now();
                     let dst_addr = dgram.dst;
-                    if !dest_tracker.allow_or_insert(
-                        weneed_platform_net::connection_budget::UdpDestKey::from_ip(
-                            dst_addr.ip(),
-                            dst_addr.port(),
-                        ),
-                    ) {
-                        continue;
+                    let epoch = udp_dispatcher.udp_route_epoch();
+                    if epoch != fallback_epoch {
+                        fc_fallback_dests.clear();
+                        fallback_epoch = epoch;
                     }
-                    if destinations.contains(dst_addr) {
-                        if let Some(payload) = destinations.offer(dst_addr, dgram.payload) {
-                            let packet = if fc_fallback_dests.contains(&dst_addr) {
-                                payload
-                            } else if let Some((_, packet)) = full_cone.offer((), (dst_addr, payload)) {
-                                packet
-                            } else {
-                                continue;
-                            };
-                            start_destination(&mut destinations, dst_addr, packet);
+                    let key = (dst_addr, epoch);
+                    if leases.get(&key).is_some_and(|lease| !lease.is_current()) {
+                        leases.remove(&key);
+                        destinations.retire_input(key);
+                        fc_fallback_dests.remove(&dst_addr);
+                    }
+                    if !use_full_cone || fc_fallback_dests.contains(&dst_addr) || destinations.contains(key) {
+                        if let Some(payload) = destinations.offer(key, DedicatedPacket::Incoming(dgram.payload)) {
+                            start_destination(&mut destinations, &mut leases, key, payload);
                         }
                         continue;
                     }
-
-                    if use_full_cone
-                        && !fc_fallback_dests.contains(&dst_addr)
-                        && !fc_checked_dests.contains(&dst_addr)
-                    {
-                        let plan_req = self.udp_route_request(
-                            Destination::new(Network::Udp, Host::Ip(dst_addr.ip()), dst_addr.port()),
-                            flow_source, &account_id, &peer_name, dgram.payload.clone(),
-                            Instant::now() + handshake_timeout,
-                        );
-                        let pre = tokio::select! {
-                            biased;
-                            () = flow_cancel.cancelled() => break,
-                            res = udp_dispatcher.plan_server_udp_route(plan_req, &flow_cancel) => res,
-                        };
-                        match pre {
-                            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
-                                fc_fallback_dests.insert(dst_addr);
-                            }
-                            Err(UdpDispatchError::Dispatch(
-                                TcpDispatchError::RouteRejected
-                                | TcpDispatchError::RouteDropped,
-                            )) => {
-                                continue;
-                            }
-                            _ => {
-                                fc_checked_dests.insert(dst_addr);
-                            }
+                    let dest = Destination::new(Network::Udp, Host::Ip(dst_addr.ip()), dst_addr.port());
+                    let Some(deadline) = Instant::now().checked_add(handshake_timeout) else {
+                        continue;
+                    };
+                    let request = crate::udp_hooks::UdpFullConeOpenRequest {
+                        logical: dest.clone(),
+                        raw_target: Some(dst_addr),
+                        mapping: udp_nat.mapping,
+                        filtering: udp_nat.filtering,
+                        deadline,
+                        scope: None,
+                        source: Some(flow_source),
+                        inbound: Some(Arc::clone(&self.identity)),
+                        principal: super::udp_route::principal(&account_id, &peer_name),
+                        dns: None,
+                        initial_payload: None,
+                        dscp: None,
+                    };
+                    let run = |open, incoming| {
+                        let dispatcher = Arc::clone(&udp_dispatcher);
+                        let endpoint = Arc::clone(self);
+                        let services = Arc::clone(&svc);
+                        let account = account_id.clone();
+                        let name = peer_name.clone();
+                        let policy = user_policy.clone();
+                        let admission = Arc::clone(&admitted);
+                        let replies = reply_sink.clone();
+                        let fallback = fc_fallback_tx.clone();
+                        let stop = flow_cancel.clone();
+                        async move {
+                            endpoint.run_full_cone_relay(
+                                open, dest, flow_source, incoming, &dispatcher, &services,
+                                &account, &name, policy.as_deref(), &admission, &replies,
+                                &fallback, &stop,
+                            ).await
                         }
+                    };
+                    let dispatched = tokio::select! {
+                        biased;
+                        () = flow_cancel.cancelled() => break,
+                        result = full_cone.offer(
+                            &udp_dispatcher, request, dgram.payload, &flow_cancel, reserve, run,
+                        ) => result,
+                    };
+                    // Refusal and setup errors do not authorize fallback.
+                    match dispatched {
+                        Ok(Some(payload)) => {
+                            fc_fallback_dests.insert(dst_addr);
+                            start_destination(&mut destinations, &mut leases, key, DedicatedPacket::Incoming(payload));
+                        }
+                        Err(UdpDispatchError::MappingCapacity) => self.count_udp_rejection(),
+                        Ok(None) | Err(_) => {}
                     }
-
-                    if use_full_cone && !fc_fallback_dests.contains(&dst_addr) {
-                        if !full_cone.is_empty() {
-                            if let Some((dst, retry)) = full_cone.offer((), (dst_addr, dgram.payload)) {
-                                fc_fallback_dests.insert(dst);
-                                start_destination(&mut destinations, dst, retry);
-                            }
-                            continue;
-                        }
-                        let dest = Destination::new(Network::Udp, Host::Ip(dst_addr.ip()), dst_addr.port());
-                        let deadline = Instant::now() + handshake_timeout;
-                        let fc_open_res = tokio::select! {
-                            biased;
-                            () = flow_cancel.cancelled() => break,
-                            res = udp_dispatcher.open_full_cone_udp(
-                                Arc::clone(&udp_dispatcher),
-                                crate::udp_hooks::UdpFullConeOpenRequest {
-                                    logical: dest.clone(),
-                                    raw_target: Some(dst_addr),
-                                    mapping: udp_nat.mapping,
-                                    filtering: udp_nat.filtering,
-                                    deadline,
-                                    scope: None,
-                                    source: Some(flow_source),
-                                    inbound: Some(Arc::clone(&self.identity)),
-                                    principal: super::udp_route::principal(&account_id, &peer_name),
-                                    dns: None,
-                                    initial_payload: Some(dgram.payload.as_slice()),
-                                    dscp: None,
-                                },
-                                &flow_cancel,
-                            ) => res,
-                        };
-                        match fc_open_res {
-                            Ok(open) => {
-                                let (fc_in_tx, fc_in_rx) =
-                                    tokio::sync::mpsc::channel::<(SocketAddr, Vec<u8>)>(256);
-                                if fc_in_tx.try_send((dst_addr, dgram.payload)).is_err() {
-                                    continue;
-                                }
-                                let udp_d = Arc::clone(&udp_dispatcher);
-                                let ep_c = Arc::clone(self);
-                                let svc_c = Arc::clone(&svc);
-                                let acct = account_id.clone();
-                                let pname = peer_name.clone();
-                                let upol = user_policy.clone();
-                                let adm = Arc::clone(&admitted);
-                                let reply_c = reply_sink.clone();
-                                let fb_c = fc_fallback_tx.clone();
-                                let fc = flow_cancel.clone();
-                                full_cone.spawn((), fc_in_tx, async move {
-                                    ep_c.run_full_cone_relay(
-                                        open,
-                                        dest,
-                                        flow_source,
-                                        fc_in_rx,
-                                        &udp_d,
-                                        &svc_c,
-                                        &acct,
-                                        &pname,
-                                        upol.as_deref(),
-                                        &adm,
-                                        &reply_c,
-                                        &fb_c,
-                                        &fc,
-                                    )
-                                    .await
-                                });
-                                continue;
-                            }
-                            Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
-                                // Fall through to per-dest relay so this dst_addr goes to DnsIntercept
-                                // without preventing later non-DNS destinations from using Full-Cone.
-                            }
-                            Err(_) => {
-                                continue;
-                            }
-                        }
-                    }
-
-                    start_destination(&mut destinations, dst_addr, dgram.payload);
                 }
             }
         }
@@ -555,12 +551,12 @@ impl WireguardEndpointRuntime {
         clippy::too_many_arguments,
         reason = "the association borrows its peer policy, counters and response channels"
     )]
-    pub(super) async fn run_full_cone_relay(
+    async fn run_full_cone_relay(
         &self,
         mut open: UdpFullConeOpen,
         first_dest: Destination,
         flow_source: SocketAddr,
-        mut rx: tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+        mut rx: tokio::sync::mpsc::Receiver<full_cone::Upload>,
         udp_dispatcher: &Arc<dyn UdpDispatcher>,
         svc: &WireguardStartServices,
         account_id: &str,
@@ -568,7 +564,7 @@ impl WireguardEndpointRuntime {
         user_policy: Option<&str>,
         admitted: &AdmittedPolicySession,
         reply_sink: &crate::wireguard::stack::WgInboundUdpReply,
-        fallback_tx: &tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>,
+        fallback_tx: &tokio::sync::mpsc::Sender<full_cone::Fallback>,
         flow_cancel: &CancellationToken,
     ) -> bool {
         let idle_timeout = self.resolve_udp_idle_timeout(
@@ -654,8 +650,10 @@ impl WireguardEndpointRuntime {
     pub(super) async fn run_udp_dest_relay(
         &self,
         dst_addr: SocketAddr,
+        alias: Option<&crate::udp_hooks::UdpTargetLease>,
+        targets: &crate::udp_hooks::destinations::Destinations,
         flow_source: SocketAddr,
-        rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+        rx: &mut tokio::sync::mpsc::Receiver<DedicatedPacket>,
         udp_dispatcher: &Arc<dyn UdpDispatcher>,
         svc: &WireguardStartServices,
         account_id: &str,
@@ -667,6 +665,7 @@ impl WireguardEndpointRuntime {
         idle_timeout: Option<Duration>,
         flow_cancel: &CancellationToken,
     ) -> bool {
+        let current = || alias.is_none_or(crate::udp_hooks::UdpTargetLease::is_current);
         let dest = Destination::new(Network::Udp, Host::Ip(dst_addr.ip()), dst_addr.port());
         let first_pkt = tokio::select! {
             biased;
@@ -676,17 +675,21 @@ impl WireguardEndpointRuntime {
                 None => return false,
             },
         };
+        if !current() {
+            return false;
+        }
         let request = self.udp_route_request(
-            dest.clone(), flow_source, account_id, peer_name, first_pkt.clone(),
+            dest.clone(), flow_source, account_id, peer_name, first_pkt.bytes().to_vec(),
             Instant::now() + handshake_timeout,
         );
         let open_res = tokio::select! {
             biased;
             () = flow_cancel.cancelled() => return false,
-            opened = super::udp_route::open(udp_dispatcher.as_ref(), request, flow_cancel) => opened,
+            opened = super::udp_route::open(udp_dispatcher.as_ref(), request, targets, flow_cancel) => opened,
         };
         let mut idle_expired = false;
         match open_res {
+            Err(UdpDispatchError::MappingCapacity) => self.count_udp_rejection(),
             Err(UdpDispatchError::Dispatch(TcpDispatchError::DnsIntercept)) => {
                 let hijack = svc
                     .dns_hijack
@@ -695,8 +698,11 @@ impl WireguardEndpointRuntime {
                 if let Some(hijack) = hijack
                     && let Ok(dns) = hijack.for_inbound(Arc::clone(&self.identity))
                 {
-                    let mut up_bytes = 0u64;
-                    let mut down_bytes = 0u64;
+                    let key = weneed_platform_net::connection_budget::UdpDestKey::from_destination(&dest);
+                    let Some(admission) = Dedicated::reserve(targets, key) else {
+                        self.count_udp_rejection();
+                        return false;
+                    };
                     let user_ref = StatsUserRef::Account {
                         protocol: weneed_routing_core::AccountProtocol::Wireguard,
                         account_id,
@@ -704,82 +710,26 @@ impl WireguardEndpointRuntime {
                     };
                     if self.stats.is_enabled() {
                         self.stats.record_dispatch(
-                            Some(&self.plan.tag),
-                            None,
-                            Some(user_ref),
-                            Some(flow_source.ip()),
+                            Some(&self.plan.tag), None, Some(user_ref), Some(flow_source.ip()),
                         );
                     }
-                    let mut cur = Some(first_pkt);
-                    let mut last_active = tokio::time::Instant::now();
-                    loop {
-                        let pkt = if let Some(p) = cur.take() {
-                            p
-                        } else {
-                            let sleep_deadline = idle_timeout
-                                .and_then(|d| last_active.checked_add(d))
-                                .unwrap_or_else(|| {
-                                    tokio::time::Instant::now() + Duration::from_hours(24)
-                                });
-                            tokio::select! {
-                                biased;
-                                () = flow_cancel.cancelled() => break,
-                                () = tokio::time::sleep_until(sleep_deadline), if idle_timeout.is_some() => {
-                                    idle_expired = true;
-                                    break;
-                                }
-                                nxt = rx.recv() => match nxt {
-                                    Some(p) => p,
-                                    None => break,
-                                }
-                            }
-                        };
-                        if let Some(limiter) = admitted.rate_limiter()
-                            && limiter.try_consume_udp_upload(pkt.len()).is_err()
-                        {
-                            continue;
-                        }
-                        up_bytes = up_bytes.saturating_add(pkt.len() as u64);
-                        last_active = tokio::time::Instant::now();
-                        let sniff_protocol = weneed_routing_core::sniff_udp_datagram(
-                            &pkt,
-                            weneed_routing_core::SniffProtocolMask::ALL,
-                        )
-                        .filter(|m| m.protocol == weneed_routing_core::SniffProtocol::Dns)
-                        .map(|m| m.protocol);
-                        let ctx = weneed_dns::tun_dns::DnsHijackContext {
-                            source: Some(flow_source),
-                            target_port: Some(dst_addr.port()),
-                            source_rewritten: false,
-                            inbound_user: Some(weneed_routing_core::OwnedInboundUser::Account {
-                                protocol: weneed_routing_core::AccountProtocol::Wireguard,
-                                account_id: Box::from(account_id),
-                                name: Box::from(peer_name),
-                            }),
-                            inbound_route_id: None,
-                            sniff_protocol,
-                            capture_domain: None,
-                        };
-                        if let Some(reply) = dns
-                            .query_datagram_with_context(ctx, &pkt, flow_cancel)
-                            .await
-                        {
-                            if let Some(limiter) = admitted.rate_limiter()
-                                && limiter.try_consume_udp_download(reply.len()).is_err()
-                            {
-                                continue;
-                            }
-                            if reply_sink
-                                .send_reply(dst_addr, flow_source, reply.clone())
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            down_bytes = down_bytes.saturating_add(reply.len() as u64);
-                            last_active = tokio::time::Instant::now();
-                        }
-                    }
+                    let exchange = dns::Exchange {
+                        source: flow_source,
+                        target: dst_addr,
+                        user: weneed_routing_core::OwnedInboundUser::Account {
+                            protocol: weneed_routing_core::AccountProtocol::Wireguard,
+                            account_id: Box::from(account_id),
+                            name: Box::from(peer_name),
+                        },
+                        alias,
+                        replies: reply_sink,
+                        limiter: admitted.rate_limiter().map(Arc::as_ref),
+                        stop: flow_cancel,
+                        idle: idle_timeout,
+                    };
+                    let (up_bytes, down_bytes, expired) =
+                        exchange.transfer(&dns, admission, first_pkt, rx, || self.count_udp_rejection()).await;
+                    idle_expired = expired;
                     self.stats.record_bytes(
                         Some(&self.plan.tag),
                         None,
@@ -789,7 +739,7 @@ impl WireguardEndpointRuntime {
                     );
                 }
             }
-            Ok(open) => {
+            Ok((open, mut destination)) => {
                 let Some(conn) = open.connection else {
                     return false;
                 };
@@ -838,14 +788,19 @@ impl WireguardEndpointRuntime {
                 let (mut reader, mut writer) = conn.split();
                 let mut up_bytes = 0u64;
                 let mut down_bytes = 0u64;
-                if admitted
-                    .rate_limiter()
-                    .is_none_or(|l| l.try_consume_udp_upload(first_pkt.len()).is_ok())
-                {
-                    if writer.send(&first_pkt).await.is_err() {
+                if !current() {
+                    rx.close();
+                    drop(reader);
+                    writer.retire(flow_cancel).await;
+                    return false;
+                }
+                let limiter = admitted.rate_limiter().map(Arc::as_ref);
+                if let Some(grant) = destination.packet(&first_pkt, limiter, || self.count_udp_rejection()) {
+                    let upload = UploadPath::Dedicated.submit(grant, writer.send(first_pkt.bytes()));
+                    if upload.await.is_err() {
                         return false;
                     }
-                    up_bytes = up_bytes.saturating_add(first_pkt.len() as u64);
+                    up_bytes = up_bytes.saturating_add(first_pkt.bytes().len() as u64);
                 }
                 let mut last_active = tokio::time::Instant::now();
                 loop {
@@ -863,20 +818,25 @@ impl WireguardEndpointRuntime {
                         }
                         nxt = rx.recv() => {
                             let Some(pkt) = nxt else { break };
-                            if let Some(limiter) = admitted.rate_limiter()
-                                && limiter.try_consume_udp_upload(pkt.len()).is_err()
-                            {
-                                continue;
-                            }
-                            if writer.send(&pkt).await.is_err() {
+                            if !current() {
                                 break;
                             }
-                            up_bytes = up_bytes.saturating_add(pkt.len() as u64);
+                            let Some(grant) = destination.packet(&pkt, limiter, || self.count_udp_rejection()) else {
+                                continue;
+                            };
+                            let upload = UploadPath::Dedicated.submit(grant, writer.send(pkt.bytes()));
+                            if upload.await.is_err() {
+                                break;
+                            }
+                            up_bytes = up_bytes.saturating_add(pkt.bytes().len() as u64);
                             last_active = tokio::time::Instant::now();
                         }
                         res = reader.recv() => {
                             match res {
                                 Ok(pkt) => {
+                                    if !current() {
+                                        break;
+                                    }
                                     if let Some(limiter) = admitted.rate_limiter()
                                         && limiter.try_consume_udp_download(pkt.len()).is_err()
                                     {
@@ -914,23 +874,11 @@ impl WireguardEndpointRuntime {
         echo: AcceptedWgIcmpEcho,
         svc: Arc<WireguardStartServices>,
         flow_cancel: CancellationToken,
+        principal: weneed_routing_core::InboundPrincipal,
     ) {
-        if !self.plan.settings.icmp_relay {
+        if flow_cancel.is_cancelled() {
             return;
         }
-        let Ok(AdmittedPeer {
-            account_id, name: peer_name, control: _, policy: _admitted, capacity: _capacity,
-        }) = self.admit_inbound_peer(echo.peer_id, echo.src_ip, flow_cancel.clone(), FlowKind::Icmp)
-        else {
-            return;
-        };
-        let principal = weneed_routing_core::InboundPrincipal::authenticated(
-            weneed_routing_core::OwnedInboundUser::Account {
-                protocol: weneed_routing_core::AccountProtocol::Wireguard,
-                account_id,
-                name: peer_name,
-            },
-        );
         let deadline = Instant::now() + DEFAULT_ICMP_TIMEOUT;
         let target = svc
             .icmp_router
@@ -944,6 +892,9 @@ impl WireguardEndpointRuntime {
                 cancel: &flow_cancel,
             })
             .await;
+        if flow_cancel.is_cancelled() || Instant::now() >= deadline {
+            return;
+        }
         let Some(local_stack) = self
             .stack_handle
             .lock()
@@ -999,13 +950,15 @@ impl WireguardEndpointRuntime {
                                     identifier: echo.id,
                                     sequence: echo.seq,
                                     payload: echo.payload,
-                                    timeout: DEFAULT_ICMP_TIMEOUT,
+                                    timeout: deadline.saturating_duration_since(Instant::now()),
                                     explicit_outbound: None,
                                     dscp: echo.dscp,
                                 },
                                 &flow_cancel,
                             )
                             .await
+                        && !flow_cancel.is_cancelled()
+                        && Instant::now() < deadline
                     {
                         let _ = local_stack
                             .send_icmp_echo_reply(

@@ -23,6 +23,8 @@ use crate::inbound::InboundServices;
 use crate::{CoreVlessClientConfig, PlatformNetwork, PolicyEnforcer, SocksSessionPolicy};
 
 mod scope;
+mod traffic;
+pub use traffic::{ClaimFence, PoolActivity, PoolLease};
 #[cfg(test)]
 mod tests;
 pub use scope::{ReverseReloadHandoffGuard, current_reverse_handoff, enter_reverse_reload_handoff};
@@ -50,6 +52,11 @@ pub trait ReversePoolHandle: Send + Sync + 'static {
     /// Returns an underlying Portal `ReverseIoRuntime` when this handle participates in sibling
     /// Portal reactor sharing.
     fn portal_io_runtime(&self) -> Option<Arc<ReverseIoRuntime>> {
+        None
+    }
+
+    /// Work admitted through this generation's view of a reusable pool.
+    fn activity(&self) -> Option<&PoolActivity> {
         None
     }
 
@@ -137,9 +144,21 @@ impl ReverseTransaction {
 #[derive(Default)]
 struct OwnedPools {
     entries: HashMap<PoolKey, Arc<dyn ReversePoolHandle>>,
+    // A transfer moves physical ownership, never responsibility for the
+    // originating generation's already accepted requests.
+    transferred: Vec<PoolActivity>,
 }
 
 impl OwnedPools {
+    fn activities(&self) -> impl Iterator<Item = &PoolActivity> {
+        self.entries.values().filter_map(|handle| handle.activity())
+    }
+
+    fn busy(&self) -> bool {
+        self.activities().any(PoolActivity::busy)
+            || self.transferred.iter().any(PoolActivity::local_busy)
+    }
+
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -221,7 +240,12 @@ impl State {
     fn adopt(&mut self, previous: &mut OwnedPools) -> Vec<Box<dyn Any + Send>> {
         let pending = std::mem::take(&mut self.pending);
         for (key, handle) in pending.reused {
-            previous.entries.remove(&key);
+            if let Some(prior) = previous.entries.remove(&key)
+                && let Some(activity) = prior.activity()
+            {
+                activity.transfer();
+                previous.transferred.push(activity.clone());
+            }
             self.owned.entries.insert(key, handle);
         }
         let mut obsolete = Vec::new();
@@ -252,6 +276,38 @@ impl ActiveReversePools {
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Includes local claims on transferred pools and all users of pools still owned.
+    #[must_use]
+    pub fn has_work(&self) -> bool {
+        self.lock().owned.busy()
+    }
+
+    /// An interrupt grant is local to the current generation. At capacity
+    /// also prevent new work from racing an idle check.
+    #[must_use]
+    pub fn fence_claims(&self, require_idle: bool) -> Option<ClaimFence> {
+        let state = self.lock();
+        ClaimFence::acquire(state.owned.activities(), require_idle)
+    }
+
+    /// A later generation's grant cannot interrupt a previous claimant.
+    #[must_use]
+    pub fn has_inherited_work(&self) -> bool {
+        self.lock().owned.activities().any(PoolActivity::inherited)
+    }
+
+    /// Atomically fence further claims once a retired generation can release
+    /// all its pools. Explicit whole-host shutdown uses the normal stop path.
+    #[must_use]
+    pub fn try_finish_reload(&self, interrupt_local: bool) -> bool {
+        let state = self.lock();
+        let owned = &state.owned;
+        if !interrupt_local && owned.busy() {
+            return false;
+        }
+        PoolActivity::try_seal(owned.activities(), &owned.transferred, interrupt_local)
     }
 
     /// Returns `true` once [`Self::retire`] has marked this generation as retiring or shut down.

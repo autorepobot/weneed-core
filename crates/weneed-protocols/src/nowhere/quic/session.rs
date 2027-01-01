@@ -21,6 +21,7 @@ use weneed_tls_certs::tls_client_auth::{ClientCertificateAdmission, bind_mtls_ca
 
 use super::super::flow::{Flow, FlowOwner};
 use super::super::portal::Portal;
+use super::receipts::{FlowReceipt, QuicFlowReports};
 #[cfg(feature = "udp-relay")]
 use super::{channel::Channel, routes::Table};
 use super::transport;
@@ -29,6 +30,7 @@ use crate::inbound::InboundServices;
 use crate::native_socks_transport::NativeFrontendReport as _;
 use crate::socks_raw_async_session::AsyncRawSocksSessionReport;
 use crate::stats_hooks::NewConnectionMetadata;
+use crate::vless_raw_state::IngressDrainLease;
 
 const CLOSE_CODE_OK: u32 = 0;
 const CLOSE_CODE_REJECTED: u32 = 1;
@@ -43,13 +45,22 @@ pub(super) struct SessionLaunch {
     pub post_auth_stream_limit: u32,
     pub portal: Arc<Portal>,
     pub services: Arc<InboundServices>,
+    pub reports: Option<Arc<dyn QuicFlowReports>>,
     pub listener_budget: Arc<ConnectionBudget>,
+    pub accept_stop: CancellationToken,
+    pub opening: IngressDrainLease,
     pub stop: CancellationToken,
+}
+
+enum StreamStart {
+    Authentication,
+    Request(IngressDrainLease),
 }
 
 struct ParentSession {
     portal: Arc<Portal>,
     services: Arc<InboundServices>,
+    reports: Option<Arc<dyn QuicFlowReports>>,
     conn: quinn::Connection,
     local_addr: SocketAddr,
     acl: Option<Arc<InboundAccessControl>>,
@@ -58,6 +69,7 @@ struct ParentSession {
     session_permit: Mutex<InboundSessionPermit>,
     #[cfg(feature = "udp-relay")]
     table: Option<Arc<Table>>,
+    accept_stop: CancellationToken,
     cancel: CancellationToken,
 }
 
@@ -76,7 +88,10 @@ pub(super) async fn serve_nowhere_quic_connection(
         post_auth_stream_limit,
         portal,
         services,
+        reports,
         listener_budget,
+        accept_stop,
+        opening,
         stop,
     } = launch;
 
@@ -156,7 +171,7 @@ pub(super) async fn serve_nowhere_quic_connection(
     let admitted_policy = admitted_mux.map(Arc::new);
 
     let stats_kick = CancellationToken::new();
-    let _active_stats_conn = services.stats.open_connection_with_cancel(
+    let active_stats_conn = services.stats.open_connection_with_cancel(
         NewConnectionMetadata {
             inbound_tag: Some(portal.tag.clone()),
             outbound_tag: None,
@@ -178,7 +193,7 @@ pub(super) async fn serve_nowhere_quic_connection(
             conn.close(CLOSE_CODE_REJECTED.into(), b"");
             return;
         };
-        let _permit_guard = session_permit;
+        let _registration = (session_permit, opening);
         pool.serve_registered_quic_session(
             conn,
             stream_zero,
@@ -207,6 +222,7 @@ pub(super) async fn serve_nowhere_quic_connection(
     let parent = Arc::new(ParentSession {
         portal,
         services,
+        reports,
         conn,
         local_addr,
         acl,
@@ -215,11 +231,18 @@ pub(super) async fn serve_nowhere_quic_connection(
         session_permit: Mutex::new(session_permit),
         #[cfg(feature = "udp-relay")]
         table,
+        accept_stop,
         cancel: CancellationToken::new(),
     });
 
+    // The connection still owns its physical limits and credentials. Only
+    // a request can hold the generation open after Portal authentication.
+    if let Some(physical) = &active_stats_conn {
+        physical.delegate_drain_to_requests();
+    }
+    drop(opening);
     let mut streams = JoinSet::new();
-    if !parent.admit_stream(stream_zero, &mut streams) {
+    if !parent.start_stream(stream_zero, StreamStart::Authentication, &mut streams) {
         parent.conn.close(CLOSE_CODE_REJECTED.into(), b"");
         return;
     }
@@ -244,7 +267,12 @@ pub(super) async fn serve_nowhere_quic_connection(
                     parent.conn.close(CLOSE_CODE_REJECTED.into(), b"");
                     break;
                 }
-                if !parent.admit_stream(stream, &mut streams) {
+                let Some(request) = parent.admit_request() else {
+                    // Drop this unopened stream only. The parent and older
+                    // streams must remain usable until their owner stops.
+                    continue;
+                };
+                if !parent.start_stream(stream, StreamStart::Request(request), &mut streams) {
                     exhausted = true;
                     break;
                 }
@@ -344,14 +372,28 @@ impl ParentSession {
         .map(|()| peer)
     }
 
-    fn admit_stream(self: &Arc<Self>, stream: BiStream, streams: &mut JoinSet<()>) -> bool {
+    fn admit_request(&self) -> Option<IngressDrainLease> {
+        // Avoid transient activity from arrivals after the fence. The
+        // registry checks again after publishing a concurrent arrival.
+        if self.accept_stop.is_cancelled() {
+            return None;
+        }
+        self.services.registry.admit_ingress(&self.accept_stop)
+    }
+
+    fn start_stream(
+        self: &Arc<Self>,
+        stream: BiStream,
+        start: StreamStart,
+        streams: &mut JoinSet<()>,
+    ) -> bool {
         let raw_id = u64::from(stream.1.id());
         let Ok(flow_id) = FlowId::from_quic_stream_id(raw_id, QuicStreamInitiator::Client) else {
             return false;
         };
         let parent = Arc::clone(self);
         streams.spawn(async move {
-            parent.handle_stream(stream, flow_id, raw_id == 0).await;
+            parent.handle_stream(stream, flow_id, start).await;
         });
         true
     }
@@ -361,14 +403,18 @@ impl ParentSession {
         (mut write, mut read): BiStream,
         #[cfg(feature = "udp-relay")] flow_id: FlowId,
         #[cfg(not(feature = "udp-relay"))] _flow_id: FlowId,
-        is_zero: bool,
+        start: StreamStart,
     ) {
         let now = Instant::now();
         let Some(deadline) = now.checked_add(self.services.establishment_timeout) else {
             return;
         };
 
-        let first_byte = if is_zero {
+        let (first_byte, request) = if let StreamStart::Request(request) = start {
+            (None, request)
+        } else {
+            // Stream zero is authentication only until a business byte
+            // arrives. A pipelined request crosses the same admission fence.
             let mut byte = [0u8; 1];
             let outcome = tokio::select! {
                 biased;
@@ -376,7 +422,12 @@ impl ParentSession {
                 res = tokio::time::timeout_at(deadline.into(), read.read(&mut byte)) => res,
             };
             match outcome {
-                Ok(Ok(Some(1))) => Some(byte[0]),
+                Ok(Ok(Some(1))) => {
+                    let Some(request) = self.admit_request() else {
+                        return;
+                    };
+                    (Some(byte[0]), request)
+                }
                 Ok(Ok(None)) => {
                     if write.finish().is_err() {
                         // Stream zero closed before finish ACK.
@@ -385,8 +436,6 @@ impl ParentSession {
                 }
                 _ => return,
             }
-        } else {
-            None
         };
 
         let Some(peer_addr) = self.revalidate_current_peer() else {
@@ -399,19 +448,20 @@ impl ParentSession {
             .table
             .as_ref()
             .map(|table| Channel::new(&self.conn, table, flow_id, &write));
-        let registration = self.services.registry.register();
+        let receipt = FlowReceipt::begin(&self.services.registry, self.reports.as_deref());
         let flow = Flow {
             owner: FlowOwner::Portal(&self.portal),
             services: &self.services,
             endpoint,
             streams: &self.services.resource_budgets.streams,
-            observer: &registration,
+            observer: &receipt.registration,
             cancel: &self.cancel,
             admitted_at: now,
             deadline,
         };
         let mut report = AsyncRawSocksSessionReport::new_report();
-        if flow
+        let confirmation = write.stopped();
+        let completion = flow
             .run(
                 read,
                 write,
@@ -421,10 +471,15 @@ impl ParentSession {
                 channel,
                 &mut report,
             )
-            .await
-            .is_err()
-        {
-            // Individual flow error does not abort unrelated QUIC streams.
+            .await;
+        // Neither a rejection nor a stream error terminates its siblings.
+        receipt.finish(completion.outcome, report, now, peer_addr);
+        if completion.submitted {
+            // FIN submission completes the business report immediately. Protect
+            // queued bytes separately, including a retirement that starts later.
+            super::delivery::protect(request, confirmation, &self.cancel, &self.conn)
+                .await
+                .diagnose(&self.services.log_runtime);
         }
     }
 }

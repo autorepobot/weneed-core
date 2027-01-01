@@ -9,6 +9,10 @@ mod fixture;
 mod quic_loopback;
 #[cfg(all(feature = "quic", feature = "udp-relay"))]
 mod quic_pool_limits;
+#[cfg(all(feature = "quic", feature = "udp-relay"))]
+mod quic_receipts;
+#[cfg(all(feature = "quic", feature = "udp-relay"))]
+mod setup_io;
 mod tls_loopback;
 
 use std::io;

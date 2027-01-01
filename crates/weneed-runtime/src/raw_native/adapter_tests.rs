@@ -1221,6 +1221,7 @@ async fn vless_reverse_relay_adapter_forwards_udp_source_and_local_into_mux_subs
             .open_outbound_index(
                 UdpOutboundOpenRequest {
                     outbound_index: 0,
+                    selection: None,
                     logical: udp_dst.clone(),
                     allow_multi_target: true,
                     deadline: Instant::now() + BOUND,

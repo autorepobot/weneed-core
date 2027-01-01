@@ -6,13 +6,13 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use crate::native_socks_frontend::NativeFrontendAccounting;
-use crate::native_socks_results::{CoreNativeSocksMemorySnapshot, RecordHeap, SessionRecords};
+use crate::native_socks_results::RecordHeap;
 use crate::socks_async_auth::{
     SocksAsyncAuthObserver, SocksAsyncAuthReport, SocksAsyncAuthSnapshot,
 };
@@ -21,7 +21,10 @@ use crate::socks_raw_async_session::{AsyncRawSocksSessionReport, AsyncRawSocksSe
 use crate::tcp_outbound::raw::RawDispatchBundle;
 use crate::vless_raw_state::{RawCounters, RawRegistry};
 use crate::{CoreHostPolicy, TcpDispatcherReport};
-use statistics::SessionSample;
+
+mod history;
+use history::ObservationState;
+pub(crate) use history::SessionHistory;
 
 pub(crate) mod statistics;
 
@@ -44,6 +47,9 @@ pub struct CoreNativeRawSocksSnapshot {
     pub handshake_permits_peak: usize,
     pub accepted: usize,
     pub active: usize,
+    /// Portal business requests. These consume no native TCP admission permit.
+    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+    pub nowhere_quic_active: usize,
     pub active_peak: usize,
     pub handshakes: usize,
     pub handshake_peak: usize,
@@ -98,9 +104,31 @@ pub struct CoreNativeRawSocksSnapshot {
     pub response_buffer_bytes_peak: usize,
     pub auth: SocksAsyncAuthSnapshot,
 }
+
+impl CoreNativeRawSocksSnapshot {
+    /// Active application work, excluding physical QUIC parents and pure authentication.
+    #[must_use]
+    pub const fn active_sessions(&self) -> usize {
+        #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+        let active = self.active.saturating_add(self.nowhere_quic_active);
+        #[cfg(not(all(feature = "transport-nowhere", feature = "quic")))]
+        let active = self.active;
+        active
+    }
+}
+
+/// Origin of a record in the generation's proxy history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoreSessionIngress {
+    NativeStream,
+    #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+    NowhereQuic,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoreNativeRawSocksSessionRecord {
     pub id: usize,
+    pub ingress: CoreSessionIngress,
     pub admitted_at: Instant,
     pub peer_addr: SocketAddr,
     pub report: AsyncRawSocksSessionReport,
@@ -174,16 +202,10 @@ impl CoreNativeRawSocksSessionRecord {
     }
 }
 
-struct ObservationState {
-    snapshot: CoreNativeRawSocksSnapshot,
-    totals: statistics::CoreSessionTotals,
-    records: SessionRecords<CoreNativeRawSocksSessionRecord>,
-}
 pub(crate) struct CoreNativeRawSocksObserver {
     #[cfg(test)]
     test_fault: Option<RawCoreTestFault>,
-    record_capacity: usize,
-    state: Mutex<ObservationState>,
+    history: Arc<SessionHistory>,
     stop_at: OnceLock<Instant>,
     admission: OnceLock<crate::native_socks_frontend::AdmissionHandle>,
     auth: OnceLock<SocksAsyncAuthObserver>,
@@ -199,25 +221,6 @@ pub(crate) struct CoreNativeRawSocksObserver {
     #[cfg(feature = "quic")]
     transport_exit: transport_exit::TransportExit,
 }
-impl ObservationState {
-    fn new(active_capacity: usize, handshake_capacity: usize) -> Self {
-        Self {
-            snapshot: CoreNativeRawSocksSnapshot {
-                active_capacity,
-                handshake_capacity,
-                ..Default::default()
-            },
-            totals: statistics::CoreSessionTotals::default(),
-            records: SessionRecords::new(CoreNativeSocksMemorySnapshot {
-                record_bytes: std::mem::size_of::<CoreNativeRawSocksSessionRecord>(),
-                report_bytes: std::mem::size_of::<AsyncRawSocksSessionReport>(),
-                observer_bytes: std::mem::size_of::<CoreNativeRawSocksObserver>(),
-                observation_state_bytes: std::mem::size_of::<Self>(),
-                ..Default::default()
-            }),
-        }
-    }
-}
 
 impl CoreNativeRawSocksObserver {
     fn new(
@@ -228,11 +231,11 @@ impl CoreNativeRawSocksObserver {
         Self {
             #[cfg(test)]
             test_fault,
-            record_capacity: policy.session_record_capacity(),
-            state: Mutex::new(ObservationState::new(
+            history: SessionHistory::new(
                 policy.listener().max_active_sessions(),
                 policy.listener().max_pending_handshakes(),
-            )),
+                policy.session_record_capacity(),
+            ),
             stop_at: OnceLock::new(),
             admission: OnceLock::new(),
             auth: OnceLock::new(),
@@ -256,31 +259,46 @@ impl CoreNativeRawSocksObserver {
         }
     }
     fn update(&self, f: impl FnOnce(&mut CoreNativeRawSocksSnapshot)) {
-        f(&mut self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot);
+        f(&mut self.state().snapshot);
     }
 
     pub(crate) fn admission(&self) -> Option<crate::native_socks_frontend::AdmissionHandle> {
         self.admission.get().cloned()
     }
 
+    /// The device and proxy share transport counters. Idle upstream I/O
+    /// alone does not establish ownership of an inbound session.
+    #[cfg(feature = "tun-tcp")]
+    pub(crate) fn has_cohosted_ingress(&self) -> bool {
+        let active = self.state().snapshot.active_sessions();
+        active != 0 || !self.registry.is_empty() || self.registry.draining_ingress() != 0
+    }
+
     pub(crate) fn has_active_ingress(&self) -> bool {
+        self.ingress_busy(|snapshot| snapshot.raw_io > 0)
+    }
+
+    pub(crate) fn has_reload_work(&self) -> bool {
+        #[cfg(feature = "transport-nowhere")]
+        {
+            self.ingress_busy(|_| self.counters.has_non_standby_io())
+        }
+        #[cfg(not(feature = "transport-nowhere"))]
+        {
+            self.has_active_ingress()
+        }
+    }
+
+    fn ingress_busy(&self, io_busy: impl FnOnce(&CoreNativeRawSocksSnapshot) -> bool) -> bool {
         let snapshot = self.snapshot();
         snapshot.active > 0
             || snapshot.registry_entries > 0
-            || snapshot.raw_io > 0
+            || io_busy(&snapshot)
             || self.registry.draining_ingress() > 0
     }
 
     pub(crate) fn snapshot(&self) -> CoreNativeRawSocksSnapshot {
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot;
+        let mut s = self.state().snapshot;
         s.worker_threads = self.workers.load(Ordering::Acquire);
         #[cfg(feature = "transport-grpc")]
         {
@@ -318,27 +336,11 @@ impl CoreNativeRawSocksObserver {
         s
     }
     fn state(&self) -> std::sync::MutexGuard<'_, ObservationState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.history.state()
     }
 
-    pub(crate) fn memory_snapshot(&self) -> CoreNativeSocksMemorySnapshot {
-        self.state().records.snapshot(self.record_capacity)
-    }
-
-    pub(crate) fn session_totals(&self) -> statistics::CoreSessionTotals {
-        self.state().totals.clone()
-    }
-
-    pub(crate) fn take_session(&self) -> Option<CoreNativeRawSocksSessionRecord> {
-        self.state()
-            .records
-            .pop(CoreNativeRawSocksSessionRecord::heap)
-    }
-
-    pub(crate) fn drain_sessions(&self) -> Vec<CoreNativeRawSocksSessionRecord> {
-        self.state().records.take_batch()
+    pub(crate) fn history(&self) -> Arc<SessionHistory> {
+        Arc::clone(&self.history)
     }
 
     pub(crate) fn cancel_session(&self, id: usize) -> bool {
@@ -359,10 +361,7 @@ impl CoreNativeRawSocksObserver {
         }
         // Hold the same admission counter lock while enabling. A new Core
         // session cannot be accepted between this check and registration.
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.state();
         if state.snapshot.accepted != 0 {
             return false;
         }
@@ -413,7 +412,7 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
     fn session_admitted(&self) -> crate::vless_raw_state::SessionRegistration {
         let registration = self
             .registry
-            .register_with_report_details(self.record_capacity != 0);
+            .register_with_report_details(self.history.retains_details());
         self.update(|s| {
             s.accepted += 1;
             s.active += 1;
@@ -500,52 +499,17 @@ impl NativeFrontendAccounting for CoreNativeRawSocksObserver {
         id: usize,
         admitted_at: Instant,
         peer_addr: SocketAddr,
-        mut report: Self::Report,
+        report: Self::Report,
     ) {
-        let sample = if let Some(facts) = self.registry.get(id) {
-            if self.record_capacity == 0 {
-                let sample = facts.inspect_io(SessionSample::capture);
-                report.apply_first_failure(sample.first_failure);
-                sample
-            } else {
-                report.finalize_io(facts.snapshot());
-                SessionSample::capture(&report.io)
-            }
-        } else {
-            SessionSample::capture(&report.io)
-        };
-        let mut state = self.state();
-        state.totals.record(sample);
-        let s = &mut state.snapshot;
-        s.reports_completed = s.reports_completed.saturating_add(1);
-        s.close_errors = s
-            .close_errors
-            .saturating_add(usize::from(report.close_error.is_some()));
-        match report.result {
-            Ok(AsyncRawSocksSessionTermination::Blocked) => s.blocked += 1,
-            Ok(AsyncRawSocksSessionTermination::AddressRejected) => s.address_rejected += 1,
-            Ok(AsyncRawSocksSessionTermination::DirectionsClosed) => s.directions_closed += 1,
-            Ok(AsyncRawSocksSessionTermination::Cancelled) => s.cancelled += 1,
-            Err(_) => s.session_errors += 1,
-        }
-        if self.record_capacity == 0 {
-            return;
-        }
-        let result = state.records.try_push_with(self.record_capacity, || {
-            let record = CoreNativeRawSocksSessionRecord {
-                id,
-                admitted_at,
-                peer_addr,
-                report,
-            };
-            let heap = record.heap();
-            (record, heap)
-        });
-        if result.is_err() {
-            state.snapshot.records_dropped = state.snapshot.records_dropped.saturating_add(1);
-        }
-        drop(state);
-        drop(result);
+        let facts = self.registry.get(id);
+        self.history.record(
+            CoreSessionIngress::NativeStream,
+            id,
+            admitted_at,
+            peer_addr,
+            report,
+            facts.as_deref(),
+        );
     }
 }
 

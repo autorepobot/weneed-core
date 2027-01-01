@@ -135,6 +135,7 @@ struct ActiveConnectionMetadata {
     notes: Vec<Box<str>>,
     notes_bytes: usize,
     cancel: Option<CancellationToken>,
+    request_scoped_drain: bool,
 }
 
 #[derive(Default)]
@@ -143,6 +144,8 @@ struct StatsState {
     outbound: BTreeMap<Box<str>, ScopeCounterSnapshot>,
     users: BTreeMap<StatsUserKey, UserStatsEntry>,
     active_connections: BTreeMap<u64, ActiveConnectionMetadata>,
+    // A subset of active_connections. Update both under the same state lock.
+    request_parents: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -246,6 +249,16 @@ impl ActiveConnectionBackend for StatsCollectorInner {
         }
     }
 
+    fn delegate_drain_to_requests(&self, id: u64) {
+        let mut state = lock_recover(&self.state);
+        if let Some(entry) = state.active_connections.get_mut(&id)
+            && !entry.request_scoped_drain
+        {
+            entry.request_scoped_drain = true;
+            state.request_parents += 1;
+        }
+    }
+
     fn unregister_connection(
         &self,
         id: u64,
@@ -253,14 +266,15 @@ impl ActiveConnectionBackend for StatsCollectorInner {
         online_ip_lease: Option<(StatsUserKey, IpAddr)>,
     ) {
         let mut state = lock_recover(&self.state);
-        let removed_bytes = if tracked_in_active_table {
-            state
-                .active_connections
-                .remove(&id)
-                .map_or(0, |entry| entry.notes_bytes)
-        } else {
-            0
-        };
+        let removed_bytes =
+            if tracked_in_active_table && let Some(entry) = state.active_connections.remove(&id) {
+                if entry.request_scoped_drain {
+                    state.request_parents -= 1;
+                }
+                entry.notes_bytes
+            } else {
+                0
+            };
         if let Some((user_key, ip)) = online_ip_lease
             && let Some(user_entry) = state.users.get_mut(&user_key)
             && let Some(refs) = user_entry.online_ip_refs.get_mut(&ip)
@@ -588,6 +602,7 @@ impl StatsCollector {
                 notes: Vec::new(),
                 notes_bytes: 0,
                 cancel,
+                request_scoped_drain: false,
             };
             state.active_connections.insert(id, entry);
             id
@@ -659,6 +674,14 @@ impl StatsCollector {
     #[must_use]
     pub fn active_connection_count(&self) -> usize {
         lock_recover(&self.inner.state).active_connections.len()
+    }
+
+    /// Request-managed parents keep their physical entry and kick token.
+    /// Only their separately admitted work can delay graceful retirement.
+    #[must_use]
+    pub fn has_connection_drain_work(&self) -> bool {
+        let state = lock_recover(&self.inner.state);
+        state.active_connections.len() > state.request_parents
     }
 
     /// Cancels all tracked active connections belonging to `(inbound_tag, account_id)`.

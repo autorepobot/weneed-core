@@ -237,6 +237,10 @@ impl CoreShared {
     }
 
     pub(super) fn stop_accepting_listeners(&self) {
+        #[cfg(feature = "tun-tcp")]
+        if let Some(startup) = &self.tun_startup {
+            startup.close_packet_admission();
+        }
         if !self.listeners.stop(Duration::from_secs(2)) {
             self.emit_runtime_warning("listener stop pending beyond the shutdown admission deadline");
         }
@@ -403,8 +407,13 @@ impl CoreShared {
         let Some(retiring) = lock_recover(&self.state).retirement else {
             return false;
         };
-        retiring.grace.is_some_and(|limit| retiring.started.elapsed() >= limit)
-            || !self.has_active_sessions()
+        let interrupt = retiring.grace.is_some_and(|limit| retiring.started.elapsed() >= limit);
+        (interrupt || !self.has_sessions_matching(CoreNativeRawSocksObserver::has_reload_work))
+            && self.try_finish_reverse_reload(interrupt)
+    }
+
+    pub(super) fn try_finish_reverse_reload(&self, interrupt: bool) -> bool {
+        self.reverse_handoff().is_none_or(|handle| handle.pools.try_finish_reload(interrupt))
     }
 
     pub(super) fn wait_poll_or_shutdown(&self, interval: Duration) {
@@ -425,11 +434,22 @@ impl CoreShared {
     }
 
     pub(super) fn has_active_sessions(&self) -> bool {
-        if self.listeners.busy() || self.stats.active_connection_count() > 0 {
+        self.has_sessions_matching(CoreNativeRawSocksObserver::has_active_ingress)
+    }
+
+    fn has_sessions_matching(&self, busy: fn(&CoreNativeRawSocksObserver) -> bool) -> bool {
+        if self.listeners.busy() || self.stats.has_connection_drain_work() {
+            return true;
+        }
+        #[cfg(feature = "tun-tcp")]
+        if self
+            .device_sessions()
+            .is_some_and(crate::tun_runtime_bridge::TunSessions::has_active_sessions)
+        {
             return true;
         }
         let state = lock_recover(&self.state);
-        state.native_raw_observer.as_ref().is_some_and(|obs| obs.has_active_ingress())
+        state.native_raw_observer.as_deref().is_some_and(busy)
             || state.vless.iter().any(|inbound| inbound.state.raw.snapshot().active > 0)
     }
 
@@ -549,6 +569,52 @@ impl CoreShared {
 
 
 
+    /// The physical TUN owner publishes readiness first. Only this host's
+    /// successful publication exposes its proxy history to an external reader.
+    #[cfg(feature = "tun-tcp")]
+    fn device_sessions(&self) -> Option<&crate::tun_runtime_bridge::TunSessions> {
+        let startup = self.tun_startup.as_ref()?;
+        if !matches!(
+            lock_recover(&self.state).lifecycle,
+            CoreLifecycleState::Running
+                | CoreLifecycleState::Stopping
+                | CoreLifecycleState::Stopped
+        ) {
+            return None;
+        }
+        startup.sessions()
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) fn tun_session_snapshot(&self) -> Option<crate::TunSessionSnapshot> {
+        self.device_sessions()?.packets()
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    pub(super) fn cohosted_report(&self) -> Option<&super::CoreNativeRawSocksReport> {
+        self.device_sessions()?.proxy_report()
+    }
+
+    pub(super) fn session_history(
+        &self,
+    ) -> Option<Arc<crate::core_host_raw_native::SessionHistory>> {
+        #[cfg(feature = "tun-tcp")]
+        if self.tun_startup.is_some() {
+            return self.device_sessions()?.history();
+        }
+        lock_recover(&self.state)
+            .native_raw_observer
+            .as_ref()
+            .map(|observer| observer.history())
+    }
+
+    pub(super) fn drain_native_raw_socks_sessions(
+        &self,
+    ) -> Vec<crate::core_host_raw_native::CoreNativeRawSocksSessionRecord> {
+        self.session_history()
+            .map_or_else(Vec::new, |history| history.drain_sessions())
+    }
+
     pub(super) fn native_raw_socks_snapshot(&self) -> Option<CoreNativeRawSocksSnapshot> {
         let observer = {
             let state = lock_recover(&self.state);
@@ -561,25 +627,11 @@ impl CoreShared {
             }
             state.native_raw_observer.clone()
         };
+        #[cfg(feature = "tun-tcp")]
+        if self.tun_startup.is_some() {
+            return self.device_sessions()?.proxy_snapshot();
+        }
         observer.map(|observer| observer.snapshot())
-    }
-
-
-
-    pub(super) fn drain_native_raw_socks_sessions(
-        &self,
-    ) -> Vec<crate::core_host_raw_native::CoreNativeRawSocksSessionRecord> {
-        let observer = lock_recover(&self.state).native_raw_observer.clone();
-        observer.map_or_else(Vec::new, |observer| observer.drain_sessions())
-    }
-
-
-
-    pub(super) fn native_raw_socks_memory_snapshot(
-        &self,
-    ) -> Option<crate::native_socks_results::CoreNativeSocksMemorySnapshot> {
-        let observer = lock_recover(&self.state).native_raw_observer.clone();
-        observer.map(|observer| observer.memory_snapshot())
     }
 
     pub(super) fn install_supervisor(&self, handle: JoinHandle<()>) {

@@ -358,6 +358,7 @@ mod selection_state;
 mod instance_and_owned;
 mod supervisor;
 
+pub use reload_binds::CoreReloadResource;
 pub(crate) use reload_binds::{
     ReloadBindInventory, ReloadOverlapAssessment, ReloadOverlapKind,
 };

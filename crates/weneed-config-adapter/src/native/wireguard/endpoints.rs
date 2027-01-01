@@ -1125,7 +1125,7 @@ fn parse_live_peer_endpoint(val: &Value) -> Result<WireguardPeerEndpointPlan, St
     Ok(WireguardPeerEndpointPlan { address, port })
 }
 
-fn parse_live_allowed_ips(
+pub(super) fn parse_live_allowed_ips(
     raw_allowed: &[String],
     existing_peers: &[WireguardPeerPlan],
     skip_idx: Option<usize>,

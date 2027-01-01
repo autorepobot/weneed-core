@@ -164,7 +164,37 @@ fn ws_closure(snapshot: &weneed_runtime::WsClosureSnapshot, origin: Instant) -> 
     })
 }
 
-pub(super) fn session(record: &CoreNativeRawSocksSessionRecord) -> Value {
+pub(super) fn taken(memory: &weneed_runtime::CoreNativeSocksMemorySnapshot) -> usize {
+    memory
+        .single_records_taken
+        .saturating_add(memory.drained_records)
+}
+
+pub(super) fn session_outcomes(snapshot: Option<&weneed_runtime::CoreNativeRawSocksSnapshot>) -> Value {
+    snapshot.map_or(Value::Null, |s| {
+        json!({
+            "directions_closed": s.directions_closed,
+            "blocked": s.blocked,
+            "address_rejected": s.address_rejected,
+            "cancelled": s.cancelled,
+            "errors": s.session_errors,
+        })
+    })
+}
+
+#[cfg(feature = "tun-tcp")]
+pub(super) fn tun_sessions(snapshot: Option<weneed_runtime::TunSessionSnapshot>) -> Value {
+    snapshot.map_or(Value::Null, |s| {
+        json!({
+            "active":s.active_sessions(),
+            "reports_completed":s.reports_completed(),
+            "tcp": {"active":s.tcp_active, "reports_completed":s.tcp_reports_completed},
+            "udp": {"active":s.udp_active, "reports_completed":s.udp_reports_completed},
+        })
+    })
+}
+
+pub(super) fn session(record: &CoreNativeRawSocksSessionRecord, instance: u64) -> Value {
     let origin = record.admitted_at;
     let report = &record.report;
     let io = &report.io;
@@ -176,8 +206,14 @@ pub(super) fn session(record: &CoreNativeRawSocksSessionRecord) -> Value {
         .map(|snapshot| ws_closure(snapshot, origin));
     #[cfg(not(feature = "transport-ws"))]
     let ws = Value::Null;
+    let ingress = match record.ingress {
+        weneed_runtime::CoreSessionIngress::NativeStream => "native_stream",
+        #[cfg(all(feature = "transport-nowhere", feature = "quic"))]
+        weneed_runtime::CoreSessionIngress::NowhereQuic => "nowhere_quic",
+    };
     json!({
         "event":"GRPC_CORE_SESSION","id":record.id,"time_origin":"session_admission",
+        "instanceGeneration":instance,"ingress":ingress,
         "time_unit":"nanoseconds as decimal strings; monotonic within this process",
         "result":format!("{:?}",report.result),
         "negotiated_alpn":io.negotiated_alpn_escaped,
@@ -304,6 +340,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_sources_are_distinct_from_empty_or_consumed_history() {
+        assert_eq!(session_outcomes(None), Value::Null);
+        let mut snapshot = weneed_runtime::CoreNativeRawSocksSnapshot::default();
+        assert_eq!(session_outcomes(Some(&snapshot))["directions_closed"], 0);
+        snapshot.directions_closed = 2;
+        snapshot.blocked = 1;
+        snapshot.cancelled = 1;
+        snapshot.session_errors = 1;
+        assert_eq!(
+            session_outcomes(Some(&snapshot)),
+            json!({
+                "directions_closed":2,"blocked":1,"address_rejected":0,"cancelled":1,"errors":1,
+            })
+        );
+        let memory = weneed_runtime::CoreNativeSocksMemorySnapshot {
+            single_records_taken: 1,
+            drained_records: 3,
+            ..Default::default()
+        };
+        assert_eq!(taken(&memory), 4);
+    }
+
+    #[cfg(feature = "tun-tcp")]
+    #[test]
+    fn packet_flows_and_associations_remain_separate() {
+        assert_eq!(tun_sessions(None), Value::Null);
+        let state = weneed_runtime::TunSessionSnapshot {
+            tcp_active: 1,
+            tcp_reports_completed: 2,
+            udp_active: 3,
+            udp_reports_completed: 4,
+        };
+        assert_eq!(
+            tun_sessions(Some(state)),
+            json!({
+                "active":4,"reports_completed":6,
+                "tcp":{"active":1,"reports_completed":2},"udp":{"active":3,"reports_completed":4}
+            })
+        );
+    }
+
+    #[test]
     fn session_distinguishes_unavailable_carrier_writes_from_measured_zero() {
         use weneed_runtime::{
             AsyncRawSocksSessionReport, AsyncRawSocksSessionTermination, AsyncSocksSessionCounters,
@@ -312,6 +390,7 @@ mod tests {
 
         let mut record = CoreNativeRawSocksSessionRecord {
             id: 1,
+            ingress: weneed_runtime::CoreSessionIngress::NativeStream,
             admitted_at: Instant::now(),
             peer_addr: ([127, 0, 0, 1], 1080).into(),
             report: AsyncRawSocksSessionReport {
@@ -329,7 +408,10 @@ mod tests {
             },
         };
         record.report.counters.uplink.committed_bytes = 317;
-        let output = session(&record);
+        let output = session(&record, 7);
+        assert_eq!(output["instanceGeneration"], 7);
+        assert!(output.get("configGen").is_none());
+        assert_eq!(output["ingress"], "native_stream");
         let ownership = output["data_ownership"].as_object().unwrap();
         assert_eq!(ownership["uplink_committed_bytes"], 317);
         assert_eq!(ownership["carrier_write_observed"], false);
@@ -345,7 +427,7 @@ mod tests {
         record.report.io.carrier_write_observed = true;
         record.report.io.request_header_accepted_bytes = 26;
         record.report.io.payload_write_uncertain_bytes = Some(7);
-        let output = session(&record);
+        let output = session(&record, 7);
         let ownership = output["data_ownership"].as_object().unwrap();
         assert_eq!(ownership["carrier_write_observed"], true);
         assert_eq!(ownership["payload_write_accepted_bytes"], 0);

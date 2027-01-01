@@ -214,7 +214,19 @@ impl PacketOwner {
         let timeout = self.policy.shutdown_timeout();
         core.owner = Some(tokio::spawn(async move {
             let mut services = self.services;
-            let activation = self.listeners.start(&mut services, &stop).await;
+            let activation =
+                self.listeners
+                    .start(&mut services, &stop)
+                    .await
+                    .and_then(|addresses| {
+                        startup.register_sessions(
+                            services.session_sources(&state, &udp),
+                            weneed_tun_platform::tun_core::PacketSessionAdmission::new(
+                                &state, &udp,
+                            ),
+                        )?;
+                        Ok(addresses)
+                    });
             if activation.is_ok() {
                 services.activate_dns_ingress();
             } else {
@@ -226,7 +238,7 @@ impl PacketOwner {
             }
             // Both late failures and a dropped caller still pass through the
             // same packet drain, worker joins, and transport teardown.
-            Box::pin(run_owner(
+            let report = Box::pin(run_owner(
                 self.dispatch,
                 stop.authority.clone(),
                 self.policy,
@@ -234,14 +246,18 @@ impl PacketOwner {
                 self.packets.stacks,
                 self.packets.tcp_receivers,
                 stop,
-                state,
+                Arc::clone(&state),
                 self.packets.udp_channels,
                 self.packets.icmp_channels,
-                udp,
+                Arc::clone(&udp),
                 self.packets.active_devices,
                 services,
             ))
-            .await
+            .await;
+            if let Some(sessions) = startup.sessions() {
+                sessions.finish_packets(&report);
+            }
+            report
         }));
         publication.finish(core, started, timeout).await
     }

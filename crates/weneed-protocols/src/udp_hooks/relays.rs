@@ -14,6 +14,12 @@ pub(crate) struct RelaySet<K, T, R> {
     tasks: JoinSet<(K, R)>,
 }
 
+pub(crate) enum RelayOffer<T> {
+    Accepted,
+    Full,
+    Closed(T),
+}
+
 impl<K, T, R> RelaySet<K, T, R>
 where
     K: Copy + Eq + Hash + Send + 'static,
@@ -31,6 +37,12 @@ where
         self.inputs.contains_key(&key)
     }
 
+    /// Stop admitting packets to a retired binding. Its worker still owns
+    /// shutdown, and its completion cannot remove a replacement sender.
+    pub(crate) fn retire_input(&mut self, key: K) {
+        self.inputs.remove(&key);
+    }
+
     pub(crate) fn spawn(
         &mut self,
         key: K,
@@ -44,14 +56,22 @@ where
     /// Return the packet only when a new relay is needed. A full queue
     /// retains the existing bounded UDP drop policy, without redialling.
     pub(crate) fn offer(&mut self, key: K, packet: T) -> Option<T> {
+        match self.try_offer(key, packet) {
+            RelayOffer::Closed(packet) => Some(packet),
+            RelayOffer::Accepted | RelayOffer::Full => None,
+        }
+    }
+
+    pub(crate) fn try_offer(&mut self, key: K, packet: T) -> RelayOffer<T> {
         let Some((_, tx)) = self.inputs.get(&key) else {
-            return Some(packet);
+            return RelayOffer::Closed(packet);
         };
         match tx.try_send(packet) {
-            Ok(()) | Err(TrySendError::Full(_)) => None,
+            Ok(()) => RelayOffer::Accepted,
+            Err(TrySendError::Full(_)) => RelayOffer::Full,
             Err(TrySendError::Closed(packet)) => {
                 self.inputs.remove(&key);
-                Some(packet)
+                RelayOffer::Closed(packet)
             }
         }
     }

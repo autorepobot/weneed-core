@@ -215,6 +215,7 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
             let (sender, incoming) = mpsc::channel(1);
             sender
                 .try_send(NatDatagram {
+                    route: None,
                     destination: destination.into(),
                     payload: Payload::new(vec![u8::try_from(id).unwrap()], &state),
                 })
@@ -224,6 +225,7 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
                 s.snapshot.tasks_started += 1;
             });
             tasks.spawn(nat_session(NatSessionArgs {
+                route: None,
                 id,
                 nat_key: NatSessionKey::Connected(source, destination.into()),
                 initial_target: destination.into(),
@@ -260,7 +262,7 @@ async fn udp_global_response_queue_pressure_drops_without_blocking_stop() {
         drop(replies);
         let mut sessions = BTreeMap::new();
         while let Some(result) = tasks.join_next().await {
-            joined_nat(result, &mut sessions, &state);
+            joined_nat(result, &mut sessions, &mut UdpIngressTable::default(), &state);
         }
         echo.await.unwrap();
         stack.stop().await.unwrap();
@@ -321,6 +323,7 @@ async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlim
     let stop1 = CancellationToken::new();
     let started1 = Instant::now();
     let (_, rec1) = nat_session(NatSessionArgs {
+        route: None,
         id: 1,
         nat_key: NatSessionKey::Connected(src, dst),
         initial_target: dst,
@@ -368,6 +371,7 @@ async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlim
     });
     let started2 = Instant::now();
     let (_, rec2) = nat_session(NatSessionArgs {
+        route: None,
         id: 2,
         nat_key: NatSessionKey::Connected(src, dst),
         initial_target: dst,
@@ -409,6 +413,7 @@ async fn connected_udp_session_applies_route_udp_timeout_override_and_zero_unlim
     let stop3 = CancellationToken::new();
     let started3 = Instant::now();
     let (_, rec3) = nat_session(NatSessionArgs {
+        route: None,
         id: 3,
         nat_key: NatSessionKey::Connected(src, dst),
         initial_target: dst,

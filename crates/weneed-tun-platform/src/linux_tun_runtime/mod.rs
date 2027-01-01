@@ -7,10 +7,8 @@
 //! `weneed`/`smoltcp` stacks, policy routing, live `ruleSets` sync, `filter`, `autoRedirect`).
 
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,9 +21,7 @@ use weneed_config_adapter::{
 };
 #[cfg(not(target_os = "android"))]
 use weneed_network_source::linux::{
-    IFF_NO_PI, IFF_TUN, detect_default_ipv4_interface, detect_default_ipv6_interface,
-    dup_fd_cloexec, inspect_tun_fd, open_tun_device, query_linux_interface, set_fd_nonblocking,
-    set_if_mtu,
+    detect_default_ipv4_interface, detect_default_ipv6_interface, query_linux_interface,
 };
 use weneed_reality_server_flight::CancellationToken;
 use weneed_tun_tcp::{TunInterfaceAddresses, TunTcpConfig};
@@ -120,7 +116,7 @@ struct RollbackCommand {
 
 struct LiveRouteState {
     netns: Option<Arc<LinuxNetnsHandle>>,
-    ifname: String,
+    lease: Arc<device::TunLease>,
     table_str: String,
     v4: BTreeSet<String>,
     v6: BTreeSet<String>,
@@ -190,7 +186,7 @@ pub struct LinuxSystemTunOwner {
     route_sync_stop: Arc<AtomicBool>,
     route_sync_threads: Vec<JoinHandle<()>>,
     live_routes: Vec<Arc<Mutex<LiveRouteState>>>,
-    hold_files: Vec<File>,
+    device_leases: Vec<Arc<device::TunLease>>,
     netns_map: LinuxNetnsMap,
     pac_server: Option<TunLoopbackPacServer>,
     #[cfg(not(target_os = "android"))]
@@ -424,6 +420,7 @@ fn validate_linux_tun_capabilities(tun: &NativeTunPlan) -> Result<(), &'static s
         .ok_or("invalid Linux TUN interfaceName")
 }
 
+mod device;
 mod lifecycle;
 mod netlink_cli;
 

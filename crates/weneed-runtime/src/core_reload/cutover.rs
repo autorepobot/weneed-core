@@ -6,15 +6,15 @@
 
 use std::io::ErrorKind;
 
-use crate::api_runtime::ReloadReservation;
+use crate::api_runtime::{ApiCutoverFailure, ReloadReservation};
 use crate::{CoreControl, CoreInstance, CoreRunReport, PreparedCorePlan};
 use weneed_config_adapter::NativeLifecyclePlan;
 
-use super::admission::{ADMISSION_TIMEOUT, Admission};
+use super::admission::{ADMISSION_TIMEOUT, Admission, RecoveryPlan};
 use super::handoff::{Handoff, Preparation};
-use super::recovery::Recovery;
 use super::{
-    CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadRecovery as Outcome,
+    CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions, CoreReloadPermissions,
+    CoreReloadRecovery as Outcome,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +47,7 @@ impl ReleaseState {
 pub(super) struct Cutover {
     previous: CoreControl,
     admission: Admission,
-    recovery: Result<Recovery, Outcome>,
+    recovery: RecoveryPlan,
     handoff: Handoff,
     release_state: ReleaseState,
     allow_interruption: bool,
@@ -60,7 +60,7 @@ impl Cutover {
         preparation: Preparation,
         candidate: &PreparedCorePlan,
         grace_secs: u64,
-        allow_interruption: bool,
+        permissions: CoreReloadPermissions,
         untracked: bool,
     ) -> Result<Self, CoreReloadError> {
         host.reap_finished_drains();
@@ -69,7 +69,7 @@ impl Cutover {
             .map(|lease| lease.suspend())
             .transpose()
             .map_err(|_| CoreReloadError::Blocked(CoreReloadBlock::RuleSetPublication))?;
-        let (admission, recovery) = host.admit(candidate, allow_interruption, untracked)?;
+        let (admission, recovery) = host.admit(candidate, permissions, untracked)?;
         if host.stopping.is_cancelled() || previous.status().shutdown_requested() {
             previous.request_shutdown();
             return Err(CoreReloadError::ActiveStopped);
@@ -82,7 +82,7 @@ impl Cutover {
             recovery,
             handoff,
             release_state: ReleaseState::NotRequired,
-            allow_interruption,
+            allow_interruption: permissions.allow_interruption,
         })
     }
 
@@ -174,13 +174,32 @@ impl Cutover {
             self.defer_recovery_api(host);
             return Err(CoreReloadError::ActiveStopped);
         }
+        // Preserve the affected service group and the original reason even
+        // if rolling back the candidate is itself unclean.
+        let listeners_only = self.admission.stop_listeners();
+        let missing = if self.admission.full() || listeners_only {
+            self.recovery.as_ref().err().copied()
+        } else {
+            None
+        };
         let staged = match candidate.start_for_reload() {
             Ok(instance) => instance,
             Err(error) => {
                 self.handoff.discard_candidate();
                 let recovery = self.restore(host, error.report(), reservation);
                 host.last_recovery = Some(recovery);
-                return Err(CoreReloadError::Start(error));
+                let failure = CoreReloadError::Start(error);
+                return Err(match missing {
+                    Some(reason) => CoreReloadError::Unrecovered {
+                        receipt: ApiCutoverFailure::UnrecoveredStartup {
+                            reason,
+                            outcome: recovery,
+                            listeners_only,
+                        },
+                        failure: Box::new(failure),
+                    },
+                    None => failure,
+                });
             }
         };
         if self.stopping(host) {
@@ -200,7 +219,18 @@ impl Cutover {
             };
             host.retirement.record(stopped);
             host.last_recovery = Some(recovery);
-            return Err(CoreReloadError::StatePromotion(error));
+            let failure = CoreReloadError::StatePromotion(error);
+            return Err(match missing {
+                Some(reason) => CoreReloadError::Unrecovered {
+                    receipt: ApiCutoverFailure::UnrecoveredStatePublication {
+                        reason,
+                        outcome: recovery,
+                        listeners_only,
+                    },
+                    failure: Box::new(failure),
+                },
+                None => failure,
+            });
         }
         self.previous
             .handoff_certificate_publication(&staged.instance.control());

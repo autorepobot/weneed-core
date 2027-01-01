@@ -111,11 +111,23 @@ fn multi_tun_route_rejection_precedes_startup_and_preserves_the_reload_owner() {
     ));
     assert!(!current.status().shutdown_requested());
     assert!(!host.is_active_finished());
+    let denied = host.reload_with(CoreReloadOptions::default(), || backend.prepare(&valid));
+    assert!(matches!(
+        denied,
+        Err(CoreReloadError::Blocked(crate::CoreReloadBlock::InterruptionRequired(
+            crate::CoreReloadResource::Tun
+        )))
+    ), "{denied:?}");
+    assert_eq!(host.snapshot(), before);
+    let permissions = crate::CoreReloadPermissions {
+        allow_interruption: true,
+        allow_without_recovery: true,
+    };
     let after = host
-        .reload_with(CoreReloadOptions::default(), || backend.prepare(&valid))
+        .reload_controlled(CoreReloadOptions::default(), permissions, || backend.prepare(&valid))
         .expect("reservation released after rejection");
     assert_eq!(after.config_gen, before.config_gen + 1);
-    assert_eq!(backend.dry_runs, 2);
+    assert_eq!(backend.dry_runs, 3);
     let (_, stopped) = host.shutdown_and_take_control();
     assert!(
         stopped

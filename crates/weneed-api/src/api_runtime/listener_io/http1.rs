@@ -18,7 +18,7 @@ use super::{
     preflight_headers,
 };
 use crate::api_runtime::handlers::{
-    DispatchOutcome, ImmediateResponse, dispatch_request, error_response, run_stream,
+    DispatchOutcome, ImmediateResponse, StreamIoCtx, dispatch_request, error_response, run_stream,
     send_immediate, verify_credentials,
 };
 use crate::api_runtime::http_wire::{
@@ -30,6 +30,13 @@ type CorsHeaders = Vec<(String, String)>;
 struct Admission {
     state: Arc<ApiEndpointState>,
     cors: CorsHeaders,
+}
+
+// Event streams finish their own framing and bound their final writes. Do
+// not retry a cancelled or partial stream through an unbounded shutdown.
+enum SessionEnd {
+    Http,
+    Stream,
 }
 
 struct Session {
@@ -195,19 +202,22 @@ impl Session {
         Ok(Some((req, current)))
     }
 
-    async fn run(&self, io: &mut BoxedApiIo) -> io::Result<()> {
+    async fn run(&self, io: &mut BoxedApiIo) -> io::Result<SessionEnd> {
         let mut prebuf = Vec::with_capacity(4096);
         loop {
             let result = tokio::select! {
                 biased;
-                () = self.accept_stop.cancelled() => return Ok(()),
-                () = self.stop.cancelled() => return Ok(()),
+                () = self.accept_stop.cancelled() => return Ok(SessionEnd::Http),
+                () = self.stop.cancelled() => return Ok(SessionEnd::Http),
                 result = self.receive(io, &mut prebuf) => result,
             };
             let (req, Admission { state, cors }) = match result {
                 Ok(Some(value)) => value,
-                Ok(None) => return Ok(()),
-                Err((response, head)) => return send_immediate(io, response, false, head).await,
+                Ok(None) => return Ok(SessionEnd::Http),
+                Err((response, head)) => {
+                    send_immediate(io, response, false, head).await?;
+                    return Ok(SessionEnd::Http);
+                }
             };
             let head = req.method == Method::HEAD;
             let keep_alive = req.keep_alive;
@@ -230,7 +240,7 @@ impl Session {
                         && self.listener.current_state().auth_gen == self.meta.conn_auth_gen;
                     send_immediate(io, reply, reuse, head).await?;
                     if !reuse {
-                        return Ok(());
+                        return Ok(SessionEnd::Http);
                     }
                 }
                 DispatchOutcome::Stream(kind, extra_headers) => {
@@ -238,13 +248,16 @@ impl Session {
                         io,
                         &mut prebuf,
                         kind,
-                        extra_headers,
-                        state,
-                        &self.meta,
-                        self.stop.clone(),
+                        StreamIoCtx {
+                            extra_headers,
+                            state,
+                            conn_meta: &self.meta,
+                            shutdown: self.stop.clone(),
+                            listener: Some(&self.listener),
+                        },
                     )
                     .await;
-                    return Ok(());
+                    return Ok(SessionEnd::Stream);
                 }
             }
         }
@@ -265,6 +278,9 @@ pub(super) async fn serve_http_io(
         stop,
     };
     let result = session.run(&mut io).await;
+    if matches!(result, Ok(SessionEnd::Stream)) {
+        return;
+    }
     let closed = io.shutdown().await;
     if let Err(error) = result.and(closed)
         && let Some(log) = session

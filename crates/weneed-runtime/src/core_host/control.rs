@@ -146,6 +146,11 @@ impl CoreControl {
 
     pub(crate) fn has_active_sessions(&self) -> bool {
         self.shared.has_active_sessions()
+            || self.reverse_handoff_handle().is_some_and(|handle| handle.pools.has_work())
+    }
+
+    pub(crate) fn try_finish_reverse_reload(&self, interrupt: bool) -> bool {
+        self.shared.try_finish_reverse_reload(interrupt)
     }
 
     /// Return bounded, redacted notification diagnostics. This observer owns
@@ -267,15 +272,17 @@ impl CoreControl {
     /// admission, overflow and consumption.
     #[must_use]
     pub fn native_session_totals(&self) -> Option<crate::CoreSessionTotals> {
-        let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
-        observer.map(|observer| observer.session_totals())
+        self.shared
+            .session_history()
+            .map(|history| history.session_totals())
     }
 
     /// Take the oldest retained session without draining the queue to a second owner.
     #[must_use]
     pub fn take_native_raw_socks_session(&self) -> Option<crate::CoreNativeRawSocksSessionRecord> {
-        let observer = lock_recover(&self.shared.state).native_raw_observer.clone();
-        observer.and_then(|observer| observer.take_session())
+        self.shared
+            .session_history()
+            .and_then(|history| history.take_session())
     }
 
     /// Transfer the remaining detail records in completion order.
@@ -292,7 +299,16 @@ impl CoreControl {
     pub fn native_raw_socks_memory_snapshot(
         &self,
     ) -> Option<crate::native_socks_results::CoreNativeSocksMemorySnapshot> {
-        self.shared.native_raw_socks_memory_snapshot()
+        self.shared
+            .session_history()
+            .map(|history| history.memory_snapshot())
+    }
+
+    /// Device TCP flows and UDP associations of this generation, when published.
+    #[cfg(feature = "tun-tcp")]
+    #[must_use]
+    pub fn tun_session_snapshot(&self) -> Option<crate::TunSessionSnapshot> {
+        self.shared.tun_session_snapshot()
     }
 
     #[must_use]
@@ -305,6 +321,21 @@ impl CoreControl {
     #[must_use]
     pub fn quic_memory_snapshot(&self) -> weneed_platform_net::quic_memory_budget::QuicMemorySnapshot {
         self.shared.resource_budgets.quic_memory.snapshot()
+    }
+
+    /// Routed echo permits and capacity refusals across active and draining generations.
+    #[must_use]
+    pub fn icmp_echo_snapshot(&self) -> weneed_platform_net::connection_budget::icmp::IcmpEchoSnapshot {
+        self.shared.resource_budgets.icmp_budget().snapshot()
+    }
+
+    /// Returns the committed limit and current use for a configured endpoint.
+    #[must_use]
+    pub fn icmp_echo_endpoint_snapshot(
+        &self,
+        tag: &str,
+    ) -> Option<weneed_platform_net::connection_budget::icmp::IcmpEndpointSnapshot> {
+        self.shared.resource_budgets.icmp_budget().endpoint_snapshot(tag)
     }
 
     pub(crate) fn resource_budgets(&self) -> Arc<crate::connection_budget::CoreResourceBudgets> {

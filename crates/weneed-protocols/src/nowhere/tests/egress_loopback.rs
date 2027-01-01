@@ -78,8 +78,7 @@ use crate::reverse::{
 use crate::socks_raw_async_session::RawUploadReady;
 #[cfg(feature = "udp-relay")]
 use crate::udp_hooks::{
-    PreopenedMultiTargetUdp, PreopenedRouteCancel, PreopenedUdpRoutePlanner,
-    ServerProxyUdpAssociation,
+    PreopenedMultiTargetUdp, PreopenedUdpRoutePlanner, ServerProxyUdpAssociation,
     ServerUdpOutboundKind, ServerUdpRoutePlan, UdpDestinationOpenRequest, UdpDispatchError,
     UdpDispatcher, UdpOpen, UdpOutboundOpenRequest, UdpRouteBucket,
     UnaddressedMultiTargetUdpRequest,
@@ -159,6 +158,7 @@ impl PreopenedUdpRoutePlanner for EgressForwardRoutePlanner {
             },
             effective_target: logical.clone(),
             outbound_kind: ServerUdpOutboundKind::Proxy {
+                group_cancel: None,
                 supports_multi_target: true,
                 assoc_mode: weneed_config_adapter::UdpAssociationMode::Auto,
             },
@@ -2099,6 +2099,7 @@ impl PreopenedUdpRoutePlanner for TaggedCancellableRoutePlanner {
             },
             effective_target: logical.clone(),
             outbound_kind: ServerUdpOutboundKind::Proxy {
+                group_cancel: None,
                 supports_multi_target: true,
                 assoc_mode: weneed_config_adapter::UdpAssociationMode::Auto,
             },
@@ -2248,7 +2249,7 @@ impl UdpDispatcher for CancellablePreopenedUdpDispatcher {
                 }),
                 stream: None,
                 session_permit,
-                route_cancel: Some(PreopenedRouteCancel::new(route_cancel)),
+                route_cancel: Some(crate::udp_hooks::PreopenedRouteCancel::new(route_cancel)),
                 route_planner: Arc::new(TaggedCancellableRoutePlanner {
                     outbound_index: usize::from(tag),
                     force_cancelled,
@@ -2809,3 +2810,6 @@ async fn quic_egress_non_rotating_hot_reload_shuts_down_active_client_cleanly() 
             .clean()
     );
 }
+
+#[path = "resumed_egress.rs"]
+mod resumed_egress;

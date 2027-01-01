@@ -5,10 +5,12 @@
 //! and TCP/UDP outbound relay handoff shared by Portal and Egress endpoints.
 
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use weneed_config_adapter::NativeAccountControl;
 #[cfg(feature = "udp-relay")]
 use weneed_config_adapter::NativeTunUdpNatPlan;
@@ -24,7 +26,7 @@ use super::portal::Portal;
 use crate::connection_policy::AdmittedPolicySession;
 use crate::inbound::{DynHandshakeDropGuard, InboundServices};
 use crate::native_socks_transport::{NativeDispatch, NativeUploadReady, TcpDispatchRequest};
-use crate::raw_server_async_session::select_establishment;
+use crate::raw_server_async_session::{is_raw_async_cancellation, select_establishment};
 use crate::socks_async_session::{AsyncSocksSessionError, AsyncSocksSessionObserver};
 use crate::socks_handshake::{
     PendingSocksConnect, SocksConnectHost, SocksHandshakeIoError, SocksReplyVersion,
@@ -33,11 +35,105 @@ use crate::socks_raw_async_session::{
     AsyncRawSocksSessionReport as Report, AsyncRawSocksSessionTermination as End,
 };
 use crate::socks_session::SocksSessionError;
+use crate::{PlatformNetworkError, TcpDispatchError};
 
 pub(super) type FlowResult = std::result::Result<End, AsyncSocksSessionError>;
 
+/// A reply to an incomplete request can still be submitted after a read
+/// failure. Its transport lifetime is independent of the reported result.
+pub(super) struct Completion {
+    pub(super) outcome: FlowResult,
+    #[cfg(feature = "quic")]
+    pub(super) submitted: bool,
+}
+
+impl From<FlowResult> for Completion {
+    fn from(outcome: FlowResult) -> Self {
+        Self {
+            #[cfg(feature = "quic")]
+            submitted: matches!(
+                outcome,
+                Ok(End::DirectionsClosed | End::Blocked | End::AddressRejected)
+            ),
+            outcome,
+        }
+    }
+}
+
+impl Completion {
+    // A decoder error alone is not a transport failure. Keep cancellation and
+    // write errors from the rejection unless the reader itself failed first.
+    fn rejected_input(reply: FlowResult, read_failure: Option<io::ErrorKind>) -> Self {
+        let mut completion = Self::from(reply);
+        if let Some(kind) = read_failure {
+            completion.outcome = Err(handshake_error(kind));
+        }
+        completion
+    }
+}
+
+// A short frame ending in a clean EOF and an error returned by the reader
+// can both produce UnexpectedEof. Observe the source only during setup.
+struct SetupInput<'a, R> {
+    reader: &'a mut R,
+    failed: bool,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for SetupInput<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut *this.reader).poll_read(cx, output);
+        this.failed = matches!(result, Poll::Ready(Err(_)));
+        result
+    }
+}
+
 pub(super) fn handshake_error(kind: io::ErrorKind) -> AsyncSocksSessionError {
     SocksSessionError::Handshake(SocksHandshakeIoError::Read { kind }).into()
+}
+
+// Inspect the cause before collapsing an I/O error to its redacted kind.
+// A token that changed after the failing poll cannot change this result.
+pub(super) fn setup_io_failure(error: &io::Error) -> FlowResult {
+    if is_raw_async_cancellation(error) {
+        Ok(End::Cancelled)
+    } else {
+        Err(handshake_error(error.kind()))
+    }
+}
+
+pub(super) enum OpenFailure {
+    Cancelled,
+    Refused(SetupResult),
+}
+
+impl OpenFailure {
+    fn tcp(error: TcpDispatchError, cancel: &CancellationToken) -> Self {
+        match error {
+            TcpDispatchError::Cancelled
+            | TcpDispatchError::Platform(PlatformNetworkError::Cancelled)
+                if cancel.is_cancelled() =>
+            {
+                Self::Cancelled
+            }
+            _ => Self::Refused(SetupResult::DialFailed),
+        }
+    }
+
+    pub(super) async fn finish(
+        self,
+        flow: &Flow<'_>,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> FlowResult {
+        match self {
+            Self::Cancelled => Ok(End::Cancelled),
+            Self::Refused(status) => flow.reject(writer, status).await,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -120,13 +216,17 @@ impl Flow<'_> {
             super::quic::Channel,
         >,
         report: &mut Report,
-    ) -> FlowResult
+    ) -> Completion
     where
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        let mut input = SetupInput {
+            reader: &mut read,
+            failed: false,
+        };
         let parsed = select_establishment(
-            read_request(&mut read, first_byte),
+            read_request(&mut input, first_byte),
             Some(self.deadline),
             self.cancel,
         )
@@ -135,16 +235,19 @@ impl Flow<'_> {
 
         let request = match parsed {
             Ok(req) => req,
+            Err(err) if is_raw_async_cancellation(&err) => return Ok(End::Cancelled).into(),
             Err(err)
                 if matches!(
                     err.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
                 ) =>
             {
-                return Err(handshake_error(err.kind()));
+                return Err(handshake_error(err.kind())).into();
             }
-            Err(_) => {
-                return self.reject(&mut write, SetupResult::InvalidRequest).await;
+            Err(err) => {
+                let read_failure = input.failed.then_some(err.kind());
+                let reply = self.reject(&mut write, SetupResult::InvalidRequest).await;
+                return Completion::rejected_input(reply, read_failure);
             }
         };
 
@@ -153,11 +256,14 @@ impl Flow<'_> {
             Request::Udp => self.owner.udp_relay(),
         };
         if !relay_allowed {
-            return self.reject(&mut write, SetupResult::DialFailed).await;
+            return self
+                .reject(&mut write, SetupResult::DialFailed)
+                .await
+                .into();
         }
 
         let Ok(_stream_permit) = self.streams.reserve() else {
-            return self.reject(&mut write, SetupResult::FlowLimit).await;
+            return self.reject(&mut write, SetupResult::FlowLimit).await.into();
         };
 
         let default_ctrl = NativeAccountControl::default();
@@ -167,13 +273,16 @@ impl Flow<'_> {
             account_pair,
             self.endpoint.verified_client_ip(),
         ) else {
-            return self.reject(&mut write, SetupResult::FlowLimit).await;
+            return self.reject(&mut write, SetupResult::FlowLimit).await.into();
         };
 
         match request {
             Request::Tcp(wire_target) => {
                 let Ok(target) = nowhere_address_to_destination(&wire_target, Network::Tcp) else {
-                    return self.reject(&mut write, SetupResult::InvalidRequest).await;
+                    return self
+                        .reject(&mut write, SetupResult::InvalidRequest)
+                        .await
+                        .into();
                 };
                 self.serve_tcp(&mut read, &mut write, &target, policy, report)
                     .await
@@ -183,7 +292,8 @@ impl Flow<'_> {
                 if let Some(channel) = quic_channel {
                     return channel
                         .serve(self, read, write, policy.as_ref(), report)
-                        .await;
+                        .await
+                        .into();
                 }
                 #[cfg(feature = "udp-relay")]
                 {
@@ -196,6 +306,7 @@ impl Flow<'_> {
                 }
             }
         }
+        .into()
     }
 
     pub(super) async fn reject(
@@ -203,7 +314,7 @@ impl Flow<'_> {
         write: &mut (impl AsyncWrite + Unpin),
         status: SetupResult,
     ) -> FlowResult {
-        select_establishment(
+        match select_establishment(
             async {
                 send_setup_result(write, status).await?;
                 write.shutdown().await
@@ -212,21 +323,19 @@ impl Flow<'_> {
             self.cancel,
         )
         .await
-        .map_err(|e| handshake_error(e.kind()))?;
-        Ok(End::Blocked)
+        {
+            Ok(()) => Ok(End::Blocked),
+            Err(error) => setup_io_failure(&error),
+        }
     }
 
-    pub(super) async fn ready(
-        &self,
-        write: &mut (impl AsyncWrite + Unpin),
-    ) -> std::result::Result<(), AsyncSocksSessionError> {
+    pub(super) async fn ready(&self, write: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         select_establishment(
             send_setup_result(write, SetupResult::Ready),
             Some(self.deadline),
             self.cancel,
         )
         .await
-        .map_err(|e| handshake_error(e.kind()))
     }
 
     pub(super) fn record_counters(&self, selected: Option<usize>, up: u64, down: u64) {
@@ -263,12 +372,16 @@ impl Flow<'_> {
         )
         .with_endpoint_context(self.endpoint.clone());
         let source = self.endpoint.verified_client();
-        if !dispatcher.accepts_target(pending.host())
-            || dispatcher
-                .precheck_static_route(&pending, source, self.deadline, self.cancel).await
-                .is_err()
-        {
+        if !dispatcher.accepts_target(pending.host()) {
             return self.reject(writer, SetupResult::DialFailed).await;
+        }
+        if let Err(error) = dispatcher
+            .precheck_static_route(&pending, source, self.deadline, self.cancel)
+            .await
+        {
+            return OpenFailure::tcp(error, self.cancel)
+                .finish(self, writer)
+                .await;
         }
 
         let existing = self.observer.core_session_id();
@@ -292,15 +405,25 @@ impl Flow<'_> {
                 report_route_drop: true,
             })
             .await;
-        let Ok(NativeDispatch::UploadReady(ready)) = outcome else {
-            return self.reject(writer, SetupResult::DialFailed).await;
+        let ready = match outcome {
+            Ok(NativeDispatch::UploadReady(ready)) => ready,
+            Ok(NativeDispatch::Blocked) => {
+                return self.reject(writer, SetupResult::DialFailed).await;
+            }
+            Err(error) => {
+                return OpenFailure::tcp(error, self.cancel)
+                    .finish(self, writer)
+                    .await;
+            }
         };
         let selected = ready.selected_outbound_index();
         let timeouts = dispatcher
             .effective_stream_timeouts(Some(self.owner.inbound_tag()), None, selected)
             .map(|t| t.with_live_counters(dispatcher.live_conn_counters(session_id)));
         let ready = ready.with_policy_guard(policy, timeouts);
-        self.ready(writer).await?;
+        if let Err(error) = self.ready(writer).await {
+            return setup_io_failure(&error);
+        }
         let result = ready
             .serve_ready_split_io(
                 reader,

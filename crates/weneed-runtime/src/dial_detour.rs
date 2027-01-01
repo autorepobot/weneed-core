@@ -241,6 +241,7 @@ impl DetourBackend for DispatcherDetourBackend {
             };
             let request = weneed_protocols::udp_hooks::UdpOutboundOpenRequest {
                 outbound_index,
+                selection: None,
                 logical: target,
                 allow_multi_target: false,
                 deadline,

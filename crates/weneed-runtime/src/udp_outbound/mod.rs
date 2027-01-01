@@ -106,6 +106,8 @@ fn quic_memory_limits_are_neutral_for_udp_health_under_both_wrappers() {
 
 pub(crate) struct Dispatcher<R, S> {
     routes: NativeRoutePlanner<R, S>,
+    route_modes: Option<Arc<weneed_routing_core::RouteModeState>>,
+    live_routes: Box<[Arc<weneed_routing_core::LiveRuleSet>]>,
     endpoints: Vec<Endpoint>,
     egress_filters: Box<[Option<Arc<EgressFilter>>]>,
     dial_sources: Box<[DirectDialSources]>,
@@ -336,6 +338,8 @@ impl<R, S> Dispatcher<R, S> {
             .into_boxed_slice();
         Self {
             routes,
+            route_modes: config.route_modes().cloned(),
+            live_routes: config.routing().map_or_else(Vec::new, weneed_config_adapter::RoutingPlan::live_rule_sets).into_boxed_slice(),
             endpoints,
             egress_filters,
             dial_sources,
@@ -364,6 +368,7 @@ impl<R, S> Dispatcher<R, S> {
 mod connections;
 mod dispatcher_open;
 mod dispatcher_trait;
+mod ingress;
 mod io_codecs;
 mod selected_writer;
 mod unaddressed;

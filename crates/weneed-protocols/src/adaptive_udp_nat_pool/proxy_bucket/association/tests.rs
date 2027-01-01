@@ -87,7 +87,9 @@ async fn exercise(close: CloseBehavior, hold_send: bool) -> Arc<PoolCounters> {
         .expect("saturate the downstream queue before starting the relay");
     let counters = Arc::new(PoolCounters::default());
     let path = ReplyPath {
+        lifetime: None,
         outbound_index: 4,
+        aliases: crate::adaptive_udp_nat_pool::aliases::ReplyScope::default(),
         max_payload: 1024,
         replies,
         counters: Arc::clone(&counters),
@@ -106,7 +108,7 @@ async fn exercise(close: CloseBehavior, hold_send: bool) -> Arc<PoolCounters> {
     let run = path.fixed(
         &cancel,
         FixedInput::Fallback(requests),
-        crate::udp_hooks::submission::Completion::Queued.prepare(vec![3]).0,
+        crate::udp_hooks::submission::Completion::Queued.prepare(vec![3]).0.into(),
         source,
         reader,
         writer,

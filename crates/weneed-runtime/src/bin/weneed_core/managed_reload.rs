@@ -207,7 +207,7 @@ fn apply(
             discard_runtime_mutations: request.discard_runtime_mutations,
             is_signal_reload: false,
         },
-        request.allow_interruption,
+        request,
         || {
             let prepared_res = load_api_reload_candidate(
                 &config_path,
@@ -275,6 +275,7 @@ fn project_result(
         Err(CoreReloadError::ActiveStopped) => Err(ApiReloadFailure::Unavailable),
         // Underlying errors can include local paths. Forward only the
         // failing stage and this transaction's recovery outcome.
+        Err(CoreReloadError::Unrecovered { receipt, .. }) => Err(ApiReloadFailure::Cutover(receipt)),
         Err(CoreReloadError::StatePromotion(_)) => Err(ApiReloadFailure::Cutover(
             ApiCutoverFailure::StatePublication(recovery()),
         )),

@@ -179,7 +179,7 @@ pub(super) enum DeviceCmd {
     #[cfg(all(feature = "test-support", feature = "experimental-vless-raw-async"))]
     HoldForTest { ready: oneshot::Sender<()>, resume: oneshot::Receiver<()> },
     #[cfg(feature = "experimental-vless-raw-async")]
-    ManagePeer(super::management::PeerWork),
+    ManagePeer(super::command_queue::PeerDelivery),
     InitiateAllHandshakes {
         only_keepalive: bool,
         reply: oneshot::Sender<()>,
@@ -233,6 +233,8 @@ pub struct WgDeviceHandle {
     pub tag: Box<str>,
     pub stack: WgVirtualStackHandle,
     pub(super) cmd_tx: mpsc::Sender<DeviceCmd>,
+    #[cfg(feature = "experimental-vless-raw-async")]
+    pub(super) peer_sender: super::command_queue::PeerSender,
     pub(super) shared_counters: Arc<SharedCounters>,
 }
 
@@ -325,7 +327,7 @@ impl WgDevice {
             .map_err(|e| format!("WireGuard virtual stack start failed: {e}"))?;
         let stack_handle = stack.handle.clone();
 
-        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let (cmd_tx, cmd_rx) = super::command_queue::CommandQueue::channel(256);
         let (stop_tx, stop_rx) = watch::channel(false);
         let shared_counters = Arc::new(SharedCounters::default());
         shared_counters.worker_count.store(workers as u64, Ordering::Relaxed);
@@ -430,6 +432,8 @@ impl WgDevice {
         };
 
         engine.socket_local_addrs = socket_meta;
+        #[cfg(feature = "experimental-vless-raw-async")]
+        let peer_sender = cmd_rx.peer_sender();
         let task = tokio::spawn(run_device_actor(
             engine,
             cmd_rx,
@@ -444,6 +448,8 @@ impl WgDevice {
             tag: config.tag,
             stack: stack_handle,
             cmd_tx,
+            #[cfg(feature = "experimental-vless-raw-async")]
+            peer_sender,
             shared_counters,
         };
         Ok((

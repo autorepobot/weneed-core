@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::config::GeneralLimits;
+use crate::config::{GeneralLimits, ManagementOperationLimits};
 use crate::handler::{DirectDialSources, InboundSocketOptions, OutboundDialOptions};
 use crate::json::JsonObject;
 use crate::json::canonical::canonical_json_bytes;
@@ -295,6 +295,7 @@ pub(super) fn parse_general(
         }
         if let Some(mut limits) = take_object(&mut general, "limits")? {
             options.limits = GeneralLimits {
+                management_operations: take_operation_limits(&mut limits)?,
                 max_streams: take_limit(&mut limits, "maxStreams")?,
                 max_streams_per_connection: take_limit(&mut limits, "maxStreamsPerConnection")?,
                 max_outbound_connections: take_limit(&mut limits, "maxOutboundConnections")?,
@@ -302,6 +303,10 @@ pub(super) fn parse_general(
                 max_inbound_connections: take_limit(&mut limits, "maxInboundConnections")?,
                 max_connections_per_ip: take_limit(&mut limits, "maxConnectionsPerIp")?,
                 max_udp_sessions: take_limit(&mut limits, "maxUdpSessions")?,
+                max_icmp_echo_tasks: super::IcmpEchoLimit::required(
+                    &mut limits,
+                    super::IcmpEchoLimit::INSTANCE,
+                )?,
                 max_udp_destinations_per_session: take_limit(
                     &mut limits,
                     "maxUdpDestinationsPerSession",
@@ -313,6 +318,7 @@ pub(super) fn parse_general(
                         limits.field_path("maxDrainingGenerations"),
                         "expected a limit between 0 and 8",
                     ))?,
+                max_management_events: take_management_event_limit(&mut limits)?,
                 max_memory_bytes: take_u64_limit(&mut limits, "maxMemoryBytes")?,
                 quic: take_object(&mut limits, "quic")?
                     .map(quic::parse_general_quic_limits)
@@ -374,6 +380,41 @@ pub(super) fn parse_general(
     schema.finish()?;
     version::validate_schema_version_against(major, minor, SCHEMA_VERSION, warnings)?;
     Ok(options)
+}
+
+fn take_operation_limits(limits: &mut JsonObject) -> Result<ManagementOperationLimits, ConfigError> {
+    let mut bounded = |key: &str, maximum: u32| -> Result<u32, ConfigError> {
+        let value = take_limit(limits, key)?;
+        if value > maximum {
+            return Err(invalid(
+                limits.field_path(key),
+                "management operation limit exceeds its supported maximum",
+            ));
+        }
+        Ok(value)
+    };
+    Ok(ManagementOperationLimits {
+        registrations: bounded(
+            "maxManagementOperations",
+            ManagementOperationLimits::MAX_REGISTRATIONS,
+        )?,
+        details: bounded(
+            "maxManagementOperationDetails",
+            ManagementOperationLimits::MAX_DETAILS,
+        )?,
+        replay_bytes: bounded(
+            "maxManagementOperationReplayBytes",
+            ManagementOperationLimits::MAX_REPLAY_BYTES,
+        )?,
+    })
+}
+
+fn take_management_event_limit(limits: &mut JsonObject) -> Result<u16, ConfigError> {
+    let field = "maxManagementEvents";
+    u16::try_from(take_limit(limits, field)?)
+        .ok()
+        .filter(|&n| n <= GeneralLimits::MAX_MANAGEMENT_EVENTS)
+        .ok_or_else(|| invalid(limits.field_path(field), "expected a limit between 0 and 32768"))
 }
 
 fn take_limit(limits: &mut JsonObject, field: &str) -> Result<u32, ConfigError> {

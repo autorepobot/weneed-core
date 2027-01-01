@@ -907,7 +907,7 @@ impl DeviceEngine {
                 }
             }
             #[cfg(feature = "experimental-vless-raw-async")]
-            DeviceCmd::ManagePeer(work) => work(self),
+            DeviceCmd::ManagePeer(delivery) => delivery.execute(self),
             DeviceCmd::InitiateAllHandshakes {
                 only_keepalive,
                 reply,

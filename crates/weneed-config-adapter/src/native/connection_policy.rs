@@ -102,6 +102,8 @@ pub struct NativePolicyValues {
     pub bind_wait_timeout_secs: u64,
     pub buffer_bytes: usize,
     pub max_user_connections: usize,
+    /// Additional routed echo concurrency per authenticated `WireGuard` peer.
+    pub max_icmp_echo_tasks: Option<super::IcmpEchoLimit>,
     pub ip_limit: NativeIpLimitPlan,
     pub rate_limit: NativeRateLimitPlan,
 }
@@ -118,6 +120,7 @@ impl Default for NativePolicyValues {
             bind_wait_timeout_secs: DEFAULT_BIND_WAIT_TIMEOUT_SECS,
             buffer_bytes: 0,
             max_user_connections: 0,
+            max_icmp_echo_tasks: None,
             ip_limit: NativeIpLimitPlan::default(),
             rate_limit: NativeRateLimitPlan::default(),
         }
@@ -557,6 +560,7 @@ fn parse_values(
     }
     let (max_user_connections, _) =
         take_nonneg_usize(obj, "maxUserConnections", base.max_user_connections)?;
+    let max_icmp_echo_tasks = super::IcmpEchoLimit::policy(obj, base.max_icmp_echo_tasks)?;
 
     let ip_limit = if let Some(ip_obj) = take_object(obj, "ipLimit")? {
         parse_ip_limit(ip_obj, warnings)?
@@ -580,6 +584,7 @@ fn parse_values(
             bind_wait_timeout_secs,
             buffer_bytes,
             max_user_connections,
+            max_icmp_echo_tasks,
             ip_limit,
             rate_limit,
         },

@@ -102,7 +102,28 @@ impl Fixture {
             "route": {"final": "d"}
         });
         let plan = parse_native_config_json(&config.to_string()).expect("fixture plan");
-        let wg = plan.endpoints()[0].wireguard().clone();
+        let budgets = weneed_platform_net::connection_budget::CoreResourceBudgets::from_limits(
+            weneed_config_adapter::GeneralLimits {
+                max_udp_sessions: 2,
+                ..plan.limits()
+            },
+        );
+        Self::from_config(&plan, "wg-local", installed, budget, resolver, budgets)
+    }
+
+    fn from_config(
+        plan: &weneed_config_adapter::CoreConfigPlan,
+        tag: &str,
+        installed: bool,
+        budget: u32,
+        resolver: Arc<dyn Resolver>,
+        budgets: Arc<weneed_platform_net::connection_budget::CoreResourceBudgets>,
+    ) -> Self {
+        let wg = plan
+            .wireguard_endpoints()
+            .find(|endpoint| endpoint.tag.as_ref() == tag)
+            .expect("configured endpoint")
+            .clone();
         let peer = wg.settings.peers[0].clone();
         let clock = Arc::new(NtpClock::new(false));
         let runtime = WireguardEndpointRuntime::new(
@@ -119,16 +140,12 @@ impl Fixture {
             clock,
             StreamBudget::bounded(budget),
             Arc::new(RawCounters::default()),
-        );
+        )
+        .with_resource_budgets(Some(budgets));
         #[cfg(feature = "udp-relay")]
         let runtime = {
-            use weneed_platform_net::connection_budget::{ConnectionBudget, CoreResourceBudgets};
-            let mut runtime = runtime.with_resource_budgets(Some(
-                CoreResourceBudgets::from_limits(weneed_config_adapter::GeneralLimits {
-                    max_udp_sessions: 2,
-                    ..Default::default()
-                }),
-            ));
+            use weneed_platform_net::connection_budget::ConnectionBudget;
+            let mut runtime = runtime;
             runtime.udp_sessions = ConnectionBudget::bounded(1);
             runtime
         };
@@ -148,10 +165,10 @@ impl Fixture {
         let mut runtimes = InboundAccountRuntimes::default();
         runtimes
             .wireguard_endpoints
-            .insert("wg-local".into(), Arc::clone(&endpoint));
+            .insert(tag.into(), Arc::clone(&endpoint));
         let events = Arc::new(EventBus::new());
         let manager = InboundAccountManager::from_config(
-            &plan,
+            plan,
             InboundAccountServices {
                 policy_enforcer: Some(Arc::clone(&endpoint.policy_enforcer)),
                 stats: Arc::clone(&endpoint.stats),
@@ -226,6 +243,8 @@ const BOUND: Duration = Duration::from_secs(20);
 
 mod admission;
 mod cancellation;
+mod delivery;
+mod echo_admission;
 mod eviction;
 mod execution_order;
 mod publication;

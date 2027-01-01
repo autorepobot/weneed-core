@@ -4,19 +4,26 @@
 //! A physical listener may be borrowed during a reload. State and permission
 //! changes become visible only when the host commits the whole generation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::api_runtime::bridge::PublishedView;
 use crate::api_runtime::capabilities::Entry;
+use crate::api_runtime::tcp_diagnostics::TcpListenerDiagnostics;
 use crate::event_bus::CapabilityRefresh;
+
+mod replay;
+use replay::ReplayScope;
 
 use super::{
     ApiControlBridge, ApiEndpointState, ApiHandoffHandle, ApiHandoffSet, ApiPhysicalListener,
     ApiStartError,
 };
+
+#[cfg(test)]
+mod event_history;
 
 pub(super) struct Replacement {
     pub(super) physical: Arc<ApiPhysicalListener>,
@@ -30,43 +37,62 @@ pub(super) struct Replacement {
 pub(super) struct Publication {
     pub(super) replacements: Vec<Replacement>,
     pub(super) bridge: Arc<ApiControlBridge>,
+    pub(super) operation_limits: weneed_config_adapter::ManagementOperationLimits,
+    pub(super) listeners: ApiHandoffHandle,
+    pub(super) tcp_diagnostics: Weak<TcpListenerDiagnostics>,
     pub(super) capability_owner: Weak<CapabilityRefresh>,
     pub(super) activate: tokio::sync::watch::Sender<bool>,
 }
 
 impl Publication {
-    fn revoke_superseded_authority(&self) {
-        for swap in &self.replacements {
-            if swap.auth_changed {
-                swap.previous.auth_revoke.cancel();
-            }
-        }
+    fn retire_previous(previous: &ApiHandoffSet) -> Option<PublishedView> {
+        // Every entry of this owner shares its bridge. Metrics-only and
+        // compatibility listeners have diagnostics but no native projection.
+        let source = previous
+            .listeners
+            .iter()
+            .map(|old| old.current_state())
+            .find(|state| Entry::of(state).native())
+            .or_else(|| previous.listeners.first().map(|old| old.current_state()))?;
+        let view = source.bridge.retire_listeners();
+        Entry::of(&source).native().then_some(view)
     }
 
-    fn publish(self, previous: Option<PublishedView>) {
+    fn begin_publication(&mut self, replacing: bool) {
+        for swap in &mut self.replacements {
+            swap.revoke_changed_owner();
+        }
+        // The host callback installs the new generation and releases blocked
+        // writers. Set admission first, after all fallible preparation ended.
+        self.bridge.operations.publish_limits(self.operation_limits, replacing);
+    }
+
+    fn publish(self, previous: Option<PublishedView>, prior: Option<&ReplayScope>) {
         let previous = previous.unwrap_or_else(|| PublishedView::Announced(self.bridge.availability()));
-        let mut changed = false;
+        // Rebind can finish before the staged registry rotates its trust.
+        // Compare live authorities after host publication, before dispatch.
+        if prior.is_some_and(|scope| scope.differs(&self.listeners))
+            || self.replacements.iter().any(|swap| swap.auth_changed)
+        {
+            self.bridge.event_bus.advance_auth_boundary();
+        }
         let mut policy_changed = false;
         for swap in self.replacements {
             let before = Entry::of(&swap.previous);
             let after = Entry::of(&swap.next);
             policy_changed |= (before.native() || after.native()) && before != after;
-            swap.physical.swap_state(swap.next);
-            #[cfg(unix)]
-            if let Some(change) = swap.acl_change {
-                change.commit();
-            }
-            changed |= swap.auth_changed;
-        }
-        if changed {
-            self.bridge.event_bus.advance_auth_boundary();
+            swap.install();
         }
         self.activate.send_replace(true);
-        self.bridge.publish_capabilities(self.capability_owner, previous, policy_changed);
+        self.bridge.publish_listeners(
+            self.capability_owner, previous, policy_changed, self.tcp_diagnostics,
+        );
     }
 }
 
 struct Transition {
+    replay: ReplayScope,
+    recovering: Cell<bool>,
     previous: RefCell<ApiHandoffSet>,
     pending: RefCell<Option<Publication>>,
 }
@@ -81,7 +107,15 @@ pub(super) fn with_previous<T>(f: impl FnOnce(Option<&ApiHandoffSet>) -> T) -> T
     f(previous.as_deref())
 }
 
-pub(super) fn stage(publication: Publication) -> Result<(), ApiStartError> {
+#[cfg(test)]
+fn changed_listeners(next: &ApiHandoffSet) -> bool {
+    let handle = next.handoff_handle();
+    HANDOFF.with(|stack| {
+        stack.borrow().last().is_some_and(|handoff| handoff.replay.differs(&handle))
+    })
+}
+
+pub(super) fn stage(mut publication: Publication) -> Result<(), ApiStartError> {
     let current = HANDOFF.with(|stack| stack.borrow().last().cloned());
     if let Some(transition) = current {
         if transition.pending.borrow().is_some() {
@@ -89,8 +123,8 @@ pub(super) fn stage(publication: Publication) -> Result<(), ApiStartError> {
         }
         transition.pending.replace(Some(publication));
     } else {
-        publication.revoke_superseded_authority();
-        publication.publish(None);
+        publication.begin_publication(false);
+        publication.publish(None, None);
     }
     Ok(())
 }
@@ -104,6 +138,7 @@ impl ApiHandoffGuard {
     /// Discard a failed binding before a single recovery attempt.
     pub fn discard(&self) {
         drop(self.transition.pending.take());
+        self.transition.recovering.set(true);
     }
 
     /// Disarm the old listening sockets before an incompatible rebind, while
@@ -113,7 +148,7 @@ impl ApiHandoffGuard {
         let retiring = self.transition.previous.take();
         let started = Instant::now();
         for old in &retiring.listeners {
-            old.current_state().bridge.retire_capabilities();
+            old.current_state().bridge.retire_listeners();
             old.stop_accepting();
             old.current_state().auth_revoke.cancel();
             old.cancel_sessions();
@@ -134,17 +169,13 @@ impl ApiHandoffGuard {
     /// replacement listeners. The host publication callback must not fail.
     #[must_use]
     pub fn commit_with<T>(self, publish_host: impl FnOnce() -> T) -> (ApiHandoffSet, T) {
-        let pending = self.transition.pending.take();
+        let mut pending = self.transition.pending.take();
         let mut previous = self.transition.previous.take();
         let mut retiring = ApiHandoffSet::default();
         // Read the old projection before publish_host forwards backend handles.
         // Only the committed listener set may then announce a change.
-        let mut capabilities = None;
+        let capabilities = Publication::retire_previous(&previous);
         previous.listeners.retain(|old| {
-            let state = old.current_state();
-            if capabilities.is_none() && Entry::of(&state).native() {
-                capabilities = Some(state.bridge.retire_capabilities());
-            }
             let retained = pending.as_ref().is_some_and(|publication| {
                 publication
                     .replacements
@@ -159,12 +190,15 @@ impl ApiHandoffGuard {
             }
             retained
         });
-        if let Some(publication) = &pending {
-            publication.revoke_superseded_authority();
+        if let Some(publication) = &mut pending {
+            // A recovery reconstructs the previous owner, not a new limit set.
+            publication.begin_publication(!self.transition.recovering.get());
         }
         let result = publish_host();
         if let Some(publication) = pending {
-            publication.publish(capabilities);
+            publication.publish(capabilities, Some(&self.transition.replay));
+        } else {
+            self.transition.replay.disable();
         }
         // Every retained physical listener also has a candidate ownership share.
         drop(previous);
@@ -185,16 +219,22 @@ impl Drop for ApiHandoffGuard {
 
 #[must_use]
 pub fn enter_api_handoff(handle: Option<&ApiHandoffHandle>) -> ApiHandoffGuard {
-    let listeners = handle
+    let listeners: Vec<_> = handle
         .into_iter()
         .flat_map(|h| h.listeners.iter())
         .filter_map(Weak::upgrade)
         .filter(|physical| physical.try_retain())
         .collect();
     let transition = Rc::new(Transition {
+        replay: ReplayScope::capture(&listeners),
+        recovering: Cell::new(false),
         previous: RefCell::new(ApiHandoffSet { listeners }),
         pending: RefCell::new(None),
     });
     HANDOFF.with(|stack| stack.borrow_mut().push(Rc::clone(&transition)));
     ApiHandoffGuard { transition }
 }
+
+#[cfg(test)]
+#[path = "api_publication.rs"]
+mod api_publication;

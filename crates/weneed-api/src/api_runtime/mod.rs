@@ -32,11 +32,13 @@ mod grpc_wire;
 mod handlers;
 mod http_wire;
 mod listener_io;
+mod operations;
 mod outbounds;
 mod reload_status;
 mod rule_sets;
 mod selection;
 mod server;
+mod tcp_diagnostics;
 pub mod ui_bundle;
 mod version;
 mod ws_wire;
@@ -45,7 +47,7 @@ pub use bridge::{
     ApiBackendHandles, ApiClashConfigSummary, ApiClashLeafProxy, ApiControlBridge,
     ApiReloadCallback, ApiReloadFailure, ApiReloadFuture, ApiReloadInvoke, ApiReloadOutcome,
     ReloadPrepareGuard,
-    current_or_new_event_bus, enter_reload_prepare_scope,
+    current_or_new_event_bus, enter_reload_prepare_scope, event_bus_for_config,
 };
 pub use generation::{ReloadReservation, RuntimeGenerationState, RuntimeMutationError};
 pub use outbounds::ApiOutboundCatalog;
@@ -58,6 +60,7 @@ pub use server::{
     ApiHandoffGuard, ApiHandoffHandle, ApiHandoffSet, ApiPhysicalListener,
     ApiServerOwner, PreparedApiServer, enter_api_handoff,
 };
+pub use tcp_diagnostics::ApiTcpNoDelayDiagnostic;
 #[cfg(unix)]
 use listener_io::verify_unix_acl_runtime;
 
@@ -167,6 +170,7 @@ pub(super) struct EndpointTransportFlags {
     pub is_tcp: bool,
     pub is_loopback: bool,
     pub reject_unknown_sni: bool,
+    pub tcp_no_delay: Option<bool>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -214,7 +218,7 @@ pub(super) type UnixAclAnchor = crate::listener_socket::UnixAclAnchor;
 pub(super) struct ApiEndpointState {
     pub listener_id: u64,
     pub auth_gen: u64,
-    pub auth_revoke: CancellationToken,
+    pub auth_revoke: Arc<events::Revocation>,
     pub acl_revoked: bool,
     pub bridge: Arc<ApiControlBridge>,
     pub protocols: Box<[NativeApiProtocol]>,
@@ -265,16 +269,16 @@ impl ConnSessionMeta {
         false
     }
 
+    fn same_auth_epoch(&self, state: &ApiEndpointState) -> bool {
+        !state.auth_revoke.is_cancelled()
+            && self.conn_auth_gen == state.auth_gen
+            && state.server_client_auth_gen_handle.as_ref().is_none_or(|handle| {
+                handle.load(Ordering::Acquire) == self.initial_client_auth_gen
+            })
+    }
+
     pub(super) fn still_authorized(&self, state: &ApiEndpointState) -> bool {
-        if state.acl_revoked
-            || state.auth_revoke.is_cancelled()
-            || self.conn_auth_gen != state.auth_gen
-        {
-            return false;
-        }
-        if let Some(handle) = &state.server_client_auth_gen_handle
-            && handle.load(Ordering::Acquire) != self.initial_client_auth_gen
-        {
+        if state.acl_revoked || !self.same_auth_epoch(state) {
             return false;
         }
         if state.client_auth.configured {

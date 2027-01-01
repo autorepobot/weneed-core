@@ -36,7 +36,7 @@ use weneed_routing_core::{DomainName, FirstAddress, ResolveError, ResolveQuery, 
 use weneed_runtime::{
     AllowAllSocketPolicy, ConfiguredCoreInstanceBuilder, CoreControl, CoreHostPolicy,
     CoreInstanceBuilder, CorePrepareError, CoreReloadError, CoreReloadHost, CoreReloadOptions,
-    CoreRetirementFailure, CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
+    CoreReloadPermissions, CoreRetirementFailure, CoreRunReport, CoreVlessClientConfig, GrpcCorePolicy,
     GrpcResponsePolicy, PlatformNetwork, PlatformNetworkCoverage,
     PreparedCorePlan, SocksHandshakePolicy, SocksListenerPolicy,
     SocksSessionPolicy, VlessServerCoreReport,
@@ -237,9 +237,32 @@ fn server_receipt(report: &VlessServerCoreReport) -> serde_json::Value {
 fn print_cli_info(argument: Option<&str>) -> bool {
     match argument {
         None | Some("-h" | "--help") => {
-            println!(
-                "Weneed Core\n\nUsage: weneed-core [--config] <core-config.json> [OPTIONS]\n\n  --check\n  --session-record-capacity <0..4096>  Retain per-session diagnostics (default 0)\n  --tun-legacy-missing-status\n  --reality-root <CA.pem>\n  --wintun-dll <wintun.dll>\n  --wintun-helper <windows-tun-network.ps1>\n  -h, --help\n  -V, --version\n\nType snapshot for read-only counters, reload [path] to atomically hot-reload config, or stop-inbound <index> to request a stop by zero-based config index. Press Enter or send EOF to stop the Core."
-            );
+            println!(concat!(
+                "Weneed Core\n",
+                "\n",
+                "Usage: weneed-core [--config] <core-config.json> [OPTIONS]\n",
+                "\n",
+                "  --check\n",
+                "  --session-record-capacity <0..4096>  Retain per-session diagnostics (default 0)\n",
+                "  --tun-legacy-missing-status\n",
+                "  --reality-root <CA.pem>\n",
+                "  --wintun-dll <wintun.dll>\n",
+                "  --wintun-helper <windows-tun-network.ps1>\n",
+                "  -h, --help\n",
+                "  -V, --version\n",
+                "\n",
+                "Type snapshot for read-only counters or stop-inbound <index> to request a stop by ",
+                "zero-based config index. Press Enter or send EOF to stop the Core.\n",
+                "\n",
+                "  reload [path] [expectedGen=N] [discardMutations] [--allow-interruption] ",
+                "[--allow-without-recovery]\n",
+                "  reload signal\n",
+                "\n",
+                "Reload protects existing connections by default. --allow-interruption permits ",
+                "interruption for this request only. --allow-without-recovery additionally accepts ",
+                "possible loss of service if the old instance or its stream listeners must stop ",
+                "without a prepared fallback. Signals grant neither permission.",
+            ));
         }
         Some("-V" | "--version") => {
             println!("Weneed Core {}", env!("CARGO_PKG_VERSION"));
@@ -719,6 +742,10 @@ fn run_cli_host(
     let host = wait_for_cli_host_stop(shared);
     #[cfg(unix)]
     sighup_listener.shutdown_and_join();
+    let generation = host.as_ref().map(|host| ReceiptGeneration {
+        config: host.current_config_gen(),
+        instance: host.current_instance_generation(),
+    });
     let (last_control, wait_res) = match host {
         Some(host) => host.shutdown_and_take_control(),
         None => (None, Ok(None)),
@@ -732,8 +759,11 @@ fn run_cli_host(
     for line in weneed_runtime::h2_diag_observe::report_lines() {
         eprintln!("H2_DIAG|{line}");
     }
-    if let (Some(control), Some(report)) = (last_control, report) {
-        println!("{}", stop_receipt(&control, &report, core_started_at));
+    if let (Some(control), Some(report), Some(generation)) = (last_control, report, generation) {
+        println!(
+            "{}",
+            stop_receipt(&control, &report, core_started_at, generation)
+        );
         if !report.is_clean() {
             return Err("Core stopped with runtime or cleanup failures".into());
         }
@@ -1132,7 +1162,7 @@ fn retirement_failure_json(failure: Option<&CoreRetirementFailure>) -> serde_jso
 }
 
 fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
-    let (control, reload_snap) = {
+    let (control, reload_snap, instance) = {
         let mut guard = shared
             .state
             .lock()
@@ -1142,7 +1172,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
         };
         let snap = host.snapshot();
         let ctrl = host.active_control();
-        (ctrl, snap)
+        (ctrl, snap, host.current_instance_generation())
     };
     let Some(control) = control else {
         return Ok(false);
@@ -1161,6 +1191,10 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
     let quic_memory = serde_json::Value::Null;
     let snapshot = control.native_raw_socks_snapshot();
     let storage = control.native_raw_socks_memory_snapshot();
+    #[cfg(feature = "tun-tcp")]
+    let tun = observations::tun_sessions(control.tun_session_snapshot());
+    #[cfg(not(feature = "tun-tcp"))]
+    let tun = serde_json::Value::Null;
     #[cfg(feature = "transport-mkcp")]
     let mkcp = snapshot
         .as_ref()
@@ -1192,6 +1226,7 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
         serde_json::json!({
             "event":"GRPC_CORE_SNAPSHOT",
             "configGen": reload_snap.config_gen,
+            "instanceGeneration": instance,
             "hasRuntimeMutations": reload_snap.has_runtime_mutations,
             "drainingGenerations": reload_snap.draining_generations,
             "lastRecovery": reload_snap.last_recovery.map(weneed_runtime::CoreReloadRecovery::as_str),
@@ -1210,12 +1245,15 @@ fn write_snapshot_command(shared: &Arc<SharedCliHost>) -> io::Result<bool> {
                 "syncCount": ntp.sync_count, "failureCount": ntp.failure_count,
             },
             "reports_completed":snapshot.as_ref().map(|snapshot|snapshot.reports_completed),
+            "session_outcomes":observations::session_outcomes(snapshot.as_ref()),
+            "tun_sessions":tun,
             "session_record_capacity":storage.as_ref().map(|memory|memory.queue_limit),
             "records_queued":storage.as_ref().map(|memory|memory.queue_len),
+            "records_taken":storage.as_ref().map(observations::taken),
             "record_storage_bytes":storage.as_ref().map(|memory|memory.queue_capacity_bytes),
             "record_string_capacity_bytes":storage.as_ref().map(|memory|memory.queue_string_capacity_bytes),
             "records_dropped":snapshot.as_ref().map(|snapshot|snapshot.records_dropped),
-            "active":snapshot.as_ref().map(|snapshot|snapshot.active),
+            "active":snapshot.as_ref().map(weneed_runtime::CoreNativeRawSocksSnapshot::active_sessions),
             "raw_io":snapshot.as_ref().map(|snapshot|snapshot.raw_io),
             "servers":servers, "mkcp":mkcp, "quic":quic,
             "quic_memory":quic_memory,
@@ -1331,18 +1369,29 @@ fn handle_command(shared: &Arc<SharedCliHost>, command: &str) -> io::Result<bool
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReceiptGeneration {
+    config: u64,
+    instance: u64,
+}
+
 fn stop_receipt(
     control: &CoreControl,
     report: &CoreRunReport,
     core_started_at: Instant,
+    generation: ReceiptGeneration,
 ) -> serde_json::Value {
     let totals = control.native_session_totals().unwrap_or_default();
     let snapshot = report.native_raw_socks().map(|raw| &raw.snapshot);
-    let storage = control.native_raw_socks_memory_snapshot();
+    #[cfg(feature = "tun-tcp")]
+    let tun = observations::tun_sessions(report.tun_session_snapshot());
+    #[cfg(not(feature = "tun-tcp"))]
+    let tun = serde_json::Value::Null;
     let records = control.drain_native_raw_socks_sessions();
+    let storage = control.native_raw_socks_memory_snapshot();
     let drained = records.len();
     for record in records {
-        println!("{}", observations::session(&record));
+        println!("{}", observations::session(&record, generation.instance));
     }
     let observed_first_failures: std::collections::BTreeMap<_, _> = totals
         .first_failures
@@ -1399,11 +1448,16 @@ fn stop_receipt(
         "cleanup_failures":report.cleanup_failures().len(),"shutdown_bound_exceeded":report.shutdown_bound_exceeded(),"pool":pool,
         "xhttp_clients":xhttp_clients,
         "server":report.native_vless_server().map(server_receipt),"server_raw":server_raw,
-        "reports_completed":snapshot.map_or(0, |s|s.reports_completed),
+        "configGen":generation.config,
+        "instanceGeneration":generation.instance,
+        "reports_completed":snapshot.map(|s|s.reports_completed),
+        "session_outcomes":observations::session_outcomes(snapshot),
+        "tun_sessions":tun,
         "session_record_capacity":storage.as_ref().map(|memory|memory.queue_limit),
-        "drained_records":drained,
+        "records_taken":storage.as_ref().map(observations::taken),
+        "drained_records":storage.map(|_|drained),
         "records_dropped":snapshot.map(|s|s.records_dropped),
-        "failed_records":snapshot.map_or(0, |s|s.session_errors),
+        "failed_records":snapshot.map(|s|s.session_errors),
         "observed_status_ok":totals.grpc_status_ok,
         "observed_legacy_missing_status":totals.grpc_legacy_missing_status,
         "observed_first_failures":observed_first_failures,
@@ -1432,7 +1486,7 @@ fn stop_receipt(
             "read_bytes":totals.encryption_direct_read_bytes,
             "write_accepted_bytes":totals.encryption_direct_write_accepted_bytes
         },
-        "observations_scope":"all completed sessions of the stopped generation, independent of retained details"})
+        "observations_scope":"completed proxy sessions of the stopped generation, independent of retained details. Device sessions are separate."})
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -1441,15 +1495,17 @@ struct CliReloadRequest {
     expected_gen: Option<u64>,
     discard_mutations: bool,
     is_signal_reload: bool,
+    permissions: CoreReloadPermissions,
 }
 
 impl CliReloadRequest {
-    const fn signal_default() -> Self {
+    fn signal_default() -> Self {
         Self {
             path_arg: None,
             expected_gen: None,
             discard_mutations: false,
             is_signal_reload: true,
+            permissions: CoreReloadPermissions::default(),
         }
     }
 
@@ -1458,6 +1514,8 @@ impl CliReloadRequest {
             && self.path_arg.is_none()
             && self.expected_gen.is_none()
             && !self.discard_mutations
+            && !self.permissions.allow_interruption
+            && !self.permissions.allow_without_recovery
     }
 }
 
@@ -1504,7 +1562,10 @@ fn tokenize_reload_args(rest: &str) -> Result<Vec<String>, ()> {
             }
             // Extended quoting is only for paths, not reload control arguments.
             if joined
-                && (matches!(token.as_str(), "signal" | "discardMutations")
+                && (matches!(
+                    token.as_str(),
+                    "signal" | "discardMutations" | "--allow-interruption" | "--allow-without-recovery"
+                )
                     || token.starts_with("expectedGen="))
             {
                 return Err(());
@@ -1540,6 +1601,7 @@ fn parse_reload_command<'a>(fields: impl Iterator<Item = &'a str>) -> ReloadPars
     let mut expected_gen: Option<u64> = None;
     let mut discard_mutations = false;
     let mut is_signal_reload = false;
+    let mut permissions = CoreReloadPermissions::default();
     for tok in fields {
         if let Some(val) = tok.strip_prefix("expectedGen=") {
             if let Ok(parsed) = val.parse::<u64>() {
@@ -1551,6 +1613,12 @@ fn parse_reload_command<'a>(fields: impl Iterator<Item = &'a str>) -> ReloadPars
             discard_mutations = true;
         } else if tok == "signal" {
             is_signal_reload = true;
+        } else if tok == "--allow-interruption" && !permissions.allow_interruption {
+            permissions.allow_interruption = true;
+        } else if tok == "--allow-without-recovery" && !permissions.allow_without_recovery {
+            permissions.allow_without_recovery = true;
+        } else if tok.starts_with("--allow-") {
+            return ReloadParseOutcome::Malformed;
         } else if path_arg.is_none() {
             path_arg = Some(PathBuf::from(tok));
         } else {
@@ -1562,6 +1630,7 @@ fn parse_reload_command<'a>(fields: impl Iterator<Item = &'a str>) -> ReloadPars
         expected_gen,
         discard_mutations,
         is_signal_reload,
+        permissions,
     })
 }
 
@@ -1651,7 +1720,7 @@ where
                 if !should_reload {
                     break;
                 }
-                // Run synchronous reload OUTSIDE `rt.block_on(...)` so `CoreReloadHost::reload_with`
+                // Run synchronous reload OUTSIDE `rt.block_on(...)` so the host
                 // starting or dropping inner Tokio runtimes never panics with nested-runtime errors.
                 match on_signal() {
                     Ok(true) => {}
@@ -1714,12 +1783,13 @@ fn execute_core_reload(
     };
     let mut warnings_out = Vec::new();
     let mut load_err_msg: Option<String> = None;
-    let res = host.reload_with(
+    let res = host.reload_controlled(
         CoreReloadOptions {
             expected_config_gen: req.expected_gen,
             discard_runtime_mutations: req.discard_mutations,
             is_signal_reload: req.is_signal_reload,
         },
+        req.permissions,
         || match prepare_from_file(&target_path, response, root.as_deref(), &startup_options) {
             Ok((plan, lc, warns)) => {
                 if let Some(bridge) = plan.control().api_bridge() {
@@ -1942,6 +2012,7 @@ mod cli_signal_reload_tests {
                 expected_gen: Some(4),
                 discard_mutations: true,
                 is_signal_reload: true,
+                permissions: CoreReloadPermissions::default(),
             })
         );
 
@@ -2015,6 +2086,7 @@ mod cli_signal_reload_tests {
                     expected_gen: None,
                     discard_mutations: false,
                     is_signal_reload: false,
+                    permissions: CoreReloadPermissions::default(),
                 },
                 &mut out,
             )
@@ -2037,6 +2109,7 @@ mod cli_signal_reload_tests {
         out.clear();
         assert!(execute_core_reload(&shared, CliReloadRequest {
             path_arg: None, expected_gen: Some(3), discard_mutations: true, is_signal_reload: false,
+            permissions: CoreReloadPermissions::default(),
         }, &mut out).expect("approved discard"));
         let discarded: serde_json::Value = serde_json::from_slice(&out).expect("discard receipt");
         assert_eq!(discarded["ok"], true);
@@ -2053,6 +2126,7 @@ mod cli_signal_reload_tests {
                     expected_gen: None,
                     discard_mutations: false,
                     is_signal_reload: false,
+                    permissions: CoreReloadPermissions::default(),
                 },
                 &mut out,
             )
@@ -2281,6 +2355,7 @@ mod cli_signal_reload_tests {
                 expected_gen: Some(7),
                 discard_mutations: true,
                 is_signal_reload: false,
+                permissions: CoreReloadPermissions::default(),
             })
         );
         assert_eq!(

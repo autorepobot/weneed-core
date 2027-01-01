@@ -21,6 +21,10 @@ use super::{
 #[path = "capability_contract.rs"]
 mod capabilities;
 
+#[cfg(any(unix, windows))]
+#[path = "management_tcp.rs"]
+mod management_tcp;
+
 const BOUND: Duration = Duration::from_secs(30);
 const RPC: &str = "/weneed.api.v1.ManagementService/GetVersion";
 const HTTP: &str = "/api/v1/version";
@@ -109,9 +113,23 @@ async fn exchange(
     frame: Option<&'static [u8]>,
 ) -> ResultBody {
     let stream = TcpStream::connect(address).await.expect("H2 connection");
-    let (mut client, connection) = h2::client::handshake(stream).await.expect("handshake");
+    let (client, connection) = h2::client::handshake(stream).await.expect("handshake");
     let driver = tokio::spawn(connection);
-    let uri = format!("http://{address}{path}");
+    let reply = request(client, "http", address, path, auth, frame).await;
+    driver.await.expect("driver join").expect("driver close");
+    reply
+}
+
+async fn request(
+    client: h2::client::SendRequest<Bytes>,
+    scheme: &str,
+    address: SocketAddr,
+    path: &str,
+    auth: bool,
+    frame: Option<&'static [u8]>,
+) -> ResultBody {
+    let mut client = client.ready().await.expect("H2 request capacity");
+    let uri = format!("{scheme}://{address}{path}");
     let mut builder = if path.starts_with("/weneed.api.v1.ManagementService/") {
         Request::post(uri)
             .header("content-type", "application/grpc+proto")
@@ -147,7 +165,6 @@ async fn exchange(
         .or_else(|| trailers?.get("grpc-status").cloned())
         .map(|v| v.to_str().expect("gRPC status").to_owned());
     drop((body, upload, client));
-    driver.await.expect("driver join").expect("driver close");
     ResultBody {
         status,
         code,

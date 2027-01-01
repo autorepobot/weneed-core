@@ -60,7 +60,7 @@ mod xhttp;
 
 pub use outbound_server::{OutboundServerEndpointPlan, StreamServer};
 pub use config::{
-    CoreConfigPlan, GeneralLimits, GeneralQuicLimits, config_declares_unshare_netns,
+    CoreConfigPlan, GeneralLimits, GeneralQuicLimits, ManagementOperationLimits, config_declares_unshare_netns,
     load_core_config_json, load_core_config_json_at,
 };
 pub use dns::{
@@ -84,6 +84,7 @@ pub use http_upgrade::{HttpUpgradeEarlyData, HttpUpgradeEarlyDataPlacement, Http
 pub use legacy_http::{LegacyHttpPlan, LegacyHttpVersions};
 pub use mkcp::{MkcpMode, MkcpObfsPlan, MkcpPlan};
 pub use native::SCHEMA_VERSION as NATIVE_SCHEMA_VERSION;
+pub use native::IcmpEchoLimit;
 pub use native::{parse_native_config_json, parse_native_config_json_for_platform};
 pub use native::{
     DnsSvcbRecord, InboundAccessControl, NativeDnsInboundPlan, NativeDnsInboundTransport,

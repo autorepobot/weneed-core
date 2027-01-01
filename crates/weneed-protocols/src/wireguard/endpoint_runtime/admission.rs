@@ -11,6 +11,7 @@ use weneed_config_adapter::NativeAccountControl;
 #[cfg(feature = "udp-relay")]
 use weneed_platform_net::connection_budget::ConnectionPermit;
 use weneed_platform_net::connection_budget::StreamPermit;
+use weneed_platform_net::connection_budget::icmp::{Exhausted, IcmpBudget, IcmpPermit, PeerScope};
 use weneed_reality_server_flight::CancellationToken;
 
 #[derive(Clone, Copy)]
@@ -30,7 +31,9 @@ pub(super) enum FlowCapacity {
         _core: Option<ConnectionPermit>,
         _endpoint: Option<ConnectionPermit>,
     },
-    Icmp,
+    Icmp {
+        permit: Option<IcmpPermit>,
+    },
 }
 
 pub(super) struct AdmittedPeer {
@@ -51,11 +54,15 @@ pub(super) enum AdmissionFailure {
     CoreDatagramBudget,
     #[cfg(feature = "udp-relay")]
     EndpointDatagramBudget,
+    Echo(Exhausted),
 }
 
 impl AdmissionFailure {
     fn capacity_message(self) -> Option<&'static str> {
         match self {
+            Self::Echo(Exhausted::Instance) => Some("WireGuard echo rejected at Core capacity"),
+            Self::Echo(Exhausted::Endpoint) => Some("WireGuard echo rejected at endpoint capacity"),
+            Self::Echo(Exhausted::Peer) => Some("WireGuard echo rejected at peer capacity"),
             Self::StreamBudget => Some("WireGuard flow rejected because stream capacity exhausted"),
             #[cfg(feature = "udp-relay")]
             Self::CoreDatagramBudget => {
@@ -91,7 +98,14 @@ impl WireguardEndpointRuntime {
             .ok()
     }
 
-    fn reserve_flow(&self, kind: FlowKind) -> Result<FlowCapacity, AdmissionFailure> {
+    pub(super) fn echo_budget(&self) -> &std::sync::Arc<IcmpBudget> {
+        self.resource_budgets.as_ref().map_or_else(
+            || self.standalone_echoes.get_or_init(std::sync::Arc::default),
+            |core| core.icmp_budget(),
+        )
+    }
+
+    pub(super) fn reserve_flow(&self, kind: FlowKind) -> Result<FlowCapacity, AdmissionFailure> {
         match kind {
             FlowKind::Tcp => Ok(FlowCapacity::Tcp {
                 _stream: self
@@ -124,8 +138,8 @@ impl WireguardEndpointRuntime {
                     _endpoint: endpoint,
                 })
             }
-            // ICMP uses the account policy and the existing stack's flow budget.
-            FlowKind::Icmp => Ok(FlowCapacity::Icmp),
+            // Only echo admission needs the authenticated account policy first.
+            FlowKind::Icmp => Ok(FlowCapacity::Icmp { permit: None }),
         }
     }
 
@@ -164,9 +178,9 @@ impl WireguardEndpointRuntime {
         if flow_cancel.is_cancelled() {
             return Err(AdmissionFailure::Cancelled);
         }
-        // Returning a transport permit can wake a waiter. Reserve before
-        // acquiring the peer guard so every rollback releases that guard first.
-        let capacity = self.reserve_flow(kind)?;
+        // Keep this binding in place. On rollback Rust must release the peer
+        // guard before returning any TCP or UDP permits that could wake waiters.
+        let mut capacity = self.reserve_flow(kind)?;
         // Initial startup and successful adds publish the device ID. Never
         // repair an old flow by consulting a replacement account with the same key.
         let peers = self
@@ -186,6 +200,26 @@ impl WireguardEndpointRuntime {
             return Err(AdmissionFailure::Policy(
                 PolicyRejectReason::AccountDisabledOrExpired,
             ));
+        }
+        // The echo ledger never calls back or wakes a waiter. Reserve the whole
+        // tuple before policy admission can evict any established session.
+        if let FlowCapacity::Icmp { permit } = &mut capacity {
+            let policy = peer.plan.control.policy.as_deref();
+            let peer_limit = self
+                .policy_enforcer
+                .inbound_values(self.plan.policy.as_deref(), policy)
+                .max_icmp_echo_tasks;
+            *permit = Some(
+                self.echo_budget()
+                    .reserve(Some(PeerScope {
+                        endpoint: &self.plan.tag,
+                        account: account_id,
+                        policy,
+                        endpoint_limit: self.plan.settings.max_icmp_echo_tasks,
+                        peer_limit,
+                    }))
+                    .map_err(AdmissionFailure::Echo)?,
+            );
         }
         // Admission and revocation take the peer table before the policy table.
         // The policy lease already owns a slot for this exact cancellation token.

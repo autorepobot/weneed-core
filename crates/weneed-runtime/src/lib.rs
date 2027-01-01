@@ -24,6 +24,8 @@
 #[cfg(feature = "tun-tcp")]
 mod tun_runtime_bridge;
 #[cfg(feature = "tun-tcp")]
+pub use tun_runtime_bridge::TunSessionSnapshot;
+#[cfg(feature = "tun-tcp")]
 #[cfg_attr(test, path = "unit_tests")]
 pub mod tun_core {
     pub use weneed_tun_platform::tun_core::*;
@@ -240,7 +242,7 @@ pub use core_host_raw_native::statistics::{CoreSessionTotals, SessionCounts};
 pub use core_host_raw_native::statistics::{WsRetirementGroup, WsRetirementTotals};
 pub use core_host_raw_native::{
     CoreNativeRawSocksReport, CoreNativeRawSocksSessionRecord, CoreNativeRawSocksSnapshot,
-    ListenerTaskReport,
+    CoreSessionIngress, ListenerTaskReport,
 };
 #[cfg(feature = "transport-ws")]
 pub use ws_transport::{
@@ -395,7 +397,7 @@ pub use weneed_tls_certs::ktls_fallback_warning_count;
 mod core_reload;
 pub use core_reload::{
     CoreReloadBlock, CoreReloadError, CoreReloadHost, CoreReloadOptions,
-    CoreReloadRecovery, CoreReloadSnapshot, CoreRetirementFailure,
+    CoreReloadPermissions, CoreReloadRecovery, CoreReloadSnapshot, CoreRetirementFailure,
 };
 pub(crate) use weneed_tls_certs::live_reload;
 pub(crate) use weneed_tls_certs::ech_client;
@@ -506,7 +508,7 @@ pub use rule_set_manager::{RuleSetManagerSnapshot, RuleSetStartupError};
 pub use core_host::{
     ConfiguredCoreInstanceBuilder, CoreCleanupFailure, CoreControl, CoreHostPolicy,
     CoreHostPolicyError, CoreInstance, CoreInstanceBuilder, CoreLifecycleState,
-    CorePrepareError, CoreRunReport, CoreRuntimeFailure,
+    CorePrepareError, CoreReloadResource, CoreRunReport, CoreRuntimeFailure,
     CoreStartError, CoreStartFailure, CoreStatus, CoreVlessClientConfig,
     CoreVlessEndpointStartFailure,
     CoreWaitError, DrainOutcome, MAX_CORE_INBOUNDS, PreparedCorePlan,

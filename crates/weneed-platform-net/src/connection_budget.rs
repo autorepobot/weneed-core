@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use weneed_config_adapter::{CoreConfigPlan, GeneralLimits, GeneralQuicLimits};
 
+pub mod icmp;
+
 fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -350,6 +352,11 @@ impl UdpDestinationTracker {
         }
     }
 
+    #[must_use]
+    pub fn contains(&self, key: &UdpDestKey) -> bool {
+        self.seen.contains(key)
+    }
+
     /// Returns `true` if `key` is already active or within the live destination cap.
     /// Existing mappings remain usable even if live reload shrinks the limit.
     pub fn allow_or_insert(&mut self, key: UdpDestKey) -> bool {
@@ -386,8 +393,22 @@ impl UdpDestinationTracker {
 /// permit and an optional per-inbound `settings.udpNat.maxSessions` permit.
 #[derive(Debug)]
 pub struct InboundUdpSessionPermit {
-    _global: ConnectionPermit,
-    _per_inbound: Option<ConnectionPermit>,
+    global: ConnectionPermit,
+    per_inbound: Option<ConnectionPermit>,
+}
+
+impl InboundUdpSessionPermit {
+    /// Charge a sibling mapping to the same live budgets without reinstalling
+    /// an older limit from the session's original configuration.
+    #[must_use]
+    pub fn reserve_sibling(&self) -> Option<Self> {
+        let global = self.global.0.reserve()?;
+        let per_inbound = match self.per_inbound.as_ref() {
+            Some(permit) => Some(permit.0.reserve()?),
+            None => None,
+        };
+        Some(Self { global, per_inbound })
+    }
 }
 
 /// Core-wide shared resource budgets shared across all engines and preserved across live reload generations.
@@ -400,6 +421,7 @@ pub struct CoreResourceBudgets {
     pub outbound_sockets: Arc<ConnectionBudget>,
     pub streams: StreamBudget,
     pub udp_sessions: Arc<ConnectionBudget>,
+    icmp: Arc<icmp::IcmpBudget>,
     inbound_udp_nat_sessions: Mutex<HashMap<Box<str>, Arc<ConnectionBudget>>>,
     max_udp_destinations_per_session: AtomicU32,
     #[cfg(feature = "quic")]
@@ -420,6 +442,7 @@ impl CoreResourceBudgets {
             outbound_sockets: ConnectionBudget::new(limits.max_outbound_connections),
             streams: StreamBudget::shared(streams),
             udp_sessions: ConnectionBudget::new(limits.max_udp_sessions),
+            icmp: Arc::new(icmp::IcmpBudget::new(limits.max_icmp_echo_tasks)),
             inbound_udp_nat_sessions: Mutex::new(HashMap::new()),
             max_udp_destinations_per_session: AtomicU32::new(
                 limits.max_udp_destinations_per_session,
@@ -454,6 +477,7 @@ impl CoreResourceBudgets {
             streams.set_limit(limits.max_streams);
         }
         self.udp_sessions.set_limit(limits.max_udp_sessions);
+        self.icmp.set_instance_limit(limits.max_icmp_echo_tasks);
         self.max_udp_destinations_per_session
             .store(limits.max_udp_destinations_per_session, Ordering::Release);
         #[cfg(feature = "quic")]
@@ -503,6 +527,13 @@ impl CoreResourceBudgets {
         self.udp_sessions.reserve()
     }
 
+    /// The instance owns this ledger across reloads, including retiring workers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn icmp_budget(&self) -> &Arc<icmp::IcmpBudget> {
+        &self.icmp
+    }
+
     /// Reserves one logical UDP NAT session against both global `general.limits.maxUdpSessions`
     /// and the inbound's optional `settings.udpNat.maxSessions`.
     ///
@@ -536,8 +567,8 @@ impl CoreResourceBudgets {
             None
         };
         Some(InboundUdpSessionPermit {
-            _global: global,
-            _per_inbound: per_inbound,
+            global,
+            per_inbound,
         })
     }
 

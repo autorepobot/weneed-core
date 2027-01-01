@@ -35,6 +35,9 @@ use super::{
 
 use super::CoreShared;
 
+#[path = "management_event_history.rs"]
+mod management_event_history;
+
 const TEST_POLL: Duration = Duration::from_millis(10);
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 

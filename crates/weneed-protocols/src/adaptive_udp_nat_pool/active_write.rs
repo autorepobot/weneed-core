@@ -6,7 +6,7 @@
 
 use super::{
     AdaptiveUdpNatPool, CancellationToken, DirectBucket, ProxyBucket, UdpDispatchError,
-    UdpRouteBucket, duration_ns, proxy_bucket,
+    BucketKey, duration_ns, proxy_bucket,
 };
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -91,7 +91,7 @@ impl Progress {
     pub(super) async fn finish(
         self,
         pool: &AdaptiveUdpNatPool,
-        key: UdpRouteBucket,
+        key: BucketKey,
         slot: Slot<'_>,
     ) -> Result<(), UdpDispatchError> {
         if self == Self::Submitted {
@@ -143,8 +143,8 @@ impl Progress {
 // Concurrent eviction or a replacement must not lose its own activity clock.
 async fn detach<T>(
     pool: &AdaptiveUdpNatPool,
-    buckets: &tokio::sync::Mutex<HashMap<UdpRouteBucket, Arc<T>>>,
-    key: UdpRouteBucket,
+    buckets: &tokio::sync::Mutex<HashMap<BucketKey, Arc<T>>>,
+    key: BucketKey,
     expired: &Arc<T>,
     clock: Arc<AtomicU64>,
 ) -> bool {
@@ -161,19 +161,13 @@ async fn detach<T>(
             .session_idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if idle
-            .bucket_idles
-            .get(&key)
-            .is_some_and(|(_, last)| Arc::ptr_eq(last, &clock))
-        {
-            idle.bucket_idles.remove(&key);
-        }
+        idle.retire(key, &clock);
     }
     pool.route_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries
-        .retain(|_, plan| plan.as_ref().is_none_or(|route| route.bucket != key));
+        .retain(|_, plan| plan.as_ref().is_none_or(|route| route.bucket != key.route));
     true
 }
 
