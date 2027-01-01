@@ -38,7 +38,7 @@ members = [
     "crates/weneed-quic-transport",
     "crates/weneed-h3-transport",
 ]
-exclude = ["vendor/aws-lc-sys", "vendor/rustls", "vendor/quinn", "vendor/h3", "vendor/h2", "vendor/aws-lc-rs", "vendor/mio-1.2.5"]
+exclude = ["vendor/aws-lc-sys", "vendor/rustls", "vendor/quinn", "vendor/h3", "vendor/h2", "vendor/aws-lc-rs", "vendor/mio-1.2.5", "vendor/tokio-1.54.1"]
 resolver = "3"
 
 [workspace.package]
@@ -96,6 +96,7 @@ aws-lc-sys = { path = "vendor/aws-lc-sys" }
 aws-lc-rs = { path = "vendor/aws-lc-rs" }
 h2 = { path = "vendor/h2" }
 mio = { path = "vendor/mio-1.2.5" }
+tokio = { path = "vendor/tokio-1.54.1" }
 quinn = { path = "vendor/quinn/quinn" }
 quinn-proto = { path = "vendor/quinn/quinn-proto" }
 quinn-udp = { path = "vendor/quinn/quinn-udp" }

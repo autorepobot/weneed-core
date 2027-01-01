@@ -274,6 +274,18 @@ impl TcpStream {
     {
         self.inner.do_io(|_| f())
     }
+
+    /// Like `try_io`, for a caller that knows which operation can block.
+    /// The supplied direction must match the operation performed by `f`.
+    /// Use `try_io` when the direction is unknown.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn try_io_with_interest<F, T>(&self, direction: Interest, f: F) -> io::Result<T>
+    where
+        F: FnOnce() -> io::Result<T>,
+    {
+        self.inner.do_io_for(direction, |_| f())
+    }
 }
 
 impl Read for TcpStream {

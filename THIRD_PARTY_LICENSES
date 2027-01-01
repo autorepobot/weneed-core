@@ -41,7 +41,18 @@ https://www.iana.org/time-zones
 Mio 1.2.5 (MIT)
 https://github.com/tokio-rs/mio
   vendor/mio-1.2.5/LICENSE
-  Local modification: directional TCP readiness rearming on Windows.
+  Local modification: directional TCP and UDP readiness rearming on Windows.
+
+Tokio 1.54.1 (MIT)
+https://github.com/tokio-rs/tokio
+  vendor/tokio-1.54.1/LICENSE
+  Local modification: preserve known socket I/O directions when calling Mio on Windows.
+
+Apple framework bindings from objc2 (Zlib OR Apache-2.0 OR MIT)
+https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+  objc2-core-foundation 0.3.2
+  objc2-security 0.3.2
+  objc2-system-configuration 0.3.2
 
 All components under vendor/ retain
 their original licenses, copyrights and notices.
@@ -92,7 +103,7 @@ Mozilla Public License Version 2.0
     means any form of the work other than Source Code Form.
 
 1.7. "Larger Work"
-    means a work that combines Covered Software with other material, in 
+    means a work that combines Covered Software with other material, in
     a separate file or files, that is not Covered Software.
 
 1.8. "License"

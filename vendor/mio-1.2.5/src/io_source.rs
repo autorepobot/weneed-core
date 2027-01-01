@@ -69,7 +69,8 @@ impl<T> IoSource<T> {
         self.state.do_io(f, &self.inner)
     }
 
-    // Direction is known for TCP methods, unlike the generic try_io closure.
+    // Socket methods and direction-aware callbacks can report the operation
+    // that blocked. An opaque try_io closure still uses the full registration.
     #[cfg(feature = "net")]
     pub(crate) fn do_io_for<F, R>(&self, interest: Interest, f: F) -> io::Result<R>
     where
