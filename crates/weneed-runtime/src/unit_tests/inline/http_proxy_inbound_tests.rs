@@ -53,6 +53,10 @@ fn test_pem(label: &str, der: &[u8]) -> String {
 
 const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "udp-relay")]
+#[path = "stream_uot_datagrams.rs"]
+mod stream_uot_datagrams;
+
 fn test_policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(10);
     let hs = SocksHandshakePolicy::new(LOOPBACK_TIMEOUT, poll).unwrap();

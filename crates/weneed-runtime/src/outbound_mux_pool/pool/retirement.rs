@@ -41,14 +41,14 @@ impl Pending {
     // The registry gate is closed. Existing reservations must either fail
     // or publish their logical stream before the final writer drain.
     async fn reclaim(self: Arc<Self>, registry: Weak<Registry<Ledger>>, mut attempt: Attempt) {
-        let graceful = tokio::select! {
+        let idle = tokio::select! {
             biased;
             () = self.entry.cancel.cancelled() => false,
             () = self.entry.wait_for_streams() => true,
         };
-        // An earlier transport failure has already reached the stream driver.
-        // Do not re-poll that failed operation as if it were an idle close.
-        let graceful = graceful
+        // Never re-poll a failed transport operation. Decide who owns its
+        // error after joining the drivers, when the drain state is final.
+        let graceful = idle
             && self
                 .entry
                 .returned
@@ -72,11 +72,14 @@ impl Pending {
             (tokio::time::Instant::now() + MUX_DRAIN_LIMIT).into_std()
         };
         if self.entry.retire(join_by).await {
-            if graceful
+            if idle
                 && outcome.is_ok()
                 && let Some(transport) = &self.entry.returned
             {
                 outcome = match transport.driver_error() {
+                    // Earlier failures on live streams have already been
+                    // reported. An idle drain has no stream to report to.
+                    Some(_) if !graceful && !self.entry.backend.idle_drain_started() => Ok(()),
                     Some(error) => Err(error),
                     None => transport.finish_outbound(deadline.into()).await,
                 };

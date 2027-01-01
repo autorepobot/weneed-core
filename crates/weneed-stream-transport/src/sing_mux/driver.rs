@@ -4,6 +4,7 @@
 //! A single owner supervises the carrier, both IO loops and all pending
 //! stream handshakes. Dropping the driver also closes its stream registry.
 mod ingress;
+mod reply_tail;
 
 #[cfg(test)]
 mod terminal_tests;
@@ -15,10 +16,11 @@ use super::smux_yamux::FramedStream;
 use super::write_queue::WriteQueue;
 use super::{CancellationToken, MuxSubStream};
 use ingress::Ingress;
+use reply_tail::ReplyState;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
@@ -48,6 +50,7 @@ pub(super) struct FramedSession {
     pub(super) max_send_payload: usize,
     framing: Framing,
     next_sid: AtomicU32,
+    reply_tail: OnceLock<ReplyState>,
     peers: Mutex<BTreeMap<u32, Arc<Flow>>>,
     opened: Notify,
     pub(super) receive_timeout: ReceiveTimeout,
@@ -61,6 +64,7 @@ impl FramedSession {
             max_send_payload: budget.unwrap_or(limit).clamp(1, limit),
             framing,
             next_sid: AtomicU32::new(1),
+            reply_tail: OnceLock::new(),
             peers: Mutex::default(),
             opened: Notify::new(),
             receive_timeout: ReceiveTimeout::default(),
@@ -79,12 +83,16 @@ impl FramedSession {
         let mut registered = None;
         self.output
             .enqueue(|| {
+                let mut peers = self.peers();
+                if self.reply_tail.get().is_some() {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 let sid = self
                     .next_sid
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(2))
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
                 let flow = Arc::new(Flow::new(self.framing, sid));
-                self.peers().insert(sid, Arc::clone(&flow));
+                peers.insert(sid, Arc::clone(&flow));
                 let owner = flow.writes.clone();
                 registered = Some(flow);
                 Ok(Some((owner, self.framing.open(sid))))
@@ -249,6 +257,9 @@ impl Drop for Owner {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.session.output.close();
+        if let Some(ReplyState::Draining(tail)) = self.session.reply_tail.get() {
+            tail.stop(self.cause);
+        }
         let peers = std::mem::take(&mut *self.session.peers());
         for flow in peers.into_values() {
             flow.stop(self.cause);
@@ -258,6 +269,20 @@ impl Drop for Owner {
 
 impl Accept {
     async fn run(
+        &mut self,
+        session: &Arc<FramedSession>,
+        reader: impl tokio::io::AsyncRead + Unpin,
+    ) -> io::Result<()> {
+        let result = self.receive(session, reader).await;
+        if matches!(self, Self::Client)
+            && let Err(error) = &result
+        {
+            session.record_reply_failure(error.kind());
+        }
+        result
+    }
+
+    async fn receive(
         &mut self,
         session: &Arc<FramedSession>,
         reader: impl tokio::io::AsyncRead + Unpin,
@@ -278,8 +303,22 @@ impl Accept {
                         .await
                 }
             };
-            match reader.decoded(frame)? {
+            let received = reader.decoded(frame);
+            if matches!(self, Self::Client)
+                && let Some(ReplyState::Draining(tail)) = session.reply_tail.get()
+            {
+                if tail.consume_fin(session.framing, received) {
+                    continue;
+                }
+                // Keep the write half alive even when response EOF wins the race.
+                // The pool joins both halves after the two receipts or its deadline.
+                return std::future::pending().await;
+            }
+            match received? {
                 Incoming::End => {
+                    if matches!(self, Self::Client) {
+                        return session.peer_eof().await;
+                    }
                     if let Self::Server(requests) = self {
                         // Publish complete buffered FINs before deciding if
                         // this is a half-close. Avoid nesting the flow and

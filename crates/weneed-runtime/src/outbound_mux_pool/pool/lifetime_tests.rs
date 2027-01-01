@@ -18,6 +18,8 @@ const BOUND: Duration = Duration::from_secs(12);
 
 mod idle;
 mod registration;
+#[cfg(feature = "udp-relay")]
+mod reply_tail;
 mod retirement;
 mod sing_mux;
 #[cfg(feature = "udp-relay")]

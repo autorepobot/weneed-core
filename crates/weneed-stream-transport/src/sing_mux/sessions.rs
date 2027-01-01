@@ -274,6 +274,26 @@ impl SingMuxClientSession {
         Ok(())
     }
 
+    /// True once the framed driver owns a final drain with no live stream
+    /// to receive a write failure. Peer EOF can start it before pool retirement.
+    #[must_use]
+    pub fn idle_drain_started(&self) -> bool {
+        matches!(&self.backend, ClientSessionBackend::Framed(session) if session.idle_drain_started())
+    }
+
+    /// Finish an idle framed carrier with a bidirectional EOF contract.
+    /// The owner must fence opens, bound this wait and join the session on every exit.
+    /// HTTP/2 retains its existing stream and connection shutdown rules.
+    ///
+    /// # Errors
+    /// Returns an I/O error on a live stream, failed write or invalid response tail.
+    pub async fn finish_idle_replies(&self) -> io::Result<()> {
+        if let ClientSessionBackend::Framed(session) = &self.backend {
+            session.finish_replies().await?;
+        }
+        Ok(())
+    }
+
     /// # Errors
     ///
     /// Returns an `io::Error` if the underlying transport, framing, or I/O operation fails.

@@ -11,6 +11,8 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+mod address_family;
+
 fn config() -> TunTcpConfig {
     TunTcpConfig {
         tick_interval: Duration::from_millis(1),

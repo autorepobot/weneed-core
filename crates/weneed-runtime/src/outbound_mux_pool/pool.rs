@@ -54,6 +54,10 @@ pub(super) enum CarrierBackend {
 }
 
 impl CarrierBackend {
+    fn idle_drain_started(&self) -> bool {
+        matches!(self, Self::SingMux(session) if session.idle_drain_started())
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         match self {
             Self::SingMux(s) => s.is_closed(),
@@ -105,7 +109,7 @@ impl CarrierEntry {
 
     async fn drain_replies(&self, deadline: Instant) -> Result<(), carrier_end::EndFailure> {
         use carrier_end::EndFailure;
-        let (CarrierBackend::MuxCool(session), Some(io)) = (&self.backend, &self.returned) else {
+        let Some(io) = &self.returned else {
             return Ok(());
         };
         if !io.expects_response_end() {
@@ -113,7 +117,16 @@ impl CarrierEntry {
         }
         // Keep the original decoder and its partially read frame alive.
         // Do not grant a fresh deadline after the writer has finished.
-        tokio::time::timeout_at(deadline.into(), session.finish_replies())
+        let drain = async {
+            match &self.backend {
+                CarrierBackend::MuxCool(session) => session.finish_replies().await,
+                CarrierBackend::SingMux(session) => session
+                    .finish_idle_replies()
+                    .await
+                    .map_err(|error| error.kind()),
+            }
+        };
+        tokio::time::timeout_at(deadline.into(), drain)
             .await
             .map_err(|_| EndFailure::Read(std::io::ErrorKind::TimedOut))?
             .map_err(|kind| io.driver_error().unwrap_or(EndFailure::Read(kind)))

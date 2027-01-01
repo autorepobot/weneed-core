@@ -4,6 +4,7 @@
 //! Ordered writes for a framed mux session. The socket reader can publish
 //! bounded control responses without waiting for application queue space.
 use super::{
+    frame_end::EndReceipt,
     frames::{Framing, QueuedPsh},
     wire::WRITER_QUEUE_CAPACITY,
 };
@@ -68,6 +69,7 @@ enum Write {
         count: u32,
     },
     Flush(WriteOwner, oneshot::Sender<()>),
+    Shutdown(WriteOwner, Arc<EndReceipt>),
 }
 
 impl Write {
@@ -77,7 +79,8 @@ impl Write {
             | Self::PartialPsh(owner, _)
             | Self::Reply(owner, _)
             | Self::Credit { owner, .. }
-            | Self::Flush(owner, _) => owner,
+            | Self::Flush(owner, _)
+            | Self::Shutdown(owner, _) => owner,
         }
     }
 }
@@ -89,7 +92,14 @@ struct State {
     pending: VecDeque<Write>,
     writing: Option<u32>,
     replies: usize,
+    shutdown: Option<Arc<EndReceipt>>,
     closed: bool,
+}
+
+impl State {
+    fn accepting(&self) -> bool {
+        !self.closed && self.shutdown.is_none()
+    }
 }
 
 pub(super) struct WriteQueue {
@@ -105,6 +115,7 @@ impl WriteQueue {
                 pending: VecDeque::new(),
                 writing: None,
                 replies: 0,
+                shutdown: None,
                 closed: false,
             }),
             data: Notify::new(),
@@ -141,7 +152,7 @@ impl WriteQueue {
         loop {
             {
                 let mut state = self.state();
-                if state.closed {
+                if !state.accepting() {
                     return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 }
                 if state.pending.len() < WRITER_QUEUE_CAPACITY {
@@ -217,7 +228,7 @@ impl WriteQueue {
 
     pub(super) fn accepts_open(&self, sid: u32) -> bool {
         let state = self.state();
-        !state.closed
+        state.accepting()
             && state.pending.len() < WRITER_QUEUE_CAPACITY
             && state.writing != Some(sid)
             && !state.pending.iter().any(|item| item.owner().sid == sid)
@@ -232,7 +243,7 @@ impl WriteQueue {
 
     pub(super) fn reply_for(&self, owner: WriteOwner, bytes: Bytes) -> io::Result<()> {
         let mut state = self.state();
-        if state.closed {
+        if !state.accepting() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if state.replies >= WRITER_QUEUE_CAPACITY {
@@ -258,7 +269,7 @@ impl WriteQueue {
         count: u32,
     ) -> io::Result<()> {
         let mut state = self.state();
-        if state.closed {
+        if !state.accepting() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if state.pending.len() >= WRITER_QUEUE_CAPACITY {
@@ -297,7 +308,7 @@ impl WriteQueue {
     // stream can enter while the queue is above its high-water mark.
     fn control(&self, item: Write) -> io::Result<()> {
         let mut state = self.state();
-        if state.closed {
+        if !state.accepting() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         state.pending.push_back(item);
@@ -346,11 +357,48 @@ impl WriteQueue {
     }
 
     pub(super) async fn flush_pending(&self) -> io::Result<()> {
-        // The barrier has no wire representation and cannot be revoked by
-        // resetting a stream which happened to contribute one of the frames.
-        self.flush(&WriteOwner::control(0))?
-            .await
-            .map_err(|_|io::ErrorKind::BrokenPipe.into())
+        enum Barrier {
+            Flush(oneshot::Receiver<()>),
+            Shutdown(Arc<EndReceipt>),
+        }
+        // Choose the receipt under the same lock as the final enqueue.
+        // A shutdown barrier is terminal, so no flush can follow it.
+        let barrier = {
+            let mut state = self.state();
+            if let Some(end) = &state.shutdown {
+                Barrier::Shutdown(Arc::clone(end))
+            } else if state.closed {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            } else {
+                let (tx, rx) = oneshot::channel();
+                state
+                    .pending
+                    .push_back(Write::Flush(WriteOwner::control(0), tx));
+                Barrier::Flush(rx)
+            }
+        };
+        match barrier {
+            Barrier::Flush(flushed) => {
+                self.data.notify_one();
+                flushed.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
+            }
+            Barrier::Shutdown(end) => end.wait().await,
+        }
+    }
+
+    pub(super) fn finish_requests(&self, receipt: Arc<EndReceipt>) -> io::Result<()> {
+        let mut state = self.state();
+        if !state.accepting() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        state.shutdown = Some(Arc::clone(&receipt));
+        state
+            .pending
+            .push_back(Write::Shutdown(WriteOwner::control(0), receipt));
+        drop(state);
+        self.space.notify_waiters();
+        self.data.notify_one();
+        Ok(())
     }
 
     async fn next(&self) -> io::Result<(Write, bool)> {
@@ -404,6 +452,12 @@ impl WriteQueue {
                         // The caller cancelled its flush after enqueue.
                     }
                     continue;
+                }
+                Write::Shutdown(_, done) => {
+                    // All earlier stream FINs have passed this FIFO barrier.
+                    done.complete(writer.shutdown().await.map_err(|error| error.kind()));
+                    // Finishing this future would cancel the original reader.
+                    return std::future::pending().await;
                 }
             }
             if idle {

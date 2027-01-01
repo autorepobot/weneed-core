@@ -82,3 +82,30 @@ impl<R> Drop for FrameInput<R> {
         }
     }
 }
+
+/// A first result survives cancellation of a pool retirement attempt.
+/// Driver cancellation resolves any half that has not reported a result.
+#[derive(Default)]
+pub(super) struct EndReceipt {
+    result: OnceLock<Result<(), io::ErrorKind>>,
+    ready: tokio::sync::Notify,
+}
+
+impl EndReceipt {
+    pub(super) fn complete(&self, result: Result<(), io::ErrorKind>) {
+        self.result.get_or_init(|| result);
+        self.ready.notify_waiters();
+    }
+
+    pub(super) async fn wait(&self) -> io::Result<()> {
+        loop {
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(result) = self.result.get() {
+                return (*result).map_err(io::Error::from);
+            }
+            ready.await;
+        }
+    }
+}

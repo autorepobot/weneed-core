@@ -393,8 +393,9 @@ impl DetourDialer {
     )
 ))]
 mod quinn_detour {
+    mod outgoing;
+
     use std::collections::{HashSet, VecDeque};
-    use std::future::Future;
     use std::io::{self, IoSliceMut};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
@@ -427,7 +428,7 @@ mod quinn_detour {
 
     pub(super) struct DetourQuinnUdpSocket {
         local_addr: SocketAddr,
-        tx: mpsc::Sender<OutPacket>,
+        tx: outgoing::Sender,
         rx: Arc<Mutex<RecvQueue>>,
         stop: CancellationToken,
     }
@@ -446,47 +447,6 @@ mod quinn_detour {
         }
     }
 
-    struct DetourPoller {
-        tx: mpsc::Sender<OutPacket>,
-        wait: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync>>>,
-    }
-
-    impl std::fmt::Debug for DetourPoller {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("DetourPoller").finish_non_exhaustive()
-        }
-    }
-
-    impl UdpPoller for DetourPoller {
-        fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            if self.tx.is_closed() {
-                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-            }
-            if self.tx.capacity() > 0 {
-                return Poll::Ready(Ok(()));
-            }
-            let this = self.get_mut();
-            let tx = &this.tx;
-            let wait = this.wait.get_or_insert_with(|| {
-                let tx = tx.clone();
-                Box::pin(async move {
-                    let _ = tx.reserve().await;
-                })
-            });
-            match wait.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.wait = None;
-                    if this.tx.is_closed() {
-                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
-                    } else {
-                        Poll::Ready(Ok(()))
-                    }
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        }
-    }
-
     impl DetourQuinnUdpSocket {
         pub(super) fn spawn(
             outbound_index: usize,
@@ -496,7 +456,7 @@ mod quinn_detour {
             initial_open: UdpOpen,
             parent_cancel: CancellationToken,
         ) -> Arc<dyn AsyncUdpSocket> {
-            let (tx, mut rx_cmd) = mpsc::channel::<OutPacket>(MAX_QUEUE_LEN);
+            let (tx, mut rx_cmd) = outgoing::channel(MAX_QUEUE_LEN);
             let rx_queue = Arc::new(Mutex::new(RecvQueue::default()));
             let stop = CancellationToken::new();
             let local_addr = SocketAddr::new(
@@ -634,10 +594,7 @@ mod quinn_detour {
 
     impl AsyncUdpSocket for DetourQuinnUdpSocket {
         fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-            Box::pin(DetourPoller {
-                tx: self.tx.clone(),
-                wait: None,
-            })
+            self.tx.poller()
         }
 
         fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
@@ -646,19 +603,10 @@ mod quinn_detour {
                 .filter(|&s| s > 0 && s < transmit.contents.len());
             let step = segment.unwrap_or(transmit.contents.len().max(1));
             for chunk in transmit.contents.chunks(step) {
-                self.tx
-                    .try_send(OutPacket {
-                        dst: transmit.destination,
-                        payload: chunk.to_vec(),
-                    })
-                    .map_err(|e| match e {
-                        mpsc::error::TrySendError::Full(_) => {
-                            io::Error::from(io::ErrorKind::WouldBlock)
-                        }
-                        mpsc::error::TrySendError::Closed(_) => {
-                            io::Error::from(io::ErrorKind::BrokenPipe)
-                        }
-                    })?;
+                self.tx.try_send(OutPacket {
+                    dst: transmit.destination,
+                    payload: chunk.to_vec(),
+                })?;
             }
             Ok(())
         }

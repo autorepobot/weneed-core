@@ -1024,7 +1024,9 @@ async fn run_sing_uot_relay_io(
                 }
                 pkt = uot_rd.recv() => {
                     let Ok(data) = pkt else { break };
-                    if data.is_empty() || data.len() > MAX_UDP_PAYLOAD_LEN {
+                    // A complete length prefix can describe an empty datagram.
+                    // The established stream already identifies the sender.
+                    if data.len() > MAX_UDP_PAYLOAD_LEN {
                         continue;
                     }
                     let plen = data.len() as u64;
@@ -1072,7 +1074,7 @@ async fn run_sing_uot_relay_io(
                 }
                 pkt = uot_rd.recv() => {
                     let Ok((mut dst, data)) = pkt else { break };
-                    if dst.port() == 0 || data.is_empty() || data.len() > MAX_UDP_PAYLOAD_LEN {
+                    if dst.port() == 0 || data.len() > MAX_UDP_PAYLOAD_LEN {
                         continue;
                     }
                     if let Host::Domain(dom) = dst.host()

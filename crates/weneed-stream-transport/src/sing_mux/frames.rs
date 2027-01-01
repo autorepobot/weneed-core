@@ -175,6 +175,8 @@ pub(super) fn pong(value: u32) -> Bytes {
 #[derive(Default)]
 pub(super) struct Inbound {
     pub(super) sid: u32,
+    // Retirement must distinguish FIN with an optional ACK from unknown flags.
+    pub(super) yamux_flags: u16,
     pub(super) syn: bool,
     pub(super) fin: bool,
     pub(super) reset: bool,
@@ -271,6 +273,7 @@ pub(super) async fn read_yamux(rd: &mut (impl AsyncRead + Unpin)) -> io::Result<
     let length = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     let mut inbound = Inbound {
         sid,
+        yamux_flags: flags,
         syn: flags & YAMUX_FLAG_SYN != 0,
         fin: flags & YAMUX_FLAG_FIN != 0,
         reset: flags & YAMUX_FLAG_RST != 0,

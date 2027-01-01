@@ -321,6 +321,29 @@ impl Engine {
         Ok((application, abort))
     }
 
+    // UDP and Echo can complete before TCP admission. Use this device's
+    // address families, without matching a forwarded source to a local IP.
+    fn reject_unconfigured_family(&mut self, packet: &[u8]) -> bool {
+        // Leave MTU failures with the original decoders and their counters.
+        let missing = match packet.first().map(|byte| byte >> 4) {
+            Some(4) => self.tun_ipv4s.is_empty(),
+            Some(6) if self.device.mtu >= 1280 => self.tun_ipv6s.is_empty(),
+            _ => false,
+        };
+        if !missing || packet.len() > self.device.mtu {
+            return false;
+        }
+        self.snapshot.packets_received += 1;
+        self.drops.record(
+            DropIngress::TunIngress,
+            DropReason::IpVersionUnsupported,
+            Some(packet),
+            DropAggregate::Invalid,
+            &mut self.snapshot,
+        );
+        true
+    }
+
     pub(crate) fn ingress(&mut self, packet: Vec<u8>) -> io::Result<()> {
         self.snapshot.packets_received += 1;
         let (key, syn) = match validate_packet_for(
@@ -888,6 +911,10 @@ pub(crate) async fn run<I: PacketIo>(args: ActorRunArgs<I>) -> TunTcpReport {
                         if reflected_loopback {
                             continue;
                         }
+                        if !protocols.allows(&packet) || engine.reject_unconfigured_family(&packet)
+                        {
+                            continue;
+                        }
                         if protocols.icmp {
                             if let Some(icmp_ch) = icmp.as_ref() {
                                 match icmp_ch.try_admit_or_reflect(
@@ -914,9 +941,6 @@ pub(crate) async fn run<I: PacketIo>(args: ActorRunArgs<I>) -> TunTcpReport {
                                 engine.device.output.push_back(echo_reply);
                                 continue;
                             }
-                        }
-                        if !protocols.allows(&packet) {
-                            continue;
                         }
                         if udp.as_ref().is_none_or(|channels| {
                             !channels.ingress(
