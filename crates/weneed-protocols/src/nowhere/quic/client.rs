@@ -448,6 +448,19 @@ impl Client {
     }
 
     #[cfg(all(test, feature = "udp-relay"))]
+    pub(in crate::nowhere) fn observe_next_endpoint(&self) -> tokio::sync::oneshot::Receiver<quinn::Endpoint> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut observer = self
+            .peer
+            .endpoint_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(observer.is_none(), "endpoint observation already registered");
+        *observer = Some(tx);
+        rx
+    }
+
+    #[cfg(all(test, feature = "udp-relay"))]
     pub(in crate::nowhere) async fn active_connection_stats(&self) -> Option<quinn::ConnectionStats> {
         let cancel = CancellationToken::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);

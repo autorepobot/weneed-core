@@ -342,12 +342,10 @@ impl Vector {
     }
 
     #[cfg(all(test, feature = "quic", feature = "udp-relay"))]
-    pub(in crate::nowhere) async fn active_quic_connection_stats(
-        &self,
-    ) -> Option<quinn::ConnectionStats> {
+    pub(in crate::nowhere) fn quic_client_for_test(&self) -> Option<&super::quic::Client> {
         match &self.carrier {
             VectorCarrier::Tls(_) => None,
-            VectorCarrier::Quic(client) => client.active_connection_stats().await,
+            VectorCarrier::Quic(client) => Some(client),
         }
     }
 }

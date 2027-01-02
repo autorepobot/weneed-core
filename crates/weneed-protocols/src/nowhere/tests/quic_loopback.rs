@@ -5,6 +5,8 @@
 //! reassembly, Stream 0 pipelining, multi-port `HoppingUdpSocket` rotation, and
 //! `pinnedCertSha256Only` expired-certificate pooling tests.
 
+mod hops;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -497,6 +499,8 @@ fn assert_sequenced_hop_zero_loss_and_cid_rotation(
         missing_uplink.is_empty(),
         "zero uplink datagram loss required across proactive QUIC hopping (morph={morph_enabled}): missing_uplink={missing_uplink:?}, sockets_opened={sockets_opened}",
     );
+    assert_eq!(sent_seqs.len(), arrived_seqs.len(), "extra or missing uplink datagrams");
+    assert_eq!(sent_seqs.len(), echoed_seqs.len(), "extra or missing downlink datagrams");
     assert!(
         stats.frame_tx.path_challenge >= 2,
         "QUIC hopping must pre-validate each candidate socket via PATH_CHALLENGE across >= 2 hops (morph={morph_enabled}, path_challenge={})",
@@ -542,6 +546,8 @@ async fn run_sequenced_quic_multi_port_hopping_case(spec: MorphSpec) {
     vector
         .register_pool(&mut owners)
         .expect("register hopping QUIC pool");
+    let client = vector.quic_client_for_test().expect("QUIC carrier");
+    let mut pending_endpoint = client.observe_next_endpoint();
 
     let target1 = Destination::new(
         Network::Tcp,
@@ -587,33 +593,26 @@ async fn run_sequenced_quic_multi_port_hopping_case(spec: MorphSpec) {
         .try_into_multi_target()
         .unwrap_or_else(|_| panic!("expected multi-target QUIC UDP association"));
 
-    let hop_deadline = Instant::now() + Duration::from_secs(35);
+    let hop_deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     let mut next_seq: u32 = 1;
     let mut sent_seqs = Vec::new();
     let mut echoed_seqs = Vec::new();
-    let mut hop1_observed_seq: Option<u32> = None;
-    let mut hop2_observed_seq: Option<u32> = None;
-    let mut echoed_after_hop1: Option<u32> = None;
-    let mut echoed_after_hop2: Option<u32> = None;
+    let endpoint = pending_endpoint.try_recv().expect("established QUIC endpoint");
+    let mut hops = hops::Hops::new(endpoint.local_addr().expect("initial local address"));
 
     loop {
-        let opened = snapshot_owners(&owners).sockets_opened;
-        if opened >= 2 && hop1_observed_seq.is_none() {
-            hop1_observed_seq = Some(next_seq - 1);
-        }
-        if opened >= 3 && hop2_observed_seq.is_none() {
-            hop2_observed_seq = Some(next_seq - 1);
-        }
-
+        // Opening a socket starts path validation. Only a committed candidate replaces
+        // the endpoint's active socket, and a failed candidate can also retire a CID.
+        hops.before_probe(endpoint.local_addr().expect("active local address"), next_seq);
         let seq = next_seq;
         next_seq += 1;
         let mut payload = [0u8; 16];
         payload[..4].copy_from_slice(&seq.to_be_bytes());
         payload[4..].copy_from_slice(PROBE_SUFFIX);
         sent_seqs.push(seq);
-        probe_tx
-            .send_to(&probe_dest, &payload)
+        tokio::time::timeout_at(hop_deadline, probe_tx.send_to(&probe_dest, &payload))
             .await
+            .expect("hop probe send deadline")
             .expect("send sequenced hop probe datagram");
 
         let tick_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
@@ -625,41 +624,28 @@ async fn run_sequenced_quic_multi_port_hopping_case(spec: MorphSpec) {
             assert_eq!(echoed.len(), 16);
             assert_eq!(&echoed[4..], PROBE_SUFFIX);
             let echoed_seq = u32::from_be_bytes([echoed[0], echoed[1], echoed[2], echoed[3]]);
+            assert!(echoed_seq > 0 && echoed_seq <= seq, "unsent probe {echoed_seq}");
             echoed_seqs.push(echoed_seq);
-            if let Some(h1) = hop1_observed_seq
-                && echoed_seq > h1
-            {
-                echoed_after_hop1 = Some(echoed_seq);
-            }
-            if let Some(h2) = hop2_observed_seq
-                && echoed_seq > h2
-            {
-                echoed_after_hop2 = Some(echoed_seq);
-            }
+            hops.echoed(echoed_seq);
         }
 
-        if echoed_after_hop1.is_some() && echoed_after_hop2.is_some() {
+        if hops.confirmed() >= 2 {
             break;
         }
         assert!(
-            Instant::now() < hop_deadline,
-            "HoppingUdpSocket did not complete >= 2 rotations with fresh post-hop sequenced echoes within deadline (morph={}, sockets_opened={}, hop1={hop1_observed_seq:?}, hop2={hop2_observed_seq:?}, echoed_after_hop1={echoed_after_hop1:?}, echoed_after_hop2={echoed_after_hop2:?})",
+            tokio::time::Instant::now() < hop_deadline,
+            "expected two committed paths with fresh echoes (morph={}, sockets_opened={}, {hops:?})",
             spec.enabled,
-            snapshot_owners(&owners).sockets_opened
+            snapshot_owners(&owners).sockets_opened,
         );
     }
+    drop(endpoint);
 
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < drain_deadline {
-        let arrived_count = arrived_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
-        if echoed_seqs.len() >= arrived_count {
-            break;
-        }
+    // The arrival log can itself lag the sender. Drain against the sent set.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while echoed_seqs.len() < sent_seqs.len() {
         let Ok(received) =
-            tokio::time::timeout(Duration::from_millis(100), probe_rx.recv_with_addr()).await
+            tokio::time::timeout_at(drain_deadline, probe_rx.recv_with_addr()).await
         else {
             break;
         };
@@ -675,15 +661,7 @@ async fn run_sequenced_quic_multi_port_hopping_case(spec: MorphSpec) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let h1 = hop1_observed_seq.expect("observed hop 1");
-    let h2 = hop2_observed_seq.expect("observed hop 2");
-    assert!(echoed_after_hop1.expect("post-hop 1 echo") > h1);
-    assert!(echoed_after_hop2.expect("post-hop 2 echo") > h2);
-
-    let stats = vector
-        .active_quic_connection_stats()
-        .await
-        .expect("pooled QUIC connection stats");
+    let stats = hops::settled_stats(client, drain_deadline).await;
     assert_sequenced_hop_zero_loss_and_cid_rotation(
         spec.enabled,
         &sent_seqs,
@@ -852,6 +830,8 @@ async fn quic_port_hopping_unreachable_candidate_rolls_back_without_datagram_los
     vector
         .register_pool(&mut owners)
         .expect("register gate-blackholed hopping QUIC pool");
+    let client = vector.quic_client_for_test().expect("QUIC carrier");
+    let mut pending_endpoint = client.observe_next_endpoint();
 
     let cancel = CancellationToken::new();
     let probe_dest = Destination::new(
@@ -877,7 +857,11 @@ async fn quic_port_hopping_unreachable_candidate_rolls_back_without_datagram_los
     let mut next_seq: u32 = 1;
     let mut sent_seqs = Vec::new();
     let mut echoed_seqs = std::collections::HashSet::new();
+    let endpoint = pending_endpoint.try_recv().expect("established QUIC endpoint");
+    let initial = endpoint.local_addr().expect("initial local address");
+    let mut hops = hops::Hops::new(initial);
     loop {
+        hops.before_probe(endpoint.local_addr().expect("active local address"), next_seq);
         let mut payload = [0u8; 16];
         payload[..4].copy_from_slice(&next_seq.to_be_bytes());
         payload[4..].copy_from_slice(PROBE_SUFFIX);
@@ -893,13 +877,13 @@ async fn quic_port_hopping_unreachable_candidate_rolls_back_without_datagram_los
             tokio::time::timeout_at(tick_end, probe_rx.recv_with_addr()).await
         {
             let (_src, echoed) = received.expect("recv echoed datagram");
-            echoed_seqs.insert(u32::from_be_bytes([
-                echoed[0], echoed[1], echoed[2], echoed[3],
-            ]));
+            let echoed_seq = u32::from_be_bytes([echoed[0], echoed[1], echoed[2], echoed[3]]);
+            echoed_seqs.insert(echoed_seq);
+            hops.echoed(echoed_seq);
         }
 
-        let stats = vector
-            .active_quic_connection_stats()
+        let stats = client
+            .active_connection_stats()
             .await
             .expect("active QUIC stats");
         if snapshot_owners(&owners).sockets_opened >= 2
@@ -917,6 +901,9 @@ async fn quic_port_hopping_unreachable_candidate_rolls_back_without_datagram_los
         );
     }
 
+    assert_eq!(hops.confirmed(), 0, "unreachable candidates cannot confirm a hop");
+    assert_eq!(endpoint.local_addr().expect("retained local address"), initial);
+    drop(endpoint);
     let drain_end = tokio::time::Instant::now() + Duration::from_secs(1);
     while echoed_seqs.len() < sent_seqs.len() {
         let Ok(received) = tokio::time::timeout_at(drain_end, probe_rx.recv_with_addr()).await

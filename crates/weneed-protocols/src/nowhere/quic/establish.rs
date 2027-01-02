@@ -86,6 +86,8 @@ pub(super) struct Peer {
     endpoint_cfg: quinn::EndpointConfig,
     socket_quic: NativeQuicGeneralPlan,
     hopping: Option<NativeQuicHoppingPlan>,
+    #[cfg(all(test, feature = "udp-relay"))]
+    pub(super) endpoint_observer: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<quinn::Endpoint>>>,
     morph: Option<QuicMorphPlan>,
     handshake_timeout: Duration,
     max_open_streams: u32,
@@ -261,6 +263,8 @@ impl Peer {
             endpoint_cfg,
             socket_quic,
             hopping: plan.hopping().cloned(),
+            #[cfg(all(test, feature = "udp-relay"))]
+            endpoint_observer: std::sync::Mutex::new(None),
             morph,
             handshake_timeout: plan.handshake_timeout(),
             max_open_streams: q.max_open_streams,
@@ -1011,6 +1015,15 @@ impl Peer {
             #[cfg(feature = "udp-relay")]
             routes,
         );
+        #[cfg(all(test, feature = "udp-relay"))]
+        if let Some(observer) = self
+            .endpoint_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            assert!(observer.send(winner.endpoint.clone()).is_ok(), "endpoint observer dropped");
+        }
         let io = SessionIo {
             endpoint: winner.endpoint,
             conn: winner.conn,
