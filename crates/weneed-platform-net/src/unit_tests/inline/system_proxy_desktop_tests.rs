@@ -12,6 +12,9 @@ mod ownership;
 #[path = "desktop_observations.rs"]
 mod observations;
 
+#[path = "kde_refresh.rs"]
+mod kde_refresh;
+
 struct MockMacOsRunner {
     services_out: String,
     fail_on: Mutex<Option<&'static str>>,
@@ -314,7 +317,7 @@ impl CommandRunner for MockLinuxRunner {
                         "string:",
                     ]
                 );
-                *self.dbus_calls.lock().unwrap() += 1;
+                *self.dbus_calls.lock().expect("session notifications") += 1;
                 Ok(CmdOutput { success: true, ..Default::default() })
             }
             _ => Err(io::Error::new(io::ErrorKind::NotFound, program)),
@@ -344,6 +347,7 @@ fn linux_gnome_and_kde_backends_apply_bypass_empty_and_restore() {
         assert_eq!(map.get(&("org.gnome.system.proxy.socks".into(), "port".into())).unwrap(), "10808");
     }
     g_guard.restore();
+    assert_eq!(*gnome_runner.dbus_calls.lock().expect("GNOME notifications"), 0);
     {
         let map = gnome_runner.gsettings.lock().unwrap();
         assert_eq!(map.get(&("org.gnome.system.proxy".into(), "mode".into())).unwrap(), "none");
