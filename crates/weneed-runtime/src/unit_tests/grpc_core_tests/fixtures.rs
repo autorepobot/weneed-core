@@ -7,6 +7,7 @@ use super::*;
 pub(super) const UUID: &str = "00000000-0000-0000-0000-000000000001";
 pub(super) const TARGET_DOMAIN: &str = "grpc-target.invalid";
 pub(super) const BOUND: Duration = Duration::from_secs(15);
+pub(super) const HANDSHAKE_LIMIT: Duration = Duration::from_secs(8);
 
 pub(super) struct NoLocalDns;
 impl Resolver for NoLocalDns {
@@ -17,7 +18,7 @@ impl Resolver for NoLocalDns {
 
 pub(super) fn policy() -> CoreHostPolicy {
     let poll = Duration::from_millis(10);
-    let handshake = SocksHandshakePolicy::new(Duration::from_secs(8), poll).unwrap();
+    let handshake = SocksHandshakePolicy::new(HANDSHAKE_LIMIT, poll).expect("SOCKS handshake policy");
     let session = SocksSessionPolicy::new(handshake, Duration::from_secs(30), poll).unwrap();
     let listener = SocksListenerPolicy::new(16, 16, poll, BOUND, session).unwrap();
     CoreHostPolicy::new(1, listener, poll, poll, BOUND)
@@ -144,6 +145,7 @@ pub(super) fn bounded(socket: &TcpStream) {
 }
 
 pub(super) fn socks_connect(address: SocketAddr, target: SocketAddr, pipeline: &[u8]) -> TcpStream {
+    let started = Instant::now();
     let mut socket = TcpStream::connect_timeout(&address, BOUND).unwrap();
     bounded(&socket);
     socket.write_all(&[5, 1, 0]).unwrap();
@@ -157,7 +159,12 @@ pub(super) fn socks_connect(address: SocketAddr, target: SocketAddr, pipeline: &
     socket.write_all(&request).unwrap();
     let mut header = [0; 4];
     socket.read_exact(&mut header).unwrap();
-    assert_eq!(&header[..3], &[5, 0, 0], "SOCKS connect failed: {header:?}");
+    assert_eq!(
+        &header[..3],
+        &[5, 0, 0],
+        "SOCKS connect failed after {:?}: {header:?}",
+        started.elapsed(),
+    );
     let tail = match header[3] {
         1 => 6,
         4 => 18,

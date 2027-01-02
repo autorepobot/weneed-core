@@ -238,6 +238,19 @@ impl Assets {
     }
 }
 
+// These cases verify authentication and parent reuse. A tighter inner timer can
+// turn a valid handshake or a typed identity rejection into a timeout under load.
+// Both phases share one non-renewing budget inside the fixture's outer bound.
+fn reality_fixture_deadlines() -> RealityClientDeadlinePolicy {
+    RealityClientDeadlinePolicy::new(
+        HANDSHAKE_LIMIT,
+        HANDSHAKE_LIMIT,
+        HANDSHAKE_LIMIT,
+        Duration::from_millis(10),
+    )
+    .expect("bounded REALITY fixture")
+}
+
 fn core_security() -> CoreVlessClientConfig {
     use rustls::client::WebPkiServerVerifier;
     use rustls::pki_types::CertificateDer;
@@ -248,14 +261,7 @@ fn core_security() -> CoreVlessClientConfig {
         WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
             .unwrap();
-    let reality = RealityClientDeadlinePolicy::new(
-        Duration::from_secs(5),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Duration::from_millis(10),
-    )
-    .unwrap();
-    CoreVlessClientConfig::new(reality, [26, 6, 27], provider, verifier)
+    CoreVlessClientConfig::new(reality_fixture_deadlines(), [26, 6, 27], provider, verifier)
 }
 
 fn start_secure_client(value: &Value, mut listener: TcpListener, outer: Outer) -> CoreInstance {

@@ -75,13 +75,6 @@ fn connector(wrong_key: bool, wrong_name: bool, mldsa: Option<&[u8]>) -> Reality
         RealityClientConnectionFactory::new([26, 6, 27], key, &short_id, provider, verifier, None)
     }
     .unwrap();
-    let deadlines = RealityClientDeadlinePolicy::new(
-        Duration::from_secs(5),
-        Duration::from_secs(2),
-        Duration::from_secs(2),
-        Duration::from_millis(10),
-    )
-    .unwrap();
     RealityClientConnector::new_with_platform(
         factory,
         ServerName::try_from(if wrong_name {
@@ -91,7 +84,7 @@ fn connector(wrong_key: bool, wrong_name: bool, mldsa: Option<&[u8]>) -> Reality
         })
         .unwrap()
         .to_owned(),
-        deadlines,
+        reality_fixture_deadlines(),
         platform(),
     )
 }
