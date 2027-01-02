@@ -275,6 +275,15 @@ fn convert_fallback_limits(limits: RealityFallbackLimits) -> RealityServerFallba
 }
 
 impl PreparedRealityServerInputs {
+    /// Override only the handshake clock for tests exercising slow loopback peers.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_deadlines(mut self, deadlines: FlightDeadlinePolicy) -> Self {
+        self.deadlines = deadlines;
+        self
+    }
+
     #[must_use]
     pub const fn with_vision_flow(mut self, vision: bool) -> Self {
         self.vision_flow = vision;

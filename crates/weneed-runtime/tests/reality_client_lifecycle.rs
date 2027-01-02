@@ -4,6 +4,9 @@
 use std::io::{self, Read, Write};
 #[path="vless_raw_native/reality_controls.rs"]
 mod vless_raw_native_controls;
+#[path = "support/reality_proofs.rs"]
+mod proof_fixture;
+use proof_fixture::{BOUND as PROOF_BOUND, Observations};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -452,29 +455,6 @@ fn spawn_observation_target(listener: TcpListener) -> thread::JoinHandle<()> {
         socket.flush().unwrap();
         let mut end = [0u8; 1];
         assert_eq!(socket.read(&mut end).unwrap(), 0);
-    })
-}
-
-fn spawn_observation_targets(listener: TcpListener, count: usize) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let config = large_observation_server_config();
-        for _ in 0..count {
-            let (mut socket, _) = listener.accept().unwrap();
-            set_test_timeouts(&socket);
-            let mut server = ServerConnection::new(Arc::clone(&config)).unwrap();
-            assert_ne!(server.read_tls(&mut socket).unwrap(), 0);
-            server.process_new_packets().unwrap();
-            while server.wants_write() {
-                assert_ne!(server.write_tls(&mut socket).unwrap(), 0);
-            }
-            socket.flush().unwrap();
-            let mut end = [0u8; 1];
-            match socket.read(&mut end) {
-                Ok(0) => {}
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-                other => panic!("unexpected large observation target close: {other:?}"),
-            }
-        }
     })
 }
 
@@ -1043,66 +1023,104 @@ fn server_hello_certificate_resolver_skips_resumption_and_tls12() {
     );
 }
 
+// Keep independent proof fixtures from competing with the four-client load
+// case. Its clients still connect concurrently to the same real listener.
+static PROOF_CASES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+// These cases assert proof validation and application data under concurrent load.
+// Bound each side of the exchange without changing the production deadline tests.
+const PROOF_POLL: Duration = Duration::from_millis(20);
+
+fn proof_exchange_deadlines() -> RealityClientDeadlinePolicy {
+    RealityClientDeadlinePolicy::new(PROOF_BOUND, PROOF_BOUND, PROOF_BOUND, PROOF_POLL)
+        .expect("bounded proof exchange")
+}
+
+fn proof_server(plan: &RealityServerPlan, target: SocketAddr) -> RealityServer {
+    let deadlines = FlightDeadlinePolicy::new(
+        PROOF_BOUND,
+        PROOF_BOUND,
+        PROOF_BOUND,
+        PROOF_BOUND,
+        PROOF_BOUND,
+        PROOF_BOUND,
+        PROOF_POLL,
+    )
+    .expect("bounded server proof exchange");
+    RealityServer::prepare_inputs(
+        plan,
+        weneed_reality_server_runtime::RealityServerAlpnProfile::None,
+    )
+    .expect("prepare proof server")
+    .with_test_deadlines(deadlines)
+    .with_resolved_target(target)
+    .expect("resolve loopback observation target")
+    .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+    .expect("bind proof server")
+}
+
+fn proof_client(
+    connector: &RealityClientConnector,
+    address: SocketAddr,
+) -> weneed_runtime::RealityClientStream {
+    let EstablishedRealityClient::RealityAuthenticated(client) = connector
+        .connect(address, CancellationToken::new())
+        .expect("authenticate proof client")
+    else {
+        panic!("authenticated proof exchange unexpectedly fell back");
+    };
+    proof_fixture::bound_io(client.tcp_stream());
+    client
+}
+
 #[test]
 fn mldsa65_server_proof_authenticates_and_remains_optional_for_legacy_clients() {
+    let _case = PROOF_CASES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (target_listener, target_address) = listener();
-    let target = spawn_observation_targets(target_listener, 2);
-    let mut reality_server = RealityServer::bind(
-        &mldsa65_server_plan(target_address),
-        target_address,
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-    let server_address = reality_server.local_addr().unwrap();
-    let public_key = reality_server.public_key();
-    let verify_key = reality_server
+    let target = Observations::large(target_listener, 2);
+    let mut server = proof_server(&mldsa65_server_plan(target_address), target_address);
+    let address = server.local_addr().expect("proof server address");
+    let key = server.public_key();
+    let verifier = server
         .mldsa65_verify_key()
         .expect("configured seed must expose its public verifier")
         .to_vec();
-    let server = thread::spawn(move || {
-        for expected in *b"ml" {
-            let pending = reality_server.accept(CancellationToken::new()).unwrap();
-            let AcceptedConnection::Authenticated(mut session) = pending.handshake().unwrap()
-            else {
-                panic!("valid Reality client unexpectedly fell back");
-            };
-            let mut request = [0u8; 1];
-            session.read_exact(&mut request).unwrap();
-            assert_eq!(request[0], expected);
-            session.write_all(&request).unwrap();
-            session.flush().unwrap();
-        }
-    });
-
-    let EstablishedRealityClient::RealityAuthenticated(mut verified) =
-        connector_with_mldsa65(public_key, &verify_key, test_deadlines())
-            .connect(server_address, CancellationToken::new())
-            .unwrap()
-    else {
-        panic!("correct ML-DSA-65 proof was not Reality-authenticated");
-    };
-    verified.write_all(b"m").unwrap();
-    verified.flush().unwrap();
-    let mut response = [0u8; 1];
-    verified.read_exact(&mut response).unwrap();
-    assert_eq!(&response, b"m");
-    drop(verified);
-
-    let EstablishedRealityClient::RealityAuthenticated(mut legacy) =
-        connector(public_key, test_deadlines())
-            .connect(server_address, CancellationToken::new())
-            .unwrap()
-    else {
-        panic!("legacy Reality verification changed when the server proof is present");
-    };
-    legacy.write_all(b"l").unwrap();
-    legacy.flush().unwrap();
-    legacy.read_exact(&mut response).unwrap();
-    assert_eq!(&response, b"l");
-    drop(legacy);
-
-    server.join().unwrap();
-    target.join().unwrap();
+    proof_fixture::with_server(
+        move |stop| {
+            for expected in *b"ml" {
+                let pending = server.accept(stop.clone()).expect("accept proof client");
+                let AcceptedConnection::Authenticated(mut session) =
+                    pending.handshake().expect("authenticate proof session")
+                else {
+                    panic!("valid Reality client unexpectedly fell back");
+                };
+                let mut request = [0u8; 1];
+                session
+                    .read_exact(&mut request)
+                    .expect("read client marker");
+                assert_eq!(request[0], expected);
+                session.write_all(&request).expect("echo client marker");
+                session.flush().expect("flush client marker");
+            }
+        },
+        |_| {
+            let proof_required = connector_with_mldsa65(key, &verifier, proof_exchange_deadlines());
+            let legacy = connector(key, proof_exchange_deadlines());
+            for (connection, marker) in [(&proof_required, b'm'), (&legacy, b'l')] {
+                let mut client = proof_client(connection, address);
+                client.write_all(&[marker]).expect("send proof marker");
+                client.flush().expect("flush proof marker");
+                let mut response = [0u8; 1];
+                client
+                    .read_exact(&mut response)
+                    .expect("receive proof echo");
+                assert_eq!(response, [marker]);
+            }
+        },
+    );
+    target.finish();
 }
 
 fn assert_mldsa65_client_rejects(
@@ -1110,121 +1128,141 @@ fn assert_mldsa65_client_rejects(
     plan: &RealityServerPlan,
     verify_key: &[u8],
 ) {
-    let mut reality_server =
-        RealityServer::bind(plan, target_address, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let server_address = reality_server.local_addr().unwrap();
-    let public_key = reality_server.public_key();
-    let server = thread::spawn(move || {
-        let pending = reality_server.accept(CancellationToken::new()).unwrap();
-        pending.handshake().is_err()
-    });
-    assert!(
-        connector_with_mldsa65(public_key, verify_key, test_deadlines())
-            .connect(server_address, CancellationToken::new())
-            .is_err()
+    let mut server = proof_server(plan, target_address);
+    let address = server.local_addr().expect("proof server address");
+    let client =
+        connector_with_mldsa65(server.public_key(), verify_key, proof_exchange_deadlines());
+    let rejected = proof_fixture::with_server(
+        move |stop| {
+            server
+                .accept(stop)
+                .expect("accept proof client")
+                .handshake()
+                .is_err()
+        },
+        |_| {
+            let error = client
+                .connect(address, CancellationToken::new())
+                .expect_err("invalid or missing proof must fail verification");
+            assert!(
+                matches!(
+                    error,
+                    RealityClientRuntimeError::Tls(rustls::Error::InvalidCertificate(_))
+                ),
+                "expected certificate rejection for an invalid or missing proof: {error:?}"
+            );
+        },
     );
-    assert!(server.join().unwrap());
+    assert!(rejected, "server accepted a rejected handshake");
 }
 
 #[test]
 fn mldsa65_client_rejects_wrong_and_missing_server_proofs() {
+    let _case = PROOF_CASES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let wrong_verify_key = RealityCertificateTemplate::generate_with_mldsa65_seed(&[0x42; 32])
-        .unwrap()
+        .expect("alternate certificate")
         .mldsa65_verify_key()
-        .unwrap()
+        .expect("alternate verifier")
         .to_vec();
-    let (wrong_target_listener, wrong_target_address) = listener();
-    let wrong_target = spawn_observation_targets(wrong_target_listener, 1);
+    let (wrong_listener, wrong_address) = listener();
+    let wrong_target = Observations::large(wrong_listener, 1);
     assert_mldsa65_client_rejects(
-        wrong_target_address,
-        &mldsa65_server_plan(wrong_target_address),
+        wrong_address,
+        &mldsa65_server_plan(wrong_address),
         &wrong_verify_key,
     );
-    wrong_target.join().unwrap();
+    wrong_target.finish();
 
     let expected_verify_key = RealityCertificateTemplate::generate_with_mldsa65_seed(&MLDSA65_SEED)
-        .unwrap()
+        .expect("expected certificate")
         .mldsa65_verify_key()
-        .unwrap()
+        .expect("expected verifier")
         .to_vec();
-    let (missing_target_listener, missing_target_address) = listener();
-    let missing_target = spawn_observation_target(missing_target_listener);
+    let (missing_listener, missing_address) = listener();
+    let missing_target = Observations::ordinary(missing_listener);
     assert_mldsa65_client_rejects(
-        missing_target_address,
-        &server_plan(missing_target_address),
+        missing_address,
+        &server_plan(missing_address),
         &expected_verify_key,
     );
-    missing_target.join().unwrap();
+    missing_target.finish();
 }
 
 #[test]
 fn mldsa65_server_proofs_isolate_concurrent_connection_transcripts() {
     const CLIENTS: usize = 4;
+    let _case = PROOF_CASES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (target_listener, target_address) = listener();
-    let target = spawn_observation_targets(target_listener, CLIENTS);
-    let reality_server = RealityServer::bind(
-        &mldsa65_server_plan(target_address),
-        target_address,
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-    let server_address = reality_server.local_addr().unwrap();
-    let public_key = reality_server.public_key();
-    let verify_key = reality_server.mldsa65_verify_key().unwrap().to_vec();
-    let cancellation = CancellationToken::new();
-    let server_cancellation = cancellation.clone();
-    let (handler_finished, handler_finished_receiver) = mpsc::sync_channel(CLIENTS);
-    let server = thread::spawn(move || {
-        reality_server
-            .serve(
-                RealityServerExecutionLimits::new(8, CLIENTS, Duration::from_millis(20)).unwrap(),
-                &server_cancellation,
-                move |_peer, mut session, _connection_cancellation| {
-                    let mut identity = [0u8; 1];
-                    session.read_exact(&mut identity)?;
-                    session.write_all(&identity)?;
-                    session.flush()?;
-                    send_handler_completion(&handler_finished, ())
-                },
-            )
-            .unwrap()
-    });
-    let clients = (0..CLIENTS)
-        .map(|identity| {
-            let identity = u8::try_from(identity).expect("client identity must fit in one byte");
-            let verify_key = verify_key.clone();
-            thread::spawn(move || {
-                let EstablishedRealityClient::RealityAuthenticated(mut client) =
-                    connector_with_mldsa65(public_key, &verify_key, test_deadlines())
-                        .connect(server_address, CancellationToken::new())
-                        .unwrap()
-                else {
-                    panic!("concurrent ML-DSA-65 client did not authenticate");
-                };
-                client.write_all(&[identity]).unwrap();
-                client.flush().unwrap();
+    let target = Observations::large(target_listener, CLIENTS);
+    let server = proof_server(&mldsa65_server_plan(target_address), target_address);
+    let address = server.local_addr().expect("proof server address");
+    let key = server.public_key();
+    let verifier = server
+        .mldsa65_verify_key()
+        .expect("configured verifier")
+        .to_vec();
+    let (finished, completions) = mpsc::sync_channel(CLIENTS);
+    let report = proof_fixture::with_server(
+        move |stop| {
+            server
+                .serve(
+                    RealityServerExecutionLimits::new(8, CLIENTS, PROOF_POLL)
+                        .expect("server limits"),
+                    &stop,
+                    move |_peer, mut session, _connection_cancellation| {
+                        let mut identity = [0u8; 1];
+                        session.read_exact(&mut identity)?;
+                        session.write_all(&identity)?;
+                        session.flush()?;
+                        send_handler_completion(&finished, ())
+                    },
+                )
+                .expect("serve proof clients")
+        },
+        |stop| {
+            // Hold every authenticated socket until all clients have connected.
+            // No handler can finish its echo while another client is still dialing.
+            let mut clients = thread::scope(|scope| {
+                let workers = (0..CLIENTS)
+                    .map(|id| {
+                        let verifier = &verifier;
+                        scope.spawn(move || {
+                            let client =
+                                connector_with_mldsa65(key, verifier, proof_exchange_deadlines());
+                            (
+                                u8::try_from(id).expect("client marker"),
+                                proof_client(&client, address),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("proof client"))
+                    .collect::<Vec<_>>()
+            });
+            for (id, client) in &mut clients {
+                client.write_all(&[*id]).expect("send identity");
+                client.flush().expect("flush identity");
+            }
+            for (id, mut client) in clients {
                 let mut echoed = [0u8; 1];
-                client.read_exact(&mut echoed).unwrap();
-                assert_eq!(echoed, [identity]);
-            })
-        })
-        .collect::<Vec<_>>();
-    for client in clients {
-        client.join().unwrap();
-    }
-    for _ in 0..CLIENTS {
-        await_handler_completion(
-            &handler_finished_receiver,
-            &cancellation,
-            "concurrent ML-DSA-65 handler",
-        );
-    }
-    cancellation.cancel();
-    let report = server.join().unwrap();
+                client.read_exact(&mut echoed).expect("receive identity");
+                assert_eq!(echoed, [id]);
+                await_handler_completion(&completions, stop, "concurrent proof handler");
+            }
+            stop.cancel();
+        },
+    );
+    assert_eq!(report.peak_active_connections(), CLIENTS);
     assert_eq!(report.authenticated_completed(), CLIENTS);
     assert_eq!(report.authenticated_failed(), 0);
     assert_eq!(report.worker_panics(), 0);
-    target.join().unwrap();
+    target.finish();
 }
 
 #[test]
