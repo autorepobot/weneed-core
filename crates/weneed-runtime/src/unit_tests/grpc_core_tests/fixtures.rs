@@ -354,30 +354,43 @@ pub(super) struct Target {
 
 impl Target {
     pub fn after_upload_eof(upload: Vec<u8>, download: Vec<u8>) -> Self {
-        Self::script(move |mut socket| {
-            let mut received = Vec::new();
-            (&mut socket)
-                .take(u64::try_from(upload.len() + 1).unwrap())
-                .read_to_end(&mut received)
-                .unwrap();
-            assert_eq!(
-                received, upload,
-                "target requires exact upload followed by EOF"
-            );
-            socket.write_all(&download).unwrap();
-            socket.shutdown(Shutdown::Write).unwrap();
-            eprintln!(
-                "GRPC_TARGET upload_len={} upload_sha256={} download_len={} download_sha256={} upload_eof_before_reply=true",
-                received.len(),
-                sha256(&received),
-                download.len(),
-                sha256(&download)
-            );
+        Self::on_reserved(reservation(), upload, download)
+    }
+
+    pub fn on_reserved(listener: TcpListener, upload: Vec<u8>, download: Vec<u8>) -> Self {
+        Self::script_on(listener, move |socket| {
+            Self::reply_after_eof(socket, &upload, &download, Vec::new());
         })
     }
 
+    pub fn reply_after_eof(
+        mut socket: TcpStream,
+        upload: &[u8],
+        download: &[u8],
+        mut received: Vec<u8>,
+    ) {
+        let remaining = upload.len().checked_sub(received.len()).expect("upload prefix");
+        (&mut socket)
+            .take(u64::try_from(remaining + 1).expect("bounded payload"))
+            .read_to_end(&mut received)
+            .expect("read upload through EOF");
+        assert_eq!(received, upload, "target requires exact upload followed by EOF");
+        socket.write_all(download).expect("send reply");
+        socket.shutdown(Shutdown::Write).expect("finish reply");
+        eprintln!(
+            "GRPC_TARGET upload_len={} upload_sha256={} download_len={} download_sha256={} upload_eof_before_reply=true",
+            received.len(),
+            sha256(&received),
+            download.len(),
+            sha256(download)
+        );
+    }
+
     pub fn script(run: impl FnOnce(TcpStream) + Send + 'static) -> Self {
-        let listener = reservation();
+        Self::script_on(reservation(), run)
+    }
+
+    pub fn script_on(listener: TcpListener, run: impl FnOnce(TcpStream) + Send + 'static) -> Self {
         let address = listener.local_addr().unwrap();
         let release_probe = ListenerReleaseProbe::capture(address);
         let stop = Arc::new(AtomicBool::new(false));

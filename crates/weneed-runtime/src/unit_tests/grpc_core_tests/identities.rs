@@ -126,6 +126,27 @@ fn audit_client(core: CoreInstance, fault: Fault) {
     eprintln!("GRPC_IDENTITY_CLIENT fault={fault:?} grpc={grpc:?} records={records:?}");
 }
 
+const HELD_PREFIX: usize = 57;
+
+fn open_verified_flow(client: SocketAddr, listener: TcpListener) -> (Target, TcpStream) {
+    let upload = payload(70_003, 131);
+    let prefix = upload[..HELD_PREFIX].to_vec();
+    let (ready, delivered) = std::sync::mpsc::sync_channel(1);
+    let target = Target::script_on(listener, move |mut socket| {
+        let mut received = vec![0; HELD_PREFIX];
+        socket.read_exact(&mut received).expect("read verified prefix");
+        assert_eq!(&received, &upload[..HELD_PREFIX]);
+        // The first stream is intentionally idle during two independent exchanges:
+        // the rejected identity and the successful recovery.
+        socket.set_read_timeout(Some(BOUND * 2)).expect("held stream read limit");
+        ready.send(()).expect("confirm the verified stream");
+        Target::reply_after_eof(socket, &upload, &payload(79_111, 132), received);
+    });
+    let stream = socks_connect(client, target.address, &prefix);
+    delivered.recv_timeout(BOUND).expect("verified bytes reached the target");
+    (target, stream)
+}
+
 fn run(fault: Fault) {
     run_with_browser(fault, None);
 }
@@ -165,8 +186,11 @@ fn run_with_browser(fault: Fault, fingerprint: Option<&str>) {
         client_value["outbound"][0]["security"]["settings"]["mldsa65Verify"] =
             json!(verify_key(&MLDSA_SEED));
     }
-    let live = Target::after_upload_eof(payload(70_003, 131), payload(79_111, 132));
-    let recovery = Target::after_upload_eof(payload(70_003, 137), payload(79_111, 138));
+    // Reserve distinct ports for routing without starting either accept timer.
+    let live_listener = reservation();
+    let live_address = live_listener.local_addr().expect("verified target");
+    let recovery_listener = reservation();
+    let recovery_address = recovery_listener.local_addr().expect("recovery target");
     let trap = reservation();
     trap.set_nonblocking(true).unwrap();
     let mut verified = client_value["outbound"][0].clone();
@@ -207,16 +231,15 @@ fn run_with_browser(fault: Fault, fingerprint: Option<&str>) {
     }
     client_value["outbound"] = json!([verified,bad,last]);
     client_value["route"]["rules"] = json!([
-        {"when":{"dstPort":[live.address.port()]},"action":{"type":"route","outbound":"verified"}},
+        {"when":{"dstPort":[live_address.port()]},"action":{"type":"route","outbound":"verified"}},
         {"when":{"dstPort":[trap.local_addr().unwrap().port()]},"action":{"type":"route","outbound":"bad-identity"}},
-        {"when":{"dstPort":[recovery.address.port()]},"action":{"type":"route","outbound":"recovery"}},
+        {"when":{"dstPort":[recovery_address.port()]},"action":{"type":"route","outbound":"recovery"}},
         {"action":{"type":"reject"}}
     ]);
     let server = start_server(&server_value, server_listener);
     let client = start_secure_client(&client_value, client_listener, outer);
-    let upload = payload(70_003, 131);
     eprintln!("GRPC_IDENTITY_PHASE fault={fault:?} phase=verified_rpc_start");
-    let mut held = socks_connect(client.listener_addrs()[0], live.address, &upload[..57]);
+    let (live, mut held) = open_verified_flow(client.listener_addrs()[0], live_listener);
     eprintln!("GRPC_IDENTITY_PHASE fault={fault:?} phase=verified_rpc_ready_then_bad_identity");
     rejected_socks(client.listener_addrs()[0], trap.local_addr().unwrap());
     assert!(
@@ -224,9 +247,10 @@ fn run_with_browser(fault: Fault, fingerprint: Option<&str>) {
         "failed identity dialed the business trap"
     );
     eprintln!("GRPC_IDENTITY_PHASE fault={fault:?} phase=bad_rejected_then_recovery_or_legacy");
+    let recovery = Target::on_reserved(recovery_listener, payload(70_003, 137), payload(79_111, 138));
     exchange(client.listener_addrs()[0], recovery.address, 137);
     recovery.join();
-    held.write_all(&upload[57..]).unwrap();
+    held.write_all(&payload(70_003, 131)[HELD_PREFIX..]).expect("resume verified upload");
     held.shutdown(Shutdown::Write).unwrap();
     let mut received = vec![0; 79_111];
     held.read_exact(&mut received).unwrap();
